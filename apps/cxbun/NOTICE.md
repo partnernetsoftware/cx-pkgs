@@ -51,6 +51,15 @@ it, from `src/runtime/api/YAMLObject.rs`. `tests/vectors/yaml.vectors.tsv` is de
 2016-2020 Ingy döt Net). `tests/vectors/yaml-compare*.txt` holds generated inputs and the
 answers of Bun 1.5.0.
 
+`bun/xml.cx` is derived from `src/parsers/xml.rs`, `src/parsers/xml_index.rs` and
+`scripts/build/xmlByteClass.ts`. `tests/vectors/xml.vectors.tsv` is derived from
+`test/js/bun/xml/xml.test.ts` and `xml-test-suite.test.ts`; the latter was generated upstream
+from the [W3C XML Conformance Test Suite](https://www.w3.org/XML/Test/) (xmlts20130923,
+Copyright (c) W3C, distributed under the W3C Software and Document licences; its cases were
+contributed by James Clark, Sun Microsystems, OASIS and NIST, IBM, Fuji Xerox, and Richard
+Tobin of the University of Edinburgh). `tests/vectors/xml-compare*.txt` holds generated
+inputs and the answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.

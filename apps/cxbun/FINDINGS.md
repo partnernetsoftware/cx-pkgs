@@ -35,6 +35,7 @@ ratios, not as exact figures.
 | F20 | Suspected, by elimination only: on win/arm64 the default backend converts an `unsigned long long` to `double` wrongly. The same source gave Bun's answers on the five other targets and failed there, and passed once the conversion went through two signed halves | wrong value, one target, not confirmed |
 | F21 | `mem.map`, std's map from a text to a pointer, looks at every entry for each lookup and allows 64 maps at a time: putting in 40,000 keys takes 3.6 s. A reader that must find a key in a table of any size writes its own index. **Fixed in std**: `mem.map` has a hash table now, 40,000 keys take 0.014 s, and any number of maps | std, quadratic, closed |
 | F22 | The default backend for x86_64 refuses a struct variable initialised from a member of a member, `T t = p->a.b;`; `T t; t = p->a.b;`, `T t = (*p).a.b;`, arm64 and Tape compile | refused, x86_64 only |
+| F23 | Nothing finds the first byte of a set quickly. `strcspn` in the libc is 40 times glibc and 3 times slower than a table loop written in cx; std has no such routine; a reader's stop finder is a byte loop at the speed of `gcc -O0`, where upstream looks at 64 bytes at a time | 40x glibc; loop 4.7x `gcc -O2` |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -264,6 +265,50 @@ JavaScript sees the document, and none of it had to do with cx. What cx showed:
 - F5 again: `tools/extract-yaml-vectors.cx` is the fifth copy of the reader of JavaScript
   literals.
 
+The twelfth part is the XML reader of `src/parsers` (2,700 lines of cx for 4,250 of Rust
+and 420 of index: a scanner over a stack of input frames, one for the document and one for
+each entity being replaced, a parser for the declaration, the DOCTYPE with its internal
+subset and the element tree, and two sinks, the compact object and the tree of nodes). A
+feed of 40,000 entries (18.6 MB: a DOCTYPE with two entities, and per entry three
+attributes, short children, entity and character references, a CDATA section, a comment,
+an empty element and a repeated child) read 10 times as the compact object:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0, `Bun.XML.parse`, objects included |
+| --- | --- | --- | --- | --- |
+| 7.2 to 7.3 s | 6.2 s | 3.9 to 4.1 s | 1.3 s | 1.2 s |
+
+    cx build apps/cxbun/bench-xml.cx -o b && time ./b 40000
+
+1.8 times unoptimized C and 5.5 times optimized C on the default backend, 1.5 and 4.7 on
+Tape. Tape runs this part 15% faster than the default backend, which it did for neither
+the semver nor the YAML part, and it is the first part where Bun, which also has to make the JavaScript objects, is ahead of the
+port compiled by `gcc -O2`. Both have one cause. A third of the time (in the profile of
+the C build) is three loops over bytes: the check that the document is UTF-8, the search for the next byte at which text or
+an attribute value stops, and the class lookup inside it. Those loops are F2, where Tape is
+the better backend, and they are what upstream does not do one byte at a time: its
+`xml_index.rs` marks the stop positions of 64 bytes at once, and the port has nothing to
+put in its place (F23). The rest is F1 once more: `peek`, `at_end`, `here` and the
+character tests are called 49 to 140 million times each.
+
+The reader was right nearly from its first build. 750,000 random documents gave the same
+value or message as `Bun.XML.parse` in all four ways of calling it, except for one rule
+that upstream has without meaning to (U+FFFE and U+FFFF are not noticed inside the XML
+declaration, which is read before the index exists), and all 2,086 cases from Bun's tests
+passed on the first replay. What cx showed:
+
+- F23, the missing stop finder.
+- F22 did not come back only because the port now writes `T t; t = p->a.b;` by habit; the
+  x86_64 default backend still refuses the other spelling.
+- F16 from the other side: this reader keeps its own stack of open elements, as upstream
+  does, so depth costs memory and not stack, and the limit is upstream's 100,000. It is
+  Bun that cannot follow: it gives up near 21,000 elements when it builds the JavaScript
+  value. The DOCTYPE's content models are still read by recursion, and there the port
+  counts to 1,000.
+- F21's fix again: the entities, the attribute lists and the gathering of children that
+  share a name are `mem.map`.
+- F5 again: `tools/extract-xml-vectors.cx` is the sixth copy of the reader of JavaScript
+  literals.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -367,7 +412,8 @@ The JSON5 extractor of the ninth part is the third copy of that reader, and
 module can share a `static` helper with its sibling only by exporting it to everyone.
 The tenth part repeats both: `tools/extract-toml-vectors.cx` is the fourth copy of the
 literal reader, `bun/toml.cx` the third module with that buffer and tree. The eleventh
-adds the fifth copy of the reader (`tools/extract-yaml-vectors.cx`) and the fourth buffer.
+adds the fifth copy of the reader (`tools/extract-yaml-vectors.cx`) and the fourth buffer,
+the twelfth the sixth copy (`tools/extract-xml-vectors.cx`) and the fifth buffer.
 
 ## F6. What the language does not have, seen from a Rust original
 
@@ -880,3 +926,40 @@ So it is the initialiser, with two member steps, when the first is written `->` 
 plain variable; F9 was the same statement with an index in the path, and F15 the same
 backend. The YAML reader met it once in 2,800 lines (`byl_tag tag = p->token.tag;`) and
 declares first and assigns after.
+
+## F23. The first byte of a set
+
+```c
+/* apps/cxbun/bench/stops.cx */
+static unsigned char cls[256];
+static long next_stop(const unsigned char *s, long n, int mask) { long i;
+    for (i = 0; i < n; i = i + 1) { if (cls[s[i]] & mask) return i; } return n; }
+```
+
+A reader of text spends its time looking for the next byte that matters: the `<` or `&`
+that ends character data, the quote that ends a value. 4 million searches over 65 bytes
+with the stop at the end, by the table loop above and by `strcspn(t, "&<")`:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| table loop | 0.46 s | 0.51 s | 0.56 s | 0.10 s |
+| `strcspn` of the libc | 1.38 s | 1.85 s | 0.034 s (glibc) | |
+
+    cx build apps/cxbun/bench/stops.cx -o stops && time ./stops && time ./stops libc
+
+Three things, in the order they could be fixed:
+
+- `strcspn` in cx's libc is 40 times glibc's on the default backend and 54 times on Tape,
+  and 3 times slower than the loop a program writes for itself. It belongs with F12: the
+  small routines of the libc are the slow way to do what they are for. `strpbrk`,
+  `strspn` and `memchr` were not measured.
+- std has no routine for it. `text.text` finds a text in a text (`tx_find`); nothing finds
+  the first byte of a set or of a class given as a table, which is what every reader in
+  this app does in its inner loop (JSON strings, YAML plain scalars, TOML strings, XML
+  character data), each with its own loop.
+- The loop itself is as fast as `gcc -O0` and 4.7 times slower than `gcc -O2`, and there
+  is no way to do better from cx source: no vector types, no way to compare 16 or 64 bytes
+  at once. Upstream's XML reader does exactly that (`xml_index.rs`: SSE2, AVX2 or NEON,
+  a bit for each stop position), and its JSON reader has the same kind of index. A std
+  routine `first byte of this set in s[0..n)` written once with the vector instructions of
+  each target would give all the readers what the originals have.

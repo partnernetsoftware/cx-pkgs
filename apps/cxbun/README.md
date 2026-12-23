@@ -22,6 +22,7 @@ missing something. Those findings are the result of this app and are kept in
 | JSON5 (`bun/json5.cx`, `bun/idtab.cx`) | `src/parsers/json5.rs`, the reader behind `Bun.JSON5.parse` and `.json5` files, with the identifier tables of `src/bun_core/string/identifier.rs` | 446 of 446 cases taken from Bun's JSON5 tests (with the json5-tests suite) pass on both backends. 320,000 random documents give the same value or the same error message as `Bun.JSON5.parse` of Bun 1.5.0, and every code point from U+0080 up is accepted or refused as the first and as a later character of a key exactly as Bun does. Keys without quotes in any script and with `\uXXXX` escapes, both quotes, line continuations, lone halves of surrogate pairs, signs, hex of any length, `Infinity`, `NaN`, the Unicode white space. Nesting stops at 500 levels where upstream asks the stack (FINDINGS.md, F16). Not ported: the token stream for editing a document, and `Bun.JSON5.stringify` |
 | TOML (`bun/toml.cx`) | `src/parsers/toml.rs`, the reader behind `Bun.TOML.parse`, `.toml` files and `bunfig.toml` (TOML 1.1) | 754 of 754 cases taken from Bun's TOML tests (with the toml-test conformance suite: all 217 valid and 491 invalid documents) pass on both backends. 520,000 random documents give the same value or the same error message as `Bun.TOML.parse` of Bun 1.5.0, dates and times as Temporal prints them. Tables, arrays of tables, dotted keys and inline tables with every rule about defining a thing twice; the four kinds of string; integers in four bases with the limits JavaScript sets; the four kinds of date and time. Nesting stops at 500 levels (Bun asks its stack). The token stream and `Bun.TOML.stringify` are not ported |
 | YAML (`bun/yaml.cx`) | `src/parsers/yaml.rs`, the reader behind `Bun.YAML.parse` and `.yaml` files (YAML 1.2), and from `src/runtime/api/YAMLObject.rs` what JavaScript gets | 2,028 of 2,028 cases taken from Bun's YAML tests (all 402 of the YAML Test Suite, the 1,084 rows of the block scalar matrix, and 542 from the hand-written file) pass on both backends. 1.8 million random streams give the same value or the same error message as `Bun.YAML.parse` of Bun 1.5.0. Block and flow sequences and mappings, compact forms, explicit keys, plain, quoted, literal and folded scalars, the core schema's null, bools and numbers, anchors and aliases as shared (and cyclic) values, merge keys, tags, directives, several documents; keys named as JavaScript names them. Nesting stops at 500 nodes inside one another (Bun asks its stack). The token list for editing and `Bun.YAML.stringify` are not ported |
+| XML (`bun/xml.cx`) | `src/parsers/xml.rs`, the reader behind `Bun.XML.parse` and `.xml` files (XML 1.0, Fifth Edition, not validating), with the byte classes of `xml_index.rs` | 2,086 of 2,086 cases taken from Bun's XML tests pass on both backends: 1,936 from the W3C XML Conformance Test Suite as Bun holds it (the documents that must be refused, each with its message, and the ones that must be read, 310 of them down to the canonical form of the result) and 150 from the hand-written file. 750,000 random documents give the same value or the same error message as `Bun.XML.parse` of Bun 1.5.0, as the compact object and as the tree of nodes, from bytes and from a text. The declaration and the encodings it may name (UTF-8, UTF-16 with either byte order, Latin-1), the DOCTYPE with its internal subset, general and parameter entities with the limits on what they may grow to, attribute defaults and normalization, CDATA, comments, processing instructions. Nesting stops at 100,000 elements as upstream's does. Upstream finds where to stop with SIMD; the port scans bytes with the same classes. The forms of the reader for UTF-16 and Latin-1 code units and `Bun.XML.stringify` are not ported |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -46,6 +47,8 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun json5 parse config.json5             # one line; NaN, Infinity and -0 stay those words
 ./cxbun toml parse bunfig.toml               # one line; a date is Instant(1979-05-27T07:32:00Z)
 ./cxbun yaml parse config.yaml               # one line, as JavaScript sees it; a shared value is *N the second time
+./cxbun xml parse feed.xml                   # one line of JSON: attributes as "@name", text beside them as "#text"
+./cxbun xml parse feed.xml --nodes           # { name, attributes, children }, comments and instructions kept
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -63,7 +66,7 @@ The parts that never run JavaScript are in reach, and they are a large share of 
 order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
-2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML and YAML; then XML): number reading and printing, Unicode.
+2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
 3. `text_diff`, `shell_parser`, `sourcemap`, `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
@@ -124,6 +127,18 @@ text the message must hold; 2,028 rows at this pin, all 402 cases of the suite a
 A test marked `todo`, `skip` or `failing` gives no rows: what it says is not so yet. The
 stringify tests, and the ones that look at a result with JavaScript (`toBe` of two aliases),
 are left out.
+The XML extractor reads `xml-test-suite.test.ts` and `xml.test.ts` of `test/js/bun/xml`.
+The first is the W3C XML Conformance Test Suite as upstream's generator wrote it down: an
+`input` that is a text or, where the case is about encodings, bytes in base64, and then
+`expectRejects(input, message)` or `expectParses(input)`, the latter with the canonical
+form of the result and the compact object where the suite gives one. From the hand-written
+file come the assertions that are written out: `expect(XML.parse(...)).toEqual(...)` in
+either form, `syntaxError(...).message` with `toBe` or `toContain`, and `toThrow`. 2,086
+rows at this pin, 1,936 of the suite's 1,995 cases among them (the rest look at a result
+with JavaScript). A test marked `todo`, `skip` or `failing` gives no rows, and neither do
+the stringify tests. `cxbun xml vectors` writes the canonical form itself, as the test
+file's `canonicalize` does: attributes in the order of their code points, comments left
+out, seven characters escaped.
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -136,7 +151,8 @@ When a ported part has changed upstream:
    (`extract-glob-vectors.cx` and `extract-glob-scan-vectors.cx` for glob, `extract-path-vectors.cx` for node:path,
    `extract-dotenv-vectors.cx` for dotenv, `extract-json-vectors.cx` for JSON,
    `extract-ini-vectors.cx` for ini, `extract-json5-vectors.cx` and `extract-id-tables.cx`
-   for JSON5, `extract-toml-vectors.cx` for TOML, `extract-yaml-vectors.cx` for YAML).
+   for JSON5, `extract-toml-vectors.cx` for TOML, `extract-yaml-vectors.cx` for YAML,
+   `extract-xml-vectors.cx` for XML).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -290,6 +306,24 @@ pin: 1.8 million streams, on the default backend, on Tape and with the floor com
 `tests/vectors/yaml-compare.txt` keeps 3,000 of the streams and `yaml-compare.want.txt`
 what Bun made of each; the check replays them with `cxbun yaml lines`.
 
+The XML reader's door is `Bun.XML.parse`, which takes a text or bytes and gives the compact
+object or, with `{ compact: false }`, the tree of nodes: four ways in, and a case line says
+which (`x` and `n` from bytes, `X` and `N` from a text). `tools/gen-xml-cases.cx SEED COUNT`
+writes the documents: declarations with every pseudo-attribute right and wrong, a DOCTYPE
+whose internal subset declares elements, attribute lists with defaults, general and
+parameter entities that use one another, and notations; elements with attributes,
+references, CDATA sections, comments and processing instructions; then pools of what is
+nearly right, damage in the middle of a character too, and one document in forty turned
+into UTF-16. About half the documents are read and half refused. Both sides print the
+value as JSON. 750,000 documents, on the default backend, on Tape and with the floor
+compiler, found one difference, and it is a
+thing upstream does without meaning to: U+FFFE and U+FFFF are refused everywhere except
+inside the XML declaration, which is read before the index that notices them exists. The
+port does the same. The answers have to be escaped as vector fields are, since a message
+quotes what the document said raw, a line break in an encoding name included.
+`tests/vectors/xml-compare.txt` keeps 3,000 of the documents and `xml-compare.want.txt`
+what Bun made of each; the check replays them with `cxbun xml lines`.
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -319,6 +353,18 @@ Things upstream does that the port keeps, because the aim is the same answers:
   commas, one that is a mapping is `[object Object]`, and the waiting order of
   `YAMLObject.rs` is kept, so such a key is named with what its object holds by then. The
   properties a merge key brings come in upstream's order, the last of the source first.
+
+- The XML reader reads and does not validate, as upstream: a document that breaks its own
+  DOCTYPE is read, an external entity is never fetched, and a reference to an entity that
+  only an external subset could declare is an error or not by the standalone rules upstream
+  applies. In the compact object an attribute is `@name`, text beside attributes or
+  children `#text`, an element met again under one name an array, an empty element `""`;
+  comments, processing instructions and white space between elements are only in the tree
+  of nodes. `__proto__` is a name like any other. An entity may grow a document to 100
+  times its size or by 1 MiB, whichever is more, and no further. Bun itself gives up with
+  a RangeError near 21,000 nested elements when it builds the JavaScript value; that
+  depends on its stack and is not a rule, so the port follows the reader's own limit of
+  100,000.
 
 - The JSON5 reader makes keys of the words `true`, `false` and `null` (and of `NaN` and
   `Infinity`), refuses a number as a key, reads `-NaN` as NaN, and takes a byte that is not
