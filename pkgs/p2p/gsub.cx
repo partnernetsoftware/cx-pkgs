@@ -23,8 +23,9 @@
  *
  * Checked: wire format, signatures and message ids against go-libp2p-pubsub v0.20 (check-gsub, interop/README.md). Message id = from || seqno.
  *   gs_score(g, peer), gs_set_scoring(g, on)   the peer score (see below) and a switch for it
- *   gs_promises(g), gs_clock_skip(ms)   live IWANT promises; move every timer forward (checks use it instead of sleeping)
  *   gs_set_topic_params(g, topic, ...), gs_topic_score(g, peer, topic)   per-topic score parameters and one topic's part of a score
+ *   gs_set_mesh_params(g, topic, ...)      mesh delivery penalty of one topic (below)
+ *   gs_promises(g), gs_clock_skip(ms)   live IWANT promises; move every timer forward (checks use it instead of sleeping)
  *
  * Peer scoring (a reduced form of the v1.1 score, not per topic): score = w2 * min(first deliveries, 20) - w4 * invalid^2 - w7 * max(0, behaviour - 1)^2
  * with w2 = 1, w4 = 4, w7 = 4. Counters decay x0.9 every second. A first delivery of a message we deliver is +1; a message that cannot be decoded, has a bad
@@ -32,6 +33,8 @@
  * every mesh and not grafted; below -10 (gossip) we send it no IHAVE and ignore its IHAVE/IWANT; below -50 (publish) our own messages are not sent to it;
  * below -80 (graylist) its RPCs are dropped unread. Fanout: for a topic we are not subscribed to and with flooding off, publishing keeps a set of up to D
  * peers per topic for 60 s after the last publish instead of choosing new peers each time.
+ * Mesh delivery penalties (gs_set_mesh_params, per topic, off by default): a peer in our mesh that delivers fewer than a threshold of messages (first copies, or copies
+ * within a window of the first) after an activation time costs weight * deficit^2, and leaving the mesh in that state leaves a decaying failure penalty.
  * Per-topic score parameters (gs_set_topic_params; gs_topic_score reads one topic's part): a topic's weight, the weight and cap of first deliveries, the weight of
  * invalid messages and the decay of both counters can differ per topic. Counters are kept per topic; a message that cannot be decoded names no topic and is counted with the defaults.
  * Peer exchange: a PRUNE we send for an overfull mesh or an unsubscribe carries up to 16 other mesh peers of that topic with score >= 0 (peer ids only, no signed
@@ -63,8 +66,9 @@ typedef struct { int used; gs_t *g; int idx; lph_conn_t *c; int osid, bad;
                  unsigned char id[38], pub[32];
                  long backoff[GS_MAXTOPICS];
                  double fd[GS_MAXTOPICS], inv[GS_MAXTOPICS], inv0, beh;  /* score counters: first deliveries and invalid messages per topic slot, invalid messages of no known topic, behaviour penalties */
+                 double md[GS_MAXTOPICS], mfp[GS_MAXTOPICS]; long mesh_at[GS_MAXTOPICS];   /* per topic: deliveries made while in our mesh (first or inside the window), mesh failure penalty, when it entered our mesh */
                  unsigned char dw[GS_DW][GS_IDMAX]; int dwl[GS_DW], dwn; } gs_peer_t;
-typedef struct { int set; char name[GS_TOPICLEN]; double w, fdw, fdcap, invw, decay; } gs_tp_t;      /* score parameters of one topic */
+typedef struct { int set; char name[GS_TOPICLEN]; double w, fdw, fdcap, invw, decay; double mdw, mdthr, mdcap, mfpw; long mdact, mdwin; } gs_tp_t;      /* score parameters of one topic; mdw = 0: no mesh delivery penalty */
 typedef struct { int used, subscribed; char name[GS_TOPICLEN]; unsigned mesh, psub, fan; long fan_pub; } gs_topic_t;
 typedef struct { unsigned char id[GS_IDMAX]; int idl, topic; unsigned char *raw; long rawl; long born; } gs_mc_t;
 typedef struct { unsigned char id[GS_IDMAX]; int idl; long exp; } gs_seen_t;
@@ -125,7 +129,7 @@ static int gs_topic_find(gs_t *g, const char *name, int create) {
     if (!create || free_slot < 0) return -1;
     memset(&g->topic[free_slot], 0, sizeof g->topic[free_slot]);
     g->topic[free_slot].used = 1; strcpy(g->topic[free_slot].name, name);
-    { int k; for (k = 0; k < GS_MAXPEERS; k++) { g->peer[k].fd[free_slot] = 0; g->peer[k].inv[free_slot] = 0; } }       /* counters of the slot's earlier topic */
+    { int k; for (k = 0; k < GS_MAXPEERS; k++) { g->peer[k].fd[free_slot] = 0; g->peer[k].inv[free_slot] = 0; g->peer[k].md[free_slot] = 0; g->peer[k].mfp[free_slot] = 0; g->peer[k].mesh_at[free_slot] = 0; } }       /* counters of the slot's earlier topic */
     return free_slot;
 }
 
@@ -142,16 +146,45 @@ static const gs_tp_t *gs_tparams(const gs_t *g, int t) {
     for (i = 0; i < GS_MAXTOPICS; i++) if (g->tp[i].set && strcmp(g->tp[i].name, g->topic[t].name) == 0) return &g->tp[i];
     return &dflt;
 }
+/* what one topic adds to a peer's score */
+static double gs_topic_part(const gs_peer_t *p, int t) {
+    const gs_t *g = p->g;
+    const gs_tp_t *q = gs_tparams(g, t);
+    double fd = p->fd[t] > q->fdcap ? q->fdcap : p->fd[t];
+    double sc = q->fdw * fd - q->invw * p->inv[t] * p->inv[t];
+    if (q->mdw != 0.0 && (g->topic[t].mesh & (1u << p->idx)) && gs_now() - p->mesh_at[t] >= q->mdact && p->md[t] < q->mdthr) {
+        double d = q->mdthr - p->md[t];                                /* P3: fewer deliveries than the threshold while in the mesh */
+        sc -= q->mdw * d * d;
+    }
+    sc -= q->mfpw * p->mfp[t];                                         /* P3b: what leaving the mesh with a deficit left behind */
+    return q->w * sc;
+}
 static double gs_peer_score(const gs_peer_t *p) {
     const gs_t *g = p->g;
     double b = p->beh > GS_BEH_THR ? p->beh - GS_BEH_THR : 0.0, sc = 0.0;
     int t;
-    for (t = 0; t < GS_MAXTOPICS; t++) if (g->topic[t].used) {
-        const gs_tp_t *q = gs_tparams(g, t);
-        double fd = p->fd[t] > q->fdcap ? q->fdcap : p->fd[t];
-        sc += q->w * (q->fdw * fd - q->invw * p->inv[t] * p->inv[t]);
-    }
+    for (t = 0; t < GS_MAXTOPICS; t++) if (g->topic[t].used) sc += gs_topic_part(p, t);
     return sc - GS_W_INV * p->inv0 * p->inv0 - GS_W_BEH * b * b;
+}
+/* mesh membership of a peer in a topic: entering stamps the time, leaving with a deficit (after the activation time) adds its square to the failure penalty */
+static void gs_mesh_in(gs_t *g, int t, int i) {
+    if (!(g->topic[t].mesh & (1u << i))) g->peer[i].mesh_at[t] = gs_now();
+    g->topic[t].mesh |= 1u << i;
+}
+static void gs_mesh_out(gs_t *g, int t, int i) {
+    gs_peer_t *p = &g->peer[i];
+    if ((g->topic[t].mesh & (1u << i)) && p->used) {
+        const gs_tp_t *q = gs_tparams(g, t);
+        if (q->mdw != 0.0 && gs_now() - p->mesh_at[t] >= q->mdact && p->md[t] < q->mdthr) { double d = q->mdthr - p->md[t]; p->mfp[t] += d * d; }
+    }
+    g->topic[t].mesh &= ~(1u << i);
+}
+/* a delivery by a mesh peer: the first copy, or a copy inside the window after the first one */
+static void gs_md_count(gs_t *g, gs_peer_t *p, int t, long first) {
+    const gs_tp_t *q = gs_tparams(g, t);
+    if (q->mdw == 0.0 || !(g->topic[t].mesh & (1u << p->idx)) || gs_now() - first > q->mdwin) return;
+    p->md[t] += 1.0;
+    if (p->md[t] > q->mdcap) p->md[t] = q->mdcap;
 }
 static int gs_ok(const gs_t *g, const gs_peer_t *p, double thr) { return !g->scoring || gs_peer_score(p) >= thr; }
 /* the members of `mask` whose score is at least `thr` */
@@ -314,6 +347,12 @@ static int gs_seen_has(gs_t *g, const unsigned char *id, int idl) {
     for (i = 0; i < GS_SEEN; i++) if (g->seen[i].idl == idl && g->seen[i].exp > now && memcmp(g->seen[i].id, id, (size_t)idl) == 0) return 1;
     return 0;
 }
+/* when a message id was first seen (the entry expires GS_SEEN_MS later), or -1 */
+static long gs_seen_first(gs_t *g, const unsigned char *id, int idl) {
+    int i; long now = gs_now();
+    for (i = 0; i < GS_SEEN; i++) if (g->seen[i].idl == idl && g->seen[i].exp > now && memcmp(g->seen[i].id, id, (size_t)idl) == 0) return g->seen[i].exp - GS_SEEN_MS;
+    return -1;
+}
 static void gs_seen_add(gs_t *g, const unsigned char *id, int idl) {
     gs_seen_t *s = &g->seen[g->seen_pos]; g->seen_pos = (g->seen_pos + 1) % GS_SEEN;
     memcpy(s->id, id, (size_t)idl); s->idl = idl; s->exp = gs_now() + GS_SEEN_MS;
@@ -400,7 +439,7 @@ static void gs_graft_to(gs_t *g, int t, unsigned set) {
     int i;
     for (i = 0; i < GS_MAXPEERS; i++) if (set & (1u << i)) {
         gs_ctl c; c.n = 0;
-        g->topic[t].mesh |= 1u << i;
+        gs_mesh_in(g, t, i);
         gs_ctl_graft(&c, g->topic[t].name);
         gs_flush_ctl(&g->peer[i], &c);
     }
@@ -410,7 +449,7 @@ static void gs_prune_from(gs_t *g, int t, unsigned set, int px) {
     unsigned mesh0 = g->topic[t].mesh;                                 /* PX names the mesh as it was before this round of prunes */
     for (i = 0; i < GS_MAXPEERS; i++) if (set & (1u << i)) {
         gs_ctl c; c.n = 0;
-        g->topic[t].mesh &= ~(1u << i);
+        gs_mesh_out(g, t, i);
         g->peer[i].backoff[t] = gs_now() + GS_BACKOFF_MS;
         if (px) {
             unsigned char ids[GS_PXMAX * 38]; int n = 0, j;
@@ -472,8 +511,9 @@ static void gs_heartbeat(gs_t *g) {
             int k;
             for (k = 0; k < GS_MAXTOPICS; k++) {
                 double dc = gs_tparams(g, k)->decay;
-                q->fd[k] *= dc; q->inv[k] *= dc;
+                q->fd[k] *= dc; q->inv[k] *= dc; q->md[k] *= dc; q->mfp[k] *= dc;
                 if (q->fd[k] < 0.01) q->fd[k] = 0; if (q->inv[k] < 0.01) q->inv[k] = 0;
+                if (q->md[k] < 0.01) q->md[k] = 0; if (q->mfp[k] < 0.01) q->mfp[k] = 0;
             }
             q->inv0 *= 0.9; q->beh *= 0.9;
             if (q->inv0 < 0.01) q->inv0 = 0; if (q->beh < 0.01) q->beh = 0;
@@ -538,7 +578,12 @@ static void gs_on_message(gs_peer_t *p, const unsigned char *raw, long n) {
     if (gs_msg_check(&m) < 0) { int tb = gs_topic_find(g, m.topic, 0); g->n_bad++; if (tb >= 0) p->inv[tb] += 1.0; else p->inv0 += 1.0; return; }
     memcpy(id, m.from, 38); memcpy(id + 38, m.seqno, 8); idl = 46;
     gs_prom_clear(g, id, idl);
-    if (gs_seen_has(g, id, idl)) { g->n_dup++; return; }
+    if (gs_seen_has(g, id, idl)) {
+        int td = gs_topic_find(g, m.topic, 0);
+        g->n_dup++;
+        if (td >= 0 && g->topic[td].subscribed) gs_md_count(g, p, td, gs_seen_first(g, id, idl));
+        return;
+    }
     gs_seen_add(g, id, idl);
     t = gs_topic_find(g, m.topic, 0);
     if (t < 0 || !g->topic[t].subscribed) return;
@@ -546,6 +591,7 @@ static void gs_on_message(gs_peer_t *p, const unsigned char *raw, long n) {
     if (g->validate && g->validate(m.topic, m.from, m.data ? m.data : (const unsigned char *)"", m.datan, g->vctx) < 0) { g->n_bad++; p->inv[t] += 1.0; return; }
     gs_deliver(g, t, &m);
     p->fd[t] += 1.0;
+    gs_md_count(g, p, t, gs_now());
     gs_mc_add(g, id, idl, t, raw, n);
     for (i = 0; i < GS_MAXPEERS; i++) {
         gs_peer_t *q = &g->peer[i]; int skip = 0, k;
@@ -599,7 +645,7 @@ static void gs_on_control(gs_peer_t *p, const unsigned char *b, long n) {
             if (t < 0 || !g->topic[t].subscribed || p->backoff[t] > gs_now() || gs_popcount(g->topic[t].mesh) >= g->dhi || !gs_ok(g, p, 0.0)) {
                 gs_ctl_prune(&reply, tp);
                 if (t >= 0) p->backoff[t] = gs_now() + GS_BACKOFF_MS;
-            } else g->topic[t].mesh |= 1u << p->idx;
+            } else gs_mesh_in(g, t, p->idx);
         } else if (f == 4) {                               /* PRUNE{topicID=1, peers=2, backoff=3}: peers are PX candidates */
             int f2, w2; unsigned long long v2, bo = GS_BACKOFF_MS / 1000; const unsigned char *q2, *r = q; long l2, u2, lf = len; char tp[GS_TOPICLEN]; int has = 0, t, npx = 0;
             const unsigned char *pxq[GS_PXMAX]; long pxl[GS_PXMAX];
@@ -626,7 +672,7 @@ static void gs_on_control(gs_peer_t *p, const unsigned char *b, long n) {
                     }
                 }
             }
-            if (t >= 0) { g->topic[t].mesh &= ~(1u << p->idx); p->backoff[t] = gs_now() + (long)(bo > 3600 ? 3600 : bo) * 1000; }
+            if (t >= 0) { gs_mesh_out(g, t, p->idx); p->backoff[t] = gs_now() + (long)(bo > 3600 ? 3600 : bo) * 1000; }
         } else if (f == 5) {                               /* IDONTWANT{messageIDs=1} */
             int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
             while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
@@ -670,7 +716,7 @@ static void gs_on_rpc(gs_peer_t *p, const unsigned char *b, long n) {
                     if (m) gs_graft_to(g, t, m);
                 }
             } else {
-                g->topic[t].psub &= ~(1u << p->idx); g->topic[t].mesh &= ~(1u << p->idx); gs_topic_gc(g, t);
+                g->topic[t].psub &= ~(1u << p->idx); gs_mesh_out(g, t, p->idx); gs_topic_gc(g, t);
             }
         } else if (f == 2) gs_on_message(p, q, len);
         else if (f == 3) gs_on_control(p, q, len);
@@ -776,31 +822,48 @@ int gs_promises(const gs_t *g) { int i, n = 0; for (i = 0; i < GS_PROM; i++) if 
 void gs_clock_skip(long ms) { if (ms > 0) gs_skew += ms; }
 double gs_score(const gs_t *g, int peer) { return peer < 0 || peer >= GS_MAXPEERS || !g->peer[peer].used ? 0.0 : gs_peer_score(&g->peer[peer]); }
 void gs_set_scoring(gs_t *g, int on) { g->scoring = on != 0; }
-/* Score parameters of one topic: the topic's weight, the weight and cap of first deliveries, the weight of invalid messages (squared) and the decay per
- * second of both counters (0 < decay <= 1). Defaults: 1, 1, 20, 4, 0.9. 0 or -errno. */
-int gs_set_topic_params(gs_t *g, const char *topic, double weight, double fd_weight, double fd_cap, double inv_weight, double decay) {
+static int gs_tp_slot(gs_t *g, const char *topic) {
     int i, slot = -1;
-    if (strlen(topic) >= GS_TOPICLEN || fd_cap < 0.0 || !(decay > 0.0 && decay <= 1.0)) return -EINVAL;
     for (i = 0; i < GS_MAXTOPICS; i++) {
-        if (g->tp[i].set && strcmp(g->tp[i].name, topic) == 0) { slot = i; break; }
+        if (g->tp[i].set && strcmp(g->tp[i].name, topic) == 0) return i;
         if (!g->tp[i].set && slot < 0) slot = i;
     }
     if (slot < 0) return -ENOSPC;
+    memset(&g->tp[slot], 0, sizeof g->tp[slot]);
     g->tp[slot].set = 1; strcpy(g->tp[slot].name, topic);
+    g->tp[slot].w = 1.0; g->tp[slot].fdw = GS_W_FD; g->tp[slot].fdcap = GS_FD_CAP; g->tp[slot].invw = GS_W_INV; g->tp[slot].decay = 0.9;
+    return slot;
+}
+/* Score parameters of one topic: the topic's weight, the weight and cap of first deliveries, the weight of invalid messages (squared) and the decay per
+ * second of both counters (0 < decay <= 1). Defaults: 1, 1, 20, 4, 0.9. 0 or -errno. */
+int gs_set_topic_params(gs_t *g, const char *topic, double weight, double fd_weight, double fd_cap, double inv_weight, double decay) {
+    int slot;
+    if (strlen(topic) >= GS_TOPICLEN || fd_cap < 0.0 || !(decay > 0.0 && decay <= 1.0)) return -EINVAL;
+    slot = gs_tp_slot(g, topic);
+    if (slot < 0) return slot;
     g->tp[slot].w = weight; g->tp[slot].fdw = fd_weight; g->tp[slot].fdcap = fd_cap; g->tp[slot].invw = inv_weight; g->tp[slot].decay = decay;
+    return 0;
+}
+/* Mesh delivery penalties of one topic (they apply to peers in our mesh for that topic): `threshold` deliveries are expected from a mesh peer, counted
+ * as first deliveries and as copies that arrive within `window_ms` of the first one, up to `cap`, and the count decays with the topic's decay. After
+ * `activation_ms` in the mesh a peer below the threshold costs weight * (threshold - deliveries)^2 (times the topic's weight; weight >= 0, it is subtracted).
+ * Leaving the mesh (pruned, unsubscribed, pruning us) in that state leaves `failure_weight` * the same square, subtracted until it decays.
+ * weight 0 (the default) turns both off. 0 or -errno. */
+int gs_set_mesh_params(gs_t *g, const char *topic, double weight, double threshold, double cap, long activation_ms, long window_ms, double failure_weight) {
+    int slot;
+    if (strlen(topic) >= GS_TOPICLEN || weight < 0.0 || failure_weight < 0.0 || threshold < 0.0 || cap < threshold || activation_ms < 0 || window_ms < 0) return -EINVAL;
+    slot = gs_tp_slot(g, topic);
+    if (slot < 0) return slot;
+    g->tp[slot].mdw = weight; g->tp[slot].mdthr = threshold; g->tp[slot].mdcap = cap; g->tp[slot].mdact = activation_ms; g->tp[slot].mdwin = window_ms; g->tp[slot].mfpw = failure_weight;
     return 0;
 }
 /* What one topic adds to a peer's score (the part that depends on the topic's parameters); 0 for an unknown peer or topic. */
 double gs_topic_score(const gs_t *g, int peer, const char *topic) {
     int t, i;
-    const gs_tp_t *q;
-    double fd;
     if (peer < 0 || peer >= GS_MAXPEERS || !g->peer[peer].used) return 0.0;
     for (t = -1, i = 0; i < GS_MAXTOPICS; i++) if (g->topic[i].used && strcmp(g->topic[i].name, topic) == 0) { t = i; break; }
     if (t < 0) return 0.0;
-    q = gs_tparams(g, t);
-    fd = g->peer[peer].fd[t] > q->fdcap ? q->fdcap : g->peer[peer].fd[t];
-    return q->w * (q->fdw * fd - q->invw * g->peer[peer].inv[t] * g->peer[peer].inv[t]);
+    return gs_topic_part(&g->peer[peer], t);
 }
 void gs_set_px_accept(gs_t *g, double thr) { g->px_thr = thr; }
 /* Hands out one peer id learned by peer exchange (38 bytes) and the topic name it was offered for; 1 if there was one, 0 if the queue is empty. */
