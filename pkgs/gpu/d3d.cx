@@ -1,0 +1,454 @@
+#pragma cx module d3d
+#pragma cx use sys.ffi
+#pragma cx use sys.winbridge
+#pragma cx use sys.time
+/* pkgs/gpu/d3d.cx -- GPU compute through Direct3D 12 on Windows, loaded at run time.
+ *
+ * The three system libraries (dxgi.dll, d3d12.dll, d3dcompiler_47.dll) are loaded when gd_open
+ * runs and every call goes through sys.winbridge, so the same source serves Windows x86_64 and
+ * arm64 and nothing is linked in. The shader arrives as HLSL text (gpu.hlsl writes it) and the
+ * system's compiler turns it into bytecode: no SDK and no shader compiler of ours is involved.
+ * The interfaces are called through their method tables; the slot numbers and structure layouts
+ * below are those of the published Direct3D 12 interface and are the same on both Windows
+ * targets. On every other system gd_open returns -ENOENT.
+ *
+ * The device: hardware adapters are tried first, in the order the system lists them; when none
+ * accepts Direct3D 12 the system's software adapter (WARP, listed as "Microsoft Basic Render
+ * Driver") is used and gd_software is 1. A result from the software adapter proves the path,
+ * not a GPU.
+ *
+ *   gd_open(&c)                                     load, pick an adapter, make device and queue
+ *   gd_submit(&c, hlsl, data, nbytes, count, &j)    compile "main0", copy the data in, start it
+ *   gd_poll(&c, &j)                                 1 finished, 0 running, negative error
+ *   gd_wait(&c, &j, timeout_ns)                     block until finished: 0 or -ETIMEDOUT
+ *   gd_finish(&c, &j, out, nbytes)                  wait, copy the data out, release the job
+ *   gd_close(&c)
+ *
+ * The data is `count` unsigned 32-bit elements at the start of a buffer of nbytes bytes (a
+ * multiple of 4); the shader sees it as register u0 and the count as register b0. Results are 0
+ * or -errno: -ENOENT no Direct3D 12 on this system, -ENODEV no adapter accepts it, -EINVAL bad
+ * argument or a shader that does not compile (gd_error has the compiler's message), -EIO a call
+ * failed (gd_hresult has the code). One context serves one thread. */
+
+enum { GD_LOCAL = 64 };
+
+typedef unsigned long long gd_u64;
+
+typedef struct gd_ctx {
+    void *dxgi, *d3d12, *compiler;
+    void *fn_serialize;     /* D3D12SerializeRootSignature */
+    void *fn_compile;       /* D3DCompile */
+    void *dev;
+    void *queue;
+    int software;
+    unsigned int vendor, device, flags;     /* of the adapter in use, as DXGI reports them */
+    unsigned int hr;
+    char name[256];
+    char err[512];
+} gd_ctx;
+
+typedef struct gd_job {
+    void *gpu, *up, *back;          /* the data on the device, the way in, the way out */
+    void *rootsig, *pso, *alloc, *list, *fence;
+    long nbytes;
+    int live;
+} gd_job;
+
+static const unsigned char GD_IID_FACTORY1[16] = { 0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 };   /* 770aae78-f26f-4dba-a829-253c83d1b387 */
+static const unsigned char GD_IID_DEVICE[16] = { 0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 };   /* 189819f1-1db6-4b57-be54-1821339b85f7 */
+static const unsigned char GD_IID_ROOTSIG[16] = { 0x66, 0x6b, 0x4a, 0xc5, 0xdf, 0x72, 0xe8, 0x4e, 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 };   /* c54a6b66-72df-4ee8-8be5-a946a1429214 */
+static const unsigned char GD_IID_PSO[16] = { 0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c, 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45 };   /* 765a30f3-f624-4c6f-a828-ace948622445 */
+static const unsigned char GD_IID_RESOURCE[16] = { 0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad };   /* 696442be-a72e-4059-bc79-5b5c98040fad */
+static const unsigned char GD_IID_QUEUE[16] = { 0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed };   /* 0ec870a6-5d7e-4c22-8cfc-5baae07616ed */
+static const unsigned char GD_IID_ALLOC[16] = { 0xe4, 0xde, 0x02, 0x61, 0x59, 0xaf, 0x09, 0x4b, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24 };   /* 6102dee4-af59-4b09-b999-b44d73f09b24 */
+static const unsigned char GD_IID_LIST[16] = { 0x0f, 0x0d, 0x16, 0x5b, 0x1b, 0xac, 0x85, 0x41, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 };   /* 5b160d0f-ac1b-4185-8ba8-b3ae42a5a455 */
+static const unsigned char GD_IID_FENCE[16] = { 0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76 };   /* 0a753dcf-c4d8-4b91-adf6-be5a60d95a76 */
+
+/* method slots (slot 0 QueryInterface, 2 Release on every interface) */
+enum {
+    GD_RELEASE = 2,
+    GD_BLOB_PTR = 3, GD_BLOB_SIZE = 4,
+    GD_FACTORY_ENUM_ADAPTERS1 = 12,
+    GD_ADAPTER_GET_DESC1 = 10,
+    GD_DEV_COMMAND_QUEUE = 8, GD_DEV_COMMAND_ALLOCATOR = 9, GD_DEV_COMPUTE_PIPELINE = 11,
+    GD_DEV_COMMAND_LIST = 12, GD_DEV_ROOT_SIGNATURE = 16, GD_DEV_COMMITTED_RESOURCE = 27,
+    GD_DEV_FENCE = 36,
+    GD_LIST_CLOSE = 9, GD_LIST_DISPATCH = 14, GD_LIST_COPY_BUFFER_REGION = 15,
+    GD_LIST_RESOURCE_BARRIER = 26, GD_LIST_SET_COMPUTE_ROOT_SIGNATURE = 29,
+    GD_LIST_SET_COMPUTE_ROOT_CONSTANT = 33, GD_LIST_SET_COMPUTE_ROOT_UAV = 41,
+    GD_QUEUE_EXECUTE = 10, GD_QUEUE_SIGNAL = 14,
+    GD_FENCE_COMPLETED = 8,
+    GD_RES_MAP = 8, GD_RES_UNMAP = 9, GD_RES_GPU_ADDRESS = 11
+};
+
+/* resource states and heap kinds */
+enum {
+    GD_STATE_UNORDERED = 0x8, GD_STATE_COPY_DEST = 0x400, GD_STATE_COPY_SOURCE = 0x800,
+    GD_STATE_GENERIC_READ = 0xAC3,
+    GD_HEAP_DEFAULT = 1, GD_HEAP_UPLOAD = 2, GD_HEAP_READBACK = 3
+};
+
+#define GD_P(x) ((gd_u64)(unsigned long)(x))
+
+static void gd_p32(void *b, int off, unsigned int v) { memcpy((char *)b + off, &v, 4); }
+static void gd_p64(void *b, int off, gd_u64 v) { memcpy((char *)b + off, &v, 8); }
+
+static void *gd_lib(const char *name) {
+#if defined(_WIN32)
+    return sy_ffi_dlopen(name, 0);
+#else
+    (void)name;
+    return 0;
+#endif
+}
+
+static void *gd_sym(void *lib, const char *name) {
+#if defined(_WIN32)
+    return lib ? sy_ffi_dlsym(lib, name) : 0;
+#else
+    (void)lib; (void)name;
+    return 0;
+#endif
+}
+
+static void gd_lib_close(void *lib) {
+#if defined(_WIN32)
+    if (lib) sy_ffi_dlclose(lib);
+#else
+    (void)lib;
+#endif
+}
+
+/* a call with twelve integer or pointer argument slots; the callee ignores the unused ones */
+static gd_u64 gd_raw(void *fn, const gd_u64 *a) {
+#if defined(_WIN32)
+    return (gd_u64)sy_win_hostcall12((gd_u64)(unsigned long)fn, a, 12);
+#else
+    (void)fn; (void)a;
+    return 0x80004001ULL;
+#endif
+}
+
+static gd_u64 gd_f(void *fn, gd_u64 a0, gd_u64 a1, gd_u64 a2, gd_u64 a3) {
+    gd_u64 a[12];
+    memset(a, 0, sizeof(a));
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3;
+    return gd_raw(fn, a);
+}
+
+/* obj->method(slot) with up to seven more arguments */
+static gd_u64 gd_m(void *obj, int slot, gd_u64 a1, gd_u64 a2, gd_u64 a3, gd_u64 a4, gd_u64 a5,
+                   gd_u64 a6, gd_u64 a7) {
+    gd_u64 a[12];
+    void **table;
+    memset(a, 0, sizeof(a));
+    table = *(void ***)obj;
+    a[0] = GD_P(obj); a[1] = a1; a[2] = a2; a[3] = a3; a[4] = a4; a[5] = a5; a[6] = a6; a[7] = a7;
+    return gd_raw(table[slot], a);
+}
+
+static void gd_release(void *obj) {
+    if (obj) gd_m(obj, GD_RELEASE, 0, 0, 0, 0, 0, 0, 0);
+}
+
+/* 0, or -EIO with the code kept in c->hr */
+static int gd_hr(gd_ctx *c, gd_u64 r) {
+    unsigned int h = (unsigned int)r;
+    if ((h & 0x80000000U) == 0) return 0;
+    c->hr = h;
+    return -EIO;
+}
+
+static void gd_unload(gd_ctx *c) {
+    gd_lib_close(c->compiler);
+    gd_lib_close(c->d3d12);
+    gd_lib_close(c->dxgi);
+    c->compiler = 0; c->d3d12 = 0; c->dxgi = 0;
+}
+
+/* Tries the adapters whose software flag equals `software`; 0 with c->dev set, or -ENODEV. */
+static int gd_pick(gd_ctx *c, void *factory, void *fn_create, int software) {
+    gd_u64 desc[40];                /* DXGI_ADAPTER_DESC1 is 312 bytes */
+    unsigned short wide[128];
+    unsigned int flags, vendor, device;
+    void *adapter, *dev;
+    int i, k, soft;
+    for (i = 0; i < 16; i = i + 1) {
+        adapter = 0;
+        if (gd_hr(c, gd_m(factory, GD_FACTORY_ENUM_ADAPTERS1, (gd_u64)i, GD_P(&adapter), 0, 0, 0, 0, 0)) != 0 || !adapter) break;
+        memset(desc, 0, sizeof(desc));
+        if (gd_hr(c, gd_m(adapter, GD_ADAPTER_GET_DESC1, GD_P(desc), 0, 0, 0, 0, 0, 0)) != 0) { gd_release(adapter); continue; }
+        memcpy(&vendor, (char *)desc + 256, 4);
+        memcpy(&device, (char *)desc + 260, 4);
+        memcpy(&flags, (char *)desc + 304, 4);
+        /* The software adapter is the one with the software flag, or Microsoft's Basic Render
+           Driver by its ids (vendor 0x1414, device 0x8c): some systems list it without the flag. */
+        soft = (flags & 2U) != 0 || (vendor == 0x1414U && device == 0x8cU);
+        if (soft != (software != 0)) { gd_release(adapter); continue; }
+        dev = 0;
+        if (gd_hr(c, gd_f(fn_create, GD_P(adapter), 0xb000, GD_P(GD_IID_DEVICE), GD_P(&dev))) == 0 && dev) {
+            memcpy(wide, desc, sizeof(wide));
+            for (k = 0; k < 127 && wide[k]; k = k + 1) c->name[k] = wide[k] < 128 ? (char)wide[k] : '?';
+            c->name[k] = 0;
+            c->software = software;
+            c->vendor = vendor; c->device = device; c->flags = flags;
+            c->dev = dev;
+            gd_release(adapter);
+            return 0;
+        }
+        gd_release(adapter);
+    }
+    return -ENODEV;
+}
+
+void gd_close(gd_ctx *c) {
+    if (!c) return;
+    gd_release(c->queue);
+    gd_release(c->dev);
+    c->queue = 0; c->dev = 0;
+    gd_unload(c);
+}
+
+int gd_open(gd_ctx *c) {
+    gd_u64 qd[2];                   /* D3D12_COMMAND_QUEUE_DESC: type, priority, flags, node mask */
+    void *fn_factory, *fn_create, *factory;
+    int r;
+    if (!c) return -EINVAL;
+    memset(c, 0, sizeof(*c));
+    c->dxgi = gd_lib("dxgi.dll");
+    c->d3d12 = gd_lib("d3d12.dll");
+    c->compiler = gd_lib("d3dcompiler_47.dll");
+    fn_factory = gd_sym(c->dxgi, "CreateDXGIFactory1");
+    fn_create = gd_sym(c->d3d12, "D3D12CreateDevice");
+    c->fn_serialize = gd_sym(c->d3d12, "D3D12SerializeRootSignature");
+    c->fn_compile = gd_sym(c->compiler, "D3DCompile");
+    if (!fn_factory || !fn_create || !c->fn_serialize || !c->fn_compile) { gd_unload(c); return -ENOENT; }
+    factory = 0;
+    if (gd_hr(c, gd_f(fn_factory, GD_P(GD_IID_FACTORY1), GD_P(&factory), 0, 0)) != 0 || !factory) { gd_unload(c); return -ENODEV; }
+    r = gd_pick(c, factory, fn_create, 0);
+    if (r != 0) r = gd_pick(c, factory, fn_create, 1);
+    gd_release(factory);
+    if (r != 0) { gd_unload(c); return -ENODEV; }
+    c->hr = 0;
+    memset(qd, 0, sizeof(qd));
+    r = gd_hr(c, gd_m(c->dev, GD_DEV_COMMAND_QUEUE, GD_P(qd), GD_P(GD_IID_QUEUE), GD_P(&c->queue), 0, 0, 0, 0));
+    if (r != 0 || !c->queue) { gd_close(c); return -EIO; }
+    return 0;
+}
+
+const char *gd_name(const gd_ctx *c) { return c ? c->name : ""; }
+const char *gd_error(const gd_ctx *c) { return c ? c->err : ""; }
+int gd_software(const gd_ctx *c) { return c ? c->software : -EINVAL; }
+unsigned int gd_hresult(const gd_ctx *c) { return c ? c->hr : 0; }
+
+static void gd_job_free(gd_job *j) {
+    gd_release(j->fence);
+    gd_release(j->list);
+    gd_release(j->alloc);
+    gd_release(j->pso);
+    gd_release(j->rootsig);
+    gd_release(j->back);
+    gd_release(j->up);
+    gd_release(j->gpu);
+    memset(j, 0, sizeof(*j));
+}
+
+static void *gd_blob_ptr(void *blob) { return (void *)(unsigned long)gd_m(blob, GD_BLOB_PTR, 0, 0, 0, 0, 0, 0, 0); }
+static gd_u64 gd_blob_size(void *blob) { return gd_m(blob, GD_BLOB_SIZE, 0, 0, 0, 0, 0, 0, 0); }
+
+/* a buffer of nbytes bytes on the given heap */
+static int gd_buffer(gd_ctx *c, int heap, unsigned int flags, unsigned int state, long nbytes, void **out) {
+    gd_u64 hp[3];                   /* D3D12_HEAP_PROPERTIES, 20 bytes */
+    gd_u64 rd[7];                   /* D3D12_RESOURCE_DESC, 56 bytes */
+    memset(hp, 0, sizeof(hp));
+    memset(rd, 0, sizeof(rd));
+    gd_p32(hp, 0, (unsigned int)heap);
+    gd_p32(hp, 12, 1);              /* creation node mask */
+    gd_p32(hp, 16, 1);              /* visible node mask */
+    gd_p32(rd, 0, 1);               /* dimension: buffer */
+    gd_p64(rd, 16, (gd_u64)nbytes); /* width */
+    gd_p32(rd, 24, 1);              /* height */
+    gd_p32(rd, 28, 0x00010001U);    /* depth 1, mip levels 1 */
+    gd_p32(rd, 36, 1);              /* sample count */
+    gd_p32(rd, 44, 1);              /* layout: row major */
+    gd_p32(rd, 48, flags);
+    *out = 0;
+    if (gd_hr(c, gd_m(c->dev, GD_DEV_COMMITTED_RESOURCE, GD_P(hp), 0, GD_P(rd), state, 0,
+                      GD_P(GD_IID_RESOURCE), GD_P(out))) != 0 || !*out) return -EIO;
+    return 0;
+}
+
+/* The root signature: parameter 0 is the data as a root unordered-access view (u0), parameter 1
+   one 32-bit constant (b0). */
+static int gd_job_rootsig(gd_ctx *c, gd_job *j) {
+    gd_u64 params[8];               /* two D3D12_ROOT_PARAMETER, 32 bytes each */
+    gd_u64 desc[5];                 /* D3D12_ROOT_SIGNATURE_DESC, 40 bytes */
+    void *blob, *msg;
+    int r;
+    memset(params, 0, sizeof(params));
+    memset(desc, 0, sizeof(desc));
+    gd_p32(params, 0, 4);           /* unordered-access view, register 0, space 0 */
+    gd_p32(params, 32, 1);          /* 32-bit constants */
+    gd_p32(params, 32 + 16, 1);     /* one value at register 0, space 0 */
+    gd_p32(desc, 0, 2);
+    gd_p64(desc, 8, GD_P(params));
+    blob = 0; msg = 0;
+    r = gd_hr(c, gd_f(c->fn_serialize, GD_P(desc), 1, GD_P(&blob), GD_P(&msg)));
+    gd_release(msg);
+    if (r != 0 || !blob) { gd_release(blob); return -EIO; }
+    r = gd_hr(c, gd_m(c->dev, GD_DEV_ROOT_SIGNATURE, 0, GD_P(gd_blob_ptr(blob)), gd_blob_size(blob),
+                      GD_P(GD_IID_ROOTSIG), GD_P(&j->rootsig), 0, 0));
+    gd_release(blob);
+    return (r != 0 || !j->rootsig) ? -EIO : 0;
+}
+
+/* compiles "main0" and builds the pipeline; -EINVAL with the compiler's message in c->err */
+static int gd_job_pipeline(gd_ctx *c, gd_job *j, const char *hlsl) {
+    gd_u64 a[12];
+    gd_u64 pd[7];                   /* D3D12_COMPUTE_PIPELINE_STATE_DESC, 56 bytes */
+    void *code, *msg;
+    unsigned int h;
+    long k;
+    int r;
+    code = 0; msg = 0;
+    memset(a, 0, sizeof(a));
+    a[0] = GD_P(hlsl); a[1] = (gd_u64)strlen(hlsl);
+    a[5] = GD_P("main0"); a[6] = GD_P("cs_5_0");
+    a[9] = GD_P(&code); a[10] = GD_P(&msg);
+    h = (unsigned int)gd_raw(c->fn_compile, a);
+    if ((h & 0x80000000U) != 0 || !code) {
+        c->hr = h;
+        snprintf(c->err, sizeof(c->err), "shader compile failed (0x%08x)", h);
+        if (msg) {
+            const char *t = (const char *)gd_blob_ptr(msg);
+            k = (long)gd_blob_size(msg);
+            if (k > (long)sizeof(c->err) - 1) k = (long)sizeof(c->err) - 1;
+            if (t && k > 0) { memcpy(c->err, t, (size_t)k); c->err[k] = 0; }
+        }
+        gd_release(msg);
+        gd_release(code);
+        return -EINVAL;
+    }
+    gd_release(msg);
+    memset(pd, 0, sizeof(pd));
+    gd_p64(pd, 0, GD_P(j->rootsig));
+    gd_p64(pd, 8, GD_P(gd_blob_ptr(code)));
+    gd_p64(pd, 16, gd_blob_size(code));
+    r = gd_hr(c, gd_m(c->dev, GD_DEV_COMPUTE_PIPELINE, GD_P(pd), GD_P(GD_IID_PSO), GD_P(&j->pso), 0, 0, 0, 0));
+    gd_release(code);
+    return (r != 0 || !j->pso) ? -EIO : 0;
+}
+
+static void gd_barrier(gd_job *j, unsigned int before, unsigned int after) {
+    gd_u64 b[4];                    /* D3D12_RESOURCE_BARRIER (transition), 32 bytes */
+    memset(b, 0, sizeof(b));
+    gd_p64(b, 8, GD_P(j->gpu));
+    gd_p32(b, 16, 0xffffffffU);     /* all subresources */
+    gd_p32(b, 20, before);
+    gd_p32(b, 24, after);
+    gd_m(j->list, GD_LIST_RESOURCE_BARRIER, 1, GD_P(b), 0, 0, 0, 0, 0);
+}
+
+/* records and starts: copy in, run, copy out; the fence reaches 1 when all of it is done */
+static int gd_job_start(gd_ctx *c, gd_job *j, const void *data, unsigned int count) {
+    gd_u64 range[2];
+    void *map, *lists[1];
+    gd_u64 addr;
+    int r;
+    map = 0;
+    range[0] = 0; range[1] = 0;     /* nothing is read back from the upload buffer */
+    if (gd_hr(c, gd_m(j->up, GD_RES_MAP, 0, GD_P(range), GD_P(&map), 0, 0, 0, 0)) != 0 || !map) return -EIO;
+    memcpy(map, data, (size_t)j->nbytes);
+    gd_m(j->up, GD_RES_UNMAP, 0, 0, 0, 0, 0, 0, 0);
+    r = gd_hr(c, gd_m(c->dev, GD_DEV_COMMAND_ALLOCATOR, 0, GD_P(GD_IID_ALLOC), GD_P(&j->alloc), 0, 0, 0, 0));
+    if (r != 0 || !j->alloc) return -EIO;
+    r = gd_hr(c, gd_m(c->dev, GD_DEV_COMMAND_LIST, 0, 0, GD_P(j->alloc), GD_P(j->pso), GD_P(GD_IID_LIST),
+                      GD_P(&j->list), 0));
+    if (r != 0 || !j->list) return -EIO;
+    r = gd_hr(c, gd_m(c->dev, GD_DEV_FENCE, 0, 0, GD_P(GD_IID_FENCE), GD_P(&j->fence), 0, 0, 0));
+    if (r != 0 || !j->fence) return -EIO;
+    addr = gd_m(j->gpu, GD_RES_GPU_ADDRESS, 0, 0, 0, 0, 0, 0, 0);
+    gd_m(j->list, GD_LIST_COPY_BUFFER_REGION, GD_P(j->gpu), 0, GD_P(j->up), 0, (gd_u64)j->nbytes, 0, 0);
+    gd_barrier(j, GD_STATE_COPY_DEST, GD_STATE_UNORDERED);
+    gd_m(j->list, GD_LIST_SET_COMPUTE_ROOT_SIGNATURE, GD_P(j->rootsig), 0, 0, 0, 0, 0, 0);
+    gd_m(j->list, GD_LIST_SET_COMPUTE_ROOT_UAV, 0, addr, 0, 0, 0, 0, 0);
+    gd_m(j->list, GD_LIST_SET_COMPUTE_ROOT_CONSTANT, 1, count, 0, 0, 0, 0, 0);
+    gd_m(j->list, GD_LIST_DISPATCH, ((gd_u64)count + GD_LOCAL - 1) / GD_LOCAL, 1, 1, 0, 0, 0, 0);
+    gd_barrier(j, GD_STATE_UNORDERED, GD_STATE_COPY_SOURCE);
+    gd_m(j->list, GD_LIST_COPY_BUFFER_REGION, GD_P(j->back), 0, GD_P(j->gpu), 0, (gd_u64)j->nbytes, 0, 0);
+    if (gd_hr(c, gd_m(j->list, GD_LIST_CLOSE, 0, 0, 0, 0, 0, 0, 0)) != 0) return -EIO;
+    lists[0] = j->list;
+    gd_m(c->queue, GD_QUEUE_EXECUTE, 1, GD_P(lists), 0, 0, 0, 0, 0);
+    if (gd_hr(c, gd_m(c->queue, GD_QUEUE_SIGNAL, GD_P(j->fence), 1, 0, 0, 0, 0, 0)) != 0) return -EIO;
+    return 0;
+}
+
+int gd_submit(gd_ctx *c, const char *hlsl, const void *data, long nbytes, unsigned int count, gd_job *j) {
+    int r;
+    if (!c || !c->dev || !hlsl || !data || !j || nbytes < 4 || (nbytes & 3) != 0 || count == 0 ||
+        (gd_u64)count * 4 > (gd_u64)nbytes) return -EINVAL;
+    memset(j, 0, sizeof(*j));
+    j->nbytes = nbytes;
+    c->err[0] = 0;
+    r = gd_job_rootsig(c, j);
+    if (r == 0) r = gd_job_pipeline(c, j, hlsl);
+    if (r == 0) r = gd_buffer(c, GD_HEAP_DEFAULT, 4, GD_STATE_COPY_DEST, nbytes, &j->gpu);   /* 4: unordered access allowed */
+    if (r == 0) r = gd_buffer(c, GD_HEAP_UPLOAD, 0, GD_STATE_GENERIC_READ, nbytes, &j->up);
+    if (r == 0) r = gd_buffer(c, GD_HEAP_READBACK, 0, GD_STATE_COPY_DEST, nbytes, &j->back);
+    if (r == 0) r = gd_job_start(c, j, data, count);
+    if (r != 0) { gd_job_free(j); return r; }
+    j->nbytes = nbytes;
+    j->live = 1;
+    return 0;
+}
+
+/* 1 finished, 0 running, -EIO when the device was lost */
+static int gd_status(gd_job *j) {
+    gd_u64 v = gd_m(j->fence, GD_FENCE_COMPLETED, 0, 0, 0, 0, 0, 0, 0);
+    if (v == 0xffffffffffffffffULL) return -EIO;
+    return v >= 1 ? 1 : 0;
+}
+
+int gd_poll(gd_ctx *c, gd_job *j) {
+    if (!c || !c->dev || !j || !j->live) return -EINVAL;
+    return gd_status(j);
+}
+
+int gd_wait(gd_ctx *c, gd_job *j, long timeout_ns) {
+    long long end;
+    int r;
+    if (!c || !c->dev || !j || !j->live || timeout_ns < 0) return -EINVAL;
+    end = (long long)sy_mono_ns() + timeout_ns;
+    for (;;) {
+        r = gd_status(j);
+        if (r == 1) return 0;
+        if (r < 0) return r;
+        if ((long long)sy_mono_ns() >= end) return -ETIMEDOUT;
+        sy_sleep_ms(1);
+    }
+}
+
+int gd_finish(gd_ctx *c, gd_job *j, void *out, long nbytes) {
+    gd_u64 range[2];
+    void *map;
+    int r;
+    if (!c || !c->dev || !j || !j->live || !out || nbytes < 0 || nbytes > j->nbytes) return -EINVAL;
+    for (;;) {
+        r = gd_status(j);
+        if (r != 0) break;
+        sy_sleep_ms(1);
+    }
+    if (r == 1) {
+        map = 0;
+        range[0] = 0; range[1] = (gd_u64)nbytes;
+        if (gd_hr(c, gd_m(j->back, GD_RES_MAP, 0, GD_P(range), GD_P(&map), 0, 0, 0, 0)) != 0 || !map) {
+            r = -EIO;
+        } else {
+            memcpy(out, map, (size_t)nbytes);
+            range[1] = 0;           /* nothing was written */
+            gd_m(j->back, GD_RES_UNMAP, 0, GD_P(range), 0, 0, 0, 0, 0);
+        }
+    }
+    gd_job_free(j);
+    return r == 1 ? 0 : (r < 0 ? r : -EIO);
+}

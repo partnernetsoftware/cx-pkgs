@@ -189,7 +189,13 @@ cxemu-lab --cxemu ./cxemu --restore SNAPSHOT-DIR --app ./myapp ...       # fork 
 - At the end `OUT/final.png` (the last screen) and `OUT/serial.log` are saved and the throwaway
   disk is deleted (`--keep` leaves it).
 - Guests: Linux x86_64 desktop works today (Xorg, AT-SPI, mousepad as the reference app); build the
-  image with `cx run apps/cxemu/lab/mk-desktop-image.cx -- OUTDIR [EXTRA-DEB,...]` (add `libwebkit2gtk-4.1-0`
-  for WebKitGTK apps). Windows x64 guests boot (`cxemu fw`) but are driven through `cxq-check`, not
-  the lab, yet; macOS guests on the M4 are not part of the lab.
-
+  image with `cx run apps/cxemu/lab/mk-desktop-image.cx -- OUTDIR [EXTRA-DEB,...]` (add
+  `libwebkit2gtk-4.1-0` for WebKitGTK apps).
+- Windows x64: `cxemu-lab --fw OVMF.fd --restore SNAPSHOT-DIR --app SRC... [--run CMD]`. The snapshot
+  is the one `cxq-check prepare ... --job-slot MB` writes (a Windows image booted to its agent, plus
+  an empty read-only second disk). The apps travel as a tar on that disk (COM2 is too slow for
+  packages), are copied to `C:\cxq-job.tar` and unpacked into `C:\work`; `--run` executes there with
+  `cmd.exe`. Without `--run` the MCP session is handed over as on Linux. A restored guest can take
+  minutes before its agent runs a process; the lab waits up to 12 minutes. Not yet: a network card
+  (the UEFI PC has none, so `--host-net` does nothing there) and the WebView2 runtime in the image.
+  The macOS guests on the M4 are not part of the lab.

@@ -66,6 +66,10 @@
 #pragma cx export sy_win_at_readlink
 // api: returns-neg-errno	windows	std/sys/tests/check-at-nofollow.cx
 #pragma cx export sy_win_at_unlink
+// api: returns-neg-errno	all	std/sys/tests/check-dir-handles.cx
+#pragma cx export sy_openat_dir
+// api: returns-neg-errno	all	std/sys/tests/check-dir-handles.cx
+#pragma cx export sy_statat
 // api: returns-neg-errno	all	tests/check-std-floor.cx
 #pragma cx export sy_is_reg
 // api: returns-neg-errno	all	tests/check-std-floor.cx
@@ -2660,4 +2664,272 @@ int sy_privdir_publish(int dirfd, const char *tmpname, const char *dstname) {
 int sy_privdir_unlink(int dirfd, const char *name) {
     if (dirfd < 0 || !sy_privdir_valid_name(name)) return -EINVAL;
     return sy_privdir_unlink_os(dirfd, name);
+}
+
+/* ---- Directory handles: open a directory and stat an entry relative to an open directory,
+   on all six targets. ---- */
+
+/* FLAGS of sy_openat_dir, sy_statat and sy_dir_openat (sys.posix). */
+enum {
+    SY_AT_NOFOLLOW = 1           /* the final component of REL is not followed when it is a link */
+};
+
+#if defined(_WIN32) && defined(__UNISA__)
+static int sy_at_nt_errno(unsigned int st) {
+    if (st == 0U) return 0;
+    if (st == 0xC0000034U || st == 0xC000003AU || st == 0xC000000FU) return -ENOENT;
+    if (st == 0xC0000103U) return -ENOTDIR;
+    if (st == 0xC00000BAU) return -EISDIR;
+    if (st == 0xC0000022U || st == 0xC0000043U || st == 0xC0000056U) return -EACCES;
+    if (st == 0xC0000008U) return -EBADF;
+    if (st == 0xC0000033U || st == 0xC000000DU || st == 0xC0000039U) return -EINVAL;
+    if (st == 0xC0000106U) return -ENAMETOOLONG;
+    if (st == 0xC0000279U || st == 0xC0000280U || st == 0xC0000275U || st == 0xC000070BU) return -ELOOP;
+    return -EIO;
+}
+
+/* Append UTF-8 S[0..N) to DST at *POS as UTF-16; / becomes \.  0, or -ENAMETOOLONG. */
+static int sy_at_u16(unsigned short *dst, int cap, int *pos, const char *s, long n) {
+    long k = 0;
+    while (k < n) {
+        unsigned c = (unsigned char)s[k++], cp = c;
+        int more = 0;
+        if (c >= 0xF0U) { cp = c & 0x07U; more = 3; }
+        else if (c >= 0xE0U) { cp = c & 0x0FU; more = 2; }
+        else if (c >= 0xC0U) { cp = c & 0x1FU; more = 1; }
+        while (more-- > 0 && k < n && ((unsigned char)s[k] & 0xC0U) == 0x80U) cp = (cp << 6) | ((unsigned char)s[k++] & 0x3FU);
+        if (cp == '/') cp = '\\';
+        if (cp >= 0x10000U) {
+            if (*pos + 2 >= cap) return -ENAMETOOLONG;
+            cp -= 0x10000U;
+            dst[(*pos)++] = (unsigned short)(0xD800U + (cp >> 10));
+            dst[(*pos)++] = (unsigned short)(0xDC00U + (cp & 0x3FFU));
+        } else {
+            if (*pos + 1 >= cap) return -ENAMETOOLONG;
+            dst[(*pos)++] = (unsigned short)cp;
+        }
+    }
+    return 0;
+}
+
+/* REL as UTF-16 parts joined by \, the way the NT calls want a relative name: a "." part is
+   dropped and "x\.." is folded. *UP counts the ".." parts left at the front. The length in
+   units (0: REL names the directory itself), or -errno. */
+static int sy_at_rel16(const char *rel, unsigned short *dst, int cap, int *up) {
+    int n = 0;
+    long i = 0;
+    *up = 0;
+    while (rel[i]) {
+        long b;
+        while (rel[i] == '/' || rel[i] == '\\') i++;
+        b = i;
+        while (rel[i] && rel[i] != '/' && rel[i] != '\\') i++;
+        if (i == b) break;
+        if (i - b == 1 && rel[b] == '.') continue;
+        if (i - b == 2 && rel[b] == '.' && rel[b + 1] == '.') {
+            if (n == 0) { *up = *up + 1; continue; }
+            while (n > 0 && dst[n - 1] != '\\') n--;
+            if (n > 0) n--;
+            continue;
+        }
+        if (n > 0) { if (n + 1 >= cap) return -ENAMETOOLONG; dst[n++] = '\\'; }
+        { int er = sy_at_u16(dst, cap, &n, rel + b, i - b); if (er) return er; }
+    }
+    dst[n] = 0;
+    return n;
+}
+
+/* Open REL from DFD (-1: by path) and read its BY_HANDLE_FILE_INFORMATION into INFO.
+   0 with the handle in *OUT_H, or -errno. With SY_AT_NOFOLLOW the final component is opened
+   itself (FILE_OPEN_REPARSE_POINT), so a link is never followed. */
+static int sy_at_win_open(int dfd, const char *rel, int flags, int want_dir, unsigned long long *out_h, unsigned int *info) {
+    static unsigned long long fn_cfw, fn_gfi, fn_close, fn_final, fn_ntopen;
+    unsigned short w[4300];
+    char mb[SYP_BUF];
+    unsigned long long h = 0ULL;
+    int n = 0, up = 0, by_path, i;
+    if (!sy_pd_win_init()) return -ENOSYS;
+    if (!fn_cfw) fn_cfw = sy_pd_k32("CreateFileW");
+    if (!fn_gfi) fn_gfi = sy_pd_k32("GetFileInformationByHandle");
+    if (!fn_close) fn_close = sy_pd_k32("CloseHandle");
+    if (!fn_final) fn_final = sy_pd_k32("GetFinalPathNameByHandleW");
+    if (!fn_ntopen) fn_ntopen = sy_pd_ntdll("NtOpenFile");
+    if (!fn_cfw || !fn_gfi || !fn_close || !fn_final || !fn_ntopen) return -ENOSYS;
+    by_path = dfd == -1 || rel[0] == '/' || rel[0] == '\\' || (rel[0] && rel[1] == ':');
+    if (by_path) {
+        /* the path hook and the long form past MAX_PATH, as every path call of this unit */
+        const char *path = syp_map(rel, mb, SYP_BUF);
+        long len = 0;
+        while (path[len]) len++;
+        if (sy_at_u16(w, 4290, &n, path, len)) return -ENAMETOOLONG;
+        w[n] = 0;
+    } else {
+        unsigned short part[1040];
+        unsigned long long hdir = sy_win_fd_handle(dfd);
+        int pn;
+        if (dfd < 0 || !hdir || hdir == 0xFFFFFFFFFFFFFFFFULL) return -EBADF;
+        pn = sy_at_rel16(rel, part, 1030, &up);
+        if (pn < 0) return pn;
+        if (pn == 0 && up == 0 && !want_dir) {
+            /* the open directory itself: its handle answers, whatever its name is now */
+            for (i = 0; i < 13; i++) info[i] = 0U;
+            if (!(sy_pd_call(fn_gfi, hdir, (unsigned long long)info, 0, 0, 0, 0) & 0xFFFFFFFFULL)) return -EBADF;
+            *out_h = 0ULL;
+            return 0;
+        }
+        if (pn > 0 && up == 0) {
+            /* the usual case: one NT open below the directory's handle */
+            unsigned long long ustr[2], oa[6], iosb[2];
+            unsigned int st;
+            ustr[0] = (unsigned long long)(unsigned short)(pn * 2) | ((unsigned long long)(unsigned short)((pn + 1) * 2) << 16);
+            ustr[1] = (unsigned long long)part;
+            oa[0] = 48ULL; oa[1] = hdir; oa[2] = (unsigned long long)ustr; oa[3] = 0x40ULL; oa[4] = 0ULL; oa[5] = 0ULL;
+            iosb[0] = 0ULL; iosb[1] = 0ULL;
+            /* FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT */
+            st = (unsigned int)(sy_pd_call(fn_ntopen, (unsigned long long)&h, want_dir ? 0x001000A1ULL : 0x00100080ULL,
+                                           (unsigned long long)oa, (unsigned long long)iosb, 7ULL,
+                                           0x4020ULL | (want_dir ? 1ULL : 0ULL) | ((flags & SY_AT_NOFOLLOW) ? 0x200000ULL : 0ULL)) & 0xFFFFFFFFULL);
+            if (st != 0U || h == 0ULL || h == 0xFFFFFFFFFFFFFFFFULL) return st ? sy_at_nt_errno(st) : -EIO;
+        } else {
+            /* the directory itself, or a way up from it: from the handle's own path */
+            unsigned long long got = sy_pd_call(fn_final, hdir, (unsigned long long)w, 1040ULL, 0ULL, 0, 0) & 0xFFFFFFFFULL;
+            int floor_n;
+            if (got == 0ULL || got >= 1040ULL) return -ENAMETOOLONG;
+            n = (int)got;
+            /* \\?\C:\ and \\?\UNC\server\share\ stay */
+            floor_n = n >= 7 && w[5] == ':' ? 7 : 0;
+            if (!floor_n) {
+                int seps = 0;
+                for (i = 0; i < n && seps < 6; i++) if (w[i] == '\\') seps++;
+                floor_n = seps == 6 ? i : n;
+            }
+            while (n > floor_n && w[n - 1] == '\\') n--;
+            while (up-- > 0) {
+                while (n > floor_n && w[n - 1] != '\\') n--;
+                while (n > floor_n && w[n - 1] == '\\') n--;
+            }
+            if (pn > 0) {
+                if (n + pn + 2 >= 1090) return -ENAMETOOLONG;
+                if (n > 0 && w[n - 1] != '\\') w[n++] = '\\';
+                for (i = 0; i < pn; i++) w[n++] = part[i];
+            }
+            w[n] = 0;
+            by_path = 1;
+        }
+    }
+    if (by_path) {
+        /* FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE; all share modes; OPEN_EXISTING;
+           BACKUP_SEMANTICS, OPEN_REPARSE_POINT */
+        unsigned long long a[12] = { (unsigned long long)w, want_dir ? 0x00100081ULL : 0x80ULL, 7ULL, 0ULL, 3ULL,
+                                     0x02000000ULL | ((flags & SY_AT_NOFOLLOW) ? 0x00200000ULL : 0ULL), 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+        h = (unsigned long long)sy_win_hostcall12(fn_cfw, a, 7);
+        if (h == 0xFFFFFFFFFFFFFFFFULL || h == 0ULL) {
+            unsigned int e = sy_pd_lasterr();
+            if (e == 2U || e == 3U || e == 123U || e == 161U) return -ENOENT;
+            if (e == 5U || e == 32U) return -EACCES;
+            if (e == 267U) return -ENOTDIR;
+            if (e == 206U) return -ENAMETOOLONG;
+            if (e == 1921U || e == 4390U || e == 4392U || e == 4393U) return -ELOOP;
+            return -EIO;
+        }
+    }
+    for (i = 0; i < 13; i++) info[i] = 0U;
+    if (!(sy_pd_call(fn_gfi, h, (unsigned long long)info, 0, 0, 0, 0) & 0xFFFFFFFFULL)) {
+        sy_pd_call(fn_close, h, 0, 0, 0, 0, 0);
+        return -EIO;
+    }
+    if (want_dir && (info[0] & 0x400U) && (flags & SY_AT_NOFOLLOW)) {
+        sy_pd_call(fn_close, h, 0, 0, 0, 0, 0);
+        return -ELOOP;
+    }
+    if (want_dir && !(info[0] & 0x10U)) {
+        sy_pd_call(fn_close, h, 0, 0, 0, 0, 0);
+        return -ENOTDIR;
+    }
+    *out_h = h;
+    return 0;
+}
+#endif
+
+static int sy_openat_dir_os(int dfd, const char *rel, int flags) {
+#if defined(_WIN32) && defined(__UNISA__)
+    unsigned long long h = 0ULL;
+    unsigned int info[13];
+    int rc = sy_at_win_open(dfd, rel, flags, 1, &h, info);
+    if (rc) return rc;
+    return sy_pd_win_fd(h, 0x8000);
+#elif defined(_WIN32)
+    (void)dfd; (void)rel; (void)flags;
+    return -ENOSYS;
+#else
+    int fl = O_RDONLY | O_DIRECTORY | O_CLOEXEC | ((flags & SY_AT_NOFOLLOW) ? O_NOFOLLOW : 0);
+    int fd = -EINTR, r;
+    for (r = 0; r < 64 && fd == -EINTR; r++) fd = sy_pd_openat_os(dfd, rel, fl, 0);
+    if (fd == -ENOTDIR && (flags & SY_AT_NOFOLLOW)) {
+        /* Linux answers ENOTDIR for O_DIRECTORY|O_NOFOLLOW on a link, macOS ELOOP: one answer */
+        struct stat s;
+        if (fstatat(dfd, rel, &s, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(s.st_mode)) return -ELOOP;
+    }
+    return fd;
+#endif
+}
+
+static int sy_statat_os(int dfd, const char *rel, sy_stat_t *out, int flags) {
+#if defined(_WIN32) && defined(__UNISA__)
+    unsigned long long h = 0ULL;
+    unsigned int info[13];
+    int rc = sy_at_win_open(dfd, rel, flags, 0, &h, info);
+    if (rc) return rc;
+    if (h) sy_pd_call(sy_pd_k32("CloseHandle"), h, 0, 0, 0, 0, 0);
+    sy_win_info(info, out);
+    out->size = (long)(((__u_word)info[8] << 32) | info[9]);
+    out->dev = info[7];
+    out->ino = (long)(((__u_word)info[11] << 32) | info[12]);
+    out->kind = (info[0] & 0x400U) && (flags & SY_AT_NOFOLLOW) ? 'l' : (info[0] & 0x10U) ? 'd' : 'f';
+    out->mode = 0;
+    out->uid = 0;
+    out->gid = 0;
+    out->rdev = 0;
+    return 0;
+#elif defined(_WIN32)
+    (void)dfd; (void)rel; (void)out; (void)flags;
+    return -ENOSYS;
+#else
+    struct stat s;
+    errno = 0;
+    if (fstatat(dfd, rel, &s, (flags & SY_AT_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0) != 0) return sy_fail();
+    sy_fill(&s, out);
+    return 0;
+#endif
+}
+
+/* Open directory REL for reading, relative to the open directory DFD (sy_at_fdcwd() of
+   sys.posix: relative to the working directory; an absolute REL ignores DFD). The caller owns
+   the returned descriptor and closes it with sy_close; it serves as DFD of this call, of
+   sy_statat and of sy_dir_openat, and sy_fstat gives the directory's identity (dev, ino).
+   FLAGS is 0 or SY_AT_NOFOLLOW: then a REL whose final component is a link is -ELOOP on every
+   target and the link is not followed. A trailing '/' asks for the target, as POSIX has it.
+   -ENOTDIR when REL is not a directory, -ENOENT when it is missing (a link to nothing
+   included). A renamed or moved DFD still serves: the descriptor follows the directory, not
+   its name.  Windows: REL may use / or \; "." and ".." parts are resolved by name, and
+   a descriptor made here keeps the directory open with all share modes, so the directory can
+   still be renamed and removed by others. */
+int sy_openat_dir(int dfd, const char *rel, int flags) {
+    if (!rel || !rel[0] || (flags & ~SY_AT_NOFOLLOW)) return -EINVAL;
+    return sy_openat_dir_os(dfd, rel, flags);
+}
+
+/* stat REL relative to the open directory DFD (as sy_openat_dir) into OUT. 0, or -errno with
+   OUT unchanged. FLAGS 0 follows a final link; SY_AT_NOFOLLOW never does, on any target, and
+   reports the link itself as kind 'l' (on Windows every reparse point, as sy_lstat).
+   Windows fills dev and ino (volume serial and file index) in both modes; mode, uid and gid
+   are 0 there. */
+int sy_statat(int dfd, const char *rel, sy_stat_t *out, int flags) {
+    sy_stat_t st;
+    int rc;
+    if (!rel || !rel[0] || !out || (flags & ~SY_AT_NOFOLLOW)) return -EINVAL;
+    memset(&st, 0, sizeof st);
+    rc = sy_statat_os(dfd, rel, &st, flags);
+    if (rc == 0) *out = st;
+    return rc;
 }
