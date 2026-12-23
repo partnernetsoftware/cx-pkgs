@@ -67,6 +67,11 @@ counted in UTF-16 units. Without `--root` the paths are host paths under a made-
 limit is applied. `pkgs/win/check-path-limits.cx` measures the limits and runs on real Windows
 and here.
 
+File name rules hold there too: a name with a control character or one of `< > | " ? *` is
+refused (`ERROR_INVALID_NAME`; a search pattern may hold them), dots and blanks at the end of
+the last name are dropped unless the path is in the `\\?\` form, and letter case does not tell
+names apart. `pkgs/win/check-name-rules.cx` checks these on real Windows and here.
+
 `--env clean` passes no host variable at all: the program starts with the variables every
 Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use it when the
 host's variables must not leak into what runs inside (an agent's sandbox). `--env host` is the
