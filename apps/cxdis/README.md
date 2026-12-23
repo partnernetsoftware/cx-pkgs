@@ -16,7 +16,7 @@ cx apps/cxdis/cxdis.cx -o cxdis
 - x86_64 text is Intel syntax (as `objdump -M intel`), arm64 text is as `llvm-objdump`. Branch and
   literal targets are absolute; a `<symbol+0xN>` note follows when the file has symbols.
 - Bytes the decoder does not know print as `(bad)` (x86_64) or `.inst 0x...` (arm64); nothing is
-  guessed. AVX/EVEX and AdvSIMD/SVE are the known gaps.
+  guessed. EVEX, scalar AdvSIMD and SVE are the known gaps.
 - Exit 0 ok, 1 unreadable or unsupported file, 2 usage.
 
 The decoders are the package `asm` (`pkgs/asm`). The assembler is the next step (see

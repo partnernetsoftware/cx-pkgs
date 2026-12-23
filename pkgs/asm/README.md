@@ -12,11 +12,12 @@ machine code (crash dumps, emulator traces, tests that assert on generated code)
 ## Coverage
 
 - x86_64: the integer set, x87, SSE/SSE2 scalar and packed, the SSSE3/SSE4/AES/PCLMUL/SHA
-  subset, bit-manipulation (`popcnt`, `tzcnt`, `lzcnt`, `crc32`, `movbe`), atomics. VEX/EVEX
-  (AVX and later) is not decoded yet: it returns 0, never a guess.
+  subset, bit-manipulation (`popcnt`, `tzcnt`, `lzcnt`, `crc32`, `movbe`), atomics. VEX (AVX, AVX2, FMA,
+  BMI, VAES, VPCLMULQDQ) is decoded; EVEX (AVX-512) is not yet: it returns 0, never a guess.
 - arm64: the base integer set with the Arm ARM preferred aliases, LSE atomics, exclusives, pair
   and literal loads and stores, system hints, barriers, `dc`/`ic`/`tlbi`, scalar floating point.
-  AdvSIMD and SVE are not decoded yet (return 0).
+  AdvSIMD (vector, structure loads and stores, crypto: AES, SHA1/2/512, SHA3, PMULL) is decoded in
+  `a64simd.cx`; scalar AdvSIMD, some dot-product/complex forms and SVE are not yet (return 0).
 
 ## How it is checked
 
