@@ -773,6 +773,53 @@ now use. 120,000 random style rules (12 MB), each read and written:
   in C that is one struct with every field any variant needs and a kind to say which are
   meant.
 
+The twenty-third part, style rules with values kept as tokens (`bun/csstl.cx`, 1,100 lines,
+`bun/cssrule.cx`, 820 lines, and the generated `bun/cssprop.cx`, from
+`src/css/properties/custom.rs`, `declaration.rs` and `rules/mod.rs`), makes the CSS part
+five modules that use one another. 80,000 random style sheets (14 MB), each read, its
+rules merged, and written:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.25 s | 2.16 s | 1.38 s | 0.65 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 4 40000 sheet > t.txt && cat t.txt t.txt > t2.txt && time cxbun css lines t2.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.4 times optimized C, best of five runs each, Tape 4%
+  ahead of the default backend: the ratios of part 22, on code that allocates far more
+  (every token of every value is a node in an arena).
+- 2,200 new lines in three modules built on both compilers and both backends at the first
+  try, and both builds give the bytes of the gcc build for the 80,000 sheets.
+- No new finding. F6 is felt once more: a token of a value is a variant (a colour, a
+  length with its unit, a `var()` with a fallback list, a raw text), and upstream compares
+  two declarations with a derived `eql`; here each comparison is written out by hand, and
+  the one mistake of the part was there (two `none` channels must compare equal, which a
+  float `==` does not give).
+
+The twenty-fourth part, lengths and math functions that stay written (`bun/csscalc.cx`,
+1,050 lines, from `src/css/values/calc.rs`, `length.rs` and `percentage.rs`) with the size
+properties (`properties/size.rs`, 160 lines more in `bun/cssrule.cx`), is the first where a
+`calc()` is a tree and not one number. 60,000 random sheets of size declarations (14 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.81 s | 2.70 s | 1.75 s | 0.81 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 3 60000 size > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.5 times optimized C, best of five runs each, Tape 4%
+  ahead: the ratios of parts 22 and 23 once more, so the cost is still the calls (F1) and
+  not the trees.
+- The module and the changes built on both compilers and both backends at the first try,
+  gave Bun's bytes for the first sixteen sheets tried and for 240,000 random ones with no
+  fix, and both builds give the bytes of the gcc build for the 60,000 sheets.
+- No new finding. Upstream's `Calc<V>` is generic over the value it holds (a length, an
+  angle, a time, a number), and one body of Rust serves all; cx has no such thing, so the
+  folded reader of `bun/color.cx` and the tree of `bun/csscalc.cx` are two readers of one
+  grammar, and the second is written for lengths alone. A third value type that needs the
+  tree (a time in `transition`, an angle in `transform`) means a unit field wide enough for
+  all, or a third copy. That is F6 from another side.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler

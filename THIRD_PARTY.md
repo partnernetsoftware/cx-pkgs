@@ -37,8 +37,8 @@ One test data file there is not under this repository's licence:
 is under CC-BY-SA 4.0 like the two specifications. Bun's Markdown code, which `apps/cxbun/bun/md.cx`
 follows, is a port of MD4C (MIT, Martin Mitáš).
 
-Four source files there are not under this repository's licences either:
-`apps/cxbun/bun/color.cx`, `colortab.cx`, `csstok.cx` and `cssel.cx` follow Bun's CSS code, which is a
+Seven source files there are not under this repository's licences either:
+`apps/cxbun/bun/color.cx`, `colortab.cx`, `csstok.cx`, `cssel.cx`, `csstl.cx`, `cssrule.cx`, `cssprop.cx` and `csscalc.cx` follow Bun's CSS code, which is a
 port of Lightning CSS (Devon Govett and the Parcel contributors) with the tokenizer of
 rust-cssparser and the selector code of the selectors crate (the Servo project), and are under the
 Mozilla Public License 2.0 like those. `apps/cxbun/tests/vectors/css.vectors.tsv`, the tests of

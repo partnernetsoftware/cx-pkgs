@@ -30,7 +30,7 @@ missing something. Those findings are the result of this app and are kept in
 | sourcemap (`bun/sourcemap.cx`) | `src/sourcemap/Mapping.rs`, the VLQ code of `src/base64/lib.rs`: what `new SourceMap(payload)` of `node:module` does with `mappings`, and `findEntry` | 13 of 13 cases written out in Bun's tests pass on both backends. 120,000 random mappings texts, whole and damaged, give the same rows for the places asked and the same nine errors at the same byte as Bun 1.5.0. Segments of one, four and five numbers, names, rows sorted when a column runs backwards, upstream's lenient reading of a byte that is no digit. Not ported: making a map, Bun's compact internal form, joining the maps of a bundle |
 | md (`bun/md.cx`, `bun/mdtab.cx`) | `src/md`: what `Bun.markdown.html(text, options)` does | 955 of 955 cases taken from Bun's Markdown tests pass on both backends: all 827 examples of the spec files its `md-spec.test.ts` runs (CommonMark 0.31.2, the GFM extensions, the tests of MD4C), compared as that test compares them, and 128 statements of its other tests. 680,000 random texts under random options, one in twelve of the later ones not UTF-8, give the same HTML as Bun 1.5.0, byte for byte, and so does every spec example under ten option sets. Blocks, lists tight and loose, link definitions, emphasis, links and images, raw HTML, entities, tables, strikethrough, task lists, bare addresses, wiki links, heading ids, the tag filter. Not ported: the `render` and `react` callbacks (they call JavaScript), the ANSI renderer, and what no option of the released Bun reaches (footnotes, math, directives, MDX) |
 | color (`bun/color.cx`, `bun/colortab.cx`) | `src/css_jsc/color_js.rs` with `src/css/values/color.rs` and the tokenizer of `src/css/css_parser.rs`: what `Bun.color(input, format)` does | All 593 cases taken from Bun's colour tests and their snapshot file pass on both backends, the five with `calc()` since part 21 (`src/css/values/calc.rs`: `calc()` and twenty more math functions wherever a colour takes a number, a percentage or an angle; of 240,000 random colours with such functions, 148 need a sum of lengths in unlike units inside `atan2()`, which is not ported, 239,795 are the same bytes as from Bun, 56 differ in the last digits of a float and 1 by more). Of 820,000 random colours of part 20, 806,473 have an answer without `calc()`: 99.95% of those are the same bytes as from Bun 1.5.0, 377 differ in the last digits of a printed float and 16 by more, all for one reason: Bun takes `powf`, `sinf`, `cosf` and `atan2f` from the machine's C library, whose results are not always the nearest float, and the port has its own, which give the same bits on every system (with the C library's put in, a development build gives Bun's bytes for all of them). Names, hex forms, `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` with nine spaces, `none`, relative colours (`from`), `color-mix()` with the four hue methods, `light-dark()`, system colours, a number as 0xRRGGBB; out as `css`, `hex`, `HEX`, `number`, `rgb`, `rgba`, `hsl`, `lab`, three ANSI forms, objects and arrays. Not ported: `calc()` and the other math functions (the next part), the `ansi` format that asks the terminal, and the rest of `src/css`, the parser and printer for style sheets |
-| css selectors (`bun/cssel.cx`, `bun/csstok.cx`) | `src/css/selectors` (`parser.rs`, `selector.rs`, `builder.rs`) with `parse_nth` and the identifier and string writers of `src/css/css_parser.rs`: the selectors of a style rule as `bun build` reads them and writes them, minified or in full | Bun's own CSS test file gives 1,065 cases (`minify_test` and `cssTest` calls), and all are replayed: the 106 that are one style rule with a declaration this part takes pass on both backends, none fails, 959 are counted as not ported and wait for the parts to come. Of 240,000 random style rules, Bun writes 95,215 and refuses 144,785; the port writes 84,539 of the first to the byte, refuses 130,717 of the second, differs on none, and answers "not ported" for 24,744. Type selectors and namespaces, ids, classes, attributes with every operator and flag, the tree-structural classes, An+B with `of`, `:is()` `:where()` `:not()` `:has()`, `:host()`, `::slotted()`, `::part()`, `:lang()`, `:dir()`, `::cue()`, 68 pseudo-classes and 29 pseudo-elements by name with the rules for what may follow which, `&`, forgiving lists, duplicate selectors dropped when minifying. Not ported: a pseudo-class or pseudo-element function the reader does not know (a raw token list), the vendor spellings (`:-moz-any()`, `::-moz-selection`: a rule is then written once for each prefix), an attribute with a namespace, lowering for target browsers, declarations beyond the five properties the selector tests use, more than one rule, at-rules |
+| css style rules (`bun/cssel.cx`, `bun/csstok.cx`, `bun/csstl.cx`, `bun/cssrule.cx`, `bun/cssprop.cx`, `bun/csscalc.cx`) | `src/css/selectors` (`parser.rs`, `selector.rs`, `builder.rs`) with `parse_nth` and the identifier and string writers of `src/css/css_parser.rs`; `src/css/properties/custom.rs` (a value kept as tokens), `values/calc.rs`, `length.rs` and `percentage.rs` (lengths and math functions that stay written), `properties/size.rs`, `declaration.rs`, the merging of rules in `src/css/rules/mod.rs` and `mangle.rs`: style rules as `bun build` reads them and writes them, minified or in full | Bun's own CSS test file gives 1,065 cases (`minify_test` and `cssTest` calls), and all are replayed: 316 pass on both backends (106 after part 22, which took one rule with one declaration, 262 after part 23), none fails, 749 are counted as not ported and wait for the parts to come. Since part 24 `width`, `height`, their `min-` and `max-` forms and the six logical sizes are read as Bun reads them: keywords with their vendor spellings, lengths, percentages, and `calc()`, `min()`, `max()`, `clamp()`, `round()`, `rem()`, `mod()`, `abs()`, `sign()` and `hypot()` kept as a tree and shortened where arithmetic allows; of 240,000 random sheets of such declarations Bun writes 146,454, the port writes 117,646 of them to the byte, refuses 68,119 with Bun, differs on none, and answers "not ported" for 54,235. Since part 23 a sheet may hold several rules, and a block several declarations: custom properties, properties Bun does not know and `color`, their values kept as lists of tokens in which colours, lengths, angles, times and resolutions are rewritten as Bun rewrites them, `var()` and `env()`, `!important`, the `*zoom` hack; rules with the same selectors or the same declarations are merged, a rule a later one repeats is dropped, and neither happens for a selector some browser may not read or once `revert-rule` is written anywhere. Of 230,000 random sheets Bun writes 114,031 and refuses 115,969; the port writes 91,540 of the first to the byte, refuses 83,470 of the second, differs on none, and answers "not ported" for 54,990. Of 240,000 random style rules, Bun writes 95,215 and refuses 144,785; the port writes 84,539 of the first to the byte, refuses 130,717 of the second, differs on none, and answers "not ported" for 24,744. Type selectors and namespaces, ids, classes, attributes with every operator and flag, the tree-structural classes, An+B with `of`, `:is()` `:where()` `:not()` `:has()`, `:host()`, `::slotted()`, `::part()`, `:lang()`, `:dir()`, `::cue()`, 68 pseudo-classes and 29 pseudo-elements by name with the rules for what may follow which, `&`, forgiving lists, duplicate selectors dropped when minifying. Not ported: the vendor spellings (`:-moz-any()`, `::-moz-selection`: a rule is then written once for each prefix), an attribute with a namespace, lowering for target browsers, the 238 other properties Bun knows (a value of theirs is read by its own grammar), `url()`, a colour function with `var()` inside its alpha, nested rules, at-rules |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -71,7 +71,7 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun md html README.md --heading-ids      # the HTML that Bun.markdown.html makes of the file; options as --autolinks, --wiki-links, --tag-filter, --no-tables
 ./cxbun color to hsl 'oklch(0.7 0.15 150)'    # what Bun.color makes of a colour; formats as css, hex, number, rgb, lab, '{rgba}', ansi-256
 ./cxbun color number css 16711680            # a number as 0xRRGGBB (alpha above, when the number is larger)
-./cxbun css minify a.css                     # one style rule as `bun build --minify --target=bun` writes it; `css pretty` in full
+./cxbun css minify a.css                     # style rules as `bun build --minify --target=bun` writes them; `css pretty` in full
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -90,7 +90,7 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
-3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md` (done: Markdown to HTML), `css` (done: colours, `Bun.color`, with `calc()` and the math functions, and the selectors of a style rule; next: token lists and unknown declarations, vendor prefixes, more than one rule, at-rules, properties): larger parsers with their own test suites.
+3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md` (done: Markdown to HTML), `css` (done: colours, `Bun.color`, with `calc()` and the math functions, the selectors of a style rule, values kept as tokens, custom and unknown properties, and the merging of rules; next: vendor prefixes, at-rules, the properties by group): larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
@@ -244,6 +244,10 @@ this pin, 959 and 106; 89 calls are skipped: those with browsers to compile for 
 options, and those whose text goes through `indoc` or holds `${}`. `cxbun css vectors`
 replays every row and says how many pass, fail and are not ported, so the count of
 passes is the measure of how much of Bun's CSS is ported.
+`tools/extract-css-properties.cx /tmp/bun apps/cxbun/bun/cssprop.cx` writes the table of
+the 251 property names Bun knows, each with the vendor prefixes it may carry, from the
+`define_properties!` table of `src/css/properties/property_table.rs`; a name that is not
+there is an unknown property, whose value stays a list of tokens.
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -262,7 +266,8 @@ When a ported part has changed upstream:
    `extract-shell-vectors.cx` for the shell's lexer and parser,
    `extract-sourcemap-vectors.cx` for source maps, `extract-md-vectors.cx` and
    `extract-md-tables.cx` for Markdown, `extract-color-vectors.cx` and
-   `extract-color-tables.cx` for colours, `extract-css-vectors.cx` for style sheets).
+   `extract-color-tables.cx` for colours, `extract-css-vectors.cx` and
+   `extract-css-properties.cx` for style sheets).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -606,7 +611,57 @@ equals an earlier one of the list (`rules/mangle.rs`), and `:first-child` does n
 `:nth-child(1)` though both are written `:first-child`; a rule with a vendor spelling is
 written twice; a sheet of comments alone is one newline in full and nothing minified.
 `tests/vectors/css-compare.txt` keeps 3,000 rules with Bun's answers (1,050 written the
-same, 1,645 refused by both, 305 not ported).
+same, 1,645 refused by both, 305 not ported; since part 23 the same file gives 1,071,
+1,715 and 214, since part 24 1,092, 1,716 and 192).
+
+`tools/gen-css-cases.cx SEED COUNT sheet` grows whole style sheets: one to five rules
+with selectors from a list of 60, so that rules meet others with the same selectors or
+the same declarations, and blocks of custom properties, unknown properties, `color`,
+`all`, vendor forms, `!important` and the `*zoom` hack, whose values are token lists
+grown from the grammar: numbers in 38 spellings alone and with 36 units, 60 colours in
+every notation, `var()` and `env()` with fallbacks, functions, blocks, delimiters,
+`</style`, comments and white space; one sheet in twelve is damaged by a byte. Of
+230,000 such sheets Bun writes 114,031 and refuses the others. The port writes the same
+bytes for 91,540 and refuses 83,470 with Bun; it never writes what Bun refuses, never
+refuses what Bun writes, and never writes other bytes. 54,990 are answered "not
+ported" (Bun writes 22,491 of them): an at-rule, a nested rule, `url()`, a colour
+function with `var()` in its alpha, a vendor spelling. The random sheets found four
+things no reading had: rules are merged only when the selectors of both can be read by
+every browser, and upstream's list of what can is short (`:hover` is on it, `:blank`,
+`:open`, `::file-selector-button` and every name it does not know are not); one
+`revert-rule` anywhere in a sheet, even inside a function of an unknown property,
+switches off both the merging and the dropping of duplicate selectors for the whole
+sheet; a percentage of negative zero written with a fraction keeps it (`-0.0%`), while
+one written `-0%` does not; and `*zoom: 1`, the hack for an old browser, is skipped up
+to its `;` where every other bad declaration fails the sheet. One more came from Bun's
+own tests: in a style sheet a relative colour or a `color-mix()` whose origin lies
+outside sRGB is not converted to `hsl` or `hwb` but kept as written, where `Bun.color`
+clips it. `tests/vectors/css-sheet-compare.txt` keeps 3,000 sheets with Bun's answers
+(1,178 written the same, 1,105 refused by both, 717 not ported).
+
+`tools/gen-css-cases.cx SEED COUNT size` grows the same sheets with three declarations in
+four taken from the size properties: twenty spellings of the twelve names, the keywords
+with their vendor forms, lengths and percentages in 24 numbers and 30 units (some of them
+no length), `fit-content()`, and math functions grown from the grammar of `calc()`: sums
+and products with and without the white space a sum needs, brackets, the constants,
+twenty-one functions one inside another with too few and too many arguments, numbers
+as large as `1e30` and as small as `1e-30`. Of 240,000 such sheets Bun writes 146,454 and
+refuses the others. The port writes the same bytes for 117,646 and refuses 68,119 with
+Bun; it never writes what Bun refuses, never refuses what Bun writes, and never writes
+other bytes. 54,235 are answered "not ported" (Bun writes 28,808 of them), nearly all
+for the selector or another declaration of the sheet, not for the size. What upstream
+does with a size, as the port now does: `calc(10 - 4 - 100% - 2 - 4 - 300% - 8vh + 3ic)`
+becomes `calc(6 - 400% - 2 - 4 - 8vh + 3ic)`, since a term is added to the first term it
+can be added to and numbers are not such terms; `clamp(10vw, 5px, 20px)` becomes
+`max(10vw,5px)`; `1px/3` stays a fraction when the quotient would be rounded in writing
+and its parts would not; a function with a number beyond what a float can square is
+kept as written (`calc(1e30px*1e30)`); a negative result is raised to zero and a negative
+length is not a size at all, so `width:-5px` is kept as tokens and does not replace an
+earlier `width`; the sizes of a block are held back and written together, physical ones
+before the block ends or a logical one comes, in upstream's order and not the author's;
+and a vendor keyword (`-moz-available`) neither replaces an earlier value nor is
+replaced. `tests/vectors/css-size-compare.txt` keeps 3,000 sheets with Bun's answers
+(1,469 written the same, 834 refused by both, 697 not ported).
 
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
@@ -763,6 +818,6 @@ nightly run.
 cxbun is MIT OR Apache-2.0 like the rest of this repository. It is derived from Bun (MIT) and its
 vectors from Bun's tests, parts of which come from node-semver (ISC) and from micromatch,
 glob-match, globlin and fast-glob (MIT), and its path part follows Node.js (MIT) through Bun: see [NOTICE.md](NOTICE.md).
-Some files are under another licence: `bun/color.cx`, `bun/colortab.cx`, `bun/csstok.cx` and `bun/cssel.cx` follow Bun's CSS code, a port of
+Some files are under another licence: `bun/color.cx`, `bun/colortab.cx`, `bun/csstok.cx`, `bun/cssel.cx`, `bun/csstl.cx`, `bun/cssrule.cx` and `bun/cssprop.cx` follow Bun's CSS code, a port of
 Lightning CSS, and are under the Mozilla Public License 2.0 as that is, and so is `tests/vectors/css.vectors.tsv`, taken from the tests of Lightning CSS through Bun's; one test file, `tests/vectors/md-spec.vectors.tsv`,
 is under CC-BY-SA 4.0 (all in NOTICE.md).
