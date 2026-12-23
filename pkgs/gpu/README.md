@@ -142,8 +142,10 @@ several jobs work on, or large data, allocate it once with `gg_mem_new(&c, eleme
 it through `gg_mem_ptr(&m)` and submit with `gg_kern_submit_mem(&c, &k, &g, mems, &j)`; finish
 with `gg_kern_finish` as before and read the results through `gg_mem_ptr`. On Metal and Vulkan
 the device works on that memory itself (`gg_mem_inplace` is 1) and a job copies nothing. On
-D3D12 the memory is ordinary memory and each job still copies (its writable buffers cannot be
-mapped); on the CPU nothing is copied either way. Leave the memory alone while a job that uses
+D3D12 the same holds on an adapter that shares its memory with the CPU (integrated graphics,
+the WARP software device): the buffer sits on a custom heap the CPU can map. An adapter with
+memory of its own refuses such a heap; there the memory is ordinary memory and each job still
+copies (`gg_mem_inplace` is 0). On the CPU nothing is copied either way. Leave the memory alone while a job that uses
 it runs. check-kern prints both ways side by side: `CHECK_KERN mem n=... copy_ms=... mem_ms=...`.
 
 ### Small jobs
