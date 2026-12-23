@@ -6,6 +6,7 @@ machine code (crash dumps, emulator traces, tests that assert on generated code)
 | Module | Prefix | What it does |
 |---|---|---|
 | `asm.x86dis` | `dx_` | `dx_decode(bytes, n, addr, out, cap)`: one x86_64 instruction to Intel-syntax text (objdump `-M intel` spelling), length or 0 |
+| `asm.x86asm` | `ax_` | `ax_assemble(line, addr, out, cap)`: one Intel-syntax x86_64 line to bytes (the spelling `x86dis` prints), length or 0 |
 | `asm.a64dis` | `da_` | `da_decode(word, pc, out, cap)`: one A64 word to llvm-objdump spelling, 1 or 0 |
 | `asm.objscan` | `dob_` | `dob_open(img, bytes, n, arch, &err)`: ELF64 / Mach-O (thin, fat) / PE32+ code regions, entry, symbols; bounds checked |
 
