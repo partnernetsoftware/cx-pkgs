@@ -45,6 +45,7 @@ between two runs.
 | F26 | The default backend returns a struct by value through a shared area with a counter and a string copy: a function that returns twelve bytes costs 3.5 times the same function returning a pointer. Tape is level with `gcc -O0` here, but refuses a returned struct of 2,048 bytes | 5x `gcc -O0`, default backend |
 | F27 | The default backend refuses a struct with more than 64 members, with a message that names neither the struct nor the limit; Tape compiles it | refused |
 | F28 | The math library is thin and the two backends do not agree. The default backend has no `cbrt`, `atan2`, `fmod`, `hypot` and no function of `float` at all; Tape has those four and `sqrtf`, no other `float` function. Where both have a function their answers differ in the last place (`cos`, `tan`, `asin`, `pow`). std has no shortest printing of a `float` | missing, backends differ, value differs by backend |
+| F29 | On the default backend (x86_64) every `float` operation converts both operands from double and the result back: `a * 0.5f + 1.0f` is two operations and nine conversions, and runs 4 times slower than the same line in `double`. Tape does it as unoptimized C does. The values are right | slow |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -714,6 +715,36 @@ What else cx showed:
   Not a fault of either; the generator now draws one number a statement.
 - Nothing was refused by either backend on any of the six targets.
 - F5 again: the tables extractor and the generator each carry a few lines the module has.
+
+The twenty-first part, `calc()` and the twenty other math functions inside a colour (1,200
+more lines in `bun/color.cx`, from `src/css/values/calc.rs`), is float work in `float`
+where part 20 did its float work in double. 120,000 random colours with a math function
+in half of their channels:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- | --- |
+| `cxbun color lines` on the file | 1.61 s | 2.17 s | 0.76 s | 0.34 s | 0.56 s |
+
+    cx build apps/cxbun/tools/gen-color-cases.cx -o g && ./g 1 120000 calc > k.txt && time cxbun color lines k.txt > /dev/null
+
+- 2.1 times unoptimized C and 4.7 times optimized C on the default backend. Bun's column
+  has its start-up and a JavaScript loop in it.
+- F29 is new, and was found by asking why: on the default backend a `float` costs four
+  times a `double`.
+- Tape is a third slower than the default backend on this file, the other way round from
+  F29 and from part 20's first row. That is not explained: the three small programs tried
+  (a struct of 16 bytes passed and returned by value, `float` steps with and without a
+  call) are all faster on Tape.
+- Built on both compilers and both backends at the first try, and all four builds give the
+  bytes of the gcc build for 240,000 cases: `float` arithmetic, `float` to and from
+  integer, NaN and the two infinities through every comparison, as C99 says.
+- F28 again: the port had to write eight more functions that a C library has (tangent, arc
+  sine, arc cosine, arc tangent, the logarithm and exponential in `float`, `hypot`,
+  `fmod`), about 150 lines.
+- The random comparison found a rule of upstream no reading had: a block that failed and
+  ran to the end of the text is remembered, and every later try inside it fails at once.
+  It decides between a colour and null for an unclosed `calc()`. Part 20 had not needed
+  it: its 820,000 cases agreed without.
 
 ## F1. Small helpers are not inlined, and calls are expensive
 
@@ -1511,3 +1542,42 @@ root. So `Bun.color("oklch(0.5 0.2 30)", "hsl")` may end in different digits on 
 system, and Bun's own test says so beside one case: "It goes through cbrt, so the last f32
 digit varies by platform; compare numerically." The port's answers do not depend on the
 machine.
+
+
+## F29. A float costs four times a double
+
+```c
+/* apps/cxbun/bench/floatops.cx: 100,000,000 steps */
+float ft = 0.0f;  double dt = 0.0;
+for (i = 0; i < n; i = i + 1) ft = ft * 0.5f + 1.0f;     /* F */
+for (i = 0; i < n; i = i + 1) dt = dt * 0.5 + 1.0;       /* D */
+```
+
+| 100 million steps, cx 0.5.152, Linux x86_64 | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `float`, in the loop (F) | 1.99 s | 0.52 s | 0.43 s | 0.23 s |
+| `double`, in the loop (D) | 0.49 s | 0.50 s | 0.43 s | 0.23 s |
+| `float`, through a function `float f(float, float)` (f) | 2.49 s | 0.54 s | 0.51 s | 0.23 s |
+| `double`, through a function (d) | 0.55 s | 0.55 s | 0.53 s | 0.24 s |
+| `long`, through a function (l) | 0.30 s | 0.48 s | 0.23 s | 0.10 s |
+
+    cx build apps/cxbun/bench/floatops.cx -o b && time ./b F     # or D, f, d, l
+
+The code the default backend makes for `return a * 0.5f + 1.0f;` shows why. It keeps every
+`float` as a double in a general register between operations. For the multiplication it
+moves both operands to vector registers, converts each from double to float (`cvtsd2ss`),
+multiplies as float (`mulss`), converts the product back to double (`cvtss2sd`) and moves it
+to a general register; the addition does the same again; the return converts once more, and
+the argument was converted on the way in. Two operations, nine conversions, and the two
+constants are stored as doubles and converted each time they are used.
+
+The values are right: a float goes to double and back without change, the operation itself
+is done in float, and 240,000 colours through 4,800 lines of such code gave the bytes of
+the gcc build. It is only slow, four times `double` on the same backend and four times Tape.
+A port from Rust meets it wherever the source says `f32`, which in Bun is all of CSS.
+
+cc's answer (company-dev-hub issue 9): received and passed on as a speed item with no
+version named; cc advises against work on it in the default backend while the switch of
+the default to Tape is ahead.
+On F28 cc's direction is one implementation of `math.h` in the runtime, shared by both
+backends; no version is named for that either.
