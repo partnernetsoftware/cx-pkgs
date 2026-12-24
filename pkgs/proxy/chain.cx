@@ -93,6 +93,12 @@ typedef struct {
     unsigned char *rx;
     long rx_off;
     long rx_len;
+    /* Bytes that the layers above have made for this layer and that it has not taken yet (a mux,
+       HTTP/2, SSH or KCP layer takes only what its send window allows).  The layers above have
+       moved on (a cipher has counted the record), so these bytes go in first, before anything
+       new is encoded: see px_stream_flush_pend. */
+    unsigned char *tx_pend;
+    long tx_pend_len;
 } px_layer_t;
 
 typedef struct {
@@ -244,6 +250,7 @@ void px_stream_free(px_up_stream_t *st, int close_fd) {
         }
         if (st->layers[i].grpc_buf) mm_free(st->layers[i].grpc_buf);
         if (st->layers[i].rx) mm_free(st->layers[i].rx);
+        if (st->layers[i].tx_pend) mm_free(st->layers[i].tx_pend);
     }
     if (st->wire_rx) mm_free(st->wire_rx);
     if (st->wire_tx) mm_free(st->wire_tx);
@@ -459,10 +466,69 @@ void px_stream_kcp_tick(px_up_stream_t *st, long now_ms) {
     px_stream_kcp_flush_udp(st, now_ms);
 }
 
+/* Keeps what layer K did not take of the bytes made for it.  Its store is empty whenever
+ * something new is encoded (px_stream_encode_from sees to that), so one record always fits. */
+static int pxst_pend_put(px_up_stream_t *st, int k, const unsigned char *d, long n) {
+    px_layer_t *l = &st->layers[k];
+    if (n <= 0) return 0;
+    if (!l->tx_pend) {
+        l->tx_pend = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+        if (!l->tx_pend) return -ENOMEM;
+        l->tx_pend_len = 0;
+    }
+    if (n > PX_STREAM_BUF_CAP - l->tx_pend_len) return -ENOBUFS;
+    mm_copy(l->tx_pend + l->tx_pend_len, PX_STREAM_BUF_CAP - l->tx_pend_len, d, n);
+    l->tx_pend_len += n;
+    return 0;
+}
+
+/* Bytes that wait inside the stream for a layer's send window. */
+long px_stream_tx_pend_len(const px_up_stream_t *st) {
+    long n = 0;
+    int k;
+    if (!st) return 0;
+    for (k = 0; k < st->nlayers; k++) n += st->layers[k].tx_pend_len;
+    return n;
+}
+
+static long pxst_encode_from(px_up_stream_t *st, int start_layer, const unsigned char *in, long in_len);
+
+/* Gives the waiting bytes to their layers again, outermost first.  0 when none is left, 1 when
+ * some still wait (a window is closed, or wire_tx is full), below 0 on error.  Call it whenever
+ * the stream may have got room: before encoding, and when the peer has opened a window. */
+int px_stream_flush_pend(px_up_stream_t *st) {
+    int k;
+    if (!st) return 0;
+    for (k = 0; k < st->nlayers; k++) {
+        px_layer_t *l = &st->layers[k];
+        while (l->tx_pend_len > 0) {
+            long w = pxst_encode_from(st, k, l->tx_pend, l->tx_pend_len);
+            if (w < 0) return (int)w;
+            if (w == 0) return 1;
+            if (w < l->tx_pend_len) mm_move(l->tx_pend, PX_STREAM_BUF_CAP, l->tx_pend + w, l->tx_pend_len - w);
+            l->tx_pend_len -= w;
+        }
+    }
+    return 0;
+}
+
 /* Encode payload starting at layer START_LAYER down to layer 0 (outermost), appending to st->wire_tx.
- * Returns >=0 (bytes consumed from IN) or <0 on error. */
+ * Returns >=0 (bytes consumed from IN) or <0 on error.  Nothing new is taken while bytes of an
+ * earlier call still wait for a layer at or below START_LAYER. */
 long px_stream_encode_from(px_up_stream_t *st, int start_layer,
                            const unsigned char *in, long in_len) {
+    int k, fr;
+    if (!st || in_len <= 0) return 0;
+    fr = px_stream_flush_pend(st);
+    if (fr < 0) return fr;
+    for (k = 0; k <= start_layer && k < st->nlayers; k++) {
+        if (st->layers[k].tx_pend_len > 0) return 0;
+    }
+    return pxst_encode_from(st, start_layer, in, in_len);
+}
+
+static long pxst_encode_from(px_up_stream_t *st, int start_layer,
+                             const unsigned char *in, long in_len) {
     unsigned char *tmp_a = 0, *tmp_b = 0;
     const unsigned char *cur;
     long cur_len, chunk, consumed = 0;
@@ -530,18 +596,20 @@ long px_stream_encode_from(px_up_stream_t *st, int start_layer,
             if (out_n < 0) { consumed = out_n; break; }
         } else if (st->layers[k].type == PX_LAYER_MUX) {
             long sw = px_mux_stream_write(st->layers[k].mux, st->layers[k].stream_sid, cur, cur_len, sy_now_ms());
-            if (sw == -EAGAIN) { consumed = 0; cur_len = 0; break; }
+            if (sw == -EAGAIN) sw = 0;
             if (sw < 0) { consumed = sw; break; }
-            if (k == start_layer) consumed = sw;
+            if (k == start_layer) { consumed = sw; if (sw == 0) { cur_len = 0; break; } }
+            else if (sw < cur_len) { int pr = pxst_pend_put(st, k, cur + sw, cur_len - sw); if (pr < 0) { consumed = pr; break; } }
             out_n = px_mux_take_tx(st->layers[k].mux, dst, PX_STREAM_BUF_CAP);
-            if (out_n <= 0) { consumed = 0; cur_len = 0; break; }
+            if (out_n <= 0) { cur_len = 0; break; }
         } else if (st->layers[k].type == PX_LAYER_H2) {
             long sw = px_h2_stream_write(st->layers[k].h2, st->layers[k].stream_sid, cur, cur_len, 0);
-            if (sw == -EAGAIN) { consumed = 0; cur_len = 0; break; }
+            if (sw == -EAGAIN) sw = 0;
             if (sw < 0) { consumed = sw; break; }
-            if (k == start_layer) consumed = sw;
+            if (k == start_layer) { consumed = sw; if (sw == 0) { cur_len = 0; break; } }
+            else if (sw < cur_len) { int pr = pxst_pend_put(st, k, cur + sw, cur_len - sw); if (pr < 0) { consumed = pr; break; } }
             out_n = px_h2_take_tx(st->layers[k].h2, dst, PX_STREAM_BUF_CAP);
-            if (out_n <= 0) { consumed = 0; cur_len = 0; break; }
+            if (out_n <= 0) { cur_len = 0; break; }
         } else if (st->layers[k].type == PX_LAYER_GRPC) {
             px_h2_t *h2 = st->layers[k].h2;
             px_h2_stream_t *hs = px_h2_get_stream(h2, st->layers[k].stream_sid);
@@ -551,20 +619,22 @@ long px_stream_encode_from(px_up_stream_t *st, int start_layer,
             avail = h2->conn_send_win < hs->send_win ? h2->conn_send_win : hs->send_win;
             tx_sp = PX_H2_TX_CAP - h2->tx_len - 128;
             if (tx_sp < avail) avail = tx_sp;
-            if (avail <= 16) { consumed = 0; cur_len = 0; break; }
-            chunk_len = cur_len > (avail - 16) ? (avail - 16) : cur_len;
+            chunk_len = avail <= 16 ? 0 : (cur_len > (avail - 16) ? (avail - 16) : cur_len);
             if (chunk_len > 14000) chunk_len = 14000;
-            gbuf = (unsigned char *)mm_alloc((unsigned long)(chunk_len + 16));
-            if (!gbuf) { consumed = -ENOMEM; break; }
-            gn = px_grpc_encode_chunk(cur, chunk_len, gbuf, chunk_len + 16);
-            if (gn < 0) { mm_free(gbuf); consumed = gn; break; }
-            sw = px_h2_stream_write(h2, st->layers[k].stream_sid, gbuf, gn, 0);
-            mm_free(gbuf);
-            if (sw == -EAGAIN) { consumed = 0; cur_len = 0; break; }
-            if (sw < 0) { consumed = sw; break; }
-            if (k == start_layer) consumed = chunk_len;
+            if (chunk_len > 0) {
+                gbuf = (unsigned char *)mm_alloc((unsigned long)(chunk_len + 16));
+                if (!gbuf) { consumed = -ENOMEM; break; }
+                gn = px_grpc_encode_chunk(cur, chunk_len, gbuf, chunk_len + 16);
+                if (gn < 0) { mm_free(gbuf); consumed = gn; break; }
+                sw = px_h2_stream_write(h2, st->layers[k].stream_sid, gbuf, gn, 0);
+                mm_free(gbuf);
+                if (sw == -EAGAIN) chunk_len = 0;
+                else if (sw < 0) { consumed = sw; break; }
+            }
+            if (k == start_layer) { consumed = chunk_len; if (chunk_len == 0) { cur_len = 0; break; } }
+            else if (chunk_len < cur_len) { int pr = pxst_pend_put(st, k, cur + chunk_len, cur_len - chunk_len); if (pr < 0) { consumed = pr; break; } }
             out_n = px_h2_take_tx(h2, dst, PX_STREAM_BUF_CAP);
-            if (out_n <= 0) { consumed = 0; cur_len = 0; break; }
+            if (out_n <= 0) { cur_len = 0; break; }
         } else if (st->layers[k].type == PX_LAYER_SS) {
             long scons = 0;
             out_n = px_ss_stream_seal(st->layers[k].ss, cur, cur_len,
@@ -575,16 +645,18 @@ long px_stream_encode_from(px_up_stream_t *st, int start_layer,
             if (out_n == 0) { consumed = 0; cur_len = 0; break; }
         } else if (st->layers[k].type == PX_LAYER_SSH) {
             long sw = px_ssh_chan_write(st->layers[k].ssh, st->layers[k].stream_sid, cur, cur_len);
-            if (sw == -EAGAIN) { consumed = 0; cur_len = 0; break; }
+            if (sw == -EAGAIN) sw = 0;
             if (sw < 0) { consumed = sw; break; }
-            if (k == start_layer) consumed = sw;
+            if (k == start_layer) { consumed = sw; if (sw == 0) { cur_len = 0; break; } }
+            else if (sw < cur_len) { int pr = pxst_pend_put(st, k, cur + sw, cur_len - sw); if (pr < 0) { consumed = pr; break; } }
             out_n = px_ssh_take_tx(st->layers[k].ssh, dst, PX_STREAM_BUF_CAP);
-            if (out_n <= 0) { consumed = 0; cur_len = 0; break; }
+            if (out_n <= 0) { cur_len = 0; break; }
         } else if (st->layers[k].type == PX_LAYER_KCP) {
             long kw = px_kcp_send(st->layers[k].kcp, cur, cur_len);
-            if (kw == -EAGAIN) { consumed = 0; cur_len = 0; break; }
+            if (kw == -EAGAIN) kw = 0;
             if (kw < 0) { consumed = kw; break; }
-            if (k == start_layer) consumed = kw;
+            if (k == start_layer) { consumed = kw; if (kw == 0) { cur_len = 0; break; } }
+            else if (kw < cur_len) { int pr = pxst_pend_put(st, k, cur + kw, cur_len - kw); if (pr < 0) { consumed = pr; break; } }
             px_stream_kcp_flush_udp(st, sy_now_ms());
             out_n = 0; /* KCP emits UDP datagrams directly */
         } else if (st->layers[k].type == PX_LAYER_VLESS) {
@@ -613,7 +685,7 @@ long px_stream_encode_from(px_up_stream_t *st, int start_layer,
     if (consumed > 0 && cur_len > 0) {
         long sp = PX_STREAM_BUF_CAP - st->wire_tx_len;
         if (cur_len > sp) {
-            consumed = 0; /* should not happen given headroom guard above */
+            consumed = -ENOBUFS; /* cannot happen given the headroom guard above; never drop silently */
         } else {
             mm_copy(st->wire_tx + st->wire_tx_len, sp, cur, cur_len);
             st->wire_tx_len += cur_len;
@@ -965,7 +1037,10 @@ int px_stream_has_buffered_rx(const px_up_stream_t *st) {
     for (k = 0; k < st->nlayers; k++) {
         if (st->layers[k].rx_len > 0 || st->layers[k].grpc_len > 0) return 1;
         if (st->layers[k].type == PX_LAYER_MUX && st->layers[k].mux &&
-            (px_mux_stream_has_rx(st->layers[k].mux, st->layers[k].stream_sid) ||
+            (px_mux_stream_rx_avail(st->layers[k].mux, st->layers[k].stream_sid) > 0 ||
+             /* the stream's end or reset is something to read once; when the stream above has
+                taken note of it (peer_eof), it is not buffered data any more */
+             (!st->peer_eof && px_mux_stream_has_rx(st->layers[k].mux, st->layers[k].stream_sid)) ||
              (st->layers[k].mux->rx_len > 0 && !st->layers[k].mux->rx_paused))) return 1;
         if ((st->layers[k].type == PX_LAYER_H2 || st->layers[k].type == PX_LAYER_GRPC) && st->layers[k].h2) {
             px_h2_stream_t *hs = px_h2_get_stream(st->layers[k].h2, st->layers[k].stream_sid);
@@ -982,8 +1057,18 @@ int px_stream_has_buffered_rx(const px_up_stream_t *st) {
     return 0;
 }
 
+/* Segments that a KCP transport has not yet had acknowledged (0 for any other stream).  KCP has
+ * no end of stream of its own: what was sent is delivered only while the session lives and its
+ * socket can send, so a sender waits for this to reach 0 before it calls its side finished. */
+int px_stream_kcp_wait_snd(const px_up_stream_t *st) {
+    if (!st || !st->is_udp || st->nlayers <= 0 || st->layers[0].type != PX_LAYER_KCP || !st->layers[0].kcp) return 0;
+    return px_kcp_wait_snd(st->layers[0].kcp);
+}
+
+/* What the stream still has to send: bytes ready for the transport, and bytes that wait
+ * inside it for a layer's send window. */
 long px_stream_wire_tx_len(const px_up_stream_t *st) {
-    return st ? st->wire_tx_len : 0;
+    return st ? st->wire_tx_len + px_stream_tx_pend_len(st) : 0;
 }
 
 long px_stream_wire_rx_space(const px_up_stream_t *st) {
