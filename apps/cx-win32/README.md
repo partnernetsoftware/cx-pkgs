@@ -326,9 +326,9 @@ What differs from Windows on purpose or for now:
   `FILE_FLAG_OVERLAPPED` (or without, and then waits): one directory or a whole tree (a watch per
   directory, 512 at most, new ones added as they appear), the changes kept between two calls
   as Windows keeps them, the answer through the OVERLAPPED's event or through a completion
-  routine as an APC; `CancelIo` and closing the handle end a pending request with
-  `ERROR_OPERATION_ABORTED`. A directory tied to a completion port ends the run by name, and
-  so does `FILE_FLAG_OVERLAPPED` on a file. `CopyFileEx` calls the progress routine twice (the stream begins; all
+  routine as an APC; `CancelIo` ends a pending request with `ERROR_OPERATION_ABORTED`, and
+  closing the handle answers it with success and no bytes. A directory tied to a completion port gets a packet instead.
+  `FILE_FLAG_OVERLAPPED` on a file ends the run by name. `CopyFileEx` calls the progress routine twice (the stream begins; all
   of it is done, the file being one chunk) and gives it no file handles.
 - `SendMessage` to a window of another thread waits until that thread next looks for messages
   (`GetMessage`, `PeekMessage`, or its own wait inside a `SendMessage`), which then calls the

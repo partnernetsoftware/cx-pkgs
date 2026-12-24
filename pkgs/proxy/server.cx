@@ -66,6 +66,7 @@
 enum {
     PX_SRV_MAX_CONNS = 28,
     PX_SRV_BUF_CAP   = 32768,
+    PX_SRV_HOP_LINGER_MS = 3000,   /* a finished relay waits this long for its hop to end the connection */
     PXS_WAIT_HDR_ROOM = 2048,   /* see pxs_c2u_space */
     /* a gRPC stream's reassembly buffer: the largest message px accepts and its 5-byte prefix
        (with less, a message of the last 5 sizes could never become whole and the stream would wait for ever) */
@@ -234,6 +235,7 @@ typedef struct {
     int up_eof;
     int cli_shut_wr;
     int up_shut_wr;
+    long up_linger_ms;  /* both directions ended: until when the hop's own end is waited for (0: not waiting) */
     long deadline_ms;   /* handshake deadline */
     long last_ms;       /* last I/O timestamp */
     long tx_bytes;
@@ -1345,7 +1347,11 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
             if (c->u2c.len > 0 && !c->cli_shut_wr) cev |= PX_EV_WRITE;
         }
         if (c->up_stream) {
-            if (allow_up_rd && !c->up_eof && pxs_up_rd_room(c) && px_stream_wire_rx_space(c->up_stream) > 0)
+            /* a hop whose stream the peer has ended is still read, to its connection's own end, when
+               it has a layer with a send window: the window updates of an upload that goes on
+               come on this connection, and so does the end that a finished relay waits for */
+            if (allow_up_rd && (!c->up_eof || (!c->up_stream->wire_eof && px_stream_has_window(c->up_stream))) &&
+                pxs_up_rd_room(c) && px_stream_wire_rx_space(c->up_stream) > 0)
                 uev |= PX_EV_READ;
             /* bytes that wait for the hop's send window are not a reason for write events: the
                window opens by a read (px_stream_tx_blocked) */
@@ -4480,6 +4486,16 @@ static void pxs_check_relay_done(px_srv_t *s, int cid) {
         }
     }
     if (c->cli_shut_wr && c->up_shut_wr) {
+        /* A hop with a send window still sends, window updates for the upload's last bytes.
+           Closing its connection with those unread resets it, and the peer then drops what it
+           has not yet read: the upload's tail.  So the hop's own end is waited for, a short
+           time (the read branch and the timer come back here). */
+        if (c->up_stream && !c->up_stream->is_udp && c->up_fd >= 0 && !c->up_stream->wire_eof &&
+            px_stream_has_window(c->up_stream)) {
+            long now = sy_now_ms();
+            if (!c->up_linger_ms) c->up_linger_ms = now + PX_SRV_HOP_LINGER_MS;
+            if (now < c->up_linger_ms) { pxs_sync_events(s, cid); return; }
+        }
         pxs_close_conn(s, cid);
         return;
     }
@@ -5311,6 +5327,7 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
                         if (c->svc_idx >= 0) px_metrics_on_bytes(&s->metrics, c->svc_idx, 0, r);
                     } else if (r == 0) {
                         st->peer_eof = 1;
+                        st->wire_eof = 1;
                     } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
                         pxs_close_conn(s, cid);
                         return;
@@ -5353,6 +5370,13 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
         if (c->up_stream && pxs_c2u_sendable(c) && !c->up_shut_wr && pxs_flush_stream_tx(c) < 0) {
             pxs_close_conn(s, cid);
             return;
+        }
+        /* and they made room in this child's buffer: when its bytes come from a carrier (a mux
+           or gRPC listener), the carrier's frames that waited for that room are taken now; no
+           event of the carrier's own socket would do it, its data was read long ago */
+        if (c->parent_cid >= 0) {
+            pxs_carrier_pump(s, c->parent_cid);
+            if (c->state == PX_ST_FREE) return;
         }
         if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream)) {
             if (pxs_pump_cli_to_up(c) < 0) { pxs_close_conn(s, cid); return; }
@@ -6010,6 +6034,11 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
             if (w < 0) w = 0;
             if (w < wait_ms) wait_ms = w;
         }
+        if (c->state == PX_ST_RELAY && c->up_linger_ms) {
+            long w = c->up_linger_ms - now;
+            if (w < 0) w = 0;
+            if (w < wait_ms) wait_ms = w;
+        }
         if (c->state == PX_ST_RELAY && (c->lim_paused_cli || c->lim_paused_up)) {
             px_limiter_t *lim = s->svcs[c->svc_idx].cfg.limiter;
             if (lim) {
@@ -6026,10 +6055,52 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
         }
     }
     if (wait_ms < 0) wait_ms = 0;
+    /* A carrier whose engine holds frames for its peer (a window update that a child's read
+       made, a reply) and is not registered for writing would keep them until its socket has
+       something else to say: the peer waits for that window, so nothing does. Every path that
+       queues such frames is meant to set the carrier's events afterwards; one did not, once in
+       a run on a slow host (the before-sleep check named it, "stale-events-client" on an HTTP/2
+       carrier, read registered where read and write were due). So it is settled here, where a
+       miss would turn into a wait. */
+    if (wait_ms > 0) {
+        for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+            px_conn_t *c = &s->conns[i];
+            if ((c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER || c->state == PX_ST_SSH_CARRIER) && c->cli_fd >= 0 &&
+                ((c->srv_mux && c->srv_mux->tx_len > 0) || (c->srv_h2 && c->srv_h2->tx_len > 0) || (c->srv_ssh && c->srv_ssh->tx_len > 0)) &&
+                !(px_ev_events(&s->ev, c->cli_fd) & PX_EV_WRITE))
+                pxs_sync_events(s, i);
+        }
+    }
     if (wait_ms > 0 && pxs_idle_check_on()) pxs_idle_check(s);
 
     n = px_ev_wait(&s->ev, wait_ms, rd, PX_EV_MAX);
     if (n < 0) return n == -EINTR ? 0 : n;
+    if (pxs_idle_check_on() && n > 0) {
+        /* A flow that moves in steps: ten or more sleeps of 20 to 150 ms within a second, each
+           ended by an event. Nothing is wrong with one such sleep, but a transfer that advances
+           only that way is waiting for something each time (a peer's window, an acknowledgement),
+           and its speed is then set by that wait. Not a failure by itself: a record, three times
+           at most per process, of what ended those sleeps and of what every connection held. */
+        static long pc_t0 = 0, pc_last = 0;
+        static int pc_n = 0, pc_said = 0, pc_by[5];
+        long t1 = sy_now_ms(), slept = t1 - now;
+        if (t1 - pc_t0 >= 1000) { pc_t0 = t1; pc_n = 0; pc_by[0] = pc_by[1] = pc_by[2] = pc_by[3] = pc_by[4] = 0; }
+        if (slept >= 20 && slept <= 150) {
+            int k = rd[0].tag == PX_TAG_CONN_CLI ? ((rd[0].revents & PX_EV_READ) ? 0 : 1)
+                  : rd[0].tag == PX_TAG_CONN_UP ? ((rd[0].revents & PX_EV_READ) ? 2 : 3) : 4;
+            pc_by[k] += 1;
+            pc_n += 1;
+            if (pc_n >= 10 && pc_said < 3 && t1 - pc_last >= 5000) {
+                char pl[240];
+                long pn = tx_fmt(pl, (unsigned long)sizeof pl,
+                                 "PX_IDLE_PACED listener-port=%d: %d sleeps of 20 to 150 ms in a second, ended by client-read=%d client-write=%d upstream-read=%d upstream-write=%d other=%d; state follows\n",
+                                 s->svcs[0].bound_port, pc_n, pc_by[0], pc_by[1], pc_by[2], pc_by[3], pc_by[4]);
+                pc_said += 1; pc_last = t1;
+                pxs_idle_line(pl, pn);
+                pxs_idle_state(s);
+            }
+        }
+    }
     if (pxs_idle_check_on()) {
         /* no event for 1.5 s: say once what every connection holds */
         static long quiet_since = 0;
@@ -6038,9 +6109,21 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
         /* the opposite fault: events without end (more than 4000 steps in a second), which is a
            descriptor registered for an event that nothing is done with */
         {
-            static long spin_t0 = 0, spin_n = 0, spin_said_ms = 0;
-            if (now - spin_t0 >= 1000) { spin_t0 = now; spin_n = 0; }
+            static long spin_t0 = 0, spin_n = 0, spin_said_ms = 0, spin_sum = 0;
+            long sum = 0;
+            int si;
+            /* A transfer in full swing has that many events too (KCP: a datagram of
+               acknowledgements each), so the second must also have moved nothing: the bytes
+               that all relays have passed on are the same as at its start.  (Acknowledgements
+               and window probes alone are no progress: a stalled KCP upload still gets them.) */
+            if (n > 0 && (spin_n >= 4000 || now - spin_t0 >= 1000)) {
+                for (si = 0; si < PX_SRV_MAX_CONNS; si++) {
+                    if (s->conns[si].state != PX_ST_FREE) sum += s->conns[si].tx_bytes + s->conns[si].rx_bytes;
+                }
+            }
+            if (now - spin_t0 >= 1000) { spin_t0 = now; spin_n = 0; spin_sum = sum; }
             if (n > 0) spin_n += 1;
+            if (spin_n > 4000 && sum != spin_sum) { spin_n = 0; spin_sum = sum; spin_t0 = now; }
             if (spin_n > 4000 && now - spin_said_ms >= 5000) {
                 spin_said_ms = now;
                 pxs_idle_line("PX_IDLE_SPIN more than 4000 wake-ups in a second; state follows\n", 64);
@@ -6076,6 +6159,11 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
             /* the hop's connect or handshake has had its time */
             if (c->up_dial && now >= px_chain_dial_deadline_ms(c->up_dial)) pxs_chain_wait_step(s, i);
             continue;
+        }
+        if (c->state == PX_ST_RELAY && c->up_linger_ms && now >= c->up_linger_ms) {
+            /* the hop did not end its connection in time */
+            pxs_check_relay_done(s, i);
+            if (c->state == PX_ST_FREE) continue;
         }
         if (c->srv_kcp) {
             long u2c_was = c->u2c.len;
