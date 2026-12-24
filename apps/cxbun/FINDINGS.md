@@ -1316,6 +1316,62 @@ The forty-second part, `style()` queries in the condition of an `@container`
 - That one function pointer took one of the two places left for struct types on
   win/x86_64 (F30 has the measurement): room for one.
 
+The forty-third part, `@font-palette-values` rules (`rules/font_palette_values.rs`,
+294 lines upstream; 270 more lines in `bun/cssrule.cx`). 30,000 random sheets with
+such rules (4.1 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.65 s | 0.64 s | 0.39 s | 0.20 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 palette > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.3 times optimized C, best of five runs each; all four
+  builds give the same bytes. Tape and the default backend are level here.
+- Bun's own tests passing rise from 959 to 972 of 1,065, all 13 rows of the rule. Of
+  153 sheets written by hand, 150 gave Bun's bytes at the first build and 3 are not
+  ported (a `url()`, and two sheets Bun refuses that the port does not judge). The
+  random sheets found one thing the hand sheets missed, in the first 4,000: a value
+  of white space alone is written as one space, and only nothing at all is written as
+  nothing. 260,000 sheets after that fix found nothing.
+- No compiler problem met this part. What F30 costs shows in the shape of the code:
+  upstream holds a rule's properties as an enum of typed values. A cx struct for that
+  would be the 257th type on win/x86_64 with the default backend, so the port keeps
+  each property as two texts, the one it is written as when minifying and the one when
+  not, and reads every declaration twice to make them. That is correct, because
+  nothing in this rule is merged or compared except byte for byte, and it is wasteful.
+  When v0.5.155 lifts the limit, this is the first thing to turn back into values.
+- The room on win/x86_64 is still one struct type (measured: one more builds, two are
+  refused).
+
+The forty-fourth part, `@property` rules (`rules/property.rs` and `values/syntax.rs`,
+734 lines upstream; 440 more lines in `bun/cssrule.cx`). 30,000 random sheets with
+such rules (4.3 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.46 s | 0.44 s | 0.27 s | 0.15 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 property > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.1 times optimized C, best of five runs each; all four
+  builds give the same bytes. Tape and the default backend are level here.
+- Bun's own tests passing rise from 972 to 980 of 1,065, all 8 rows of the rule. Of
+  132 sheets written by hand, 124 gave Bun's bytes at the first build and 8 are not
+  ported; none differed. The random sheets found one thing the hand sheets missed: a
+  value of comments alone is empty, as one of white space alone is. 260,000 sheets
+  after that fix found nothing.
+- No compiler problem met this part. F30 shaped the code a second time: upstream's
+  syntax string is a list of components, each a kind and a multiplier, and its initial
+  value an enum with one arm per kind. Here the components are four plain arrays that
+  the rule reader keeps on its stack and hands to every function that needs them
+  (seven parameters where upstream passes `&self`), and the value is again two texts.
+  The readers of every kind of value were there already (lengths, colours, images,
+  transform lists, times), so the part is mostly calls; what it could not do is name
+  the thing it reads.
+- The room on win/x86_64 is still one struct type (measured: one more builds, two are
+  refused).
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
