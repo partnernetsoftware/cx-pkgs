@@ -1081,6 +1081,41 @@ full of such declarations (13 MB):
   properties. `SmallList<T, 1>` (one item kept inline) is a pointer and a count from
   the sheet's arena each time.
 
+The thirty-fifth part, the border of the eight sides (`properties/border.rs`, 1,727
+lines; `bun/cssborder.cx`, 316 lines, and 350 more in `bun/cssrule.cx`). 30,000
+random sheets full of such declarations (11.6 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.46 s | 2.60 s | 1.51 s | 0.75 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 border > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.3 times optimized C, best of five runs each; Tape is
+  6% behind the default backend here; all four builds give the same bytes.
+- Bun's own tests passing rise from 808 to 860 of 1,065. Of 200 sheets written by hand
+  197 gave Bun's bytes and three are answered "not ported" (`border-radius`,
+  `border-image`, `border-spacing` beside a border). The first 4,000 random sheets
+  found the one thing the reading and the hand sheets had missed: a width property of
+  its own is read as a non-negative length, the width inside `border` is not. That
+  rule is not in `border.rs` at all but in the table of properties, 3,000 lines away.
+  After it 260,000 random sheets gave no difference.
+- The one crash on the way was mine and plain C: a table of 44 names declared with 45
+  places, so the last name was a null pointer. Neither backend says anything about an
+  array with fewer initializers than places, which is legal C; `gcc -Wall -Wextra` is
+  silent too. A count taken from the table (`sizeof t / sizeof t[0]`) is the habit that
+  avoids it.
+- F6 again, and the most of any part: upstream's `flush_category!` is one macro of 290
+  lines with six macros inside it (`shorthand!`, `logical_shorthand!`, `is_eq!`,
+  `side_diff!`, `prop_diff!`, `side!`), expanded twice, once for the physical and once
+  for the logical sides, each time with the property names as arguments. Here it is
+  seven functions over an array of four sides and a number for the kind of side, and
+  the name of a property is found from kind, side and part in one table of 44 rows.
+  This once the lack of macros over names made the port shorter than the original,
+  not longer.
+- F30: two new struct types (one side, and the handler). The build for Windows x86_64
+  has room for one more. The next part frees places before it adds a type.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -1921,7 +1956,8 @@ backends; no version is named for that either.
 
 cc's answer (12-24): not staying. The fixed table of struct types in the default x86_64
 backend becomes a growing one in v0.5.155, and the refusal will name the limit. After the
-thirty-fourth part cxbun has room for three more struct types on that backend.
+thirty-fourth part cxbun had room for three more struct types on that backend, after the
+thirty-fifth for one.
 
 ```c
 typedef struct { int a; } t0;
