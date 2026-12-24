@@ -1447,11 +1447,13 @@ random sheets with such declarations (10.6 MB), cx 0.5.150:
   default backend on this file.
 - 3.5 is the widest gap to optimized C of the CSS parts. The same two builds on
   30,000 sheets of the generator's `border` mode are 3.2 apart and on its `radius`
-  mode 2.5, so the border handler's code is where the gap is widest, and
-  border-image adds to it. A likely cause, read from the code and not profiled: with
-  no struct of its own (F30) the image value is twelve numbers, twelve kinds and
-  twelve pointers in the declaration, which now has 43 members, and the handler
-  copies whole declarations where upstream moves five small values.
+  mode 2.5. Profiled afterwards with cx 0.5.154 (2.55 s against 0.88 s): the gap is
+  spread over the whole port, every group of functions 3.2 to 5.4 times slower, with
+  the property-name lookup (`bcp_find`, a double loop over 251 names) the largest
+  single function at 15% of the time and 5.4 times its C cost. On its own that loop
+  is 4.5 times `gcc -O2` (1,000,000 lookups: 1.18 s against 0.26 s). This is F1 and
+  F2 again. Copying and zeroing structs of the port's sizes was guessed first and
+  measured: it is level with gcc on the default backend, so that was not it.
 - Bun's own tests passing rise from 998 to 1,006 of 1,065. Of 315 sheets written by
   hand, 308 gave Bun's bytes at the first build and 7 are not ported; none differed,
   and 260,000 random sheets found nothing.
@@ -1459,6 +1461,57 @@ random sheets with such declarations (10.6 MB), cx 0.5.150:
   struct type, the handler's state in the border handler's own struct.
 - The room on win/x86_64 is still one struct type (measured: one more builds, two are
   refused).
+
+The forty-eighth part, `@import` and `@charset` (`rules/import.rs`, 184 lines
+upstream, and their part of `css_parser.rs`; 350 more lines in `bun/cssrule.cx`).
+30,000 random sheets that begin with such rules (7.4 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.53 s | 0.52 s | 0.34 s | 0.18 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 import > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.0 times optimized C on the default backend, best of
+  five runs each; all four builds give the same bytes. Tape is 3% faster than the default backend on this file.
+- Bun's own tests passing rise from 1,006 to 1,013 of 1,065. Of 221 sheets written by
+  hand, 163 gave Bun's bytes and 58 are not ported; none differed. 260,000 random
+  sheets found one kind of difference, four times: a bracket left open in an import
+  runs to the end of the sheet and takes the rest of the sheet into the rule. That is
+  now answered "not ported".
+- What the part showed is where the edge of a port lies, not a compiler problem. Bun's
+  CSS tests do not bundle; `bun build`, the only way to ask Bun 1.5.0 from outside,
+  does. For an import the bundler has 888 lines of its own
+  (`findImportedFilesInCSSOrder.rs`: hoisting, dropping an import a later one makes
+  redundant, layers left in its place). One rule of it is ported, because a probe
+  could pin it down; the rest is refused by name instead of guessed.
+- No compiler problem met this part, and no new struct type: an import keeps its url
+  and, as two texts, what follows the url.
+- The room on win/x86_64 is still one struct type (measured: one more builds, two are
+  refused).
+
+The forty-ninth part, `@namespace` (`rules/namespace.rs`, 35 lines upstream, and its
+part of `css_parser.rs`; 73 more lines in `bun/cssrule.cx`). 30,000 random sheets
+with such rules (4.4 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.65 s | 0.54 s | 0.34 s | 0.24 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 namespace > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.9 times unoptimized C and 2.7 times optimized C on the default backend, best of
+  five runs each; all four builds give the same bytes. Tape is 17% faster than the
+  default backend on this file.
+- Bun's own tests passing rise from 1,013 to 1,014 of 1,065. Of 66 sheets written by
+  hand, 63 gave Bun's bytes at the first build and 3 are not ported; none differed,
+  and 260,000 random sheets found no difference either.
+- The part is small because the earlier ones left the right seams: the rule shares
+  the scan of a prelude with `@import`, the order of the head of a sheet was already
+  a state, and the selector reader already took `prefix|name`.
+- No compiler problem met this part, and no new struct type (the url and the prefix
+  are two texts of the rule). The Windows x86_64 build passes with the count of
+  struct types unchanged.
 
 ## F1. Small helpers are not inlined, and calls are expensive
 

@@ -1352,6 +1352,72 @@ handler; `image-set()`; and an image that names a file, which the bundler loads.
 `tests/vectors/css-bimage-compare.txt` keeps 3,000 sheets with Bun's answers (1,568
 written the same, 731 refused by both, 701 not ported).
 
+Part 48 adds the word `import`: sheets that begin with `@charset`, `@layer` statements
+and `@import` rules, the imports with a layer, a `supports()` condition or declaration
+and media queries, the same url more than once, and imports where none may stand:
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 import > cases.txt
+
+260,000 such sheets (seeds 3 to 15) gave 57,001 written the same, 122,936 refused by
+both, none different and 80,063 not ported. An `@import` rule (`rules/import.rs` and
+its part of `css_parser.rs`) is a url or a string, then in this order and each only
+once: `layer` or `layer(name)`, `supports(...)`, and a list of media queries.
+
+- The url is written as a string (`url(a.css)` is `"a.css"`).
+- `supports()` holds a condition, written as `@supports` writes it and in parentheses,
+  or else one declaration. A declaration is written without a second pair of
+  parentheses, its property in small letters when Bun knows it; a property under a
+  prefix it takes gets the second pair (`supports(-webkit-mask: none)` is
+  `supports((-webkit-mask:none))`), because upstream's writer could join several
+  prefixes with `or` there. The value is kept as written, from its first byte to the
+  parenthesis.
+- A function after these (`source(none)`, another tool's syntax) is refused, and so is
+  a block after the rule.
+- Imports stand before every other rule. Only `@charset` and `@layer` statements may
+  stand before them; an `@layer` statement after an import ends the imports. An import
+  anywhere else, and inside another rule, is refused.
+- `@charset` as the first rule of a sheet is skipped with everything up to the next
+  `;`, whatever that is (`@charset{}a{color:red};` leaves nothing). Anywhere else at
+  the top level it must be one string and is left out.
+
+`cxbun css minify` answers as `bun build` does, and the bundler does more to imports
+than write them. One thing is ported: when a sheet imports another site's, the
+`@layer` statements before the first import are written as one (`@layer x;@layer y,x;`
+is `@layer x,y,x;`). The rest is answered "not ported": an import that names a file or
+a `data:` url, which the bundler loads and puts in the place of the rule; a url
+imported twice, where the bundler drops the earlier import when the later makes it
+redundant and may leave a layer behind; and any import when not minifying, where the
+bundler writes the name of the file after the imports. `cxbun css vectors` writes an
+import as it stands, as Bun's own tests see it. Also not ported: a bracket left open
+to the end of the sheet, `@namespace`, and `@charset` inside another rule.
+`tests/vectors/css-import-compare.txt` keeps 3,000 sheets with Bun's answers (695
+written the same, 1,415 refused by both, 890 not ported).
+
+Part 49 ports `@namespace` and adds the word `namespace`: sheets with `@namespace`
+rules after `@charset`, `@layer` statements and an import, with a prefix or none, a
+url or a string, selectors that use the prefixes, and the rule where it may not stand:
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 namespace > cases.txt
+
+260,000 such sheets (seeds 3 to 15) gave 109,726 written the same, 82,553 refused by
+both, none different and 67,721 not ported. A `@namespace` rule (`rules/namespace.rs`
+and its part of `css_parser.rs`) is a prefix, if there is one, and then a url or a
+string, and nothing more.
+
+- The url is written as a string (`url(http://x)` is `"http://x"`), the prefix as an
+  identifier is written (an escape in it is worked out), and one space stands between.
+- The rules stand after the imports and before every other rule. An `@layer` statement
+  that follows one ends them, as does any other rule; a `@namespace` after that is
+  refused, and so is an import after a `@namespace`.
+- A prefix declared twice stays twice, and two equal rules stay two: nothing is
+  merged or dropped. Bun does not check a selector against the prefixes of the sheet,
+  so `foo|b` is written although no rule declares `foo`.
+- Not ported: `@namespace` inside another rule, which upstream keeps as an at-rule it
+  does not know.
+
+`tests/vectors/css-namespace-compare.txt` keeps 3,000 sheets with Bun's answers (1,251
+written the same, 957 refused by both, 792 not ported).
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
