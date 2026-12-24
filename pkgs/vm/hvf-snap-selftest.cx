@@ -1,0 +1,213 @@
+/* pkgs/vm/hvf-snap-selftest.cx -- self-test for the Hypervisor.framework snapshot (vm.virthvf save/load).
+ * macOS arm64 only (macOS 15+ for the GIC state); anywhere else it prints SKIP and exits 0.
+ *   cx build pkgs/vm/hvf-snap-selftest.cx -o OUT && codesign -s - --entitlements ent.plist OUT && OUT
+ * needs the com.apple.security.hypervisor entitlement (the same ent.plist cxemu uses). Takes a second,
+ * 64 KiB of guest RAM, no disk.
+ * 1. registers: set x0..x30, PC, FPCR, FPSR, CPSR, Q0..Q31 and a set of system registers to known
+ *    values, save, overwrite every one of them, load, compare every one (the exact registers listed).
+ * 2. fork: a guest counts in x1 while the host stops it after a few ticks; save; destroy the VM; create a
+ *    new VM, map the same RAM, load; run again: x1 continues from the saved value, PC stays in the
+ *    loop, Q registers are intact, the virtual counter did not jump (within one second).
+ * Prints FAIL lines and `HVF_SNAP_SELFTEST pass=N fail=M`; exit 0 when green. */
+#pragma cx use vm.virthvf
+#pragma cx use vm.hvf
+#pragma cx use vm.virt
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use mem.heap
+
+static int st_pass, st_fail;
+static vmhv_hvf st_h;
+static vma_accel st_a;
+
+static void st_ok(int cond, const char *what) {
+    if (cond) {
+        st_pass++;
+    } else {
+        st_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+/* a few registers of every kind: EL1 translation, thread pointers, exception state, timer */
+static const uint16_t st_sys[] = {0xc100, 0xc102, 0xc510, 0xc600, 0xc684, 0xde82, 0xc208, 0xc201, 0xc200, 0xc081, 0xdf1a};
+enum { ST_NSYS = 11 };
+static const uint64_t st_sysv[ST_NSYS] = {0x5000, 0x0000000000803510ULL, 0x00000000ff0044ffULL, 0x40001000, 0x77, 0x1234567800ULL,
+                                          0x7000, 0x3c5, 0x6000, 0x00300000, 0x5555555555555ULL};
+
+static int st_gp(int i) { return i < 31 ? VMH_REG_X0 + i : i == 31 ? VMH_REG_PC : i == 32 ? VMH_REG_FPCR : i == 33 ? VMH_REG_FPSR : VMH_REG_CPSR; }
+
+static uint64_t st_gpv(int i, int salt) {
+    if (i == 31) return 0x40000000ULL + (uint64_t)(salt ? 8 : 0);
+    if (i == 32) return salt ? 0 : 0x400000ULL;      /* FPCR: RMode */
+    if (i == 33) return salt ? 0 : 0x1bULL;          /* FPSR: cumulative flags */
+    if (i == 34) return salt ? 0x3c4ULL : 0x3c5ULL;  /* CPSR: EL1t / EL1h */
+    return (0x1111000000000000ULL * (uint64_t)(salt + 1)) ^ ((uint64_t)i * 0x0101010101010101ULL);
+}
+
+static void st_q(int i, int salt, unsigned char *q) {
+    int k;
+    for (k = 0; k < 16; k++) q[k] = (unsigned char)(i * 7 + k * 13 + salt * 101 + 1);
+}
+
+static int st_open(void) {
+    int r = vmhv_open(&st_h, &st_a);
+    if (r == -EPERM) printf("FAIL hv_vm_create denied: sign with com.apple.security.hypervisor\n");
+    else if (r < 0) printf("FAIL open: %s\n", st_a.why);
+    return r;
+}
+
+/* all the registers the test covers: 1 when they equal the SALT set */
+static int st_check(int salt, const char *tag) {
+    uint64_t v;
+    unsigned char q[16], w[16];
+    int i, bad = 0;
+    for (i = 0; i < 35; i++) {
+        if (vmh_get_reg(&st_h.cpu, st_gp(i), &v) != 0 || v != st_gpv(i, salt)) {
+            printf("FAIL %s: gp %d is 0x%llx, want 0x%llx\n", tag, i, (unsigned long long)v, (unsigned long long)st_gpv(i, salt));
+            bad++;
+        }
+    }
+    for (i = 0; i < 32; i++) {
+        st_q(i, salt, w);
+        if (vmh_get_simd(&st_h.cpu, i, q) != 0 || memcmp(q, w, 16) != 0) {
+            printf("FAIL %s: q%d differs\n", tag, i);
+            bad++;
+        }
+    }
+    for (i = 0; i < ST_NSYS; i++) {
+        uint64_t want = salt ? st_sysv[i] ^ 0x10 : st_sysv[i];
+        if (vmh_get_sys_reg(&st_h.cpu, st_sys[i], &v) != 0 || v != want) {
+            printf("FAIL %s: sysreg 0x%x is 0x%llx, want 0x%llx\n", tag, st_sys[i], (unsigned long long)v, (unsigned long long)want);
+            bad++;
+        }
+    }
+    return bad == 0;
+}
+
+static int st_setall(int salt) {
+    unsigned char q[16];
+    int i, r = 0;
+    for (i = 0; i < ST_NSYS; i++) r |= vmh_set_sys_reg(&st_h.cpu, st_sys[i], salt ? st_sysv[i] ^ 0x10 : st_sysv[i]);
+    for (i = 0; i < 35; i++) r |= vmh_set_reg(&st_h.cpu, st_gp(i), st_gpv(i, salt));
+    for (i = 0; i < 32; i++) {
+        st_q(i, salt, q);
+        r |= vmh_set_simd(&st_h.cpu, i, q);
+    }
+    return r;
+}
+
+static unsigned char *st_ram;
+
+static int st_ram_map(void) {
+    if (!st_ram && (vmh_mem_alloc(0x10000, &st_ram) != 0 || !st_ram)) return -ENOMEM;
+    return st_a.map(st_a.ud, 0, VMA_RAM, st_ram, 0x10000, 0);
+}
+
+static void st_regs(void) {
+    unsigned char *blob;
+    long n;
+    if (st_open() < 0) {
+        st_fail++;
+        return;
+    }
+    st_ok(st_ram_map() == 0, "map ram");
+    st_ok(st_setall(0) == 0, "set registers (the simd thunk included)");
+    st_ok(st_check(0, "before save"), "registers read back as set");
+    n = st_a.save(st_a.ud, 0, 0);
+    st_ok(n > 0, "save size");
+    if (n <= 0) {
+        printf("note: %s\n", st_a.why);
+        st_a.close(st_a.ud);
+        return;
+    }
+    blob = (unsigned char *)malloc((size_t)n);
+    st_ok(st_a.save(st_a.ud, blob, n) == n, "save");
+    printf("note: snapshot blob %ld bytes\n", n);
+    st_ok(st_setall(1) == 0, "overwrite registers");
+    st_ok(st_check(1, "after overwrite"), "overwritten");
+    st_ok(st_a.load(st_a.ud, blob, n) == 0, "load");
+    if (st_a.why[0]) printf("note: %s\n", st_a.why);
+    st_ok(st_check(0, "after load"), "every register is back");
+    free(blob);
+    st_a.close(st_a.ud);
+}
+
+static int st_ticks(int n) {
+    vma_exit e;
+    int i;
+    for (i = 0; i < n; i++) {
+        int r = st_a.run(st_a.ud, &e);
+        if (r < 0 || e.kind == VMA_X_ERROR) {
+            printf("FAIL run: %s\n", st_a.why);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void st_fork(void) {
+    unsigned char *blob, q0[16], q1[16];
+    uint64_t x1a = 0, x1b = 0, x1c = 0, pc = 0, vc_saved = 0, vc_loaded = 0, hz;
+    long n;
+    int i;
+    if (st_open() < 0) {
+        st_fail++;
+        return;
+    }
+    st_ok(st_ram_map() == 0, "fork: map ram");
+    ((uint32_t *)st_ram)[0] = 0x91000421u; /* add x1, x1, #1 */
+    ((uint32_t *)st_ram)[1] = 0x17ffffffu; /* b .-4 */
+    for (i = 0; i < 31; i++) vmh_set_reg(&st_h.cpu, VMH_REG_X0 + i, 0);
+    vmh_set_reg(&st_h.cpu, VMH_REG_PC, VMA_RAM);
+    vmh_set_reg(&st_h.cpu, VMH_REG_CPSR, VMH_CPSR_EL1H_MASKED);
+    st_q(3, 5, q0);
+    st_ok(vmh_set_simd(&st_h.cpu, 3, q0) == 0, "fork: set q3");
+    st_ok(st_ticks(4) == 0, "fork: run 4 ticks");
+    vmh_get_reg(&st_h.cpu, VMH_REG_X0 + 1, &x1a);
+    st_ok(x1a > 1000, "fork: the guest counted");
+    n = st_a.save(st_a.ud, 0, 0);
+    blob = n > 0 ? (unsigned char *)malloc((size_t)n) : 0;
+    st_ok(blob && st_a.save(st_a.ud, blob, n) == n, "fork: save");
+    vmh_vcount(&st_h.cpu, &vc_saved);
+    vmh_get_reg(&st_h.cpu, VMH_REG_X0 + 1, &x1b);
+    st_a.close(st_a.ud); /* the VM is gone; the RAM buffer lives on */
+    if (!blob) return;
+    sy_sleep_ms(300);    /* the host clock moves on while the guest is not there */
+    if (st_open() < 0) {
+        st_fail++;
+        return;
+    }
+    st_ok(st_ram_map() == 0, "fork: map the same ram again");
+    st_ok(st_a.load(st_a.ud, blob, n) == 0, "fork: load");
+    if (st_a.why[0]) printf("note: %s\n", st_a.why);
+    vmh_vcount(&st_h.cpu, &vc_loaded);
+    hz = vmh_ticks_ns(1000000000ULL) ? 1000000000ULL * 1000000000ULL / vmh_ticks_ns(1000000000ULL) : 24000000ULL; /* ticks per second */
+    st_ok(vc_loaded >= vc_saved && vc_loaded - vc_saved < hz, "fork: the virtual counter did not jump");
+    st_ok(st_ticks(4) == 0, "fork: run 4 ticks after load");
+    vmh_get_reg(&st_h.cpu, VMH_REG_X0 + 1, &x1c);
+    vmh_get_reg(&st_h.cpu, VMH_REG_PC, &pc);
+    st_ok(x1c > x1b, "fork: x1 continues from the saved value");
+    st_ok(pc == VMA_RAM || pc == VMA_RAM + 4, "fork: pc is in the loop");
+    vmh_get_simd(&st_h.cpu, 3, q1);
+    st_ok(memcmp(q0, q1, 16) == 0, "fork: q3 survived");
+    printf("note: x1 at save %llu, after load and 4 ticks %llu\n", (unsigned long long)x1b, (unsigned long long)x1c);
+    free(blob);
+    st_a.close(st_a.ud);
+}
+
+int main(void) {
+    if (!vmh_supported()) {
+        printf("SKIP: not macOS arm64\n");
+        printf("HVF_SNAP_SELFTEST pass=0 fail=0\n");
+        return 0;
+    }
+    if (sy_env("CX_HVF_SKIP")) {
+        printf("SKIP: CX_HVF_SKIP set\n");
+        return 0;
+    }
+    st_regs();
+    st_fork();
+    printf("HVF_SNAP_SELFTEST pass=%d fail=%d\n", st_pass, st_fail);
+    return st_fail ? 1 : 0;
+}

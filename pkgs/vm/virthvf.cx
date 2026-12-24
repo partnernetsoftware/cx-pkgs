@@ -10,7 +10,7 @@
  * WFI (the host sleeps until the virtual timer deadline, at most one tick)
  * and a kicker thread that makes hv_vcpu_run return every VMHV_TICK_MS. Written from the
  * Hypervisor.framework headers, the Arm ARM (ESR_EL2 ISS encodings) and Arm DEN0022 (PSCI).
- * No QEMU code (cxemu plan 7.5). Guest dirty tracking is not offered by the framework: dirty()
+ * Snapshots: a->save / a->load (see below). No QEMU code (cxemu plan 7.5). Guest dirty tracking is not offered by the framework: dirty()
  * reports every page dirty.
  *
  *   int  vmhv_open(vmhv_hvf *h, vma_accel *a)   VM, GICv3, vCPU (on this thread); fills A
@@ -227,6 +227,133 @@ static int vmhv_run(void *ud, vma_exit *e) {
     return 0;
 }
 
+/* ---- snapshots (a->save / a->load) ----
+ * Blob: header, x0..x30 + PC + FPCR + FPSR + CPSR, Q0..Q31, the system registers of vmhv_sys that
+ * the framework let us read (id, value), the virtual counter at save time, the timer mask, and the
+ * framework's GIC state. Load, before the first run: registers, then the counter offset
+ * (host counter now - saved counter, so the guest's clock continues where it stopped), then the
+ * GIC. Untested on a Mac until the self-test (pkgs/vm/hvf-snap-selftest.cx) has run there. */
+enum { VMHV_SNAP_MAGIC = 0x31465648, VMHV_NGP = 35, VMHV_MAXSYS = 64 };
+
+/* order matters on load: translation set-up before SCTLR_EL1 */
+static const uint16_t vmhv_sys[] = {
+    0xc005, 0xd000, 0xc081, 0xc082,
+    0xc100, 0xc101, 0xc102,
+    0xc288, 0xc289, 0xc290, 0xc300,
+    0xc3a0, 0xc510, 0xc518, 0xc600,
+    0xc681, 0xc684, 0xde82, 0xde83,
+    0xde87, 0xc687, 0xc208, 0xe208,
+    0xc201, 0xc200, 0x8012, 0xc708,
+    0xdf11, 0xdf12,
+    0xc108, 0xc109, 0xc10a, 0xc10b,
+    0xc110, 0xc111, 0xc112, 0xc113,
+    0xc118, 0xc119,
+    0xc080, /* SCTLR_EL1 after the translation registers */
+    0xdf1a, 0xdf19, /* virtual timer: compare value, then control */
+};
+
+/* header: five 64-bit words: magic, nsys, gic_n, vcount, vmask (no struct: the floor compiler's table is nearly full) */
+enum { VMHV_HDR = 40 };
+
+static long vmhv_snapsize(long nsys, long gic_n) {
+    return VMHV_HDR + VMHV_NGP * 8 + 32 * 16 + nsys * 16 + ((gic_n + 7) & ~7L);
+}
+
+static int vmhv_gpreg(int i) { return i < 31 ? VMH_REG_X0 + i : i == 31 ? VMH_REG_PC : i == 32 ? VMH_REG_FPCR : i == 33 ? VMH_REG_FPSR : VMH_REG_CPSR; }
+
+static long vmhv_save(void *ud, unsigned char *dst, long cap) {
+    vmhv_hvf *h = (vmhv_hvf *)ud;
+    uint64_t hd[5], v, off = 0, ticks;
+    unsigned char *p;
+    long gic_n, n, i, ns = 0;
+    int r, mask = 0;
+    uint64_t sysv[VMHV_MAXSYS];
+    uint16_t sysid[VMHV_MAXSYS];
+    gic_n = vmh_gic_state(&h->vm, 0, 0);
+    if (gic_n < 0) return vmhv_fail(h, "hv_gic_state", (int)gic_n);
+    for (i = 0; i < (long)(sizeof vmhv_sys / sizeof vmhv_sys[0]) && ns < VMHV_MAXSYS; i++)
+        if (vmh_get_sys_reg(&h->cpu, vmhv_sys[i], &v) == 0) {
+            sysid[ns] = vmhv_sys[i];
+            sysv[ns++] = v;
+        }
+    n = vmhv_snapsize(ns, gic_n);
+    if (!dst) return n;
+    if (cap < n) return -ENOSPC;
+    hd[0] = VMHV_SNAP_MAGIC;
+    hd[1] = (uint64_t)ns;
+    hd[2] = (uint64_t)gic_n;
+    r = vmh_vtimer_offset(&h->cpu, &off);
+    if (r < 0) return vmhv_fail(h, "hv_vcpu_get_vtimer_offset", r);
+    ticks = vmh_host_ticks();
+    hd[3] = ticks - off;
+    vmh_vtimer_masked(&h->cpu, &mask);
+    hd[4] = (uint64_t)mask;
+    memset(dst, 0, (size_t)n);
+    memcpy(dst, hd, VMHV_HDR);
+    p = dst + VMHV_HDR;
+    for (i = 0; i < VMHV_NGP; i++) {
+        r = vmh_get_reg(&h->cpu, vmhv_gpreg((int)i), &v);
+        if (r < 0) return vmhv_fail(h, "hv_vcpu_get_reg", r);
+        memcpy(p + i * 8, &v, 8);
+    }
+    p += VMHV_NGP * 8;
+    for (i = 0; i < 32; i++) {
+        r = vmh_get_simd(&h->cpu, (int)i, p + i * 16);
+        if (r < 0) return vmhv_fail(h, "hv_vcpu_get_simd_fp_reg", r);
+    }
+    p += 32 * 16;
+    for (i = 0; i < ns; i++) {
+        uint64_t id = sysid[i];
+        memcpy(p + i * 16, &id, 8);
+        memcpy(p + i * 16 + 8, &sysv[i], 8);
+    }
+    p += ns * 16;
+    r = (int)vmh_gic_state(&h->vm, p, gic_n);
+    if (r < 0) return vmhv_fail(h, "hv_gic_state_get_data", r);
+    return n;
+}
+
+static int vmhv_load(void *ud, const unsigned char *b, long n) {
+    vmhv_hvf *h = (vmhv_hvf *)ud;
+    uint64_t hd[5];
+    const unsigned char *p;
+    long i;
+    int r;
+    uint64_t v;
+    if (n < VMHV_HDR) return -EBADMSG;
+    memcpy(hd, b, VMHV_HDR);
+    if (hd[0] != VMHV_SNAP_MAGIC || hd[1] > VMHV_MAXSYS || hd[2] > (1L << 30) || n != vmhv_snapsize((long)hd[1], (long)hd[2])) {
+        snprintf(h->a->why, sizeof h->a->why, "not an hvf snapshot of this version (size %ld)", n);
+        return -EBADMSG;
+    }
+    p = b + VMHV_HDR;
+    for (i = 0; i < (long)hd[1]; i++) {
+        uint64_t id;
+        memcpy(&id, p + VMHV_NGP * 8 + 32 * 16 + i * 16, 8);
+        memcpy(&v, p + VMHV_NGP * 8 + 32 * 16 + i * 16 + 8, 8);
+        r = vmh_set_sys_reg(&h->cpu, (uint16_t)id, v);
+        if (r < 0) {
+            snprintf(h->a->why, sizeof h->a->why, "hv_vcpu_set_sys_reg 0x%llx: %s", (unsigned long long)id, strerror(-r));
+            return r;
+        }
+    }
+    for (i = 0; i < VMHV_NGP; i++) {
+        memcpy(&v, p + i * 8, 8);
+        r = vmh_set_reg(&h->cpu, vmhv_gpreg((int)i), v);
+        if (r < 0) return vmhv_fail(h, "hv_vcpu_set_reg", r);
+    }
+    for (i = 0; i < 32; i++) {
+        r = vmh_set_simd(&h->cpu, (int)i, p + VMHV_NGP * 8 + i * 16);
+        if (r < 0) return vmhv_fail(h, "hv_vcpu_set_simd_fp_reg", r);
+    }
+    r = vmh_set_vtimer_offset(&h->cpu, vmh_host_ticks() - hd[3]);
+    if (r < 0) return vmhv_fail(h, "hv_vcpu_set_vtimer_offset", r);
+    if (hd[4]) vmh_vtimer_mask(&h->cpu, 1);
+    r = vmh_gic_set_state(&h->vm, p + VMHV_NGP * 8 + 32 * 16 + hd[1] * 16, (long)hd[2]);
+    if (r < 0) return vmhv_fail(h, "hv_gic_set_state", r);
+    return 0;
+}
+
 static void vmhv_close(void *ud) {
     vmhv_hvf *h = (vmhv_hvf *)ud;
     vmh_kicker_stop(&h->kick);
@@ -251,6 +378,8 @@ int vmhv_open(vmhv_hvf *h, vma_accel *a) {
     a->set_reg = vmhv_set_reg;
     a->run = vmhv_run;
     a->close = vmhv_close;
+    a->save = vmhv_save;
+    a->load = vmhv_load;
     r = vmh_open(&h->vm);
     if (r < 0) {
         vmhv_fail(h, r == -EPERM ? "hv_vm_create (sign with com.apple.security.hypervisor)" : "hv_vm_create", r);
