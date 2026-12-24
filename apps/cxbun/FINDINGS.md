@@ -961,6 +961,29 @@ sheets full of such declarations (9.1 MB):
   had left (logical or physical). Nothing in the source says so in one place; it
   follows from a flush that leaves one field alone.
 
+The thirty-first part, the font properties (`properties/font.rs`, 1,074 lines;
+`bun/cssfont.cx`, 480 lines, and 120 more in `bun/cssrule.cx`). 30,000 random sheets
+full of such declarations (11 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.46 s | 2.55 s | 1.50 s | 0.88 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 font > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 2.8 times optimized C, best of five runs each, Tape 4%
+  behind this time; both builds give the bytes of the gcc build.
+- Bun's own tests passing rise from 451 to 493 of 1,065. 156 sheets written by hand
+  gave Bun's bytes (one, an oblique angle from a math function, is answered "not
+  ported") and 260,000 random ones gave no difference.
+- No new finding about the compiler. What the language made me write by hand again
+  (F6): upstream's handler holds `Option<T>` fields and an enum of "longhands or a
+  shorthand", and a macro sets a field in whichever is held. Here it is one struct of
+  all fields, a flag array beside it and a function that copies the fields of one
+  property; the first random run found 167 sheets where a flag outlived the value it
+  stood for (a longhand, then a `font`, then a flush wrote the longhand again). An
+  optional type would have made that state unrepresentable.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
