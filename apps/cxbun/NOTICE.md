@@ -137,10 +137,15 @@ under the MPL 2.0 and say so at their top.
 `bun/csscalc.cx` is derived from `src/css/values/calc.rs`, `length.rs` and `percentage.rs`,
 and the size values and their handler in `bun/cssrule.cx` from `src/css/properties/size.rs`;
 `bun/csscalc.cx` is kept under the MPL 2.0 as well and says so at its top.
+`bun/cssmq.cx` is derived from `src/css/media_query.rs`, `values/ratio.rs` and
+`values/resolution.rs`, and the `@media` rules in `bun/cssrule.cx` from `src/css/rules/media.rs`,
+`rules/mod.rs` and `rules/mangle.rs`; `bun/cssmq.cx` is kept under the MPL 2.0 as well and
+says so at its top. The cut of a repeated rule in `bun/cssrule.cx` follows
+`src/bundler/linker_context/findDuplicateCSSRules.rs`, which is Bun's own (MIT).
 `tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
 the MPL 2.0 notice itself (its tests are those of Lightning CSS); the vector file is under
 the MPL 2.0 as well and says so in its first lines. `tests/vectors/css-compare*.txt` and
-`css-sheet-compare*.txt` and `css-size-compare*.txt` hold
+`css-sheet-compare*.txt`, `css-size-compare*.txt` and `css-media-compare*.txt` hold
 generated inputs and the answers of Bun 1.5.0.
 `tests/vectors/color.vectors.tsv` is derived from `test/js/bun/css/color.test.ts` and
 `__snapshots__/color.test.ts.snap`, which are Bun's own; `tests/vectors/color-compare*.txt`
