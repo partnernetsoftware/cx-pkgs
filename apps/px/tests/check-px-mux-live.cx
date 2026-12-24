@@ -1,0 +1,336 @@
+/* A mux stream that has ended in one direction and is still used in the other.
+ *
+ * The target ends its own direction at once and goes on reading; the client uploads for
+ * 12.5 s, a block every 250 ms, and then ends. Every byte and the end must reach the target.
+ * The reaper of half-closed mux streams (10 s) counted from the half-close, whatever moved
+ * afterwards, so such an upload was cut after 10 s: the target saw a clean end with bytes
+ * missing. One connection each over smux v1, smux v2 and yamux, at the same time, through a
+ * client px and a server px. A second connection per carrier ends in both directions and
+ * must be over at once: the reaper is not what ends a finished stream.
+ *
+ * Pure cx, 127.0.0.1 only; the children end by themselves after 40 s.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+enum {
+    LIVE_BLOCK = 4096,
+    LIVE_STEP_MS = 250,
+    LIVE_STEPS = 50,          /* 12.5 s: past the reaper's 10 s */
+    LIVE_CARRIERS = 3
+};
+
+static px_srv_t *g_child_srv;
+static void child_stop(int sig) { (void)sig; if (g_child_srv) px_srv_stop(g_child_srv); }
+static void noop_sink(const char *d, long n, void *ctx) { (void)d; (void)n; (void)ctx; }
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact_fast(int fd, void *buf, long n, long stall_ms, long *got_out) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0;
+    if (got_out) *got_out = 0;
+    while (got < n) {
+        sy_pollfd_t pf;
+        int pr;
+        pf.fd = fd;
+        pf.events = SY_POLLIN;
+        pf.revents = 0;
+        pr = sy_poll(&pf, 1, stall_ms);
+        if (pr <= 0) { if (got_out) *got_out = got; return -ETIMEDOUT; }
+        {
+            long r = sy_recv(fd, p + got, n - got);
+            if (r > 0) got += r;
+            else if (r == 0) { if (got_out) *got_out = got; return -ECONNRESET; }
+            else if (r != -EAGAIN && r != -EWOULDBLOCK) { if (got_out) *got_out = got; return (int)r; }
+        }
+    }
+    if (got_out) *got_out = got;
+    return 0;
+}
+
+
+/* Target: for each connection, "HALF": ends its own direction, reads to the end and prints
+ * "GOT <bytes> <clean end 0|1> <ms>"; "BOTH": answers 2 bytes, ends, reads to the end.
+ * Connections are served at the same time (one process each). */
+static int target_conn(int cfd) {
+    unsigned char cmd[4], buf[8192];
+    long got = 0, total = 0, t0 = sy_now_ms();
+    int clean = 0, ln;
+    char line[96];
+    if (recv_exact_fast(cfd, cmd, 4, 5000, &got) != 0) return 1;
+    if (mm_same(cmd, "BOTH", 4)) send_all(cfd, "ok", 2, 2000);
+    sy_shutdown(cfd, 1);
+    for (;;) {
+        sy_pollfd_t pf;
+        long r;
+        pf.fd = cfd; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 20000) <= 0) break;
+        r = sy_recv(cfd, buf, (long)sizeof buf);
+        if (r > 0) { total += r; continue; }
+        if (r == 0) { clean = 1; break; }
+        if (r != -EAGAIN && r != -EWOULDBLOCK) break;
+    }
+    if (mm_same(cmd, "HALF", 4)) {
+        ln = tx_fmt(line, (unsigned long)sizeof line, "GOT %ld %d %ld\n", total, clean, sy_now_ms() - t0);
+        sy_write_all(1, line, ln);
+    }
+    sy_close(cfd);
+    return 0;
+}
+
+static int target_child(void *arg) {
+    sy_addr_t ba, la;
+    int lfd, ln;
+    char line[64];
+    long end_ms = sy_now_ms() + 40000;
+    (void)arg;
+    sy_sig_ignore(SIGPIPE);
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    lfd = sy_tcp_listen_at(&ba, 32, SY_LISTEN_REUSEADDR);
+    if (lfd < 0) return 1;
+    sy_sock_local(lfd, &la);
+    ln = tx_fmt(line, (unsigned long)sizeof line, "BACK %d\n", la.port);
+    sy_write_all(1, line, ln);
+    px_set_nonblock(lfd);
+    while (sy_now_ms() < end_ms) {
+        sy_pollfd_t pf;
+        sy_addr_t peer;
+        int cfd;
+        pf.fd = lfd; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 100) <= 0) continue;
+        cfd = px_tcp_accept_nb(lfd, &peer);
+        if (cfd < 0) continue;
+        /* the child writes its line to this process's stdout, which the test reads */
+        if (sy_fork() == 0) { sy_close(lfd); sy_exit(target_conn(cfd)); }
+        sy_close(cfd);
+        { int ex, co, sg; while (sy_wait_any(1, &ex, &co, &sg) > 0) { } }
+    }
+    sy_close(lfd);
+    return 0;
+}
+
+typedef struct {
+    const char *toml;
+    long toml_len;
+    long now_s;
+} px_child_args;
+
+static int px_srv_child(void *arg) {
+    px_child_args *a = (px_child_args *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int i, rc;
+    char line[256];
+    long pos = 0, end_ms;
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    if (px_cfg_load_toml(a->toml, a->toml_len, cfg) != 0) return 2;
+    log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) return 3;
+    if (a->now_s > 0) px_srv_set_clock_offset(srv, a->now_s - sy_wall_s());
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    if (px_srv_start(srv) != 0) { px_srv_free(srv); return 4; }
+    pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - pos), "PORTS");
+    for (i = 0; i < cfg->nservices; i++) {
+        pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - pos), " %d", px_srv_bound_port(srv, i));
+    }
+    line[pos++] = '\n';
+    sy_write_all(1, line, pos);
+    end_ms = sy_now_ms() + 40000;
+    while (srv->running && sy_now_ms() < end_ms) {
+        rc = px_srv_step(srv, 50);
+        if (rc < 0) break;
+    }
+    px_srv_free(srv);
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return 0;
+}
+
+static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long pos = 0, end = sy_now_ms() + timeout_ms;
+    while (pos < cap - 1 && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 50) <= 0) continue;
+        {
+            long r = sy_read(fd, buf + pos, 1);
+            if (r <= 0) break;
+            if (buf[pos] == '\n') { buf[pos] = 0; return pos; }
+            pos++;
+        }
+    }
+    buf[pos] = 0;
+    return -1;
+}
+
+static int parse_ints(const char *s, int *out, int maxn) {
+    int n = 0;
+    long i = 0;
+    while (s[i] && n < maxn) {
+        while (s[i] && (s[i] < '0' || s[i] > '9')) i++;
+        if (!s[i]) break;
+        {
+            int v = 0;
+            while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+            out[n++] = v;
+        }
+    }
+    return n;
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) { sy_signal(pid, SIGTERM); sy_wait(pid, 0); }
+}
+
+static int s5_connect(int proxy_port, const char *dst_host, int dst_port) {
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    unsigned char greet[3] = {5, 1, 0}, gresp[2], req[280], rep[32];
+    long rlen, got = 0;
+    if (fd < 0) return -1;
+    if (send_all(fd, greet, 3, 2000) != 0 ||
+        recv_exact_fast(fd, gresp, 2, 2000, &got) != 0 ||
+        gresp[0] != 5 || gresp[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    rlen = px_s5_build_connect_req(req, (long)sizeof req, dst_host, dst_port);
+    if (rlen <= 0 || send_all(fd, req, rlen, 2000) != 0) { sy_close(fd); return -1; }
+    if (recv_exact_fast(fd, rep, 4, 3000, &got) != 0 || rep[0] != 5 || rep[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    if (rep[3] == 1) { if (recv_exact_fast(fd, rep + 4, 6, 2000, &got) != 0) { sy_close(fd); return -1; } }
+    else if (rep[3] == 4) { if (recv_exact_fast(fd, rep + 4, 18, 2000, &got) != 0) { sy_close(fd); return -1; } }
+    else { sy_close(fd); return -1; }
+    return fd;
+}
+
+
+int main(void) {
+    static const char *const names[LIVE_CARRIERS] = {"smux1", "smux2", "yamux"};
+    char line[256];
+    char *srv_toml = (char *)mm_alloc(4096), *cli_toml = (char *)mm_alloc(4096);
+    int b_fds[2], s_fds[2], c_fds[2];
+    int b_pid, s_pid = -1, c_pid = -1, back_port = 0;
+    int sports[LIVE_CARRIERS], cports[LIVE_CARRIERS], fd[LIVE_CARRIERS];
+    long sent[LIVE_CARRIERS], sn, cn;
+    int cut[LIVE_CARRIERS], i, step;
+    unsigned char blk[LIVE_BLOCK];
+    px_child_args sa, ca;
+
+    if (!srv_toml || !cli_toml) return 1;
+    for (i = 0; i < LIVE_BLOCK; i++) blk[i] = (unsigned char)(i * 13 + 5);
+    b_fds[0] = b_fds[1] = s_fds[0] = s_fds[1] = c_fds[0] = c_fds[1] = -1;
+    sy_sig_ignore(SIGPIPE);
+
+    b_pid = sy_fork_session(target_child, 0, b_fds);
+    tk_ok(b_pid > 0 && read_line_fd(b_fds[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ints(line, &back_port, 1) == 1 && back_port > 0, "start-target");
+
+    sn = tx_fmt(srv_toml, 4096,
+                "[px]\nmax_conns = 24\nservices = [\"s0\",\"s1\",\"s2\"]\n"
+                "[service.s0]\nurl = \"socks5+mtcp://127.0.0.1:0?mux=smux1\"\n"
+                "[service.s1]\nurl = \"socks5+mtcp://127.0.0.1:0?mux=smux2\"\n"
+                "[service.s2]\nurl = \"socks5+mtcp://127.0.0.1:0?mux=yamux\"\n");
+    sa.toml = srv_toml; sa.toml_len = sn; sa.now_s = 0;
+    s_pid = sy_fork_session(px_srv_child, &sa, s_fds);
+    tk_ok(s_pid > 0 && read_line_fd(s_fds[0], line, (long)sizeof line, 4000) > 0 &&
+          parse_ints(line, sports, LIVE_CARRIERS) == LIVE_CARRIERS, "start-server-px");
+
+    cn = tx_fmt(cli_toml, 4096,
+                "[px]\nmax_conns = 24\nservices = [\"c0\",\"c1\",\"c2\"]\n"
+                "[hop.h0]\naddr = \"socks5+mtcp://127.0.0.1:%d?mux=smux1\"\n[chain.ch0]\nhops = [\"h0\"]\n[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n"
+                "[hop.h1]\naddr = \"socks5+mtcp://127.0.0.1:%d?mux=smux2\"\n[chain.ch1]\nhops = [\"h1\"]\n[service.c1]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch1\"\n"
+                "[hop.h2]\naddr = \"socks5+mtcp://127.0.0.1:%d?mux=yamux\"\n[chain.ch2]\nhops = [\"h2\"]\n[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\n",
+                sports[0], sports[1], sports[2]);
+    ca.toml = cli_toml; ca.toml_len = cn; ca.now_s = 0;
+    c_pid = sy_fork_session(px_srv_child, &ca, c_fds);
+    tk_ok(c_pid > 0 && read_line_fd(c_fds[0], line, (long)sizeof line, 4000) > 0 &&
+          parse_ints(line, cports, LIVE_CARRIERS) == LIVE_CARRIERS, "start-client-px");
+
+    /* a stream that ends in both directions is over at once */
+    for (i = 0; i < LIVE_CARRIERS; i++) {
+        unsigned char two[2], one;
+        long got = 0, t0 = sy_now_ms();
+        int f = s5_connect(cports[i], "127.0.0.1", back_port), ok;
+        char nm[96];
+        ok = f >= 0 && send_all(f, "BOTH", 4, 2000) == 0 && recv_exact_fast(f, two, 2, 3000, &got) == 0 &&
+             two[0] == 'o' && two[1] == 'k' && sy_shutdown(f, 1) == 0 &&
+             recv_exact_fast(f, &one, 1, 3000, &got) == -ECONNRESET && sy_now_ms() - t0 < 3000;
+        if (f >= 0) sy_close(f);
+        tx_fmt(nm, (unsigned long)sizeof nm, "%s-a-stream-ended-in-both-directions-is-over-at-once", names[i]);
+        tk_ok(ok, nm);
+    }
+
+    /* the three long uploads, at the same time */
+    for (i = 0; i < LIVE_CARRIERS; i++) {
+        unsigned char one;
+        long got = 0;
+        sent[i] = 0; cut[i] = 0;
+        fd[i] = s5_connect(cports[i], "127.0.0.1", back_port);
+        if (fd[i] < 0 || send_all(fd[i], "HALF", 4, 2000) != 0) { cut[i] = 1; continue; }
+        /* the target's end arrives first: the stream is half-closed from here on */
+        if (recv_exact_fast(fd[i], &one, 1, 3000, &got) != -ECONNRESET) cut[i] = 2;
+    }
+    for (step = 0; step < LIVE_STEPS; step++) {
+        for (i = 0; i < LIVE_CARRIERS; i++) {
+            if (cut[i]) continue;
+            if (send_all(fd[i], blk, LIVE_BLOCK, 2000) != 0) cut[i] = 3; else sent[i] += LIVE_BLOCK;
+        }
+        sy_sleep_ms(LIVE_STEP_MS);
+    }
+    for (i = 0; i < LIVE_CARRIERS; i++) if (fd[i] >= 0) { sy_shutdown(fd[i], 1); }
+    {
+        long gotn[LIVE_CARRIERS * 2];
+        int clean[LIVE_CARRIERS * 2], n = 0, v[3], full = 0;
+        char nm[96];
+        /* the targets' lines come in any order; all three uploads have the same length */
+        while (n < LIVE_CARRIERS && read_line_fd(b_fds[0], line, (long)sizeof line, 6000) > 0) {
+            if (parse_ints(line, v, 3) == 3) { gotn[n] = v[0]; clean[n] = v[1]; n++; }
+        }
+        for (i = 0; i < n; i++) if (gotn[i] == (long)LIVE_BLOCK * LIVE_STEPS && clean[i] == 1) full++;
+        for (i = 0; i < LIVE_CARRIERS; i++) {
+            tx_fmt(nm, (unsigned long)sizeof nm, "%s-upload-after-the-targets-end-is-sent-for-12-s", names[i]);
+            if (cut[i] || sent[i] != (long)LIVE_BLOCK * LIVE_STEPS) sy_printf("INFO %s cut=%d sent=%ld\n", nm, cut[i], sent[i]);
+            tk_ok(cut[i] == 0 && sent[i] == (long)LIVE_BLOCK * LIVE_STEPS, nm);
+        }
+        if (full != LIVE_CARRIERS) {
+            sy_printf("INFO targets reported=%d full=%d want-bytes=%ld\n", n, full, (long)LIVE_BLOCK * LIVE_STEPS);
+            for (i = 0; i < n; i++) sy_printf("INFO   target got=%ld clean-end=%d\n", gotn[i], clean[i]);
+        }
+        tk_ok(full == LIVE_CARRIERS, "every-target-has-every-byte-and-a-clean-end");
+    }
+    for (i = 0; i < LIVE_CARRIERS; i++) if (fd[i] >= 0) sy_close(fd[i]);
+
+    stop_child(c_pid, c_fds[0]);
+    stop_child(s_pid, s_fds[0]);
+    stop_child(b_pid, b_fds[0]);
+    mm_free(srv_toml);
+    mm_free(cli_toml);
+    return tk_end("PX_MUXLIVE", 0);
+}
