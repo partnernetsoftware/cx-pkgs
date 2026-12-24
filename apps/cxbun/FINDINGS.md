@@ -1116,6 +1116,40 @@ random sheets full of such declarations (11.6 MB):
 - F30: two new struct types (one side, and the handler). The build for Windows x86_64
   has room for one more. The next part frees places before it adds a type.
 
+The thirty-sixth part, the flex properties with their vendor prefixes
+(`properties/flex.rs`, 963 lines; `bun/cssflex.cx`, 321 lines, and 209 more in
+`bun/cssrule.cx`). 30,000 random sheets full of such declarations (8.7 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.76 s | 2.00 s | 1.09 s | 0.58 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 flex > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.1 times optimized C, best of five runs each; Tape is
+  14% behind the default backend, the widest gap of the CSS parts; all four builds
+  give the same bytes.
+- Bun's own tests passing rise from 860 to 884 of 1,065. Of 339 sheets written by hand
+  338 gave Bun's bytes; the other one needs `align-items`, which is the next part. The
+  random sheets found two things. The first 4,000 showed that a name of the old drafts
+  is read without a prefix too: the word `legacy` in upstream's property table, which
+  I had read as "prefixed forms only", says only that the name has no entry in the
+  browser data. I had already changed the table extractor for my reading and took
+  that back. The second showed in four of the first 80,000 sheets: I wrote a value held under two
+  prefixes as two declarations, which prints the same, but upstream keeps it as one
+  property with a set of prefixes, and a rule that takes in a later rule is minified
+  a second time; the one declaration then asks for both prefixes at once and makes
+  the handler write out where my two did not. A declaration here now carries the set.
+- F6: `Option<(T, VendorPrefix)>` fifteen times over, with `maybe_flush!` and
+  `property_helper!` taking a field name, is here three arrays indexed by the property
+  number, and one struct holds any of the seven kinds of value. That is shorter
+  than the original, but every reader of the struct must know which members a
+  property uses, and nothing checks it: `cfx_shape` says it in one place by hand.
+- F30: this part first freed places. Six struct types with one of two member lists
+  (a growing buffer in braces, the directory scan and Markdown; a piece of text in
+  node:path, semver and the shell) became two shared types in `bun/bytes.cx`, which
+  gave room for five on Windows x86_64; the part added two, so three are left.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -1957,7 +1991,8 @@ backends; no version is named for that either.
 cc's answer (12-24): not staying. The fixed table of struct types in the default x86_64
 backend becomes a growing one in v0.5.155, and the refusal will name the limit. After the
 thirty-fourth part cxbun had room for three more struct types on that backend, after the
-thirty-fifth for one.
+thirty-fifth for one. The thirty-sixth moved six look-alike types onto two shared ones and
+added two of its own: room for three.
 
 ```c
 typedef struct { int a; } t0;

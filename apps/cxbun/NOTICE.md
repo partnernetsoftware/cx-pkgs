@@ -151,7 +151,8 @@ under the MPL 2.0 as well. The `@layer` rules in `bun/cssrule.cx` follow
 code in `bun/cssrule.cx` is derived from `src/css/properties/ui.rs`. `bun/cssbg.cx` and the background handler in `bun/cssrule.cx` are derived from
 `src/css/properties/background.rs`, `src/css/values/gradient.rs`, `src/css/values/image.rs`, `src/css/values/position.rs` and the image part of
 `src/css/small_list.rs`; `bun/cssbg.cx` is under the MPL 2.0 as well. `bun/cssborder.cx` and the border handler in `bun/cssrule.cx` are derived from
-`src/css/properties/border.rs`; `bun/cssborder.cx` is under the MPL 2.0 as well. The cut of a repeated rule in `bun/cssrule.cx` follows
+`src/css/properties/border.rs`; `bun/cssborder.cx` is under the MPL 2.0 as well. `bun/cssflex.cx` and the flex handler in `bun/cssrule.cx` are derived from
+`src/css/properties/flex.rs`; `bun/cssflex.cx` is under the MPL 2.0 as well. The cut of a repeated rule in `bun/cssrule.cx` follows
 `src/bundler/linker_context/findDuplicateCSSRules.rs`, which is Bun's own (MIT).
 `tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
 the MPL 2.0 notice itself (its tests are those of Lightning CSS); the vector file is under
