@@ -144,7 +144,8 @@ says so at its top. `bun/csssup.cx` is derived from `src/css/rules/supports.rs` 
 under the MPL 2.0 as well. The `@layer` rules in `bun/cssrule.cx` follow
 `src/css/rules/layer.rs` and `rules/mangle.rs`, the `@container` rules there and their conditions in
 `bun/cssmq.cx` follow `src/css/rules/container.rs`, the `@page` rules `src/css/rules/page.rs`. `bun/cssbox.cx` and the handler of margin, padding and inset in `bun/cssrule.cx` are derived from
-`src/css/properties/margin_padding.rs`; `bun/cssbox.cx` is kept under the MPL 2.0 as well and says so at its top. The cut of a repeated rule in `bun/cssrule.cx` follows
+`src/css/properties/margin_padding.rs`; `bun/cssbox.cx` is kept under the MPL 2.0 as well and says so at its top. `bun/cssfont.cx` and the font handler in
+`bun/cssrule.cx` are derived from `src/css/properties/font.rs`; `bun/cssfont.cx` is under the MPL 2.0 as well. The cut of a repeated rule in `bun/cssrule.cx` follows
 `src/bundler/linker_context/findDuplicateCSSRules.rs`, which is Bun's own (MIT).
 `tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
 the MPL 2.0 notice itself (its tests are those of Lightning CSS); the vector file is under
