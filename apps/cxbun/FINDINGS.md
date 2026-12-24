@@ -1402,6 +1402,35 @@ values (3.3 MB), cx 0.5.150:
 - The room on win/x86_64 is still one struct type (measured: one more builds, two are
   refused).
 
+The forty-sixth part, `@font-face` rules (`rules/font_face.rs`, 740 lines upstream;
+550 more lines in `bun/cssrule.cx`). 30,000 random sheets with such rules (3.7 MB),
+cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.75 s | 0.73 s | 0.47 s | 0.25 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 face > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.0 times optimized C on the default backend, best of
+  five runs each; all four builds give the same bytes. Tape is 3% faster than the
+  default backend on this file.
+- Bun's own tests passing rise from 987 to 998 of 1,065. Of 343 sheets written by
+  hand, 337 gave Bun's bytes and 6 are not ported; none differed, and 260,000 random
+  sheets found nothing. The one mistake of the part was found by a hand sheet: a
+  value that is not read keeps its name as it was written (`SRC:foo(1)`), where the
+  first build wrote it small.
+- No compiler problem met this part. F30 shaped it a fourth time: upstream's rule is
+  a list of an enum of seven kinds, with a source that is itself an enum of two
+  structs. Here each declaration is read and at once written to two texts, minified
+  and not, and the rule keeps only the texts, because the first struct for it would
+  fit on win/x86_64 with the default backend and the second would not.
+- The cost of that shape is measurable but small: every declaration is read twice,
+  and the part still runs at the ratio to C the parts before it had (1.6 and 3.0
+  against 1.7 and 3.1 for `url()`).
+- The room on win/x86_64 is still one struct type (measured: one more builds, two are
+  refused).
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
