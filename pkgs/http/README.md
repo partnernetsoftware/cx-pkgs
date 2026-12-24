@@ -13,6 +13,16 @@ it locally to `docs/api/pkgs/http.md`).
 
 ## Known issues, fixed
 
+**A response body was delimited by the wrong rule.** Fixed in http.httpc 0.11.2 and http.h2client
+0.1.1; earlier versions are affected.
+
+- Any `Transfer-Encoding` that contained the word `chunked` was decoded as chunked, also
+  `chunked, gzip` and `xchunked`. Now the last coding must be `chunked`; anything else is `HC_EPROTO`.
+- `Content-Length : 5` and `Transfer-Encoding : chunked` (space before the colon) were ignored, so the
+  body ran to the end of the connection. The space no longer hides the field.
+- An HTTP/2 response shorter than its `content-length` and ended by trailers was reported complete. It
+  is now `HC_EH2PROTO`, as it already was when a DATA frame ended the stream.
+
 **A transfer that crossed a deadline dropped the bytes it had moved.** Fixed in http.httpc 0.11.1
 and http.tlsconn 0.2.2. Affected: http.httpc 0.6.0 to 0.11.0 (the budgeted entries such as
 `hc_stream_until`) and http.tlsconn 0.1.3 to 0.2.1 (`hc_tls_read_until`, `hc_tls_write_until`).
