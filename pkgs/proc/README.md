@@ -25,9 +25,13 @@ server from a timer on its control loop, and on drain calls `hs_drain` (no new c
 ones are answered and closed) and exits when `hs_open_conns` is 0. Do not call `hs_close` as the
 drain: it closes the connections it has accepted, and a reload then loses requests.
 
-Windows: no descriptor table to map sockets into, so the route there starts the program again and
-hands the listener and the channel over with `WSADuplicateSocket`; it comes with `sy_fd_send` in std
-(manifest rows are known-break until then). 
+Windows: no descriptor table to map sockets into, so the supervisor starts the program again with
+`CX_WORKER_BOOT=<port>:<token>`. `wrk_init` connects to that loopback listener, proves itself with the
+token, and receives the listeners with `sy_fd_recv` (`WSADuplicateSocket`); the same connection is the
+control channel. The handshake runs on the supervisor's loop (it never waits for a slow worker); a
+worker that does not connect within 10 s is ended and restarted with back-off, a listener that is gone
+fails the start at once. Kill and wait for a worker use `sy_signal(pid, 9)` and `sy_wait_status` on a child of
+`sy_proc_spawn`. There is no SIGHUP on Windows: reload there is `sup_reload` from the program.
 
 Child exit and the signals of `cfg.signals` are heard through `sy_aio_child` and `sy_aio_signal`: an idle
 supervisor wakes for nothing (`sup_info_t.polling` is 0). Only a worker or signal the loop cannot watch
