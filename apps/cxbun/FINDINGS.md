@@ -1188,6 +1188,31 @@ random sheets full of such declarations (9.8 MB):
   for the column of `gap`; the handler is the one new struct type. Room on Windows
   x86_64 after this part: two.
 
+The thirty-eighth part, `transition` and `transform` under their vendor prefixes (the
+handlers of `properties/transition.rs` and `properties/transform.rs`; no new module,
+about 70 lines more in `bun/cssrule.cx` and `bun/csstrans.cx`). 30,000 random sheets of prefixed
+declarations (15.6 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 3.39 s | 3.32 s | 1.98 s | 0.99 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 prefixed > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.4 times optimized C, best of five runs each; all four
+  builds give the same bytes. Tape is level with the default backend here, and was within
+  4% on the transition and transform sheets of the earlier parts; the handlers are
+  the same code that trails by 14% and 18% on flex and alignment sheets. So what Tape
+  is slow at is in reading those values, which are nearly all single words tried
+  against lists of words one after another; I have not narrowed it further.
+- Bun's own tests passing rise from 904 to 913 of 1,065. Of 163 sheets written
+  by hand 155 gave Bun's bytes at the first build and 8 hold `transform-origin` or
+  `perspective-origin`, which are not ported; 260,000 random sheets found nothing. The work was small
+  because the thirty-sixth part had made the pieces: a set of prefixes on a
+  declaration, the rule for when a new value joins, replaces or writes out, and one
+  line written for each prefix of a set.
+- No new struct type (F30): the two handlers got an array of prefix sets each.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
