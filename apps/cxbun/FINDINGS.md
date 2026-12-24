@@ -889,6 +889,30 @@ as upstream's `mangle_rules` is). 60,000 random sheets with `@layer`, `@supports
 - No new finding. The part adds no passing case of Bun's own tests (368 before and
   after): the rows that mention `@layer` need `@import` or properties not ported yet.
 
+The twenty-eighth part, `@container` (`rules/container.rs`; 60 lines more in
+`bun/cssmq.cx`, 30 in `bun/cssrule.cx`). 60,000 random sheets with `@container`,
+`@layer`, `@supports` and `@media` rules (14 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.48 s | 1.41 s | 0.85 s | 0.41 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 7 60000 container > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.6 times optimized C, best of five runs each, Tape 4%
+  ahead; both builds give the bytes of the gcc build.
+- 35 of 36 sheets written by hand, and then 40 of 41 hard ones with comments and gaps,
+  gave Bun's bytes at the first build (the one left each time is a `style()` query,
+  answered "not ported"); 260,000 random ones gave no difference. Bun's own tests
+  passing went from 368 to 383, none failing.
+- F6 again, in its mildest form so far. Upstream's `parse_query_condition` is one
+  generic function, used for `@media` with one feature table and for `@container` with
+  another, and the feature type carries its table in its type. The port has no generics,
+  so the reader got a flag in its context and every feature a flag saying which table
+  its number points into; three places read the table through one helper. It cost
+  ninety lines instead of a second copy of nine hundred, but nothing checks that a
+  feature read under one table is never printed under the other.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler

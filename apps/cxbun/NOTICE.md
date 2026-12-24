@@ -142,7 +142,8 @@ and the size values and their handler in `bun/cssrule.cx` from `src/css/properti
 `rules/mod.rs` and `rules/mangle.rs`; `bun/cssmq.cx` is kept under the MPL 2.0 as well and
 says so at its top. `bun/csssup.cx` is derived from `src/css/rules/supports.rs` and is kept
 under the MPL 2.0 as well. The `@layer` rules in `bun/cssrule.cx` follow
-`src/css/rules/layer.rs` and `rules/mangle.rs`. The cut of a repeated rule in `bun/cssrule.cx` follows
+`src/css/rules/layer.rs` and `rules/mangle.rs`, the `@container` rules there and their conditions in
+`bun/cssmq.cx` follow `src/css/rules/container.rs`. The cut of a repeated rule in `bun/cssrule.cx` follows
 `src/bundler/linker_context/findDuplicateCSSRules.rs`, which is Bun's own (MIT).
 `tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
 the MPL 2.0 notice itself (its tests are those of Lightning CSS); the vector file is under
