@@ -439,6 +439,11 @@ plan for these packages ended with it. They are ordinary cx-pkgs packages now.
 
 ## Known issues in earlier versions
 
+- `http.tlsconn` 0.3.0 and earlier (since initial TLS 1.3 client support) and `proxy.tlsclient`
+  0.3.2 and earlier (since initial TLS 1.3 transport support): during a TLS 1.3 handshake,
+  post-ServerHello handshake messages were not restricted to encrypted records only. Fixed in
+  `http.tlsconn` 0.3.1 and `proxy.tlsclient` 0.3.3, which reject unencrypted handshake records
+  after ServerHello.
 - `crypto.x509` 0.1.1 (from cx-pkgs ba159dc, "Enforce TLS server certificate key usage") refused a
   certificate whose keyUsage named bits end with one extra all-zero octet (`03 03 07 06 00`). Two
   roots in the Mozilla set are encoded that way: Trustwave Global ECC P256 and P384 Certification
