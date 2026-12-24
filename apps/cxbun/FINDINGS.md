@@ -984,6 +984,35 @@ full of such declarations (11 MB):
   stood for (a longhand, then a `font`, then a flush wrote the longhand again). An
   optional type would have made that state unrepresentable.
 
+The thirty-second part, the transform properties (`properties/transform.rs`, 1,001
+lines, with `values/angle.rs`; `bun/cssxform.cx`, 600 lines, and 60 more in
+`bun/cssrule.cx`). 40,000 random sheets full of such declarations (11 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.34 s | 2.42 s | 1.45 s | 0.75 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 40000 transform > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.1 times optimized C, best of five runs each, Tape 3%
+  behind; all four builds give the same bytes.
+- Bun's own tests passing rise from 493 to 608 of 1,065. 201 sheets written by hand
+  gave Bun's bytes on the first or second build, and the first 20,000 random ones gave
+  no difference: the angle arithmetic was there already, written for colours in part 21.
+- No new finding about the compiler. Two notes on the method. The random sheets of a
+  part keep testing the parts before it: sheet 5,559 of seed 12 differed in a selector,
+  not in a transform, a mistake that had been on main since part 22 and that 2,000,000
+  earlier sheets had not reached (`:has(b :scope:hover)`). And upstream's writer has a
+  slip of its own there, which the port now repeats to the byte: after that `:scope`
+  every combinator is written one compound early, so `:has(:scope:hover > b)` comes
+  out as `:has(>:hoverb)`, which no longer reads back as the same selector. A port
+  that follows a project this closely also finds what is wrong in it.
+- What the language made me write by hand again (F6): `Option<(TransformList,
+  VendorPrefix)>` and three more options in the handler are a flag array beside four
+  declarations here; an enum of 21 function variants with their own fields is one
+  struct with every field any variant needs (136 bytes a function where upstream's
+  largest variant, the 4x4 matrix, takes about 68).
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
