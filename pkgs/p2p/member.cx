@@ -1,0 +1,318 @@
+#pragma cx module member
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+#pragma cx use crypto.sha256
+#pragma cx use crypto.ed25519sign
+#pragma cx use crypto.ct
+#pragma cx use p2p.host
+#pragma cx use p2p.mf
+/* p2p.member -- signed membership for a private network: who may join, and who is out.
+ *
+ * One admin Ed25519 key owns a network. It signs a certificate per member (the member's libp2p identity key, a validity window, a
+ * serial number) and a revocation list. A node is configured with the admin PUBLIC key and its own certificate; it needs no server
+ * and no contact with the admin to check anyone: it verifies signatures, the time window and its newest revocation list.
+ * This is cx's own scheme (libp2p has no membership spec). The layouts below are the whole protocol.
+ *
+ *   certificate, 141 bytes: version 1 | net id 16 | subject public key 32 | serial u64 | not before u64 | not after u64 | flags u32
+ *                           | signature 64      (numbers big-endian, times unix seconds; flags are the network's own bits)
+ *   revocation list: version 1 | net id 16 | seq u64 | issued u64 | count u16 | count x (public key 32 | serial u64) | signature 64
+ *                    serial 0 revokes every certificate of that key; a list with a higher seq REPLACES the older one, so it must hold
+ *                    every revocation that still matters. At most 256 entries.
+ *   net id = first 16 bytes of SHA-256 of the admin public key. Signatures cover a domain tag ("cx-member-cert-v1" or
+ *   "cx-member-crl-v1", then a zero byte) followed by everything before the signature.
+ *
+ * Admission over a connection (protocol /cx/member/1.0.0, varint-length messages on one yamux stream, opened after Noise):
+ *   HELLO 1 | certificate | crl seq u64      REJECT 3 | reason u8      CRL 2 | revocation list
+ *   The initiator sends HELLO; the responder checks the certificate against the key Noise authenticated (subject must equal the
+ *   remote peer id) and answers HELLO or REJECT. The side with the higher crl seq then sends its CRL, which the other side checks
+ *   and keeps; keys it revokes lose their admission at once. mem_push_crl sends a new CRL over a live connection.
+ *
+ *   mem_init(m, admin_pub32)                        mem_set_cert(m, cert141)
+ *   mem_issue(admin_seed, subject_pub, serial, not_before, not_after, flags, out141)
+ *   mem_crl_issue(admin_seed, seq, issued, pubs, serials, n, out, cap) -> length or -errno
+ *   mem_cert_check(m, cert141, subject_pub, now)    0, or one of the MEM_E_* codes below
+ *   mem_crl_apply(m, bytes, n)                      0 ok, MEM_E_*, or -EEXIST when its seq is not newer
+ *   mem_serve(c, sid, m)  an lph_fn_t handler: lph_handle(c, "/cx/member/1.0.0", mem_serve, m)
+ *   mem_admit(m, c)       initiator side: 0 when the remote is admitted, -EACCES when it or we refuse
+ *   mem_push_crl(m, c)    send our CRL to the peer over a live connection
+ *   mem_gate(m, c)        1 when the remote of c is currently admitted: serve application protocols only then
+ * Not done: certificate renewal (issue a new one with a later window), delegated issuers, and CRL distribution beyond direct
+ * connections (a gossip topic can carry the same bytes). */
+
+enum {
+    MEM_CERT = 141, MEM_MAXREV = 256, MEM_ADM = 64, MEM_SKEW = 300,
+    MEM_E_FORMAT = -1001, MEM_E_NET = -1002, MEM_E_SIG = -1003, MEM_E_SUBJECT = -1004,
+    MEM_E_EXPIRED = -1005, MEM_E_NOTYET = -1006, MEM_E_REVOKED = -1007, MEM_E_NOCERT = -1008
+};
+enum { MEM_CRL_MAX = 1 + 16 + 8 + 8 + 2 + MEM_MAXREV * 40 + 64 };
+
+typedef struct {
+    unsigned char admin[32], net[16], cert[MEM_CERT];
+    int have_cert;
+    unsigned long long crl_seq;
+    int nrev;
+    unsigned char rev_pub[MEM_MAXREV][32];
+    unsigned long long rev_serial[MEM_MAXREV];
+    unsigned char crl[MEM_CRL_MAX];
+    long crl_len;
+    unsigned char adm[MEM_ADM][32];
+    unsigned long long adm_end[MEM_ADM];        /* not-after of the certificate each admitted key showed */
+    int nadm, adm_next;
+    long (*now)(void);                  /* unix seconds; 0 = the wall clock (tests set it) */
+} mem_t;
+
+static void mem_be64(unsigned char *p, unsigned long long v) { int i; for (i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (56 - 8 * i)); }
+static unsigned long long mem_rd64(const unsigned char *p) { unsigned long long v = 0; int i; for (i = 0; i < 8; i++) v = (v << 8) | p[i]; return v; }
+
+static long mem_now(const mem_t *m) { return m->now ? m->now() : sy_wall_s(); }
+
+static void mem_netid(const unsigned char admin[32], unsigned char out[16]) {
+    unsigned char h[32];
+    cs_sha256(admin, 32, h);
+    memcpy(out, h, 16);
+}
+
+void mem_init(mem_t *m, const unsigned char admin_pub[32]) {
+    memset(m, 0, sizeof *m);
+    memcpy(m->admin, admin_pub, 32);
+    mem_netid(admin_pub, m->net);
+}
+
+/* signature over tag | body */
+static int mem_sig_msg(const char *tag, long taglen, const unsigned char *body, long n, unsigned char *buf, long cap) {
+    if (taglen + n > cap) return -ERANGE;
+    memcpy(buf, tag, (size_t)taglen);
+    memcpy(buf + taglen, body, (size_t)n);
+    return (int)(taglen + n);
+}
+static const char MEM_CTAG[] = "cx-member-cert-v1";   /* the zero byte after it is part of the tag */
+static const char MEM_LTAG[] = "cx-member-crl-v1";
+
+static int mem_sign_cert(const unsigned char seed[32], unsigned char *c) {
+    unsigned char buf[200];
+    int l = mem_sig_msg(MEM_CTAG, (long)sizeof MEM_CTAG, c, MEM_CERT - 64, buf, (long)sizeof buf);
+    if (l < 0) return l;
+    return cs_ed25519_sign(seed, buf, l, c + MEM_CERT - 64);
+}
+
+int mem_issue(const unsigned char admin_seed[32], const unsigned char subject[32], unsigned long long serial,
+              unsigned long long not_before, unsigned long long not_after, unsigned flags, unsigned char out[MEM_CERT]) {
+    unsigned char apub[32];
+    if (!admin_seed || !subject || !out || not_after < not_before) return -EINVAL;
+    cs_ed25519_pubkey(admin_seed, apub);
+    out[0] = 1;
+    mem_netid(apub, out + 1);
+    memcpy(out + 17, subject, 32);
+    mem_be64(out + 49, serial); mem_be64(out + 57, not_before); mem_be64(out + 65, not_after);
+    out[73] = (unsigned char)(flags >> 24); out[74] = (unsigned char)(flags >> 16); out[75] = (unsigned char)(flags >> 8); out[76] = (unsigned char)flags;
+    return mem_sign_cert(admin_seed, out) == 0 ? 0 : -EIO;
+}
+
+static int mem_revoked(const mem_t *m, const unsigned char pub[32], unsigned long long serial) {
+    int i;
+    for (i = 0; i < m->nrev; i++)
+        if (memcmp(m->rev_pub[i], pub, 32) == 0 && (m->rev_serial[i] == 0 || m->rev_serial[i] == serial)) return 1;
+    return 0;
+}
+
+int mem_cert_check(const mem_t *m, const unsigned char *cert, const unsigned char *subject, long now) {
+    unsigned char buf[200];
+    unsigned long long serial, nb, na;
+    int l;
+    if (!m || !cert) return MEM_E_FORMAT;
+    if (cert[0] != 1) return MEM_E_FORMAT;
+    if (memcmp(cert + 1, m->net, 16) != 0) return MEM_E_NET;
+    l = mem_sig_msg(MEM_CTAG, (long)sizeof MEM_CTAG, cert, MEM_CERT - 64, buf, (long)sizeof buf);
+    if (l < 0 || cs_ed25519_verify(m->admin, buf, l, cert + MEM_CERT - 64) != 0) return MEM_E_SIG;
+    if (subject && memcmp(cert + 17, subject, 32) != 0) return MEM_E_SUBJECT;
+    serial = mem_rd64(cert + 49); nb = mem_rd64(cert + 57); na = mem_rd64(cert + 65);
+    if ((unsigned long long)(now + MEM_SKEW) < nb) return MEM_E_NOTYET;
+    if ((unsigned long long)now > na + MEM_SKEW) return MEM_E_EXPIRED;
+    if (mem_revoked(m, cert + 17, serial)) return MEM_E_REVOKED;
+    return 0;
+}
+
+int mem_set_cert(mem_t *m, const unsigned char cert[MEM_CERT]) {
+    int rc = mem_cert_check(m, cert, 0, mem_now(m));
+    if (rc != 0 && rc != MEM_E_NOTYET) return rc;
+    memcpy(m->cert, cert, MEM_CERT);
+    m->have_cert = 1;
+    return 0;
+}
+
+int mem_crl_issue(const unsigned char admin_seed[32], unsigned long long seq, unsigned long long issued,
+                  const unsigned char *pubs, const unsigned long long *serials, int n, unsigned char *out, long cap) {
+    unsigned char apub[32], buf[MEM_CRL_MAX + 40];
+    long len = 1 + 16 + 8 + 8 + 2 + (long)n * 40;
+    int i, l;
+    if (n < 0 || n > MEM_MAXREV || !admin_seed || (n > 0 && (!pubs || !serials))) return -EINVAL;
+    if (cap < len + 64) return -ERANGE;
+    cs_ed25519_pubkey(admin_seed, apub);
+    out[0] = 1;
+    mem_netid(apub, out + 1);
+    mem_be64(out + 17, seq); mem_be64(out + 25, issued);
+    out[33] = (unsigned char)(n >> 8); out[34] = (unsigned char)n;
+    for (i = 0; i < n; i++) { memcpy(out + 35 + i * 40, pubs + i * 32, 32); mem_be64(out + 35 + i * 40 + 32, serials[i]); }
+    l = mem_sig_msg(MEM_LTAG, (long)sizeof MEM_LTAG, out, len, buf, (long)sizeof buf);
+    if (l < 0 || cs_ed25519_sign(admin_seed, buf, l, out + len) != 0) return -EIO;
+    return (int)(len + 64);
+}
+
+/* the admitted set loses every key the current list revokes */
+static void mem_prune(mem_t *m) {
+    int i = 0;
+    while (i < m->nadm) {
+        int j, hit = 0;
+        for (j = 0; j < m->nrev; j++) if (memcmp(m->rev_pub[j], m->adm[i], 32) == 0) hit = 1;   /* a revoked key: drop it, whatever serial it showed */
+        if (hit) { memcpy(m->adm[i], m->adm[m->nadm - 1], 32); m->adm_end[i] = m->adm_end[m->nadm - 1]; m->nadm--; if (m->adm_next > m->nadm) m->adm_next = 0; }
+        else i++;
+    }
+}
+
+int mem_crl_apply(mem_t *m, const unsigned char *b, long n) {
+    unsigned char buf[MEM_CRL_MAX + 40];
+    unsigned long long seq;
+    int cnt, i, l;
+    long len;
+    if (!m || !b || n < 1 + 16 + 8 + 8 + 2 + 64) return MEM_E_FORMAT;
+    if (b[0] != 1) return MEM_E_FORMAT;
+    cnt = ((int)b[33] << 8) | b[34];
+    if (cnt > MEM_MAXREV) return MEM_E_FORMAT;
+    len = 1 + 16 + 8 + 8 + 2 + (long)cnt * 40;
+    if (n != len + 64) return MEM_E_FORMAT;
+    if (memcmp(b + 1, m->net, 16) != 0) return MEM_E_NET;
+    l = mem_sig_msg(MEM_LTAG, (long)sizeof MEM_LTAG, b, len, buf, (long)sizeof buf);
+    if (l < 0 || cs_ed25519_verify(m->admin, buf, l, b + len) != 0) return MEM_E_SIG;
+    seq = mem_rd64(b + 17);
+    if (m->crl_len > 0 && seq <= m->crl_seq) return -EEXIST;
+    m->nrev = cnt;
+    for (i = 0; i < cnt; i++) { memcpy(m->rev_pub[i], b + 35 + i * 40, 32); m->rev_serial[i] = mem_rd64(b + 35 + i * 40 + 32); }
+    m->crl_seq = seq;
+    memcpy(m->crl, b, (size_t)n); m->crl_len = n;
+    mem_prune(m);
+    return 0;
+}
+
+/* admission belongs to the key Noise authenticated, not to one connection: the certificate is public, so the HELLO proves nothing the
+ * handshake did not. It lasts until the certificate's end (plus the skew) or until a list revokes the key. */
+static int mem_adm_has(const mem_t *m, const unsigned char pub[32]) {
+    int i;
+    for (i = 0; i < m->nadm; i++)
+        if (memcmp(m->adm[i], pub, 32) == 0) return (unsigned long long)mem_now(m) <= m->adm_end[i] + MEM_SKEW;
+    return 0;
+}
+static void mem_adm_add(mem_t *m, const unsigned char pub[32], unsigned long long end) {
+    int i;
+    for (i = 0; i < m->nadm; i++) if (memcmp(m->adm[i], pub, 32) == 0) { m->adm_end[i] = end; return; }
+    if (m->nadm < MEM_ADM) { memcpy(m->adm[m->nadm], pub, 32); m->adm_end[m->nadm++] = end; return; }
+    memcpy(m->adm[m->adm_next], pub, 32); m->adm_end[m->adm_next] = end;
+    m->adm_next = (m->adm_next + 1) % MEM_ADM;
+}
+
+int mem_gate(const mem_t *m, const lph_conn_t *c) {
+    unsigned char pub[32];
+    lph_remote_id(c, pub);
+    return mem_adm_has(m, pub);
+}
+
+/* ---- messages ---- */
+enum { MEM_HELLO = 1, MEM_CRL = 2, MEM_REJECT = 3 };
+static const char MEM_PROTO[] = "/cx/member/1.0.0";
+
+static int mem_send_hello(mem_t *m, lph_conn_t *c, int sid) {
+    unsigned char b[1 + MEM_CERT + 8];
+    b[0] = MEM_HELLO; memcpy(b + 1, m->cert, MEM_CERT); mem_be64(b + 1 + MEM_CERT, m->crl_len > 0 ? m->crl_seq : 0);
+    return lph_write_msg(c, sid, b, (long)sizeof b);
+}
+static int mem_send_crl(mem_t *m, lph_conn_t *c, int sid) {
+    unsigned char b[1 + MEM_CRL_MAX];
+    if (m->crl_len <= 0) return 0;
+    b[0] = MEM_CRL; memcpy(b + 1, m->crl, (size_t)m->crl_len);
+    return lph_write_msg(c, sid, b, 1 + m->crl_len);
+}
+static void mem_send_reject(lph_conn_t *c, int sid, int why) {
+    unsigned char b[2];
+    b[0] = MEM_REJECT; b[1] = (unsigned char)(-why - 1000);
+    lph_write_msg(c, sid, b, 2);
+}
+
+/* a HELLO from the remote: 0 and the sequence it holds, or the MEM_E_* reason */
+static int mem_take_hello(mem_t *m, lph_conn_t *c, const unsigned char *msg, long n, unsigned long long *theirs) {
+    unsigned char pub[32];
+    int rc;
+    if (n != 1 + MEM_CERT + 8 || msg[0] != MEM_HELLO) return MEM_E_FORMAT;
+    lph_remote_id(c, pub);
+    rc = mem_cert_check(m, msg + 1, pub, mem_now(m));
+    if (rc != 0) return rc;
+    *theirs = mem_rd64(msg + 1 + MEM_CERT);
+    mem_adm_add(m, pub, mem_rd64(msg + 1 + 65));
+    return 0;
+}
+
+int mem_admit(mem_t *m, lph_conn_t *c) {
+    unsigned char msg[1 + MEM_CRL_MAX];
+    unsigned long long theirs = 0;
+    long n;
+    int sid, rc;
+    if (!m->have_cert) return MEM_E_NOCERT;
+    sid = lph_open(c, MEM_PROTO);
+    if (sid <= 0) return -EPROTO;
+    if (mem_send_hello(m, c, sid) < 0) return -EIO;
+    n = lph_read_msg(c, sid, msg, (long)sizeof msg);
+    if (n < 2) return -EIO;
+    if (msg[0] == MEM_REJECT) return -EACCES;
+    rc = mem_take_hello(m, c, msg, n, &theirs);
+    if (rc != 0) return -EACCES;
+    if (m->crl_len > 0 && m->crl_seq > theirs) { if (mem_send_crl(m, c, sid) < 0) return -EIO; }
+    else if (theirs > (m->crl_len > 0 ? m->crl_seq : 0)) {
+        n = lph_read_msg(c, sid, msg, (long)sizeof msg);
+        if (n < 2 || msg[0] != MEM_CRL) return -EIO;
+        rc = mem_crl_apply(m, msg + 1, n - 1);
+        if (rc != 0 && rc != -EEXIST) return -EACCES;
+        { unsigned char pub[32]; lph_remote_id(c, pub); if (!mem_adm_has(m, pub)) return -EACCES; }   /* their list may revoke them too */
+    }
+    return 0;
+}
+
+int mem_push_crl(mem_t *m, lph_conn_t *c) {
+    int sid = lph_open(c, MEM_PROTO);
+    if (sid <= 0) return -EPROTO;
+    return mem_send_crl(m, c, sid);
+}
+
+/* responder: whole messages arrive through peek/skip */
+int mem_serve(lph_conn_t *c, int sid, void *ctx) {
+    mem_t *m = (mem_t *)ctx;
+    const unsigned char *p;
+    long avail = lph_peek(c, sid, &p), used;
+    unsigned long long l;
+    int k, did = 0;
+    while (avail > 0) {
+        k = mf_uv_get(p, avail, &l);
+        if (k <= 0 || l > (unsigned long long)MEM_CRL_MAX + 16) { lph_skip(c, sid, avail); return did; }
+        if (avail < k + (long)l) return did;
+        used = k + (long)l;
+        if (l >= 1) {
+            const unsigned char *msg = p + k;
+            if (msg[0] == MEM_HELLO) {
+                unsigned long long theirs = 0;
+                int rc;
+                if (!m->have_cert) { mem_send_reject(c, sid, MEM_E_NOCERT); }
+                else {
+                    rc = mem_take_hello(m, c, msg, (long)l, &theirs);
+                    if (rc != 0) mem_send_reject(c, sid, rc);
+                    else {
+                        mem_send_hello(m, c, sid);
+                        if (m->crl_len > 0 && m->crl_seq > theirs) mem_send_crl(m, c, sid);
+                    }
+                }
+            } else if (msg[0] == MEM_CRL) {
+                mem_crl_apply(m, msg + 1, (long)l - 1);
+            }
+        }
+        lph_skip(c, sid, used);
+        did = 1;
+        avail = lph_peek(c, sid, &p);
+    }
+    return did;
+}
