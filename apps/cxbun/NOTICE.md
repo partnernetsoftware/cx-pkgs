@@ -156,7 +156,8 @@ code in `bun/cssrule.cx` is derived from `src/css/properties/ui.rs`. `bun/cssbg.
 `src/css/properties/flex.rs`; `bun/cssflex.cx` is under the MPL 2.0 as well. `bun/cssalign.cx` and the alignment handler in `bun/cssrule.cx` are derived from
 `src/css/properties/align.rs`; `bun/cssalign.cx` is under the MPL 2.0 as well. `bun/cssmisc.cx` is derived from
 `src/css/values/alpha.rs`, `src/css/values/ratio.rs`, `src/css/values/size.rs` and the `AspectRatio` and `BoxSizing` types of
-`src/css/properties/size.rs`, and is under the MPL 2.0 as well. The cut of a repeated rule in `bun/cssrule.cx` follows
+`src/css/properties/size.rs`, and is under the MPL 2.0 as well. `bun/cssshadow.cx` is derived from
+`src/css/properties/box_shadow.rs` and the `TextShadow` type of `src/css/properties/text.rs`, and is under the MPL 2.0 as well. The cut of a repeated rule in `bun/cssrule.cx` follows
 `src/bundler/linker_context/findDuplicateCSSRules.rs`, which is Bun's own (MIT).
 `tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
 the MPL 2.0 notice itself (its tests are those of Lightning CSS); the vector file is under

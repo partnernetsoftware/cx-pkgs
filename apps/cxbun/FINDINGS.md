@@ -1266,6 +1266,30 @@ random sheets of these declarations (7.6 MB):
   value struct of `bun/cssflex.cx`, a number in one of its floats, a ratio in two.
   That works and reads badly: a field named for flex-grow holds an opacity.
 
+The forty-first part, `box-shadow` and `text-shadow` (`properties/box_shadow.rs`, the
+`TextShadow` type of `properties/text.rs` and the second field of `prefix_handler.rs`;
+new module `bun/cssshadow.cx`, 210 lines, and 110 more in `bun/cssrule.cx`). 30,000
+random sheets of these declarations (11.2 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.73 s | 2.82 s | 1.62 s | 0.92 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 shadow > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.0 times optimized C, best of five runs each; all four
+  builds give the same bytes. Tape is 3% behind the default backend here: these sheets
+  are lengths and colours, with few words to try.
+- Bun's own tests passing rise from 936 to 946 of 1,065. Of 157 sheets written by
+  hand, 156 gave Bun's bytes at the first build; the one that did not was
+  `text-shadow:none` after a shadow, which upstream counts as always valid. 260,000
+  random sheets found nothing more.
+- No new struct type (F30; room on win/x86_64 stays at two). A list of shadows is the
+  natural array of a struct of four lengths, a colour and a flag. With two places left
+  for struct types it is three arrays side by side instead, and every function that
+  takes a list takes three pointers and a count; comparing two lists takes eight
+  arguments. The limit now shapes the code of each new part.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
