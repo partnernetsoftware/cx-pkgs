@@ -1525,7 +1525,14 @@ lines in `bun/cssrule.cx`). 30,000 random sheets with such rules (5.5 MB), cx 0.
 - 1.7 times unoptimized C and 3.7 times optimized C on the default backend, best of
   five runs each; all four builds give the same bytes. Tape is 14% slower than the
   default backend on this file. 3.7 is the widest gap to optimized C among the CSS
-  parts (border-image had 3.5); where the time goes here is not measured yet.
+  parts (border-image had 3.5). Measured afterwards: the cx build runs 3.7 times as
+  many instructions as the `gcc -O2` build on these sheets (1,258 million against 338
+  million for 3,000 of them, counted with callgrind) and 3.8 times on the
+  border-image sheets, so the gap is instructions, not something slow in one place;
+  time samples agree (the hottest pair of addresses holds 4%). This is F1 and F2
+  again. The property-name lookup, which part 47's profile had named, is 2 to 5% of
+  the instructions in either build: it now tries only the names with the same first
+  letter.
 - Bun's own tests passing rise from 1,014 to 1,025 of 1,065. Of 174 sheets written by
   hand before the port, 165 gave Bun's bytes at the first build and 9 are not ported;
   none differed. The first 6,000 random sheets then found what no hand sheet had: an
@@ -1537,6 +1544,60 @@ lines in `bun/cssrule.cx`). 30,000 random sheets with such rules (5.5 MB), cx 0.
   the prefixes sits in a member that `@page` margins use for something else. With
   room for types the selectors would be a typed list. cx v0.5.155, which lifts the
   limit, is not out yet.
+- No compiler problem met this part. The Windows x86_64 build passes with the count
+  of struct types unchanged.
+
+The fifty-first part, `animation` and `animation-name` (`properties/animation.rs`, 469
+lines upstream; 367 more lines in `bun/csstrans.cx` and `bun/cssrule.cx`). 30,000
+random sheets with such declarations (3.0 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.51 s | 1.88 s | 0.88 s | 0.42 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 animation > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.6 times optimized C on the default backend, best of
+  seven runs each; all four builds give the same bytes. Tape is 24% slower on this file.
+  In instructions (callgrind, the first 3,000 sheets) the default backend runs 2.9
+  times those of `gcc -O2` (1,611 million against 556 million) and Tape 3.3 times.
+- Bun's own tests passing rise from 1,025 to 1,043 of 1,065: all eighteen rows about
+  animations. Of 307 sheets written by hand before the port, 305 gave Bun's bytes at
+  the first build and 2 were not ported; none differed, and none of the 260,000
+  random sheets did.
+- No new struct type, again because of F30: the nine parts of an animation are nine
+  more members of the struct a transition already has, so every transition now
+  carries them unused. With room for types an animation would be its own struct.
+- No compiler problem met this part. The Windows x86_64 build passes with the count
+  of struct types unchanged.
+
+The fifty-second part, the vendor forms of selectors (`selectors/selector.rs` and
+`rules/style.rs`, 2,083 lines upstream of which about 300 are this part; 263 more lines
+in `bun/cssel.cx` and `bun/cssrule.cx`). 30,000 random sheets with such selectors
+(2.8 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.74 s | 0.83 s | 0.48 s | 0.26 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 vendor > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.5 times unoptimized C and 2.9 times optimized C on the default backend, best of
+  seven runs each; all four builds give the same bytes. Counted in instructions on
+  the first 3,000 sheets: 1,052 million for cx, 1,101 million through Tape, 434
+  million for `gcc -O2`, 2.4 times.
+- Bun's own tests passing rise from 1,043 to 1,046 of 1,065. Of 91 sheets written by
+  hand before the port, 63 give Bun's bytes and 28 are not ported (namespaces in
+  attributes, `::picker()`, view transitions, forms of nesting). The first 6,000
+  random sheets found what reading the source had missed: 360 differed because
+  upstream collects a rule's prefixes in matching order, not in written order; the
+  full run then found 3 of 260,000 where `:is()` joins a rule written for
+  `-webkit-`. Both are fixed and none differs now.
+- The prefix being written is a variable of the selector module, set by the rule
+  writer before each pass, where upstream keeps it in its printer. The port's output
+  type belongs to the colour module, the lowest one, and a member there for
+  selectors would be read by nobody else; with F30 a second output type is not to
+  be had on Windows x86_64 either.
 - No compiler problem met this part. The Windows x86_64 build passes with the count
   of struct types unchanged.
 
