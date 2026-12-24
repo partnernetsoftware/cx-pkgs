@@ -46,6 +46,7 @@ between two runs.
 | F27 | The default backend refuses a struct with more than 64 members, with a message that names neither the struct nor the limit; Tape compiles it | refused |
 | F28 | The math library is thin and the two backends do not agree. The default backend has no `cbrt`, `atan2`, `fmod`, `hypot` and no function of `float` at all; Tape has those four and `sqrtf`, no other `float` function. Where both have a function their answers differ in the last place (`cos`, `tan`, `asin`, `pow`). std has no shortest printing of a `float` | missing, backends differ, value differs by backend |
 | F29 | On the default backend (x86_64) every `float` operation converts both operands from double and the result back: `a * 0.5f + 1.0f` is two operations and nine conversions, and runs 4 times slower than the same line in `double`. Tape does it as unoptimized C does. The values are right | slow |
+| F30 | The default backend for x86_64 refuses a program with more than 256 struct types ("type-capacity", no file, no name); arm64 and Tape take them. cxbun reached it at part 33 | refused |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -1030,7 +1031,11 @@ declarations (12 MB):
   gave Bun's bytes on the first build, vendor prefixes aside, and 260,000 random ones
   found one thing the hand sheets had not: upstream's enum keeps the `all` it puts in
   itself apart from one that was written, which shows only when two rules would merge.
-- No new finding about the compiler. What the language made me write by hand again
+- F30 is new, and it came from the size of the program, not from this part's code: with
+  five more struct types the build for Windows x86_64 was refused, because the default
+  backend takes 256 struct types in a program and no more. Three older types with the
+  same members as another became another name for it.
+- What the language made me write by hand again
   (F6): upstream's handler is two macros over four `Option<(SmallList<T, 1>,
   VendorPrefix)>` fields of four element types; here the four lists are one item type
   with every field, and a property number says which field of an item a list means.
@@ -1873,3 +1878,48 @@ version named; cc advises against work on it in the default backend while the sw
 the default to Tape is ahead.
 On F28 cc's direction is one implementation of `math.h` in the runtime, shared by both
 backends; no version is named for that either.
+
+## F30. 256 struct types in a program, and no more
+
+```c
+typedef struct { int a; } t0;
+typedef struct { int a; } t1;
+/* ... 257 of them in all ... */
+typedef struct { int a; } t256;
+int main(void) { return 0; }
+```
+
+    cx build t.cx -o t                  # cx:1: CXM-aggregate-layout type-capacity
+                                        # cx: CXM-legacy-reject target=lnx/x86_64
+    cx build --via-tape t.cx -o t       # builds
+    cx build -b lnx/arm64 t.cx -o t     # builds
+
+| cx 0.5.152 | default, x86_64 (Linux, macOS, Windows) | default, arm64 | `--via-tape` |
+| --- | --- | --- | --- |
+| 256 struct types | builds | builds | builds |
+| 257 struct types | refused | builds | builds (3,000 too) |
+
+The default backend for x86_64 refuses a program whose struct types pass 256. Whether a
+type is used, how many members it has (20 each made no difference) and which module it
+comes from do not matter; the types of every std module the program uses count as well.
+The message names neither a file nor a type, and its line is always 1. Other typedefs
+shift the number in a way I could not turn into a rule: 250 struct types with 7 `typedef
+int` lines build and with 20 they do not, while 300 `typedef int` lines beside one struct
+type build. That part is a guess at most: it looks like a table of fixed size, not a
+count.
+
+cxbun reached it with its thirty-third part. Thirty-two parts had 242 struct types of
+their own, std's came on top, and the build for Windows, which uses a few more of std's
+than the others, had room for three more; the part brought five. Linux and macOS on
+x86_64 had room for a few beyond that, so the check passed there and only the cross-build
+said no. What I did: three types that had the same members as another one became another
+name for it (`#define cb_line bsv_str`; a `typedef` of the other type did not reliably
+free the place). That leaves room for one. Eleven modules each have their own growing
+byte buffer with the same four members, which is ten more to win when the next part
+needs them, at the price of a module they all use.
+
+A C compiler's limits are allowed to exist (C99 5.2.4.1 asks for 1,023 members and 127
+nesting levels, and says nothing of the number of types), but 256 is small for a program
+of 50,000 lines, and a program meets it without warning on the day one more module is
+added. Together with F27 (64 members in a struct) it is the second fixed table of the
+x86_64 default backend that this port has filled. Tape has neither.
