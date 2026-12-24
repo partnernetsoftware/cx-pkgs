@@ -1,0 +1,772 @@
+/* Uploads that have to wait, through px pairs with a carrier (the harness and the stacks are
+   those of check-px-upload-wait.cx; a suite of its own for the gate's time limit per suite).
+   - An upload to a target that does not read leaves both px waiting without CPU time: over a
+     mux window, an HTTP/2 window, and a KCP hop's send queue.
+   - A px in the middle, a gRPC listener whose connections go on over a gRPC hop, delivers
+     every byte of an upload once the slow target reads. */
+#pragma cx use sys.env
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
+#pragma cx use proxy.tlsclient
+#pragma cx use proxy.chain
+#pragma cx use proxy.h2
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+enum {
+    DRAIN_N = 65537,       /* 32768 * 2 + 1: strictly > 2x PX_SRV_BUF_CAP with odd tail byte */
+    DRAIN_READ_STEP = 512, /* small-chunk reader to force multi-round backpressure & drain */
+    DRAIN_STALL_MS = 800,  /* fast stall detection (normal loopback chunk < 2 ms) */
+    BIG_N = 3000001,       /* a download that is far larger than every buffer on the way */
+    UP_N = 12000001,       /* an upload to the slow target: more than the whole path holds (about 9 MB) */
+    KCP_UP_N = 6000001     /* the same over KCP, which is slow by itself */
+};
+
+static px_srv_t *g_child_srv;
+static void child_stop(int sig) { (void)sig; if (g_child_srv) px_srv_stop(g_child_srv); }
+static void noop_sink(const char *d, long n, void *ctx) { (void)d; (void)n; (void)ctx; }
+
+static void fill_pattern(unsigned char *buf, long n) {
+    long i;
+    for (i = 0; i < n; i++) buf[i] = (unsigned char)((i * 131L + 17L) & 0xffL);
+}
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact_fast(int fd, void *buf, long n, long stall_ms, long *got_out) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0;
+    if (got_out) *got_out = 0;
+    while (got < n) {
+        sy_pollfd_t pf;
+        int pr;
+        pf.fd = fd;
+        pf.events = SY_POLLIN;
+        pf.revents = 0;
+        pr = sy_poll(&pf, 1, stall_ms);
+        if (pr <= 0) { if (got_out) *got_out = got; return -ETIMEDOUT; }
+        {
+            long r = sy_recv(fd, p + got, n - got);
+            if (r > 0) got += r;
+            else if (r == 0) { if (got_out) *got_out = got; return -ECONNRESET; }
+            else if (r != -EAGAIN && r != -EWOULDBLOCK) { if (got_out) *got_out = got; return (int)r; }
+        }
+    }
+    if (got_out) *got_out = got;
+    return 0;
+}
+
+/* Backend child: supports two deterministic commands per connection:
+ *   "SINK" -> sleep 40ms (force peer/px buffer backlog), read DRAIN_N bytes, reply "OK" + SHA256(32B),
+ *             then echo 8-byte sentinel.
+ *   "PUSH" -> immediately burst DRAIN_N pattern bytes, then echo 8-byte sentinel. */
+static int send_all_slow(int fd, const unsigned char *buf, long n, long timeout_ms);
+
+static int backend_child(void *arg) {
+    sy_addr_t ba, la;
+    int lfd, port, ln;
+    char line[64];
+    unsigned char *pat = (unsigned char *)mm_alloc(DRAIN_N);
+    unsigned char *rx = (unsigned char *)mm_alloc(DRAIN_N);
+    long end_ms = sy_now_ms() + 120000;
+    (void)arg;
+    if (!pat || !rx) return 1;
+    fill_pattern(pat, DRAIN_N);
+    sy_sig_ignore(SIGPIPE);
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    lfd = sy_tcp_listen_at(&ba, 32, SY_LISTEN_REUSEADDR);
+    if (lfd < 0) return 1;
+    sy_sock_local(lfd, &la);
+    port = la.port;
+    ln = tx_fmt(line, (unsigned long)sizeof line, "BACK %d\n", port);
+    sy_write_all(1, line, ln);
+    px_set_nonblock(lfd);
+    /* a small receive buffer (accepted sockets take it over), so that a slow reader here is felt
+       by the proxy after a few hundred kilobytes and not after megabytes */
+    sy_sockopt_set(lfd, SY_SO_RCVBUF, 16384);
+
+    while (sy_now_ms() < end_ms) {
+        sy_pollfd_t pf;
+        int cfd;
+        sy_addr_t peer;
+        pf.fd = lfd; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 100) <= 0) continue;
+        cfd = px_tcp_accept_nb(lfd, &peer);
+        if (cfd < 0) continue;
+        {
+            unsigned char cmd[4], sent8[8];
+            long got = 0;
+            if (recv_exact_fast(cfd, cmd, 4, 2000, &got) == 0) {
+                if (mm_same(cmd, "SINK", 4)) {
+                    unsigned char h[32], resp[34];
+                    /* Delay 40ms so client bursts all 65537 B into px before backend drains */
+                    sy_sleep_ms(40);
+                    if (recv_exact_fast(cfd, rx, DRAIN_N, 2000, &got) == 0) {
+                        cs_sha256(rx, DRAIN_N, h);
+                        resp[0] = 'O'; resp[1] = 'K';
+                        mm_copy(resp + 2, 32, h, 32);
+                        send_all(cfd, resp, 34, 2000);
+                        if (recv_exact_fast(cfd, sent8, 8, 2000, &got) == 0) {
+                            send_all(cfd, sent8, 8, 2000);
+                        }
+                    }
+                } else if (mm_same(cmd, "PUSH", 4)) {
+                    if (send_all(cfd, pat, DRAIN_N, 5000) == 0) {
+                        if (recv_exact_fast(cfd, sent8, 8, 2000, &got) == 0) {
+                            send_all(cfd, sent8, 8, 2000);
+                        }
+                    }
+                }
+                if (mm_same(cmd, "SLOW", 4) || mm_same(cmd, "SLO6", 4) || mm_same(cmd, "HALF", 4) || mm_same(cmd, "SLWK", 4) || mm_same(cmd, "CUTR", 4)) {
+                    /* a reader that stays the slowest part of the path to the very end: nothing
+                       for 2 s, so that the sender fills every buffer on the way, then 4096 bytes
+                       a millisecond.  The sender's end of stream so reaches the proxy while
+                       everything ahead of it is still full.
+                       The reply is "OK", the byte count and a checksum of all of it. */
+                    unsigned char *rb = (unsigned char *)mm_alloc(65536);
+                    unsigned char resp[18];
+                    unsigned long long cnt = 0, sum = 1469598103934665603ULL;
+                    /* the reading ends at the end of stream, or when no byte has come for 5 s (a
+                       path that stopped); how fast a host moves the bytes is not judged, only a
+                       far limit of 45 s keeps a crawling path from holding the suite */
+                    long sl_end = sy_now_ms() + 45000;
+                    /* for a failure's report: when the reading began, when the last byte came,
+                       the longest wait for a byte and how many 100 ms waits brought nothing */
+                    long rd_t0 = 0, rd_last = 0, rd_gap = 0, rd_empty = 0, rd_n = 0, rd_g20 = 0;
+                    /* SLWK: a path with no end of stream (KCP); it stops at the agreed count */
+                    unsigned long long want = cmd[2] == 'W' ? (unsigned long long)KCP_UP_N : 0;
+                    int k, eof = 0, rerr = 0;
+                    /* HALF: a target that ends its own side at once and reads on, without a pause */
+                    if (cmd[0] == 'H') sy_shutdown(cfd, SY_SHUT_WR);
+                    else sy_sleep_ms(cmd[3] == '6' ? 6000 : 2000);   /* SLO6: 6 s, time for a slow host to fill the path */
+                    if (cmd[0] == 'C') sy_write_all(1, "BEGIN\n", 6);   /* CUTR: says when it starts to read */
+                    rd_t0 = sy_now_ms(); rd_last = rd_t0;
+                    while (rb && !eof && sy_now_ms() < sl_end && sy_now_ms() - rd_last < 5000 && (want == 0 || cnt < want)) {
+                        sy_pollfd_t sp;
+                        long sr;
+                        sp.fd = cfd; sp.events = SY_POLLIN; sp.revents = 0;
+                        if (sy_poll(&sp, 1, 100) <= 0) { rd_empty++; continue; }
+                        sr = sy_recv(cfd, rb, 4096);
+                        if (sr == 0) { eof = 1; break; }
+                        if (sr < 0) { if (sr == -EAGAIN || sr == -EWOULDBLOCK) continue; rerr = (int)sr; break; }
+                        for (k = 0; k < sr; k++) { sum ^= rb[k]; sum *= 1099511628211ULL; }
+                        cnt += (unsigned long long)sr;
+                        { long tn = sy_now_ms(); if (tn - rd_last > rd_gap) rd_gap = tn - rd_last; if (tn - rd_last >= 20) rd_g20++; rd_last = tn; rd_n++; }
+                        sy_sleep_ms(1);
+                    }
+                    if (rb) mm_free(rb);
+                    resp[0] = eof ? 'O' : 'T'; resp[1] = 'K';
+                    for (k = 0; k < 8; k++) { resp[2 + k] = (unsigned char)(cnt >> (8 * k)); resp[10 + k] = (unsigned char)(sum >> (8 * k)); }
+                    send_all(cfd, resp, 18, 2000);
+                    {
+                        /* and on this process's own pipe, for a path that cannot carry the reply
+                           once the client has ended its stream */
+                        char sl[160];
+                        long sn = tx_fmt(sl, (unsigned long)sizeof sl, "SLOW %ld %ld %d %d %ld %ld %ld %ld %ld %ld\n", (long)cnt,
+                                         (long)(sum & 0x7fffffffULL), eof, -rerr,
+                                         rd_last - rd_t0, sy_now_ms() - rd_t0, rd_gap, rd_empty, rd_n, rd_g20);
+                        sy_write_all(1, sl, sn);
+                    }
+                } else if (mm_same(cmd, "BIGP", 4)) {
+                    /* sends BIG_N bytes of a pattern as fast as the path takes them, then ends */
+                    unsigned char *bb = (unsigned char *)mm_alloc(4096);
+                    long boff = 0;
+                    int k, bad = 0;
+                    while (bb && !bad && boff < BIG_N) {
+                        long part = BIG_N - boff > 4096 ? 4096 : BIG_N - boff;
+                        for (k = 0; k < part; k++) bb[k] = (unsigned char)(((boff + k) * 131L + 17L) & 0xffL);
+                        /* the socket is non-blocking and the path fills up: wait for room */
+                        if (send_all_slow(cfd, bb, part, 20000) != 0) bad = 1;
+                        boff += part;
+                    }
+                    if (bb) mm_free(bb);
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                    sy_sleep_ms(200);
+                } else if (cmd[0] == 'R' && cmd[1] == 'P') {
+                    /* "RP" and a 16-bit length: that many pattern bytes as the answer, then the end */
+                    long rn = ((long)(unsigned char)cmd[2] << 8) | (long)(unsigned char)cmd[3];
+                    unsigned char *rp = (unsigned char *)mm_alloc(rn + 1);
+                    long k;
+                    for (k = 0; rp && k < rn; k++) rp[k] = (unsigned char)((k * 131L + 17L) & 0xffL);
+                    if (rp) { (void)send_all_slow(cfd, rp, rn, 5000); mm_free(rp); }
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                    sy_sleep_ms(200);
+                } else if (mm_same(cmd, "HOLD", 4)) {
+                    /* reads to the peer's end, says so, and then keeps its own side open for
+                       7 s more: longer than the idle time after which the proxy must give up */
+                    unsigned char hb[512];
+                    long h_end = sy_now_ms() + 5000;
+                    int h_eof = 0;
+                    while (sy_now_ms() < h_end) {
+                        sy_pollfd_t hp;
+                        long hr;
+                        if (h_eof) { sy_sleep_ms(50); continue; }
+                        hp.fd = cfd; hp.events = SY_POLLIN; hp.revents = 0;
+                        if (sy_poll(&hp, 1, 100) <= 0) continue;
+                        hr = sy_recv(cfd, hb, (long)sizeof hb);
+                        if (hr == 0) { h_eof = 1; h_end = sy_now_ms() + 7000; sy_write_all(1, "HOLD end\n", 9); }
+                        else if (hr < 0 && hr != -EAGAIN && hr != -EWOULDBLOCK) break;
+                    }
+                }
+            }
+            sy_close(cfd);
+        }
+    }
+    sy_close(lfd);
+    mm_free(pat);
+    mm_free(rx);
+    return 0;
+}
+
+typedef struct {
+    const char *toml;
+    long toml_len;
+    long now_s;
+} px_child_args;
+
+static int px_srv_child(void *arg) {
+    px_child_args *a = (px_child_args *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int i, rc;
+    char line[256];
+    long pos = 0, end_ms;
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    if (px_cfg_load_toml(a->toml, a->toml_len, cfg) != 0) return 2;
+    log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) return 3;
+    if (a->now_s > 0) px_srv_set_clock_offset(srv, a->now_s - sy_wall_s());
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    if (px_srv_start(srv) != 0) { px_srv_free(srv); return 4; }
+    pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - pos), "PORTS");
+    for (i = 0; i < cfg->nservices; i++) {
+        pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - pos), " %d", px_srv_bound_port(srv, i));
+    }
+    line[pos++] = '\n';
+    sy_write_all(1, line, pos);
+    end_ms = sy_now_ms() + 120000;
+    while (srv->running && sy_now_ms() < end_ms) {
+        rc = px_srv_step(srv, 50);
+        if (rc < 0) break;
+    }
+    px_srv_free(srv);
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return 0;
+}
+
+static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long pos = 0, end = sy_now_ms() + timeout_ms;
+    while (pos < cap - 1 && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 50) <= 0) continue;
+        {
+            long r = sy_read(fd, buf + pos, 1);
+            if (r <= 0) break;
+            if (buf[pos] == '\n') { buf[pos] = 0; return pos; }
+            pos++;
+        }
+    }
+    buf[pos] = 0;
+    return -1;
+}
+
+static int parse_ints(const char *s, int *out, int maxn) {
+    int n = 0;
+    long i = 0;
+    while (s[i] && n < maxn) {
+        while (s[i] && (s[i] < '0' || s[i] > '9')) i++;
+        if (!s[i]) break;
+        {
+            int v = 0;
+            while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+            out[n++] = v;
+        }
+    }
+    return n;
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) { sy_signal(pid, SIGTERM); sy_wait(pid, 0); }
+}
+
+static int s5_connect(int proxy_port, const char *dst_host, int dst_port) {
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    unsigned char greet[3] = {5, 1, 0}, gresp[2], req[280], rep[32];
+    long rlen, got = 0;
+    if (fd < 0) return -1;
+    if (send_all(fd, greet, 3, 2000) != 0 ||
+        recv_exact_fast(fd, gresp, 2, 2000, &got) != 0 ||
+        gresp[0] != 5 || gresp[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    rlen = px_s5_build_connect_req(req, (long)sizeof req, dst_host, dst_port);
+    if (rlen <= 0 || send_all(fd, req, rlen, 2000) != 0) { sy_close(fd); return -1; }
+    if (recv_exact_fast(fd, rep, 4, 3000, &got) != 0 || rep[0] != 5 || rep[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    if (rep[3] == 1) { if (recv_exact_fast(fd, rep + 4, 6, 2000, &got) != 0) { sy_close(fd); return -1; } }
+    else if (rep[3] == 4) { if (recv_exact_fast(fd, rep + 4, 18, 2000, &got) != 0) { sy_close(fd); return -1; } }
+    else { sy_close(fd); return -1; }
+    return fd;
+}
+
+
+static int send_all_slow(int fd, const unsigned char *buf, long n, long timeout_ms) {
+    long off = 0, end = sy_now_ms() + timeout_ms;
+    while (off < n) {
+        long w = sy_send(fd, buf + off, n - off);
+        if (w > 0) { off += w; continue; }
+        if (w != -EAGAIN && w != -EWOULDBLOCK && w != -EINTR) return -1;
+        if (sy_now_ms() >= end) return -ETIMEDOUT;
+        {
+            sy_pollfd_t pf;
+            pf.fd = fd; pf.events = SY_POLLOUT; pf.revents = 0;
+            (void)sy_poll(&pf, 1, 50);
+        }
+    }
+    return 0;
+}
+
+/* An upload to a slow target: N bytes to a target that reads nothing for 2 s and then 4096 bytes
+ * a millisecond, and then the end.  N is more than the whole path holds (UP_N), so every buffer
+ * on the way is full, each layer takes only part of what the layer above has made, and the end
+ * reaches the proxy while everything ahead of it is still full.  The target must get every byte
+ * and then a clean end.
+ * Over KCP (KCP_UP_N, NEED_END 0) most of it is still on its way when the sender is done, so the
+ * server's timer has to move it, not only the packets that arrive, and the client px has to
+ * keep its session until the last segment is acknowledged.  px's KCP carries no end of stream,
+ * so there the target does not see the end (it stops reading after its 20 s): every byte and
+ * the checksum are what is checked. */
+static const char *g_up_cmd = 0;   /* the target's command, when it is not the slow reader's */
+static int test_uplink_fixed_slow_reader(int cli_port, int back_port, int back_pipe, const char *tag, long n, int need_end) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *blk = (unsigned char *)mm_alloc(4096);
+    unsigned long long cnt = 0, sum = 1469598103934665603ULL;
+    char line[128];
+    int rep[4] = {-1, -1, -1, -1};
+    long off = 0, k;
+    int ok = 0, sent_ok = 1;
+    if (fd < 0 || !blk) {
+        if (fd >= 0) sy_close(fd);
+        if (blk) mm_free(blk);
+        sy_eprintf("UPWAIT_FAIL %s fixed-slow connect failed\n", tag);
+        return 0;
+    }
+    px_set_nonblock(fd);
+    if (send_all_slow(fd, (const unsigned char *)(g_up_cmd ? g_up_cmd : need_end ? "SLOW" : "SLWK"), 4, 2000) != 0) sent_ok = 0;
+    while (sent_ok && off < n) {
+        long part = n - off > 4096 ? 4096 : n - off;
+        for (k = 0; k < part; k++) {
+            blk[k] = (unsigned char)(((off + k) * 131L + 17L) & 0xffL);
+            sum ^= blk[k]; sum *= 1099511628211ULL;
+        }
+        if (send_all_slow(fd, blk, part, 15000) != 0) sent_ok = 0;
+        off += part;
+        cnt += (unsigned long long)part;
+    }
+    if (sent_ok) sy_shutdown(fd, SY_SHUT_WR);
+    line[0] = 0;
+    if (sent_ok && read_line_fd(back_pipe, line, (long)sizeof line, 52000) > 0 && mm_same(line, "SLOW ", 5) &&
+        parse_ints(line + 5, rep, 4) == 4 && (rep[2] == 1 || !need_end) && (unsigned long long)rep[0] == cnt &&
+        (unsigned long long)rep[1] == (sum & 0x7fffffffULL)) ok = 1;
+    if (!ok) sy_eprintf("UPWAIT_FAIL %s fixed-slow sent=%ld (all sent=%d) reader-got=%d end-seen=%d sum-same=%d\n", tag, off,
+                        sent_ok, rep[0], rep[2], (unsigned long long)rep[1] == (sum & 0x7fffffffULL));
+    if (!ok) {
+        /* how the target's reading went: a stop (the last byte long before the end of the
+           reading) reads differently from a path that was slow to the end */
+        int r8[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+        if (mm_same(line, "SLOW ", 5) && parse_ints(line + 5, r8, 10) == 10)
+            sy_eprintf("UPWAIT_FAIL %s target: last byte %d ms after it began to read, gave up after %d ms, longest wait for a byte %d ms, %d waits of 100 ms without a byte, %d reads, %d of them after 20 ms or more\n",
+                       tag, r8[4], r8[5], r8[6], r8[7], r8[8], r8[9]);
+    }
+    sy_close(fd);
+    mm_free(blk);
+    return ok;
+}
+
+/* CPU time of process PID so far in clock ticks (user and system), or -1 where /proc does not say. */
+static long proc_cpu_ticks(int pid) {
+    char path[64], buf[600];
+    long n, v[2];
+    int fd, i, sp = 0, q = 0;
+    tx_fmt(path, (unsigned long)sizeof path, "/proc/%d/stat", pid);
+    fd = sy_open_read(path);
+    if (fd < 0) return -1;
+    n = sy_read(fd, buf, (long)sizeof buf - 1);
+    sy_close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    v[0] = 0; v[1] = 0;
+    for (i = 0; buf[i] && buf[i] != ')'; i++) { }          /* past the name, which may hold spaces */
+    for (; buf[i] && q < 2; i++) {
+        if (buf[i] != ' ') continue;
+        sp += 1;
+        if (sp == 12 || sp == 13) {                         /* fields 14 and 15: utime, stime */
+            int j = i + 1;
+            while (buf[j] >= '0' && buf[j] <= '9') v[q] = v[q] * 10 + (buf[j++] - '0');
+            q += 1;
+        }
+    }
+    return q == 2 ? v[0] + v[1] : -1;
+}
+
+/* An upload that the target does not read for 6 s: when every buffer on the way is full, both
+   px have nothing to do until the target reads, and must wait without using the CPU.  (Bytes
+   that wait for a carrier's send window are let go by a read, the window update; asking for a
+   writable socket on their account wakes the loop without end.)  Measured where /proc gives a
+   process's CPU time. */
+static int test_upload_stall_is_quiet(int cli_port, int back_port, int back_pipe, const char *tag, int cli_pid, int srv_pid) {
+    enum { STALL_N = 48000001 };   /* more than the path holds, on any host */
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *blk = (unsigned char *)mm_alloc(4096);
+    unsigned long long cnt = 0, sum = 1469598103934665603ULL;
+    char line[128];
+    int rep[4] = {-1, -1, -1, -1};
+    long off = 0, k, part = 0, done = 0, full_since = 0, start, c0, c1, s0, s1;
+    int ok = 0, sent_ok = 1, quiet = 1, full = 0;
+    /* of 50 clock ticks: a KCP session is never fully idle, it has a timer of its own */
+    long tick_max = mm_same(tag, "kcp", 3) ? 25 : 15;
+    if (fd < 0 || !blk) {
+        if (fd >= 0) sy_close(fd);
+        if (blk) mm_free(blk);
+        sy_eprintf("UPWAIT_FAIL %s stalled upload: connect failed\n", tag);
+        return 0;
+    }
+    px_set_nonblock(fd);
+    if (send_all_slow(fd, (const unsigned char *)"SLO6", 4, 2000) != 0) sent_ok = 0;
+    /* fill the path: until nothing has been taken for 300 ms, or 5000 ms at most */
+    start = sy_now_ms();
+    while (sent_ok && off < STALL_N && sy_now_ms() - start < 5000) {
+        long w;
+        if (done == part) {
+            part = STALL_N - off > 4096 ? 4096 : STALL_N - off;
+            for (k = 0; k < part; k++) {
+                blk[k] = (unsigned char)(((off + k) * 131L + 17L) & 0xffL);
+                sum ^= blk[k]; sum *= 1099511628211ULL;
+            }
+            done = 0;
+        }
+        w = sy_send(fd, blk + done, part - done);
+        if (w > 0) {
+            done += w; full_since = 0;
+            if (done == part) { off += part; cnt += (unsigned long long)part; }
+            continue;
+        }
+        if (w != -EAGAIN && w != -EWOULDBLOCK && w != -EINTR) { sent_ok = 0; break; }
+        if (!full_since) full_since = sy_now_ms();
+        if (sy_now_ms() - full_since >= 300) { full = 1; break; }
+        sy_sleep_ms(10);
+    }
+    c0 = proc_cpu_ticks(cli_pid); s0 = proc_cpu_ticks(srv_pid);
+    if (full) sy_sleep_ms(500);
+    c1 = proc_cpu_ticks(cli_pid); s1 = proc_cpu_ticks(srv_pid);
+    if (!full && c0 >= 0 && s0 >= 0) {
+        /* where the CPU time can be read, a path that never filled is a case that measured nothing: that is no pass */
+        quiet = 0;
+        sy_eprintf("UPWAIT_FAIL %s stalled upload: the path was not full after 5000 ms (%ld bytes sent), nothing was measured\n", tag, off);
+    } else if (!full) {
+        sy_eprintf("PX_UPWAIT note: %s stalled upload: the path was not full after 5000 ms (%ld bytes sent), CPU time not measured\n", tag, off);
+    } else if (c0 < 0 || c1 < 0 || s0 < 0 || s1 < 0) {
+        sy_eprintf("PX_UPWAIT note: no /proc here, the CPU time of a stalled upload is not measured\n");
+    } else if (c1 - c0 > tick_max || s1 - s0 > tick_max) {
+        quiet = 0;
+        sy_eprintf("UPWAIT_FAIL %s stalled upload: in 500 ms of waiting the client px used %ld clock ticks and the server px %ld\n",
+                   tag, c1 - c0, s1 - s0);
+    }
+    /* The connection is then cut: that every byte of such an upload arrives is the slow-target
+       case above.  The target's line about what it read is taken off its pipe. */
+    sy_close(fd);
+    fd = -1;
+    line[0] = 0;
+    if (sent_ok && read_line_fd(back_pipe, line, (long)sizeof line, 52000) > 0 && mm_same(line, "SLOW ", 5) &&
+        parse_ints(line + 5, rep, 4) == 4) ok = 1;
+    if (!ok) sy_eprintf("UPWAIT_FAIL %s stalled upload: sent=%ld (all sent=%d), no line from the target\n", tag, off, sent_ok);
+    (void)cnt; (void)sum;
+    if (fd >= 0) sy_close(fd);
+    mm_free(blk);
+    return ok && quiet;
+}
+
+/* A reply of N bytes to a request of 4: over KCP without its own encryption the server has heard
+   very little when the reply is due, and may emit no more than it heard until the client has
+   acknowledged something.  All N bytes must arrive within 8 s. */
+static int test_small_reply(int cli_port, int back_port, const char *tag, long n) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *rb = (unsigned char *)mm_alloc(n + 1);
+    unsigned char cmd[4];
+    long got = 0, end_ms, k;
+    int ok = 0;
+    if (fd < 0 || !rb) {
+        if (fd >= 0) sy_close(fd);
+        if (rb) mm_free(rb);
+        sy_eprintf("UPWAIT_FAIL %s reply-%ld connect failed\n", tag, n);
+        return 0;
+    }
+    px_set_nonblock(fd);
+    cmd[0] = 'R'; cmd[1] = 'P'; cmd[2] = (unsigned char)(n >> 8); cmd[3] = (unsigned char)n;
+    if (send_all_slow(fd, cmd, 4, 2000) == 0) {
+        end_ms = sy_now_ms() + 8000;
+        while (got < n && sy_now_ms() < end_ms) {
+            sy_pollfd_t pf;
+            long r;
+            pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+            if (sy_poll(&pf, 1, 100) <= 0) continue;
+            r = sy_recv(fd, rb + got, n - got);
+            if (r == 0) break;
+            if (r < 0) { if (r == -EAGAIN || r == -EWOULDBLOCK) continue; break; }
+            got += r;
+        }
+        ok = got == n;
+        for (k = 0; ok && k < n; k++) if (rb[k] != (unsigned char)((k * 131L + 17L) & 0xffL)) ok = 0;
+    }
+    if (!ok) sy_eprintf("UPWAIT_FAIL %s reply of %ld bytes to a 4-byte request: got=%ld\n", tag, n, got);
+    sy_close(fd);
+    mm_free(rb);
+    return ok;
+}
+
+int main(void) {
+    char p_idle[128];
+    char p_ca[128], p_chain[128], p_key[128];
+    char line[256];
+    int b_fds[2] = {-1, -1}, s_fds[2] = {-1, -1}, c_fds[2] = {-1, -1};
+    int b_pid = -1, s_pid = -1, c_pid = -1;
+    int back_port = 0, sports[4], cports[4];
+    char *srv_toml = (char *)mm_alloc(8192);
+    char *cli_toml = (char *)mm_alloc(8192);
+
+    tk_begin("px-upload-wait.");
+    /* the px processes of this suite run with their before-sleep check, into a file that is
+       read at the end: a line about held data or about events without end fails the suite */
+    tx_fmt(p_idle, (unsigned long)sizeof p_idle, "/tmp/px-upload-wait-idle-%d.log", sy_pid());
+    sy_unlink(p_idle);
+    sy_setenv("PX_IDLE_CHECK", p_idle, 1);
+    sy_sig_ignore(SIGPIPE);
+
+    /* 1. Runtime P-256 CA + Leaf generation (zero .pem fixtures) */
+    {
+        unsigned char ca_priv[32], lf_priv[32], ip127[4] = {127, 0, 0, 1};
+        unsigned char *ca_der = (unsigned char *)mm_alloc(2048);
+        unsigned char *lf_der = (unsigned char *)mm_alloc(2048);
+        unsigned char *k_der = (unsigned char *)mm_alloc(256);
+        char *ca_pem = (char *)mm_alloc(4096);
+        char *ch_pem = (char *)mm_alloc(8192);
+        char *ky_pem = (char *)mm_alloc(2048);
+        long ca_dl = 0, lf_dl = 0, k_dl = 0, ca_pl = 0, lf_pl = 0, ky_pl = 0;
+        int i, ok = 0;
+        for (i = 0; i < 32; i++) {
+            ca_priv[i] = (unsigned char)(0x33 + i);
+            lf_priv[i] = (unsigned char)(0x63 + i);
+        }
+        tx_fmt(p_ca, (unsigned long)sizeof p_ca, "/tmp/px-drain-ca-%d.pem", sy_pid());
+        tx_fmt(p_chain, (unsigned long)sizeof p_chain, "/tmp/px-drain-ch-%d.pem", sy_pid());
+        tx_fmt(p_key, (unsigned long)sizeof p_key, "/tmp/px-drain-ky-%d.pem", sy_pid());
+        if (px_x509_build_cert(PX_KEY_P256, ca_priv, "px-drain-ca", 0, 0, 1, 1,
+                               "250101000000Z", "450101000000Z",
+                               PX_KEY_P256, 0, 0, ca_der, 2048, &ca_dl) == 0 &&
+            px_x509_build_cert(PX_KEY_P256, lf_priv, "localhost", "localhost", ip127, 0, 2,
+                               "250101000000Z", "450101000000Z",
+                               PX_KEY_P256, ca_priv, "px-drain-ca", lf_der, 2048, &lf_dl) == 0 &&
+            px_pkcs8_encode(PX_KEY_P256, lf_priv, k_der, 256, &k_dl) == 0 &&
+            px_pem_encode("CERTIFICATE", ca_der, ca_dl, ca_pem, 4096, &ca_pl) == 0 &&
+            px_pem_encode("CERTIFICATE", lf_der, lf_dl, ch_pem, 4096, &lf_pl) == 0 &&
+            px_pem_encode("PRIVATE KEY", k_der, k_dl, ky_pem, 2048, &ky_pl) == 0) {
+            mm_copy(ch_pem + lf_pl, 8192 - lf_pl, ca_pem, ca_pl);
+            if (sy_write_file(p_ca, ca_pem, ca_pl, 0600) == 0 &&
+                sy_write_file(p_chain, ch_pem, lf_pl + ca_pl, 0600) == 0 &&
+                sy_write_file(p_key, ky_pem, ky_pl, 0600) == 0) ok = 1;
+        }
+        mm_free(ca_der); mm_free(lf_der); mm_free(k_der);
+        mm_free(ca_pem); mm_free(ch_pem); mm_free(ky_pem);
+        tk_ok(ok == 1, "runtime-p256-certs");
+    }
+
+    /* 2. Start deterministic SINK/PUSH backend */
+    b_pid = sy_fork_session(backend_child, 0, b_fds);
+    tk_ok(b_pid > 0 && read_line_fd(b_fds[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ints(line, &back_port, 1) == 1 && back_port > 0,
+          "start-sink-push-backend");
+
+    /* 3. the server px: Shadowsocks over smux/TCP, yamux/TLS, gRPC/TLS and KCP */
+    {
+        long n = 0;
+        px_child_args sa;
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[px]\nmax_conns = 24\nservices = [\"s0\",\"s1\",\"s2\",\"s3\"]\n");
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s0]\nurl = \"ss+mtcp://aes-256-gcm:carpw@127.0.0.1:0?mux=smux\"\n");
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s1]\nurl = \"ss+mtls://chacha20-ietf-poly1305:carpw@127.0.0.1:0?cert=%s&key=%s&mux=yamux\"\n", p_chain, p_key);
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s2]\nurl = \"ss+grpc://aes-256-gcm:carpw@127.0.0.1:0/px.Tunnel/Stream?cert=%s&key=%s\"\n", p_chain, p_key);
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s3]\nurl = \"ss+kcp://aes-256-gcm:carpw@127.0.0.1:0\"\n");
+        sa.toml = srv_toml; sa.toml_len = n; sa.now_s = 1780272000L;
+        s_pid = sy_fork_session(px_srv_child, &sa, s_fds);
+        tk_ok(s_pid > 0 && read_line_fd(s_fds[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ints(line, sports, 4) == 4 && sports[0] > 0 && sports[3] > 0,
+              "start-server-px");
+    }
+
+    /* 4. the client px: socks5 in, one hop each */
+    {
+        long n = 0;
+        px_child_args ca;
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[px]\nmax_conns = 24\nservices = [\"c0\",\"c1\",\"c2\",\"c3\"]\n");
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h0]\naddr = \"ss+mtcp://aes-256-gcm:carpw@127.0.0.1:%d?mux=smux\"\n[chain.ch0]\nhops = [\"h0\"]\n[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n",
+                    sports[0]);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h1]\naddr = \"ss+mtls://chacha20-ietf-poly1305:carpw@127.0.0.1:%d?ca=%s&sni=localhost&mux=yamux\"\n[chain.ch1]\nhops = [\"h1\"]\n[service.c1]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch1\"\n",
+                    sports[1], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h2]\naddr = \"ss+grpc://aes-256-gcm:carpw@127.0.0.1:%d/px.Tunnel/Stream?ca=%s&sni=localhost\"\n[chain.ch2]\nhops = [\"h2\"]\n[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\n",
+                    sports[2], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h3]\naddr = \"ss+kcp://aes-256-gcm:carpw@127.0.0.1:%d\"\n[chain.ch3]\nhops = [\"h3\"]\n[service.c3]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch3\"\n",
+                    sports[3]);
+        ca.toml = cli_toml; ca.toml_len = n; ca.now_s = 1780272000L;
+        c_pid = sy_fork_session(px_srv_child, &ca, c_fds);
+        tk_ok(c_pid > 0 && read_line_fd(c_fds[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ints(line, cports, 4) == 4 && cports[0] > 0 && cports[3] > 0,
+              "start-client-px");
+    }
+
+    /* 5b. an upload that stalls: both px wait without using the CPU */
+    {
+        /* a mux window and an HTTP/2 window; two stacks, for the suite's time */
+        tk_ok(test_upload_stall_is_quiet(cports[0], back_port, b_fds[0], "smux-tcp", c_pid, s_pid), "smux-tcp-stalled-upload-waits-without-cpu");
+        tk_ok(test_upload_stall_is_quiet(cports[2], back_port, b_fds[0], "grpc", c_pid, s_pid), "grpc-stalled-upload-waits-without-cpu");
+        /* a KCP hop: its send queue is the window */
+        tk_ok(test_upload_stall_is_quiet(cports[3], back_port, b_fds[0], "kcp", c_pid, s_pid), "kcp-stalled-upload-waits-without-cpu");
+    }
+
+    /* 5c. a target that ends its own side first and reads on (a half-closed connection): the
+           upload is not over, every byte must still arrive, and then the end */
+    {
+        static const char *const names[3] = {"smux-tcp", "yamux-tls", "grpc"};
+        int k;
+        g_up_cmd = "HALF";
+        for (k = 0; k < 3; k++) {
+            char nm[96];
+            tx_fmt(nm, (unsigned long)sizeof nm, "%s-upload-after-the-target-ended-its-side-every-byte", names[k]);
+            tk_ok(test_uplink_fixed_slow_reader(cports[k], back_port, b_fds[0], names[k], 3000001, 1), nm);
+        }
+        g_up_cmd = 0;
+    }
+
+    /* 7. a px in the middle: a gRPC listener whose connections go on over a gRPC hop.  In it a
+          child's bytes come from one carrier and wait for the window of another; when the slow
+          target lets that window open, the frames still held by the first carrier must be taken
+          too, or the upload stops for good. */
+    {
+        int p_m[2] = {-1, -1}, p_c[2] = {-1, -1}, mp[1] = {0}, cp7[1] = {0};
+        int pid_m = -1, pid_c = -1;
+        char *t_m = (char *)mm_alloc(2048), *t_c = (char *)mm_alloc(2048);
+        px_child_args a_m, a_c;
+        long n;
+        n = tx_fmt(t_m, 2048UL, "[px]\nmax_conns = 24\nservices = [\"m0\"]\n"
+                   "[hop.h0]\naddr = \"ss+grpc://aes-256-gcm:carpw@127.0.0.1:%d/px.Tunnel/Stream?ca=%s&sni=localhost\"\n[chain.ch0]\nhops = [\"h0\"]\n"
+                   "[service.m0]\nurl = \"ss+grpc://aes-256-gcm:carpw@127.0.0.1:0/px.Tunnel/Stream?cert=%s&key=%s\"\nchain = \"ch0\"\n",
+                   sports[2], p_ca, p_chain, p_key);
+        a_m.toml = t_m; a_m.toml_len = n; a_m.now_s = 1780272000L;
+        pid_m = sy_fork_session(px_srv_child, &a_m, p_m);
+        tk_ok(pid_m > 0 && read_line_fd(p_m[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ints(line, mp, 1) == 1 && mp[0] > 0, "start-middle-px");
+        n = tx_fmt(t_c, 2048UL, "[px]\nmax_conns = 24\nservices = [\"c0\"]\n"
+                   "[hop.h0]\naddr = \"ss+grpc://aes-256-gcm:carpw@127.0.0.1:%d/px.Tunnel/Stream?ca=%s&sni=localhost\"\n[chain.ch0]\nhops = [\"h0\"]\n"
+                   "[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n", mp[0], p_ca);
+        a_c.toml = t_c; a_c.toml_len = n; a_c.now_s = 1780272000L;
+        pid_c = sy_fork_session(px_srv_child, &a_c, p_c);
+        tk_ok(pid_c > 0 && read_line_fd(p_c[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ints(line, cp7, 1) == 1 && cp7[0] > 0, "start-client-px-of-the-middle");
+        tk_ok(test_small_reply(cp7[0], back_port, "grpc-grpc", 300), "middle-px-grpc-to-grpc-small-reply");
+        tk_ok(test_uplink_fixed_slow_reader(cp7[0], back_port, b_fds[0], "grpc-grpc", UP_N, 1),
+              "middle-px-grpc-to-grpc-upload-to-a-slow-reader-every-byte");
+        stop_child(pid_c, p_c[0]);
+        stop_child(pid_m, p_m[0]);
+        mm_free(t_m);
+        mm_free(t_c);
+    }
+
+    {
+        unsigned char *il = 0;
+        int64_t iln = 0;
+        long k, held = 0, spin = 0, paced = 0, after_paced = 0;
+        int ran = 0;
+        if (sy_read_file(p_idle, &il, &iln, 1 << 20) == 0 && il) {
+            for (k = 0; k + 13 <= (long)iln; k++) {
+                if (mm_same(il + k, "PX_IDLE_HELD ", 13) || mm_same(il + k, "PX_IDLE_SPIN ", 13)) {
+                    /* the first few such lines go into the report: the file stays on the host */
+                    if (held + spin < 4) {
+                        char hl[401];
+                        long e = 0;
+                        while (k + e < (long)iln && il[k + e] != '\n' && e < 400) { hl[e] = (char)il[k + e]; e++; }
+                        hl[e] = 0;
+                        sy_eprintf("UPWAIT_FAIL %s\n", hl);
+                    }
+                }
+                /* a paced flow is no failure of this case, but when a slow-reader case has failed
+                   it says which px waited for what: its lines and the state lines after them */
+                if (tk_failed() && (k == 0 || il[k - 1] == '\n') &&
+                    (mm_same(il + k, "PX_IDLE_PACED", 13) || (after_paced > 0 && mm_same(il + k, "PX_IDLE_STATE", 13)))) {
+                    char hl[901];
+                    long e = 0;
+                    if (mm_same(il + k, "PX_IDLE_PACED", 13)) { paced++; after_paced = paced <= 12 ? 8 : 0; }
+                    else after_paced--;
+                    if (paced <= 12) {
+                        while (k + e < (long)iln && il[k + e] != '\n' && e < 900) { hl[e] = (char)il[k + e]; e++; }
+                        hl[e] = 0;
+                        sy_eprintf("UPWAIT_INFO %s\n", hl);
+                    }
+                }
+                if (mm_same(il + k, "PX_IDLE_HELD ", 13)) held++;
+                if (mm_same(il + k, "PX_IDLE_SPIN ", 13)) spin++;
+                if (mm_same(il + k, "PX_IDLE_CHECK", 13)) ran = 1;
+            }
+            mm_free(il);
+        }
+        if (held || spin || !ran) sy_eprintf("UPWAIT_FAIL before-sleep check: ran=%d held=%ld spin=%ld (%s)\n", ran, held, spin, p_idle);
+        else sy_unlink(p_idle);
+        tk_ok(ran && held == 0 && spin == 0, "px-processes-held-nothing-and-did-not-spin");
+    }
+    stop_child(c_pid, c_fds[0]);
+    stop_child(s_pid, s_fds[0]);
+    stop_child(b_pid, b_fds[0]);
+    sy_unlink(p_ca);
+    sy_unlink(p_chain);
+    sy_unlink(p_key);
+    mm_free(srv_toml);
+    mm_free(cli_toml);
+    return tk_end("PX_UPWAIT", 0);
+}
