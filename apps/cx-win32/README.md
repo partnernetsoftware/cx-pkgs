@@ -617,6 +617,18 @@ What was tried, and what each still needs (December 2026):
 | clang-format 19.1.5 (PyPI wheel: Visual C++ with the runtime DLLs) | does not start: it needs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` (the C++ library and C++ exceptions), which are not written here |
 
 
+## WinHTTP
+
+`winhttp.dll` answers one request at a time, without callbacks: `WinHttpOpen`, `WinHttpSetTimeouts`,
+`WinHttpConnect`, `WinHttpOpenRequest`, `WinHttpAddRequestHeaders`, `WinHttpSendRequest`,
+`WinHttpReceiveResponse`, `WinHttpQueryHeaders`, `WinHttpQueryDataAvailable`, `WinHttpReadData`,
+`WinHttpCloseHandle`. The request is HTTP/1.1 over the runner's Winsock calls; an answer with a length, a
+chunked answer and one that ends at the close are read. With `WINHTTP_FLAG_SECURE` the bytes go through the
+Schannel calls of the next section, with the same trust rules; a certificate that does not verify ends
+`WinHttpSendRequest` with `ERROR_WINHTTP_SECURE_FAILURE`. Named and refused for now: the asynchronous mode, a
+named proxy, a body sent later through `WinHttpWriteData`, request header queries, the options.
+`pkgs/win/check-winhttp.cx` asks the plain http questions of real Windows.
+
 ## Schannel
 
 The security package `Microsoft Unified Security Protocol Provider` (also asked for as `Schannel`) is there for
