@@ -48,6 +48,12 @@
 #pragma cx use font.sfnt
 #pragma cx use font.raster
 #pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.x509
+#pragma cx use crypto.record
+#pragma cx use crypto.tls12
+#pragma cx use http.httperr
+#pragma cx use http.x509chain
+#pragma cx use http.tlsconn
 
 typedef unsigned long U;
 typedef unsigned short W16;
@@ -3733,7 +3739,8 @@ static U k_OpenEventA(U *a) {
  * wait has a thread of its own, which waits in short turns so that UnregisterWait is noticed, and calls
  * CALLBACK(context, timed out) with no lock held, again and again unless it was asked for once only. */
 struct w3_rw { U h, cb, ctx; unsigned ms; int once; volatile int stop; int done, gone;
-    int timer; unsigned period; U queue; volatile int incb; };  /* timer: a timer-queue timer (first after ms, then every period ms) */
+    int timer; unsigned period; U queue; volatile int incb;
+    U (*host)(void *); void *harg; };      /* host: a job of the runner's own that the thread runs instead of waiting (Schannel's handshake) */  /* timer: a timer-queue timer (first after ms, then every period ms) */
 static int w3_wait_try(U h, int consume);
 /* ---- wait completion packets (ntdll): when the object a packet is tied to becomes signalled, one packet goes to
    a completion port; one shot. The Go runtime ties each thread's timer to its poller's port this way. ---- */
@@ -3813,6 +3820,14 @@ static U n_NtCancelWaitCompletionPacket(U *a) {
 static U w3_wait_many(U n, U *hs, int all, unsigned ms);
 static U w3_rw_run(void *rw) {
     struct w3_rw *w = (struct w3_rw *)rw;
+    if (w->host) {
+        U r = w->host(w->harg);
+        w3_big_lock();
+        w->done = 1;
+        if (w->gone) free(w);
+        w3_big_unlock();
+        return r;
+    }
     if (w->timer) {
         U next = w3_mono_ns() + (U)w->ms * 1000000UL;
         for (;;) {
@@ -7704,7 +7719,25 @@ static U w3_nt_path(U root, const W16 *name, long nb, char *hp) {
         if (k + n + 2 >= W3_PATH) return 0xC0000033UL;
         if (wp[k - 1] != '\\') wp[k++] = '\\';
         w3_copy(wp + k, rel, n + 1);
+        w3_copy(rel, hp, W3_PATH);                                    /* the directory's host path as it is now */
+        k = 0; while (rel[k]) k++;
         if (w3_path_h(wp, hp) < 0) return 0xC000003AUL;
+        /* A directory handle names the directory, not its path: when the name resolved below the directory's own
+           host path, go through the descriptor, so a rename of the directory (or a link put in its place) between
+           the two steps cannot lead the open elsewhere. */
+        {
+            long j = 0;
+            while (j < k && hp[j] == rel[j]) j++;
+            if (j == k && k > 1 && hp[k] == '/') {
+                char t[W3_PATH];
+                long m = 0, q = 0;
+                const char *pre = "/proc/self/fd/";
+                while (pre[m]) { t[m] = pre[m]; m++; }
+                m += w3_utoa(t + m, (U)w3_h2fd(root), 10);
+                while (hp[k + q]) q++;
+                if (m + q + 1 < W3_PATH) { w3_copy(t + m, hp + k, q + 1); w3_copy(hp, t, m + q + 1); }
+            }
+        }
     }
     (void)st;
     return 0;
@@ -18132,10 +18165,378 @@ static U s_WSAAddressToStringA(U *a) {
     return 0;
 }
 
-/* The environment has no security packages (no Kerberos, NTLM or Negotiate): asking for credentials says so, and
-   a client goes on to its other ways of signing in. */
-static U sc_AcquireCredentialsHandle(U *a) { if (a[7]) { w3_st64((void *)a[7], 0); w3_st64((void *)(a[7] + 8), 0); } return 0x80090305UL; }   /* SEC_E_SECPKG_NOT_FOUND */
-static U sc_FreeCredentialsHandle(U *a) { (void)a; return 0x80090301UL; }   /* SEC_E_INVALID_HANDLE: none was ever given out */
+/* ---- Schannel: TLS through the SSPI calls ----
+   The security package "Microsoft Unified Security Protocol Provider" (also asked for as "Schannel") is this
+   repository's own TLS client (http.tlsconn: TLS 1.3, and 1.2 when the server chooses it). It always checks the
+   server's certificate and name against the roots of the environment: the host's system roots, and the PEM file
+   Windows\System32\config\cx-roots.pem under the environment when there is one. Outbound (client) credentials
+   only, without a client certificate.
+
+   An SSPI caller moves the bytes itself, and the TLS client reads a descriptor, so a context owns a socket pair:
+   tokens from the caller go into one end, and the handshake runs on the other end in a helper thread. The heap
+   is not safe across host threads outside the big lock, so the two never run together: InitializeSecurityContext
+   keeps the lock and waits until the helper has finished or sleeps on an empty socket, and only then takes what
+   the helper wrote as the output token. After the handshake there is no thread: EncryptMessage and
+   DecryptMessage seal and open one record with the connection's keys.
+
+   Not here, and ended by name: manual certificate validation (the TLS client cannot skip its own), client
+   certificates, server-side contexts, renegotiation and key updates. Revocation is not checked: a caller that
+   asks for a revocation check and does not allow it to be unavailable gets CRYPT_E_NO_REVOCATION_CHECK, as
+   Windows gives when it cannot reach a revocation source. */
+#define W3_SCH_CRED 0x4358534343524544UL
+#define W3_SCH_CTX 0x4358534343545854UL
+struct w3_schcred { U magic; unsigned flags; };
+struct w3_sch {
+    U magic;
+    int a, b;                                   /* the socket pair: a is the caller's end, b the TLS client's */
+    volatile int started, go, done;
+    int rc, ok, shut, closed, norevoke;
+    long tid;
+    unsigned req;
+    int nalpn;
+    char host[256], alpn[4][64], err[160];
+    unsigned char ip[16]; int iplen;
+    const char *alpnp[4];
+    HcTlsConn tc;
+};
+static HcTrustStore g_sch_trust;
+static int g_sch_trust_state;                   /* 0 not loaded, 1 loaded, -1 could not be loaded */
+static int w3_sch_trust(void) {
+    char hp[W3_PATH], *pem;
+    long n;
+    if (g_sch_trust_state) return g_sch_trust_state;
+    hc_trust_init(&g_sch_trust);
+    g_sch_trust_state = hc_trust_load_system(&g_sch_trust) < 0 ? -1 : 1;
+    if (w3_path_h("C:\\Windows\\System32\\config\\cx-roots.pem", hp) >= 0) {
+        pem = (char *)malloc(1 << 20);
+        n = pem ? w3_slurp(hp, pem, 1 << 20) : -1;
+        if (n > 0) g_sch_trust_state = hc_trust_load_pem_strict(&g_sch_trust, pem, n) < 0 ? -1 : 1;
+        free(pem);
+    }
+    return g_sch_trust_state;
+}
+static void w3_sch_nap(void) { long ts[2]; ts[0] = 0; ts[1] = 200000; XS(LX_nanosleep, ts, 0, 0, 0, 0); }
+static U w3_sch_job(void *p) {
+    struct w3_sch *s = (struct w3_sch *)p;
+    cs_x509_identity peer;
+    s->tid = XS(LX_gettid, 0, 0, 0, 0, 0);
+    s->started = 1;
+    while (!s->go) w3_sch_nap();
+    peer.dns = s->host; peer.ip = 0; peer.ip_len = 0;
+    if (s->iplen) { peer.dns = 0; peer.ip = s->ip; peer.ip_len = s->iplen; }   /* an address is checked against the certificate's addresses, not its names */
+    if (s->nalpn) s->rc = hc_tls_handshake_identity_alpn(&s->tc, s->b, &peer, 60000, 0, 0, &g_sch_trust, s->alpnp, s->nalpn, s->err, sizeof s->err);
+    else s->rc = hc_tls_handshake_identity(&s->tc, s->b, &peer, 60000, 0, 0, &g_sch_trust, s->err, sizeof s->err);
+    s->done = 1;
+    return 0;
+}
+/* has the helper finished, or does it sleep with nothing left to read? */
+static int w3_sch_idle(struct w3_sch *s) {
+    char pth[64], st[256];
+    int pend = 0;
+    long fd, n, i;
+    if (s->done) return 1;
+    if (XS(LX_ioctl, s->b, 0x541B, &pend, 0, 0) < 0 || pend) return 0;        /* FIONREAD */
+    n = w3_len("/proc/self/task/");
+    w3_copy(pth, "/proc/self/task/", n);
+    n += w3_utoa(pth + n, (U)s->tid, 10);
+    w3_copy(pth + n, "/stat", 6);
+    fd = XS(LX_openat, -100, pth, 0, 0, 0);
+    if (fd < 0) return 0;
+    n = XS(LX_read, fd, st, sizeof st - 1, 0, 0);
+    XS(LX_close, fd, 0, 0, 0, 0);
+    for (i = n - 1; i > 0 && st[i] != ')'; i--) { }
+    return i > 0 && i + 2 < n && st[i + 2] == 'S';
+}
+static int w3_sch_settle(struct w3_sch *s) {
+    U end = w3_mono_ns() + 90000000000UL;
+    int calm = 0;
+    while (calm < 2) {
+        if (s->done) return 1;
+        calm = w3_sch_idle(s) ? calm + 1 : 0;
+        if (w3_mono_ns() > end) return 0;
+        w3_sch_nap();
+    }
+    return 1;
+}
+static struct w3_sch *w3_sch_of(U ph) {
+    struct w3_sch *s;
+    if (!ph || w3_ld64((void *)(ph + 8)) != W3_SCH_CTX) return 0;
+    s = (struct w3_sch *)w3_ld64((void *)ph);
+    return s && s->magic == W3_SCH_CTX ? s : 0;
+}
+static unsigned char *w3_secbuf(U desc, unsigned type, int nth) {              /* the NTH buffer of TYPE in a SecBufferDesc, or 0 */
+    unsigned n;
+    unsigned char *b;
+    if (!desc) return 0;
+    n = w3_ld32((void *)(desc + 4)); b = (unsigned char *)w3_ld64((void *)(desc + 8));
+    for (unsigned i = 0; b && i < n && i < 16; i++) if (w3_ld32(b + 16 * i + 4) == type && nth-- == 0) return b + 16 * i;
+    return 0;
+}
+static U w3_sch_status(struct w3_sch *s) {
+    switch (s->rc) {
+    case HC_OK: return 0;
+    case HC_ETLS_NOTRUST: case HC_ETLS_CHAIN: return 0x80090325UL;             /* SEC_E_UNTRUSTED_ROOT */
+    case HC_ETLS_HOST: return 0x80090322UL;                                    /* SEC_E_WRONG_PRINCIPAL */
+    case HC_ETLS_EXPIRED: return 0x80090328UL;                                 /* SEC_E_CERT_EXPIRED */
+    case HC_ETLS_UNSUPPORTED: return 0x80090331UL;                             /* SEC_E_ALGORITHM_MISMATCH */
+    }
+    return 0x80090326UL;                                                       /* SEC_E_ILLEGAL_MESSAGE */
+}
+static U w3_sch_acquire(U *a, int wide) {
+    char pk[80];
+    struct w3_schcred *c;
+    unsigned ver, flags = 0;
+    if (a[7]) { w3_st64((void *)a[7], 0); w3_st64((void *)(a[7] + 8), 0); }
+    pk[0] = 0;
+    if (a[1]) { if (wide) { long n = w3_w2u((const W16 *)a[1], w3_wlen((const W16 *)a[1]), pk, sizeof pk - 1); pk[n < 0 || n >= (long)sizeof pk ? 0 : n] = 0; } else if (w3_len((const char *)a[1]) < (long)sizeof pk) w3_copy(pk, (const char *)a[1], w3_len((const char *)a[1]) + 1); }
+    if (!w3_ieq(pk, "Microsoft Unified Security Protocol Provider") && !w3_ieq(pk, "Schannel")) return 0x80090305UL;   /* SEC_E_SECPKG_NOT_FOUND: no Kerberos, NTLM or Negotiate here */
+    if ((unsigned)a[2] != 2) w3_die_arg("AcquireCredentialsHandle", "Schannel credentials that are not outbound, use", a[2]);
+    if (!a[7]) return 0x80090301UL;
+    if (a[4]) {
+        const unsigned char *d = (const unsigned char *)a[4];
+        ver = w3_ld32(d);
+        if (ver == 4) { if (w3_ld32(d + 4)) w3_die_arg("AcquireCredentialsHandle", "a client certificate, count", w3_ld32(d + 4)); flags = w3_ld32(d + 72); }
+        else if (ver == 5) { if (w3_ld32(d + 8)) w3_die_arg("AcquireCredentialsHandle", "a client certificate, count", w3_ld32(d + 8)); flags = w3_ld32(d + 52); }
+        else w3_die_arg("AcquireCredentialsHandle", "Schannel credential version", ver);
+    }
+    if (flags & 0x8) w3_die_arg("AcquireCredentialsHandle", "manual certificate validation (the TLS client here always validates), flags", flags);
+    if (flags & ~0x00401e3cU) w3_die_arg("AcquireCredentialsHandle", "Schannel credential flags", flags);
+    c = (struct w3_schcred *)calloc(1, sizeof *c);
+    if (!c) return 0x80090300UL;                                               /* SEC_E_INSUFFICIENT_MEMORY */
+    c->magic = W3_SCH_CRED; c->flags = flags;
+    w3_st64((void *)a[7], (U)c); w3_st64((void *)(a[7] + 8), W3_SCH_CRED);
+    if (a[8]) w3_st64((void *)a[8], 0x7fffffffffffffffUL);
+    return 0;
+}
+static U sc_AcquireCredentialsHandleA(U *a) { return w3_sch_acquire(a, 0); }
+static U sc_AcquireCredentialsHandleW(U *a) { return w3_sch_acquire(a, 1); }
+static U sc_FreeCredentialsHandle(U *a) {
+    struct w3_schcred *c;
+    if (!a[0] || w3_ld64((void *)(a[0] + 8)) != W3_SCH_CRED) return 0x80090301UL;   /* SEC_E_INVALID_HANDLE */
+    c = (struct w3_schcred *)w3_ld64((void *)a[0]);
+    if (!c || c->magic != W3_SCH_CRED) return 0x80090301UL;
+    c->magic = 0; free(c);
+    return 0;
+}
+static U sc_FreeContextBuffer(U *a) { free((void *)a[0]); return 0; }
+/* put N bytes into the output token of DESC: into memory of ours when the caller asked for that, else into its buffer */
+static U w3_sch_out(U desc, unsigned req, const unsigned char *p, long n) {
+    unsigned char *t = w3_secbuf(desc, 2, 0);
+    if (!t && desc && w3_ld32((void *)(desc + 4))) t = (unsigned char *)w3_ld64((void *)(desc + 8));   /* callers hand the first buffer over as an empty one */
+    if (!t) { if (n) w3_die_arg("InitializeSecurityContext", "no token buffer for output, bytes", (U)n); return 0; }
+    w3_st32(t + 4, 2);                                                          /* SECBUFFER_TOKEN */
+    if (req & 0x100) {                                                          /* ISC_REQ_ALLOCATE_MEMORY */
+        void *m = n ? malloc((U)n) : 0;
+        if (n && !m) return 0x80090300UL;
+        if (n) w3_copy(m, p, n);
+        w3_st32(t, (unsigned)n); w3_st64(t + 8, (U)m);
+        return 0;
+    }
+    if (n > (long)w3_ld32(t)) return 0x80090321UL;                             /* SEC_E_BUFFER_TOO_SMALL */
+    if (n) w3_copy((void *)w3_ld64(t + 8), p, n);
+    w3_st32(t, (unsigned)n);
+    return 0;
+}
+static U w3_sch_isc(U *a, int wide) {
+    static unsigned char tok[65536];
+    struct w3_sch *s = w3_sch_of(a[1]);
+    unsigned req = (unsigned)a[3];
+    unsigned char *in;
+    long n = 0, fed = 0, inlen = 0, r;
+    const unsigned char *ip = 0;
+    U st;
+    if (!s) {
+        struct w3_schcred *c = a[0] && w3_ld64((void *)(a[0] + 8)) == W3_SCH_CRED ? (struct w3_schcred *)w3_ld64((void *)a[0]) : 0;
+        struct w3_rw *w;
+        struct w3_obj *to;
+        int sv[2];
+        U th, cl[1];
+        unsigned char *ap;
+        if (a[1]) return 0x80090301UL;
+        if (!c || c->magic != W3_SCH_CRED) return 0x80090301UL;
+        if (!a[2] || !a[8]) w3_die_arg("InitializeSecurityContext", "no target name or no place for the new context", a[2]);
+        if (w3_sch_trust() < 0) return 0x80090304UL;                           /* SEC_E_INTERNAL_ERROR: the roots could not be read */
+        s = (struct w3_sch *)calloc(1, sizeof *s);
+        if (!s) return 0x80090300UL;
+        if (wide) { long k = w3_w2u((const W16 *)a[2], w3_wlen((const W16 *)a[2]), s->host, sizeof s->host - 1); if (k < 0 || k >= (long)sizeof s->host) k = 0; s->host[k] = 0; }
+        else if (w3_len((const char *)a[2]) < (long)sizeof s->host) w3_copy(s->host, (const char *)a[2], w3_len((const char *)a[2]) + 1);
+        if (!s->host[0]) w3_die_arg("InitializeSecurityContext", "a target name that is empty or longer than 255 bytes", a[2]);
+        {
+            const char *e, *h = s->host;
+            int plain = 1, colon = 0;
+            for (long k = 0; h[k]; k++) { if (h[k] == ':') colon = 1; else if (h[k] != '.' && (h[k] < '0' || h[k] > '9')) plain = 0; if (h[k] == '0' && h[k + 1] >= '0' && h[k + 1] <= '9' && (!k || h[k - 1] == '.')) plain = 0; }
+            if (colon) { if (w3_pton6(h, s->ip)) s->iplen = 16; }
+            else if (plain && w3_pton4(h, s->ip, &e) && !*e) s->iplen = 4;
+        }
+        ap = w3_secbuf(a[6], 18, 0);                                           /* SECBUFFER_APPLICATION_PROTOCOLS */
+        if (ap && w3_ld32(ap) >= 10) {
+            const unsigned char *q = (const unsigned char *)w3_ld64(ap + 8);
+            unsigned ln;
+            if (w3_ld32(q + 4) != 2) w3_die_arg("InitializeSecurityContext", "application protocol extension that is not ALPN", w3_ld32(q + 4));
+            ln = w3_ld16(q + 8);
+            for (unsigned o = 0; o < ln && s->nalpn < 4;) {
+                unsigned k = q[10 + o];
+                if (!k || k > 63 || o + 1 + k > ln) break;
+                w3_copy(s->alpn[s->nalpn], q + 11 + o, k); s->alpn[s->nalpn][k] = 0;
+                s->alpnp[s->nalpn] = s->alpn[s->nalpn]; s->nalpn++;
+                o += 1 + k;
+            }
+        }
+        if (XS(53, 1, 1 | 0x80000, 0, sv, 0) < 0) { free(s); return 0x80090304UL; }     /* socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC) */
+        s->magic = W3_SCH_CTX; s->a = sv[0]; s->b = sv[1]; s->req = req;
+        s->norevoke = (c->flags & 0x200) && !(c->flags & 0x1800);              /* a revocation check that may not be skipped */
+        w = (struct w3_rw *)calloc(1, sizeof *w);
+        th = w ? w3_thr_new(0, 0, 0, 0, 0) : 0;
+        if (!th) { free(w); XS(LX_close, sv[0], 0, 0, 0, 0); XS(LX_close, sv[1], 0, 0, 0, 0); free(s); return 0x80090300UL; }
+        w->host = w3_sch_job; w->harg = s; w->gone = 1;
+        to = w3_obj(th, W3_K_THR); ((struct w3_thr *)to->p)->rw = w;
+        cl[0] = th; k_CloseHandle(cl);
+        w3_big_unlock();                                                        /* the new thread takes the lock once on its way in */
+        while (!s->started) w3_sch_nap();
+        w3_big_lock();
+        s->go = 1;
+        w3_st64((void *)a[8], (U)s); w3_st64((void *)(a[8] + 8), W3_SCH_CTX);
+    } else {
+        if (s->shut == 1) {                                                     /* after ApplyControlToken(SCHANNEL_SHUTDOWN): the close_notify alert */
+            static const unsigned char cn[2] = { 1, 0 };
+            n = s->ok ? (s->tc.v12 ? cs_tls12_record_seal(&s->tc.c12.wr, 21, cn, 2, tok, sizeof tok) : cs_tls13_record_seal(&s->tc.cl.ap_write, 21, cn, 2, tok, sizeof tok)) : 0;
+            s->shut = 2;
+            if (n < 0) return 0x80090304UL;
+            if (a[10]) w3_st32((void *)a[10], req);
+            return w3_sch_out(a[9], req, tok, n);
+        }
+        if (s->ok || s->done) w3_die_arg("InitializeSecurityContext", "a context whose handshake has ended (renegotiation), result", (U)s->rc);
+        in = w3_secbuf(a[6], 2, 0);
+        if (in) { inlen = w3_ld32(in); ip = (const unsigned char *)w3_ld64(in + 8); }
+        while (fed + 5 <= inlen && fed + 5 + (long)(ip[fed + 3] << 8 | ip[fed + 4]) <= inlen) fed += 5 + (long)(ip[fed + 3] << 8 | ip[fed + 4]);   /* whole records only */
+        if (!fed) return 0x80090318UL;                                         /* SEC_E_INCOMPLETE_MESSAGE: nothing was taken */
+        for (long o = 0; o < fed;) { r = XS(44, s->a, ip + o, fed - o, 0x4000, 0); if (r == -4) continue; if (r < 0) return 0x80090304UL; o += r; }   /* sendto, MSG_NOSIGNAL */
+    }
+    if (!w3_sch_settle(s)) return 0x80090304UL;
+    for (;;) {                                                                  /* what the TLS client wrote */
+        r = XS(45, s->a, tok + n, (long)sizeof tok - n, 0x40, 0);              /* recvfrom, MSG_DONTWAIT */
+        if (r == -4) continue;
+        if (r <= 0) break;
+        n += r;
+        if (n == (long)sizeof tok) w3_die_arg("InitializeSecurityContext", "an output token longer than", (U)n);
+    }
+    if (a[10]) w3_st32((void *)a[10], req);
+    st = w3_sch_out(a[9], req, tok, n);
+    if (st) return st;
+    {
+        unsigned char *ex = w3_secbuf(a[6], 0, 0);                              /* an empty input buffer takes the note of what was not used */
+        long left = inlen - fed;
+        if (s->done && s->rc == HC_OK) {                                        /* bytes the client did not read belong to the caller again */
+            int pend = 0;
+            XS(LX_ioctl, s->b, 0x541B, &pend, 0, 0);
+            if (pend > 0) { static unsigned char sink[65536]; XS(45, s->b, sink, pend > 65536 ? 65536 : pend, 0x40, 0); left += pend; }
+        }
+        if (left > 0) { if (!ex) w3_die_arg("InitializeSecurityContext", "input left over and no buffer to say so, bytes", (U)left); w3_st32(ex, (unsigned)left); w3_st32(ex + 4, 5); }   /* SECBUFFER_EXTRA */
+    }
+    if (!s->done) return 0x00090312UL;                                          /* SEC_I_CONTINUE_NEEDED */
+    if (s->rc != HC_OK) return w3_sch_status(s);
+    if (s->norevoke) return 0x80092012UL;                                       /* CRYPT_E_NO_REVOCATION_CHECK */
+    s->ok = 1;
+    return 0;
+}
+static U sc_InitializeSecurityContextA(U *a) { return w3_sch_isc(a, 0); }
+static U sc_InitializeSecurityContextW(U *a) { return w3_sch_isc(a, 1); }
+static int w3_sch_hdr(struct w3_sch *s) { return s->tc.v12 ? 13 : 5; }       /* record header (and the explicit nonce of TLS 1.2 AES-GCM) */
+static int w3_sch_trl(struct w3_sch *s) { return s->tc.v12 ? 16 : 17; }      /* the tag, and in TLS 1.3 the content type before it */
+static U sc_EncryptMessage(U *a) {
+    static unsigned char rec[17000];
+    struct w3_sch *s = w3_sch_of(a[0]);
+    unsigned char *h = w3_secbuf(a[2], 7, 0), *d = w3_secbuf(a[2], 1, 0), *t = w3_secbuf(a[2], 6, 0);
+    long n, hn, tn, dn;
+    if (!s || !s->ok) return 0x80090301UL;
+    if (!h || !d || !t) w3_die_arg("EncryptMessage", "buffers other than a stream header, data and a stream trailer, description", a[2]);
+    dn = w3_ld32(d); hn = w3_sch_hdr(s);
+    if (dn > 16000) return 0x80090321UL;                                        /* more than cbMaximumMessage */
+    n = s->tc.v12 ? cs_tls12_record_seal(&s->tc.c12.wr, 23, (const unsigned char *)w3_ld64(d + 8), dn, rec, sizeof rec)
+                  : cs_tls13_record_seal(&s->tc.cl.ap_write, 23, (const unsigned char *)w3_ld64(d + 8), dn, rec, sizeof rec);
+    if (n < hn + dn) return 0x80090304UL;
+    tn = n - hn - dn;
+    if ((long)w3_ld32(h) < hn || (long)w3_ld32(t) < tn) return 0x80090321UL;
+    w3_copy((void *)w3_ld64(h + 8), rec, hn); w3_st32(h, (unsigned)hn);
+    w3_copy((void *)w3_ld64(d + 8), rec + hn, dn);
+    w3_copy((void *)w3_ld64(t + 8), rec + hn + dn, tn); w3_st32(t, (unsigned)tn);
+    return 0;
+}
+static U sc_DecryptMessage(U *a) {
+    static unsigned char pt[17000];
+    struct w3_sch *s = w3_sch_of(a[0]);
+    unsigned char *b = a[1] ? (unsigned char *)w3_ld64((void *)(a[1] + 8)) : 0, *in;
+    unsigned nb = a[1] ? w3_ld32((void *)(a[1] + 4)) : 0;
+    long cb, len, outn = 0, hn;
+    int inner = 0, r;
+    if (!s || !s->ok) return 0x80090301UL;
+    if (!b || nb < 4 || w3_ld32(b + 4) != 1) w3_die_arg("DecryptMessage", "buffers other than data and three empty ones, count", nb);
+    cb = w3_ld32(b); in = (unsigned char *)w3_ld64(b + 8);
+    if (cb < 5) return 0x80090318UL;                                            /* SEC_E_INCOMPLETE_MESSAGE */
+    len = in[3] << 8 | in[4];
+    if (cb < 5 + len) return 0x80090318UL;
+    if (s->tc.v12) { inner = in[0]; r = inner == 21 || inner == 22 || inner == 23 ? cs_tls12_record_open(&s->tc.c12.rd, in, 5 + len, pt, sizeof pt, &outn) : -1; }
+    else r = in[0] == 23 ? cs_tls13_record_open(&s->tc.cl.ap_read, in, 5 + len, pt, sizeof pt, &outn, &inner) : -1;
+    if (r < 0) return 0x80090330UL;                                             /* SEC_E_DECRYPT_FAILURE */
+    hn = w3_sch_hdr(s);
+    if (hn + outn > 5 + len) return 0x80090304UL;
+    if (inner == 22) {                                                          /* a handshake message after the handshake */
+        if (s->tc.v12 || outn < 1 || pt[0] != 4) w3_die_arg("DecryptMessage", "a renegotiation or key update, handshake message type", outn ? pt[0] : 0);
+        outn = 0;                                                               /* a new session ticket: nothing for the caller */
+    } else if (inner == 21) {
+        if (outn == 2 && pt[1] == 0) s->closed = 1;                             /* close_notify */
+        else return 0x80090326UL;                                               /* any other alert ends the connection */
+        outn = 0;
+    }
+    w3_copy(in + hn, pt, outn);
+    w3_st32(b, (unsigned)hn); w3_st32(b + 4, 7);                                /* stream header */
+    w3_st32(b + 16, (unsigned)outn); w3_st32(b + 20, 1); w3_st64(b + 24, (U)(in + hn));
+    w3_st32(b + 32, (unsigned)(5 + len - hn - outn)); w3_st32(b + 36, 6); w3_st64(b + 40, (U)(in + hn + outn));
+    if (cb > 5 + len) { w3_st32(b + 48, (unsigned)(cb - 5 - len)); w3_st32(b + 52, 5); w3_st64(b + 56, (U)(in + 5 + len)); }   /* SECBUFFER_EXTRA */
+    else { w3_st32(b + 48, 0); w3_st32(b + 52, 0); w3_st64(b + 56, 0); }
+    if (a[3]) w3_st32((void *)a[3], 0);
+    return s->closed ? 0x00090317UL : 0;                                        /* SEC_I_CONTEXT_EXPIRED */
+}
+static U w3_sch_query(U *a) {
+    struct w3_sch *s = w3_sch_of(a[0]);
+    unsigned char *o = (unsigned char *)a[2];
+    if (!s) return 0x80090301UL;
+    if (!o) return 0x80090308UL;                                                /* SEC_E_INVALID_TOKEN */
+    if ((unsigned)a[1] == 4) {                                                  /* SECPKG_ATTR_STREAM_SIZES. TO MEASURE: Windows' own numbers for each version */
+        if (!s->ok) return 0x80090301UL;
+        w3_st32(o, (unsigned)w3_sch_hdr(s)); w3_st32(o + 4, (unsigned)w3_sch_trl(s)); w3_st32(o + 8, 16000); w3_st32(o + 12, 4); w3_st32(o + 16, 1);
+        return 0;
+    }
+    if ((unsigned)a[1] == 35) {                                                 /* SECPKG_ATTR_APPLICATION_PROTOCOL */
+        char p[64];
+        long k = s->ok ? hc_tls_alpn(&s->tc, p, sizeof p) : 0;
+        w3_zero(o, 264);
+        if (k > 0) { w3_st32(o, 1); w3_st32(o + 4, 2); o[8] = (unsigned char)k; w3_copy(o + 9, p, k); }
+        return 0;
+    }
+    w3_die_arg("QueryContextAttributes", "attribute", a[1]);
+    return 0;
+}
+static U sc_ApplyControlToken(U *a) {
+    struct w3_sch *s = w3_sch_of(a[0]);
+    unsigned char *t = w3_secbuf(a[1], 2, 0);
+    if (!s) return 0x80090301UL;
+    if (!t || w3_ld32(t) < 4 || w3_ld32((void *)w3_ld64(t + 8)) != 1) w3_die_arg("ApplyControlToken", "a token that is not SCHANNEL_SHUTDOWN, description", a[1]);
+    if (!s->shut) s->shut = 1;
+    return 0;
+}
+static U sc_DeleteSecurityContext(U *a) {
+    struct w3_sch *s = w3_sch_of(a[0]);
+    if (!s) return 0x80090301UL;
+    XS(48, s->a, 2, 0, 0, 0);                                                   /* shutdown: a handshake still under way ends */
+    s->go = 1;
+    while (!s->done) w3_sch_nap();
+    XS(LX_close, s->a, 0, 0, 0, 0); XS(LX_close, s->b, 0, 0, 0, 0);
+    s->magic = 0;
+    w3_st64((void *)a[0], 0); w3_st64((void *)(a[0] + 8), 0);
+    free(s);
+    return 0;
+}
 /* InitSecurityInterface: the table of the SSPI entry points, in the order sspi.h gives them. Each slot is the same
    address GetProcAddress gives for that name, so a call this environment lacks ends the run by its name.
    Measured: the version word is 1, the slots sspi.h calls Reserved3 and Reserved4 are filled (they are
@@ -19622,8 +20023,8 @@ static const struct w3_api w3_api[] = {
     {"FindWindowA", u_FindWindowA}, {"FindWindowW", u_FindWindowW},
     {"CryptProtectMemory", cr_CryptProtectMemory}, {"CryptUnprotectMemory", cr_CryptProtectMemory},
     {"GetUserNameExA", sc_GetUserNameExA},
-    {"FreeCredentialsHandle", sc_FreeCredentialsHandle}, {"InitSecurityInterfaceA", sc_InitSecurityInterfaceA}, {"InitSecurityInterfaceW", sc_InitSecurityInterfaceW},
-    {"AcquireCredentialsHandleA", sc_AcquireCredentialsHandle}, {"AcquireCredentialsHandleW", sc_AcquireCredentialsHandle},
+    {"FreeCredentialsHandle", sc_FreeCredentialsHandle}, {"FreeContextBuffer", sc_FreeContextBuffer}, {"InitializeSecurityContextA", sc_InitializeSecurityContextA}, {"InitializeSecurityContextW", sc_InitializeSecurityContextW}, {"EncryptMessage", sc_EncryptMessage}, {"DecryptMessage", sc_DecryptMessage}, {"QueryContextAttributesA", w3_sch_query}, {"QueryContextAttributesW", w3_sch_query}, {"ApplyControlToken", sc_ApplyControlToken}, {"DeleteSecurityContext", sc_DeleteSecurityContext}, {"InitSecurityInterfaceA", sc_InitSecurityInterfaceA}, {"InitSecurityInterfaceW", sc_InitSecurityInterfaceW},
+    {"AcquireCredentialsHandleA", sc_AcquireCredentialsHandleA}, {"AcquireCredentialsHandleW", sc_AcquireCredentialsHandleW},
     {"WSAEventSelect", s_WSAEventSelect}, {"WSACreateEvent", s_WSACreateEvent}, {"WSACloseEvent", s_WSACloseEvent}, {"WSASetEvent", s_WSASetEvent}, {"WSAResetEvent", s_WSAResetEvent}, {"WSAWaitForMultipleEvents", s_WSAWaitForMultipleEvents}, {"WSAEnumNetworkEvents", s_WSAEnumNetworkEvents},
     {"inet_ntoa", s_inet_ntoa}, {"inet_ntop", s_inet_ntop}, {"inet_pton", s_inet_pton}, {"__WSAFDIsSet", s___WSAFDIsSet}, {"WSAAddressToStringA", s_WSAAddressToStringA},
     {"CreateEventA", k_CreateEventA}, {"SetDefaultDllDirectories", k_SetDefaultDllDirectories},

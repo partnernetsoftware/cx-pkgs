@@ -117,7 +117,11 @@ is about 40 bytes per line, beside the files' bytes.
 
 ## Verification
 
-`cx apps/cxdiff/tests/check-cxdiff.cx --` (offline), 154 checks:
+`cx apps/cxdiff/tests/check-cxdiff.cx --` (offline) with `check-cxdiff-random.cx` and
+`check-cxdiff-random2.cx` beside it, 155 checks in all. The two others run the random pairs of
+that same program (it takes `CXDIFF_CHECK_PART=random`, `random2` or `all`): the pairs start
+`cxdiff` 2,030 times, and where starting a process is slow the three parts need a time limit
+each.
 - **Table:** 107 cases built from the standard's text, covering every format, `-b`, ranges and context merging, missing newlines, lone `.` lines, directories, standard input, errors and option syntax.
 - **Replay:** 290 random pairs of files (three generators, fixed seeds). The output in each of seven formats (default, `-u`, `-c`, `-e`, `-f`, `-U0`, `-C1`) is applied to file1 by appliers written in the suite, and must give file2. The default format must change exactly n + m - 2*LCS lines, with the LCS from a quadratic table in the suite.
 - **Links, special files and binary files:** links followed, a link loop reported, a FIFO not opened, NUL files.
