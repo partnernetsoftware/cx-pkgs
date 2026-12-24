@@ -1914,9 +1914,11 @@ than the others, had room for three more; the part brought five. Linux and macOS
 x86_64 had room for a few beyond that, so the check passed there and only the cross-build
 said no. What I did: three types that had the same members as another one became another
 name for it (`#define cb_line bsv_str`; a `typedef` of the other type did not reliably
-free the place). That leaves room for one. Eleven modules each have their own growing
-byte buffer with the same four members, which is ten more to win when the next part
-needs them, at the price of a module they all use.
+free the place). That left room for one. Ten modules each had their own growing byte
+buffer with the same four members; they now share one type, `bun_bytes` in
+`bun/bytes.cx`, a module with nothing from upstream in it that exists only for this
+limit. An exported function may not name its type through a macro, so the modules use
+the shared name itself. Room on Windows x86_64 now: ten struct types.
 
 A C compiler's limits are allowed to exist (C99 5.2.4.1 asks for 1,023 members and 127
 nesting levels, and says nothing of the number of types), but 256 is small for a program
