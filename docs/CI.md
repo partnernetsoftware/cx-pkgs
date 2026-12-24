@@ -110,6 +110,17 @@ at a time and rebuilt after each merge. The two generated ones are no longer com
 | `index.tsv` | version, tier, deps, desc by hand; sha256 column by `tools/gen-index.cx -- --write` | still committed (it is the registry). After a rebase conflict take either side, then run `gen-index.cx -- --write`: the sha256 of every row is recomputed from the files, nothing to redo by hand |
 | `facts/test-replacements.tsv`, `facts/apps-case-known-break.tsv`, `facts/ci-ledger-moves.tsv` | by hand, appended | still committed; append-only, re-add your rows last on rebase |
 
+A row in `facts/test-replacements.tsv` that replaces a deleted test case names the deleting commit in its 4th
+column. Squash-merging a PR replaces every commit of it, so a row with the sha of a PR commit passes in the PR
+and refuses on main (every branch that contains the squash fails the static gates). Bind such a row to the
+deleted text instead: put `h:<16 hex>` in the 4th column. The value is the FNV-1a hash of the lines the commit
+deleted from the file; `tools/check-no-test-shrink.cx` prints it as `HINT ... h:<hash>` when it refuses a
+deletion, so run it once, copy the value into the row and run it again. A row of this kind covers every commit
+whose deleted lines in that file hash the same, and all other rules of the gate (the case is in the deleted
+lines, the replacement exists, a verifier is named, exactly four columns) apply to it unchanged; a deletion
+without such a row is refused as before. A row with a commit sha still works for a PR that is merged with a merge
+commit.
+
 Rules:
 
 1. Never commit `docs/api/` or `facts/ci-test-ledger.tsv`. If your branch still has them from
