@@ -1,0 +1,564 @@
+/* Checks pkgs/proc/super.cx with a supervisor in a process of its own and the client in another one:
+   a supervisor that is only a supervisor is what a web program runs, and sup_reload blocks the process it
+   runs in, so a client in that process (check-super.cx) cannot show what a reload does to requests that
+   arrive while it runs. Here the test program starts itself again as the supervisor ("svc"), which starts
+   workers (itself again, "worker") and takes commands on a control port; the first process sends a steady
+   stream of requests over a worker kill, a normal reload and a reload that is refused.
+   - kill: requests in flight at a killed worker may fail, no others; the worker comes back
+   - reload: every request of the stream is answered exactly once, old and new workers both seen
+   - refused reload (the process table is filled with sleepers, so 36 more do not fit, whatever its size): every request answered,
+     the running set untouched
+   - start-up messages (sup_send while a worker is still starting): where the channel is late (Windows) at
+     most 64 messages and 65531 bytes each are kept and delivered in order, a message kept for a worker
+     that dies first is not given to its next incarnation; where the channel exists from the start
+     (Unix) everything is delivered
+   Prints CHECK_SUPER_TRAFFIC failed=N. */
+#pragma cx use sys.fs
+#pragma cx use sys.fd
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.net
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.aio
+#pragma cx use sys.poll
+#pragma cx use testx.check
+#pragma cx use ipc.chan
+#pragma cx use proc.super
+
+static char g_self[1024];
+
+static long now_ms(void) { return (long)(sy_mono_ns() / 1000000); }
+
+/* ================= worker ================= */
+
+enum { WCONN = 64, WLINE = 64 };
+typedef struct wconn {
+    sy_aio_op_t op, top;
+    int fd, live, n;
+    char buf[WLINE], out[WLINE + 32];
+} wconn_t;
+
+static wconn_t g_wc[WCONN];
+static sy_aio_op_t g_wacc;
+static int g_wlfd, g_wopen, g_wdraining, g_wacc_live;
+static wrk_t g_w;
+
+static void w_maybe_exit(sy_aio_t *L) {
+    if (g_wdraining && g_wopen == 0 && !g_wacc_live) sy_aio_stop(L);
+}
+static void w_done(sy_aio_t *L, wconn_t *c) {
+    sy_aio_close(L, c->fd);
+    c->live = 0;
+    g_wopen--;
+    w_maybe_exit(L);
+}
+static void w_wrote(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)op; (void)res;
+    w_done(L, (wconn_t *)ctx);
+}
+static void w_answer(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    wconn_t *c = (wconn_t *)ctx;
+    (void)op; (void)res;
+    snprintf(c->out, sizeof c->out, "pong %d %s", sy_pid(), c->buf + 4);
+    sy_aio_write(L, &c->op, c->fd, c->out, (long)strlen(c->out), w_wrote, c);
+}
+static void w_read(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    wconn_t *c = (wconn_t *)ctx;
+    (void)op;
+    if (res <= 0) { w_done(L, c); return; }
+    c->n += (int)res;
+    c->buf[c->n] = 0;
+    if (!strchr(c->buf, '\n')) {
+        if (c->n >= WLINE - 1) { w_done(L, c); return; }
+        sy_aio_read(L, &c->op, c->fd, c->buf + c->n, WLINE - 1 - c->n, w_read, c);
+        return;
+    }
+    sy_aio_timer(L, &c->top, 30, 0, w_answer, c);   /* a request takes 30 ms to serve */
+}
+static void w_accept(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    int i;
+    (void)ctx;
+    g_wacc_live = 0;
+    if (res >= 0) {
+        for (i = 0; i < WCONN; i++) if (!g_wc[i].live) break;
+        if (i == WCONN) sy_aio_close(L, (int)res);
+        else {
+            wconn_t *c = &g_wc[i];
+            memset(c, 0, sizeof *c);
+            c->fd = (int)res;
+            c->live = 1;
+            g_wopen++;
+            sy_aio_read(L, &c->op, c->fd, c->buf, WLINE - 1, w_read, c);
+        }
+    }
+    if (res == -ECANCELED || g_wdraining) { w_maybe_exit(L); return; }
+    if (sy_aio_accept(L, op, g_wlfd, 0, w_accept, 0) == 0) g_wacc_live = 1;
+}
+static void w_drain(sy_aio_t *L, void *ctx) {
+    (void)ctx;
+    g_wdraining = 1;
+    if (g_wacc_live) sy_aio_cancel(L, &g_wacc);
+    w_maybe_exit(L);
+}
+static void w_echo_msg(const void *buf, long n, void *ctx) {
+    (void)ctx;
+    (void)wrk_send(&g_w, buf, n);   /* every message of the supervisor goes back to it */
+}
+
+/* modes: "echo"; "sleep" (does nothing for two minutes: fills the process table); "slowecho" (700 ms before it connects back); "diefirst" (the first one that finds no marker
+   file makes it and ends before it connects back) */
+static int worker_main(const char *mode, const char *marker) {
+    sy_aio_t *L;
+    if (strcmp(mode, "diefirst") == 0) {
+        FILE *f = fopen(marker, "r");
+        if (!f) {
+            f = fopen(marker, "w");
+            if (f) fclose(f);
+            (void)sy_sleep_ms(300);   /* long enough for the supervisor to have sent its message */
+            return 0;
+        }
+        fclose(f);
+    }
+    if (strcmp(mode, "sleep") == 0) { (void)sy_sleep_ms(120000); return 0; }
+    if (strcmp(mode, "slowecho") == 0) (void)sy_sleep_ms(700);
+    if (wrk_init(&g_w) < 0) return 90;
+    if (sy_aio_new(&L, SY_AIO_BACKEND_AUTO) < 0) return 91;
+    if (wrk_attach(&g_w, L, w_drain, w_echo_msg, 0) < 0) return 92;
+    if (g_w.nlisten > 0) {
+        g_wlfd = g_w.listen_fd[0];
+        if (sy_aio_accept(L, &g_wacc, g_wlfd, 0, w_accept, 0) == 0) g_wacc_live = 1;
+    }
+    wrk_ready(&g_w);
+    sy_aio_run(L);
+    return 0;
+}
+
+/* ================= supervisor process ================= */
+
+static char g_echo[1024];
+static int g_echon, g_echocount;
+static int g_done;
+static sy_child_t g_fill[400];
+static int g_nfill;
+static void echo_cb(sup_t *s, int slot, int gen, const void *buf, long n, void *ctx) {
+    (void)s; (void)slot; (void)gen; (void)ctx;
+    g_echocount++;
+    if (n > 0 && n < 8 && g_echon + n + 1 < (int)sizeof g_echo) {
+        memcpy(g_echo + g_echon, buf, (size_t)n);
+        g_echon += (int)n;
+        g_echo[g_echon++] = ',';
+        g_echo[g_echon] = 0;
+    }
+}
+static void done_cb(sup_t *s, void *ctx) { (void)s; (void)ctx; g_done = 1; }
+static void quiet_log(sup_t *s, const char *line, void *ctx) { (void)s; (void)line; (void)ctx; }
+
+static int svc_line(int fd, char *line, int cap) {
+    int n = 0;
+    sy_deadline_t d = sy_deadline_in(3000);
+    while (n < cap - 1) {
+        long r = sy_tcp_recv_until(fd, line + n, 1, d);
+        if (r <= 0) break;
+        if (line[n] == '\n') break;
+        n++;
+    }
+    line[n] = 0;
+    return n;
+}
+
+static void svc_reply(int fd, const char *s) {
+    (void)sy_tcp_send_until(fd, s, (long)strlen(s), sy_deadline_in(3000));
+}
+
+/* fill the process table with sleepers until a spawn is refused, whatever its size is */
+static int svc_fill(void) {
+    char *a[4];
+    a[0] = g_self; a[1] = "worker"; a[2] = "sleep"; a[3] = 0;
+    while (g_nfill < 400) {
+        sy_spawn_t o;
+        sy_spawn_init(&o);
+        o.argv = a;
+        o.flags |= SY_SPAWN_NO_PATH;
+        if (sy_proc_spawn(&o, &g_fill[g_nfill]) != 0) break;
+        g_nfill++;
+    }
+    return g_nfill;
+}
+
+static void svc_unfill(void) {
+    int i;
+    for (i = 0; i < g_nfill; i++) { (void)sy_signal(g_fill[i].pid, 9); (void)sy_proc_wait(&g_fill[i], 0); sy_proc_close(&g_fill[i]); }
+    g_nfill = 0;
+}
+
+/* svc P C N WORKERMODE SCRIPT MARKER */
+static int svc_main(char **argv) {
+    sy_aio_t *L;
+    sup_t *s;
+    sup_cfg_t cfg;
+    char *wargv[5];
+    int port = atoi(argv[2]), cport = atoi(argv[3]), n = atoi(argv[4]), lfd, cfd, cl, i;
+    const char *script = argv[6];
+    int rc_a = 0, rc_over = 0, rc_small = 0, rc_65 = 0;
+    char rep[256], line[96];
+    if (sy_self_path(g_self, (int)sizeof g_self) < 0) return 80;
+    lfd = sy_tcp_listen(port, 256);
+    cl = sy_tcp_listen(cport, 8);
+    if (lfd < 0 || cl < 0) return 81;
+    sy_aio_new(&L, SY_AIO_BACKEND_AUTO);
+    wargv[0] = g_self; wargv[1] = "worker"; wargv[2] = argv[5]; wargv[3] = argv[7]; wargv[4] = 0;
+    sup_cfg_init(&cfg);
+    cfg.argv = wargv;
+    cfg.nworkers = n;
+    cfg.nlisten = 1;
+    cfg.listen_fd[0] = lfd;
+    cfg.on_msg = echo_cb;
+    cfg.on_done = done_cb;
+    cfg.log = getenv("SUP_VERBOSE") ? 0 : quiet_log;
+    cfg.drain_ms = 2000;
+    cfg.ready_ms = 15000;
+    cfg.backoff_min_ms = 50;
+    cfg.backoff_max_ms = 400;
+    if (sup_new(&s, L, &cfg) < 0) return 82;
+    if (strcmp(script, "limits") == 0) {
+        static char big[65536];
+        char small[1] = { 'm' };
+        memset(big, 'x', sizeof big);
+        rc_over = sup_send(s, 0, big, 65532);          /* one byte over what a start-up queue holds */
+        for (i = 0; i < 64; i++) if (sup_send(s, 0, small, 1) != 0) rc_small++;
+        rc_65 = sup_send(s, 0, small, 1);              /* the 65th */
+    }
+    if (strcmp(script, "drop") == 0) {
+        rc_a = sup_send(s, 0, "a", 1);                 /* the worker that gets this one ends before it is ready */
+    }
+    for (;;) {
+        sy_pollfd_t pf;
+        (void)sy_aio_step(L, 5);
+        if (g_done) break;
+        pf.fd = cl; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 0) != 1) {
+            if (strcmp(script, "drop") == 0) {   /* the second incarnation is up: the message after it is the only one that may arrive */
+                sup_info_t in;
+                static int sent_b;
+                sup_info(s, &in);
+                if (!sent_b && in.restarts >= 1 && in.ready == 1) { (void)sup_send(s, 0, "b", 1); sent_b = 1; }
+            }
+            continue;
+        }
+        cfd = sy_tcp_accept(cl, 0);
+        if (cfd < 0) continue;
+        svc_line(cfd, line, (int)sizeof line);
+        if (strncmp(line, "kill ", 5) == 0) { (void)sy_signal(atoi(line + 5), 9); svc_reply(cfd, "ok\n"); }
+        else if (strcmp(line, "reload") == 0) { snprintf(rep, sizeof rep, "rc=%d\n", sup_reload(s)); svc_reply(cfd, rep); }
+        else if (strcmp(line, "fill") == 0) { snprintf(rep, sizeof rep, "filled=%d\n", svc_fill()); svc_reply(cfd, rep); }
+        else if (strcmp(line, "stop") == 0) { (void)sup_stop(s); svc_reply(cfd, "ok\n"); }
+        else if (strcmp(line, "info") == 0) {
+            sup_info_t in;
+            sup_info(s, &in);
+            snprintf(rep, sizeof rep, "gen=%d ready=%d starting=%d draining=%d restarts=%ld echoes=%d e=%s rc_over=%d rc_small=%d rc_65=%d rc_a=%d\n",
+                     in.gen, in.ready, in.starting, in.draining, in.restarts, g_echocount, g_echon ? g_echo : "-", rc_over, rc_small, rc_65, rc_a);
+            svc_reply(cfd, rep);
+        }
+        else svc_reply(cfd, "?\n");
+        (void)sy_close(cfd);
+    }
+    for (i = 0; i < 100; i++) (void)sy_aio_step(L, 5);
+    svc_unfill();
+    (void)sup_free(s);
+    return 0;
+}
+
+/* ================= test process ================= */
+
+enum { NCLI = 128 };
+typedef struct cli {
+    sy_aio_op_t op;
+    int fd, id, used, n;
+    char out[32], in[96];
+} cli_t;
+static cli_t g_cli[NCLI];
+static int g_port, g_cport, g_sent, g_ok, g_bad, g_err, g_inflight, g_next_id, g_pids[64], g_npids;
+static sy_aio_op_t g_gen;
+static int g_gen_left, g_gen_every;
+static sy_aio_t *g_L;
+
+static void note_pid(int pid) {
+    int i;
+    for (i = 0; i < g_npids; i++) if (g_pids[i] == pid) return;
+    if (g_npids < 64) g_pids[g_npids++] = pid;
+}
+static void cli_end(sy_aio_t *L, cli_t *c, int good) {
+    if (c->fd >= 0) sy_aio_close(L, c->fd);
+    c->used = 0;
+    g_inflight--;
+    if (good) g_ok++; else g_bad++;
+}
+static void cli_read(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    int pid, id;
+    if (res < 0) { g_err++; if (c->fd >= 0) sy_aio_close(L, c->fd); c->used = 0; g_inflight--; return; }
+    if (res > 0) {
+        c->n += (int)res;
+        c->in[c->n] = 0;
+        if (c->n < (int)sizeof c->in - 1 && !strchr(c->in, '\n') && strncmp(c->in, "pong ", 5) == 0) {
+            sy_aio_read(L, op, c->fd, c->in + c->n, (long)sizeof c->in - 1 - c->n, cli_read, c);   /* the worker closes after its answer */
+            return;
+        }
+    }
+    if (sscanf(c->in, "pong %d %d", &pid, &id) == 2 && id == c->id) { note_pid(pid); cli_end(L, c, 1); }
+    else cli_end(L, c, 0);
+}
+static void cli_wrote(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    if (res < 0) { g_err++; sy_aio_close(L, c->fd); c->used = 0; g_inflight--; return; }
+    sy_aio_read(L, op, c->fd, c->in, (long)sizeof c->in - 1, cli_read, c);
+}
+static void cli_connected(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    if (res < 0) { g_err++; c->used = 0; g_inflight--; return; }
+    c->fd = (int)res;
+    snprintf(c->out, sizeof c->out, "REQ %d\n", c->id);
+    sy_aio_write(L, op, c->fd, c->out, (long)strlen(c->out), cli_wrote, c);
+}
+static void cli_start(sy_aio_t *L) {
+    int i;
+    sy_addr_t a;
+    for (i = 0; i < NCLI; i++) if (!g_cli[i].used) break;
+    if (i == NCLI) return;
+    memset(&g_cli[i], 0, sizeof g_cli[i]);
+    g_cli[i].used = 1;
+    g_cli[i].fd = -1;
+    g_cli[i].id = ++g_next_id;
+    g_inflight++;
+    g_sent++;
+    sy_addr_loopback(&a, SY_AF_INET4, g_port);
+    if (sy_aio_connect(L, &g_cli[i].op, &a, cli_connected, &g_cli[i]) < 0) { g_err++; g_cli[i].used = 0; g_inflight--; }
+}
+static void gen_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)op; (void)ctx;
+    if (res < 0) return;
+    if (g_gen_left > 0) { cli_start(L); g_gen_left--; }
+    if (g_gen_left == 0) sy_aio_cancel(L, &g_gen);
+}
+static void run_load(sy_aio_t *L, int count, int every_ms) {
+    g_gen_left = count;
+    g_gen_every = every_ms;
+    sy_aio_timer(L, &g_gen, 0, every_ms, gen_tick, 0);
+}
+static void reset_counts(void) { g_sent = g_ok = g_bad = g_err = 0; g_npids = 0; }
+static int pump_until(int (*pred)(void *), void *arg, long ms) {
+    long end = now_ms() + ms;
+    while (now_ms() < end) {
+        if (pred && pred(arg)) return 1;
+        (void)sy_aio_step(g_L, 5);
+    }
+    return pred ? pred(arg) : 0;
+}
+static int p_idle(void *a) { (void)a; return g_inflight == 0 && g_gen_left == 0; }
+static int p_sent_n(void *a) { return g_sent >= (int)(long)a; }
+
+/* one command to the supervisor process; 0 and REP filled, or -1 */
+static int ctl(const char *cmd, char *rep, int cap) {
+    int fd = sy_tcp_connect(g_cport), n = 0;
+    char line[96];
+    sy_deadline_t d;
+    rep[0] = 0;
+    if (fd < 0) return -1;
+    snprintf(line, sizeof line, "%s\n", cmd);
+    if (sy_tcp_send_until(fd, line, (long)strlen(line), sy_deadline_in(3000)) < 0) { (void)sy_close(fd); return -1; }
+    d = sy_deadline_in(10000);
+    while (n < cap - 1) {
+        long r = sy_tcp_recv_until(fd, rep + n, 1, d);
+        if (r <= 0) break;
+        n += (int)r;
+        if (rep[n - 1] == '\n') break;
+    }
+    rep[n] = 0;
+    (void)sy_close(fd);
+    return n > 0 ? 0 : -1;
+}
+static int field(const char *rep, const char *key, long *out) {
+    const char *p = strstr(rep, key);
+    if (!p) return 0;
+    *out = atol(p + strlen(key));
+    return 1;
+}
+static int info_ready(void *a) {
+    char rep[256];
+    long ready = -1, starting = -1, draining = -1;
+    if (ctl("info", rep, (int)sizeof rep) < 0) return 0;
+    (void)field(rep, "ready=", &ready); (void)field(rep, "starting=", &starting); (void)field(rep, "draining=", &draining);
+    return ready == (long)a && starting == 0 && draining == 0;
+}
+static int info_restarted(void *a) {
+    char rep[256];
+    long r = 0;
+    (void)a;
+    if (ctl("info", rep, (int)sizeof rep) < 0) return 0;
+    return field(rep, "restarts=", &r) && r >= 1 && info_ready((void *)4L);
+}
+static int info_gen2(void *a) {
+    char rep[256];
+    long gen = -1;
+    (void)a;
+    if (ctl("info", rep, (int)sizeof rep) < 0) return 0;
+    (void)field(rep, "gen=", &gen);
+    return gen == 2 && info_ready((void *)(long)4);
+}
+
+static int free_port(void) {
+    int fd = sy_tcp_listen(0, 1), p;
+    if (fd < 0) return -1;
+    p = sy_tcp_port(fd);
+    (void)sy_close(fd);
+    return p;
+}
+
+static int start_svc(sy_child_t *c, int nworkers, const char *wmode, const char *script, const char *marker) {
+    sy_spawn_t o;
+    char *args[9], sp[16], sc[16], sn[16];
+    g_port = free_port();
+    g_cport = free_port();
+    if (g_port < 0 || g_cport < 0) return -1;
+    snprintf(sp, sizeof sp, "%d", g_port);
+    snprintf(sc, sizeof sc, "%d", g_cport);
+    snprintf(sn, sizeof sn, "%d", nworkers);
+    args[0] = g_self; args[1] = "svc"; args[2] = sp; args[3] = sc; args[4] = sn;
+    args[5] = (char *)wmode; args[6] = (char *)script; args[7] = (char *)marker; args[8] = 0;
+    sy_spawn_init(&o);
+    o.argv = args;
+    o.flags |= SY_SPAWN_NO_PATH;
+    return sy_proc_spawn(&o, c);
+}
+
+static int wait_exit(sy_child_t *c, long ms) {
+    long end = now_ms() + ms;
+    int ex, code, sig;
+    while (now_ms() < end) {
+        if (sy_wait_status(c->pid, 1, &ex, &code, &sig) == c->pid) return 1;
+        (void)sy_aio_step(g_L, 20);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    sy_child_t c;
+    char rep[320], cmd[48];
+    long v;
+    int i, win = 0, inflight_at_kill;
+    int nold = 0, oldp[64];
+    const char *marker = "check-super-traffic.marker";
+    if (argc >= 5 && strcmp(argv[1], "svc") == 0) return svc_main(argv);
+    if (argc >= 3 && strcmp(argv[1], "worker") == 0) return worker_main(argv[2], argc >= 4 ? argv[3] : "");
+    tk_begin("super-traffic.");
+#ifdef _WIN32
+    win = 1;
+#endif
+    if (sy_self_path(g_self, (int)sizeof g_self) < 0) { puts("CHECK_SUPER_TRAFFIC failed=1 self-path"); return 1; }
+    sy_aio_new(&g_L, SY_AIO_BACKEND_AUTO);
+
+    /* ---- four workers: kill, then a normal reload ---- */
+    tk_ok(start_svc(&c, 4, "echo", "none", marker) == 0, "svc-started");
+    tk_ok(pump_until(info_ready, (void *)4L, 20000), "four-workers-ready");
+    reset_counts();
+    run_load(g_L, 100, 5);
+    tk_ok(pump_until(p_idle, 0, 15000) && g_ok == 100 && g_bad == 0 && g_err == 0, "plain-load-all-answered");
+
+    reset_counts();
+    run_load(g_L, 300, 4);
+    pump_until(p_sent_n, (void *)60L, 8000);
+    inflight_at_kill = g_inflight;
+    snprintf(cmd, sizeof cmd, "kill %d", g_npids > 0 ? g_pids[0] : 0);
+    tk_ok(g_npids > 0 && ctl(cmd, rep, (int)sizeof rep) == 0, "kill-sent");
+    tk_ok(pump_until(p_idle, 0, 20000), "kill-load-ended");
+    /* only what was in flight at the dead worker can be lost */
+    tk_ok(g_ok + g_bad + g_err == g_sent && g_bad + g_err <= inflight_at_kill + 3, "kill-loses-only-what-was-in-flight");
+    sy_printf("INFO\tsuper-traffic.kill\tsent=%d ok=%d bad=%d err=%d inflight_at_kill=%d\n", g_sent, g_ok, g_bad, g_err, inflight_at_kill);
+    tk_ok(pump_until(info_restarted, 0, 20000), "worker-came-back-and-restart-counted");
+    reset_counts();
+    run_load(g_L, 100, 4);
+    tk_ok(pump_until(p_idle, 0, 15000) && g_ok == 100 && g_bad == 0 && g_err == 0, "after-kill-all-answered");
+
+    reset_counts();
+    run_load(g_L, 300, 4);
+    pump_until(p_sent_n, (void *)50L, 8000);
+    nold = g_npids;
+    for (i = 0; i < nold; i++) oldp[i] = g_pids[i];
+    tk_ok(ctl("reload", rep, (int)sizeof rep) == 0 && strstr(rep, "rc=0") != 0, "reload-accepted");
+    tk_ok(pump_until(p_idle, 0, 30000), "reload-load-ended");
+    tk_ok(g_ok == g_sent && g_bad == 0 && g_err == 0, "reload-every-request-answered");
+    sy_printf("INFO\tsuper-traffic.reload\tsent=%d ok=%d bad=%d err=%d pids=%d\n", g_sent, g_ok, g_bad, g_err, g_npids);
+    tk_ok(pump_until(info_gen2, 0, 20000), "reload-new-set-serves");
+    tk_ok(nold > 0, "reload-old-workers-seen");
+    /* the old set is gone and the new one answers: none of its workers is one of the old pids */
+    reset_counts();
+    run_load(g_L, 100, 4);
+    tk_ok(pump_until(p_idle, 0, 15000) && g_ok == 100 && g_bad == 0 && g_err == 0 && g_npids > 0, "reload-new-set-answers");
+    {
+        int k, j, again = 0;
+        for (k = 0; k < g_npids; k++) for (j = 0; j < nold; j++) if (g_pids[k] == oldp[j]) again++;
+        tk_ok(again == 0, "reload-new-set-has-new-pids");
+    }
+    ctl("stop", rep, (int)sizeof rep);
+    tk_ok(wait_exit(&c, 15000), "svc-ended");
+    sy_proc_close(&c);
+
+    /* ---- 36 workers: a reload does not fit and is refused before it starts ---- */
+    tk_ok(start_svc(&c, 36, "echo", "none", marker) == 0, "svc36-started");
+    tk_ok(pump_until(info_ready, (void *)36L, 60000), "thirty-six-workers-ready");
+    /* the table is filled with sleepers up to its limit, so there is no room for 36 more whatever the limit is */
+    tk_ok(ctl("fill", rep, (int)sizeof rep) == 0 && field(rep, "filled=", &v) && v > 0, "process-table-filled");
+    reset_counts();
+    run_load(g_L, 300, 4);
+    pump_until(p_sent_n, (void *)50L, 8000);
+    tk_ok(ctl("reload", rep, (int)sizeof rep) == 0 && strstr(rep, "rc=-") != 0, "refused-reload-says-so");
+    tk_ok(pump_until(p_idle, 0, 30000), "refused-load-ended");
+    tk_ok(g_ok == g_sent && g_bad == 0 && g_err == 0, "refused-reload-every-request-answered");
+    ctl("info", rep, (int)sizeof rep);
+    tk_ok(field(rep, "gen=", &v) && v == 1 && field(rep, "restarts=", &v) && v == 0 && field(rep, "draining=", &v) && v == 0, "refused-reload-set-untouched");
+    ctl("stop", rep, (int)sizeof rep);
+    tk_ok(wait_exit(&c, 30000), "svc36-ended");
+    sy_proc_close(&c);
+
+    /* ---- start-up messages: limits ---- */
+    tk_ok(start_svc(&c, 1, "slowecho", "limits", marker) == 0, "limits-svc-started");
+    tk_ok(pump_until(info_ready, (void *)1L, 20000), "limits-worker-ready");
+    {
+        long want = win ? 64 : 66, got = -1;
+        long end = now_ms() + 10000;
+        while (now_ms() < end) {
+            ctl("info", rep, (int)sizeof rep);
+            if (field(rep, "echoes=", &got) && got >= want) break;
+            (void)sy_aio_step(g_L, 50);
+        }
+        tk_ok(got == want, win ? "limits-64-kept-and-delivered" : "limits-all-delivered");
+        sy_printf("INFO\tsuper-traffic.limits\t%s", rep);
+    }
+    tk_ok(field(rep, "rc_over=", &v) && (win ? v == -EAGAIN : v == 0), win ? "limits-65532-bytes-refused" : "limits-65532-bytes-delivered");
+    tk_ok(field(rep, "rc_small=", &v) && v == 0, "limits-64-accepted");
+    tk_ok(field(rep, "rc_65=", &v) && (win ? v == -EAGAIN : v == 0), win ? "limits-65th-refused" : "limits-65th-delivered");
+    ctl("stop", rep, (int)sizeof rep);
+    tk_ok(wait_exit(&c, 15000), "limits-svc-ended");
+    sy_proc_close(&c);
+
+    /* ---- start-up message for a worker that dies first is not given to the next one ---- */
+    remove(marker);
+    tk_ok(start_svc(&c, 1, "diefirst", "drop", marker) == 0, "drop-svc-started");
+    {
+        long end = now_ms() + 20000, got = 0;
+        while (now_ms() < end) {
+            if (ctl("info", rep, (int)sizeof rep) == 0 && field(rep, "echoes=", &got) && got >= 1) break;
+            (void)sy_aio_step(g_L, 50);
+        }
+        tk_ok(got == 1 && strstr(rep, "e=b,") != 0, "drop-only-the-later-message-arrives");
+        sy_printf("INFO\tsuper-traffic.drop\t%s", rep);
+    }
+    ctl("stop", rep, (int)sizeof rep);
+    tk_ok(wait_exit(&c, 15000), "drop-svc-ended");
+    sy_proc_close(&c);
+    remove(marker);
+
+    (void)i;
+    return tk_end("CHECK_SUPER_TRAFFIC", 0);
+}
