@@ -396,7 +396,8 @@ These are the places where a pass here can still fail on Windows, or the reverse
   Not done: `TerminateThread`, thread priorities, thread pools
   (but see registered waits below), fibers (`FlsAlloc` slots exist, their callbacks run at thread
   end), named mutexes and semaphores. Waitable timers exist (no completion routine). APCs:
-  `QueueUserAPC` and the completion routine of `ReadDirectoryChangesW` queue a call for one
+  `QueueUserAPC` and the completion routines of `ReadDirectoryChangesW`, `ReadFileEx` and
+  `WriteFileEx` (pipes, and files opened with `FILE_FLAG_OVERLAPPED`) queue a call for one
   thread, which makes it in `SleepEx`, `WaitForSingleObjectEx` or `WaitForMultipleObjectsEx`
   with the alertable flag; the wait then returns `WAIT_IO_COMPLETION`. The other alertable
   waits (`MsgWaitForMultipleObjectsEx`, `WSAWaitForMultipleEvents`) do not look at the queue.

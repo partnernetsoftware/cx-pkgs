@@ -1513,6 +1513,33 @@ with such rules (4.4 MB), cx 0.5.150:
   are two texts of the rule). The Windows x86_64 build passes with the count of
   struct types unchanged.
 
+The fiftieth part, `@keyframes` (`rules/keyframes.rs`, 363 lines upstream; 298 more
+lines in `bun/cssrule.cx`). 30,000 random sheets with such rules (5.5 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.41 s | 1.62 s | 0.83 s | 0.38 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 keyframes > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.7 times optimized C on the default backend, best of
+  five runs each; all four builds give the same bytes. Tape is 14% slower than the
+  default backend on this file. 3.7 is the widest gap to optimized C among the CSS
+  parts (border-image had 3.5); where the time goes here is not measured yet.
+- Bun's own tests passing rise from 1,014 to 1,025 of 1,065. Of 174 sheets written by
+  hand before the port, 165 gave Bun's bytes at the first build and 9 are not ported;
+  none differed. The first 6,000 random sheets then found what no hand sheet had: an
+  empty keyframe is not dropped by the parser but by a later pass, and that pass does
+  not run once `revert-rule` stands anywhere in the sheet. The port had dropped it
+  while reading.
+- No new struct type, again because of F30: a keyframe is a rule of the rule struct
+  that already is there, with its selectors as two texts, and the rule's place among
+  the prefixes sits in a member that `@page` margins use for something else. With
+  room for types the selectors would be a typed list. cx v0.5.155, which lifts the
+  limit, is not out yet.
+- No compiler problem met this part. The Windows x86_64 build passes with the count
+  of struct types unchanged.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler

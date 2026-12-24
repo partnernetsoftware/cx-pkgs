@@ -1418,6 +1418,49 @@ string, and nothing more.
 `tests/vectors/css-namespace-compare.txt` keeps 3,000 sheets with Bun's answers (1,251
 written the same, 957 refused by both, 792 not ported).
 
+Part 50 ports `@keyframes` and adds the word `keyframes`: such rules, plain and under a
+prefix, their names words and strings, the selectors of their keyframes good and bad,
+declarations with what is not one between them, rules that repeat, and the rule
+inside other rules:
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 keyframes > cases.txt
+
+260,000 such sheets (seeds 3 to 15) gave 186,016 written the same, 54,607 refused by
+both, none different and 19,377 not ported. A `@keyframes` rule (`rules/keyframes.rs`)
+is a name and a list of keyframes, each a list of selectors and a block of
+declarations.
+
+- The name is a word that is not `none` or one of the words every property takes
+  (`initial`, `inherit`, `unset`, `default`, `revert`, `revert-layer`, `revert-rule`),
+  or a string. A string is written as a word (`"k"` is `k`, `"a b"` is `a\ b`) unless
+  it is one of those words; then it stays a string.
+- A selector is a percentage, `from`, `to`, or the name of a timeline range (`cover`,
+  `contain`, `entry`, `exit`, `entry-crossing`, `exit-crossing`, `scroll`) and a
+  percentage. A percentage may be `calc()`. Minified, `from` is `0%` and `100%` is
+  `to`; not minified, both stay as written.
+- Nothing in a keyframe is merged or reordered: `margin-top` and its three fellows
+  stay four declarations and `color` twice stays twice. Each value is still written
+  as its property writes it (`#ff0000` is `red`), and `!important` declarations come
+  last.
+- Upstream reads the list and the blocks with error recovery, and so does the port. A
+  keyframe whose selectors do not read is left out with its block; everything before
+  a `{` counts as its selectors, a `;` too, so `opacity:0;to{opacity:1}` is one bad
+  keyframe. An at-rule in the list is left out. In a block, what is not a declaration
+  is left out up to the next `;` (a rule inside takes the declaration after it along)
+  and an at-rule up to its `;` or with its block.
+- When minifying, a keyframe without declarations is left out, unless `revert-rule`
+  is written anywhere in the sheet. A rule that a later top-level rule repeats byte
+  for byte is cut like any other rule, so `@keyframes k` and `@keyframes "k"` with the
+  same keyframes are one.
+- The prefixes are `-webkit-`, `-moz-`, `-ms-` and `-o-`; any other is an at-rule
+  upstream does not know.
+- Not ported: a backslash in the name (Bun 1.5.0 refuses `\6b`, writes `k\62` as
+  `k62`, and refuses `k\ b`), a prefix upstream does not know, the rule inside a style
+  rule, and a keyframe that holds a property not ported yet.
+
+`tests/vectors/css-keyframes-compare.txt` keeps 3,000 sheets with Bun's answers (2,139
+written the same, 616 refused by both, 245 not ported).
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
