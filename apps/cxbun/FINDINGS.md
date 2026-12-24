@@ -870,6 +870,25 @@ The twenty-sixth part, `@supports` rules (`bun/csssup.cx`, 200 lines, from
   generator can write, and a hand-written list of hard cases found in a minute what a
   quarter of a million generated ones had not.
 
+The twenty-seventh part, `@layer` (`rules/layer.rs`; 180 lines more in `bun/cssrule.cx`,
+where the pass that runs before the minifier is now one function over a list of rules,
+as upstream's `mangle_rules` is). 60,000 random sheets with `@layer`, `@supports` and
+`@media` rules (8 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.00 s | 0.98 s | 0.61 s | 0.31 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 3 60000 layer > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.3 times optimized C, best of five runs each, Tape 3%
+  ahead; both builds give the bytes of the gcc build.
+- 64 of 65 sheets written by hand gave Bun's bytes at the first build (the last is
+  answered "not ported"), and 260,000 random ones gave no difference; the four older
+  modes were run again after the pass was rewritten, 120,000 sheets, none different.
+- No new finding. The part adds no passing case of Bun's own tests (368 before and
+  after): the rows that mention `@layer` need `@import` or properties not ported yet.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
