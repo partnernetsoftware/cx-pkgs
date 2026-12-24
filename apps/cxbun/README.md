@@ -77,6 +77,10 @@ cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_C
 cx run apps/cxbun/tests/check-cxbun-css.cx   # the CSS cases of that check, apart since part 30: CHECK_CXBUN_CSS failed=0
 ```
 
+`bun/bytes.cx` is the one module with nothing from upstream in it: the growing byte
+buffer that ten of the modules above use, one type for all of them (why it is shared:
+`FINDINGS.md`, F30).
+
 ## What is in reach and what is not
 
 Bun 1.5.0 (December 2026) is written in Rust and is MIT licensed. Its JavaScript engine is
