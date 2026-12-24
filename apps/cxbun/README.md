@@ -74,6 +74,7 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun css minify a.css                     # style rules as `bun build --minify --target=bun` writes them; `css pretty` in full
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
+cx run apps/cxbun/tests/check-cxbun-css.cx   # the CSS cases of that check, apart since part 30: CHECK_CXBUN_CSS failed=0
 ```
 
 ## What is in reach and what is not
