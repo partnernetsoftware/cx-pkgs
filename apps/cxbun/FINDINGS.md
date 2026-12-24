@@ -1213,6 +1213,37 @@ declarations (15.6 MB):
   line written for each prefix of a set.
 - No new struct type (F30): the two handlers got an array of prefix sets each.
 
+The thirty-ninth part, `border-radius` and its eight corners (`properties/
+border_radius.rs` with `Size2D` of `values/size.rs`; about 130 lines more in
+`bun/cssborder.cx` and 160 in `bun/cssrule.cx`). 30,000 random sheets of radius
+declarations (13.3 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.50 s | 2.74 s | 1.47 s | 0.74 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 radius > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.4 times optimized C, best of five runs each; all four
+  builds give the same bytes. Tape is 9% behind the default backend.
+- Why Tape trails on some of these sheets and not on others, which the three parts
+  before left open, is found: it is `strlen`. The tokenizer's test of a name against a
+  word (`bco_name_is` in `bun/csstok.cx`) calls `strlen` on the word, and a reader of
+  keyword values tries a name against a list of words one after another. `strlen` is
+  about twice as slow under Tape as on the default backend at every length (F12 has the
+  numbers). With the call taken out of that one function, Tape reads the 30,000
+  alignment sheets of the thirty-seventh part in 2.08 s instead of 2.45 s, and the
+  default backend in 2.18 s instead of 2.02 s, so the function stays as it is and the
+  finding goes to cc.
+- Bun's own tests passing rise from 913 to 920 of 1,065. Of 192 sheets written by hand
+  191 gave Bun's bytes at the first build and one holds a nested rule, which is not
+  ported; 260,000 random sheets found nothing.
+- No new struct type (F30; room on win/x86_64 stays at two). Upstream keeps the radius
+  handler as a field of the border handler; here its fields are in the border
+  handler's struct and the rule reader keeps a second value of that type for them. A
+  radius is a pointer to the tree `bun/csscalc.cx` makes, so a corner is two pointers
+  and the shorthand eight. Without the limit this would have been a struct of its own.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -1475,6 +1506,15 @@ Path code does these all day: `normalize` puts a `/` in front of its result with
 names through `memcmp`. F8 found the same for `realloc`. All of this is the libc that cx ships
 (base), so it goes to cc: word-at-a-time versions of these five would lift every text-handling
 program, not only this one.
+
+**The two backends, measured again with the thirty-ninth part** (cx 0.5.152, lnx/x86_64, the
+same program): `strlen` on 16 to 47 bytes takes 0.56 s on the default backend and 1.17 s under
+`--via-tape`, and it is about twice as slow under Tape at 1, 8 and 64 bytes as well. `memcmp`
+of equal blocks is the other way round, 0.99 s and 0.35 s, but a call of it costs more under
+Tape before the first byte is compared: 53 million calls on blocks that differ at once take
+0.14 s on the default backend and 0.52 s under Tape, some 3 ns and 10 ns a call. Both show in
+the CSS reader, where a name is tried against one short word after another (the thirty-ninth
+part above).
 
 ## F13. Tape's message for a function that is static in another module
 
