@@ -22,7 +22,10 @@ Started under an applet's name (a copy or link called `seq`, `seq.exe`), the pro
 | `head` | `-n N` / `-N` / `-n -N` (all but the last N), `-c N`, `-q`, `-v` |
 | `tail` | `-n N` / `-N` / `-n +N`, `-c N` / `-c +N`, `-q`, `-v` (no `-f`) |
 | `tee` | `-a`, `-i` |
+| `tr` | `-c -d -s -t`, ranges, classes `[:alpha:]`, `[c*n]`, `\\n`-style and octal escapes |
+| `cut` | `-b -c -f` lists (`N`, `N-M`, `-M`, `N-`), `-d`, `-s`, `--complement` |
+| `uniq` | `-c -d -u -i -f N -s N`, input operand |
 
-More applets (tr, cut, uniq, cp, mv, date, sleep, env, xargs, od, ...) follow in small steps.
+More applets (cp, mv, date, sleep, env, xargs, od, ...) follow in small steps.
 
 Verification: `cx apps/cxbox/tests/check-cxbox.cx --` (offline).
