@@ -50,6 +50,7 @@ enum {
 /* Commands are enum constants, not static ones: the tests read them from another module. */
 enum { PX_KCP_CMD_PUSH = 81, PX_KCP_CMD_ACK = 82, PX_KCP_CMD_WASK = 83, PX_KCP_CMD_WINS = 84 };
 static const int PX_KCP_OVERHEAD     = 24;
+static const int PX_KCP_WND_FIRST    = 64;   /* a new session's receive window, in segments */
 static const int PX_KCP_AEAD_OVHD    = 44;   /* 16B session salt + 12B nonce + 16B tag */
 static const unsigned long long PX_KCP_MAX_PKTS = 0x80000000ULL; /* 2^31 packets per session subkey */
 static const int PX_KCP_MTU_MIN      = 512;
@@ -317,7 +318,7 @@ int px_kcp_init(px_kcp_t *k, unsigned conv, int is_server) {
     k->fastresend = 2;
     k->nocwnd = 1;
     k->snd_wnd = 64;
-    k->rcv_wnd = 64;
+    k->rcv_wnd = PX_KCP_WND_FIRST;
     k->rmt_wnd = 64;
     k->cwnd = 64;
     k->ssthresh = 32;
@@ -622,6 +623,15 @@ static void pxk_parse_ack(px_kcp_t *k, unsigned sn) {
     }
 }
 
+/* Is the segment with this number sent and not yet acknowledged? */
+static int pxk_in_flight(px_kcp_t *k, unsigned sn) {
+    int i;
+    for (i = 0; i < k->nsnd_buf; i++) {
+        if (k->snd_buf[i].sn == sn) return k->snd_buf[i].xmit > 0;
+    }
+    return 0;
+}
+
 static void pxk_parse_fastack(px_kcp_t *k, unsigned maxack) {
     int i;
     if (pxk_itimediff(maxack, k->snd_una) < 0 || pxk_itimediff(maxack, k->snd_nxt) >= 0) return;
@@ -672,7 +682,7 @@ int px_kcp_input(px_kcp_t *k, const unsigned char *pkt, long len, long now_ms) {
     const unsigned char *buf;
     long blen, off = 0;
     unsigned prev_una, maxack = 0;
-    int flag = 0, segs = 0;
+    int flag = 0, segs = 0, ack_proves = 0;
 
     if (!k || !pkt || len <= 0 || len > PX_KCP_OUT_PKT_MAX) {
         if (k) k->dropped_bad_pkts++;
@@ -807,6 +817,12 @@ int px_kcp_input(px_kcp_t *k, const unsigned char *pkt, long len, long now_ms) {
         const unsigned char *payload = buf + off + PX_KCP_OVERHEAD;
         off += PX_KCP_OVERHEAD + slen;
 
+        /* On plain KCP the peer's address is proven only by an ACK that names a segment in flight to
+         * it (asked before una takes the segment off).  An ACK for anything else, or one sent
+         * before the server has sent anything, does not lift the reply limit.  This is a
+         * narrower door, not a lock: segment numbers start at 0, so a sender that forges an
+         * address can still guess.  Plain KCP is for trusted networks; use a cipher elsewhere. */
+        if (cmd == PX_KCP_CMD_ACK && k->is_server && !k->peer_authed && pxk_in_flight(k, sn)) ack_proves = 1;
         k->rmt_wnd = (int)wnd;
         pxk_parse_una(k, una);
         pxk_shrink_buf(k);
@@ -820,7 +836,8 @@ int px_kcp_input(px_kcp_t *k, const unsigned char *pkt, long len, long now_ms) {
                 flag = 1;
                 maxack = sn;
             }
-            if (k->is_server) k->peer_authed = 1;
+            if (k->is_server && ack_proves) k->peer_authed = 1;
+            ack_proves = 0;
         } else if (cmd == PX_KCP_CMD_PUSH) {
             if (pxk_itimediff(sn, k->rcv_nxt + (unsigned)k->rcv_wnd) < 0) {
                 if (k->nacks < PX_KCP_MAX_ACKS) {
@@ -1144,9 +1161,15 @@ long px_kcp_check(const px_kcp_t *k, long now_ms) {
  * Verifies packet framing (and per-session-salt AEAD tag if crypt != NONE) BEFORE allocating any session slot,
  * extracts the 32-bit conversation ID into CONV_OUT and 16B session salt into SALT_OUT (optional).
  * Returns 0 on valid client-to-server packet, <0 to silent-drop. */
-int px_kcp_probe_packet(int crypt, const char *psk,
-                        const unsigned char *pkt, long len,
-                        unsigned *conv_out, unsigned char salt_out[PX_KCP_SALT_LEN]) {
+/* The same probe, and whether the datagram may OPEN a session (*OPENS_OUT, optional): only when
+ * it carries data from the start of a conversation, that is a PUSH segment with payload whose
+ * sequence number lies in the first receive window.  An ACK, a window question or answer, an
+ * empty PUSH, or data from far into a conversation belongs to a session that is gone (a late
+ * packet) or was made up; a session opened for it could never deliver a byte, and a listener
+ * that opens one for each can be filled with lone 24-byte datagrams. */
+int px_kcp_probe_open(int crypt, const char *psk,
+                      const unsigned char *pkt, long len,
+                      unsigned *conv_out, unsigned char salt_out[PX_KCP_SALT_LEN], int *opens_out) {
     unsigned char plain[PX_KCP_MTU_MAX + 64];
     const unsigned char *raw;
     long raw_len;
@@ -1203,5 +1226,33 @@ int px_kcp_probe_packet(int crypt, const char *psk,
     dlen = pxk_le32(raw + 20);
     if ((long)dlen > raw_len - PX_KCP_OVERHEAD) return PX_KCP_ERR_PROTO;
     *conv_out = pxk_le32(raw);
+    if (opens_out) {
+        /* A session opens only on a datagram that is, to its last byte, data from the start of
+         * a conversation: every segment a PUSH of this conversation that acknowledges nothing
+         * (una 0: a new conversation has received nothing), lengths that end exactly at the
+         * datagram's end, and at least one segment with payload inside the first window.  An
+         * ACK, a probe, a late packet of a closed conversation (its una is past 0) or a good
+         * first segment with rubbish behind it opens nothing. */
+        long off = 0;
+        int opens = 0, clean = 1;
+        while (off < raw_len) {
+            unsigned sl;
+            if (raw_len - off < PX_KCP_OVERHEAD) { clean = 0; break; }
+            sl = pxk_le32(raw + off + 20);
+            if ((long)sl > raw_len - off - PX_KCP_OVERHEAD || pxk_le32(raw + off) != *conv_out ||
+                raw[off + 4] != PX_KCP_CMD_PUSH || pxk_le32(raw + off + 16) != 0U) { clean = 0; break; }
+            if (sl > 0 && pxk_le32(raw + off + 12) < (unsigned)PX_KCP_WND_FIRST) opens = 1;
+            off += PX_KCP_OVERHEAD + (long)sl;
+        }
+        if (!clean) opens = 0;
+        *opens_out = opens;
+    }
     return 0;
+}
+
+/* The probe without the question whether the datagram may open a session. */
+int px_kcp_probe_packet(int crypt, const char *psk,
+                        const unsigned char *pkt, long len,
+                        unsigned *conv_out, unsigned char salt_out[PX_KCP_SALT_LEN]) {
+    return px_kcp_probe_open(crypt, psk, pkt, len, conv_out, salt_out, 0);
 }
