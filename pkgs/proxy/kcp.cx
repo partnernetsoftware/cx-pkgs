@@ -50,6 +50,7 @@ enum {
 /* Commands are enum constants, not static ones: the tests read them from another module. */
 enum { PX_KCP_CMD_PUSH = 81, PX_KCP_CMD_ACK = 82, PX_KCP_CMD_WASK = 83, PX_KCP_CMD_WINS = 84 };
 static const int PX_KCP_OVERHEAD     = 24;
+static const int PX_KCP_FRG_END      = 255;  /* with len 0: the end mark; an empty message of another KCP has frg 0 */
 static const int PX_KCP_WND_FIRST    = 64;   /* a new session's receive window, in segments */
 static const int PX_KCP_AEAD_OVHD    = 44;   /* 16B session salt + 12B nonce + 16B tag */
 static const unsigned long long PX_KCP_MAX_PKTS = 0x80000000ULL; /* 2^31 packets per session subkey */
@@ -71,6 +72,7 @@ typedef struct {
     long resendts;
     int len;
     int off;
+    int end;               /* the end mark of its direction: no data, frg 255 on the wire */
     unsigned char *data;
 } px_kcp_seg_t;
 
@@ -130,6 +132,10 @@ typedef struct {
     unsigned long long rx_max_seq;
     unsigned long long rx_bitmap[16]; /* 1024-packet sliding anti-replay window */
     int closed;
+
+    /* End of stream, one mark per direction (px_kcp_send_end, px_kcp_peer_ended) */
+    int end_queued;        /* this side's mark is in the send queue or on its way */
+    int peer_end;          /* the peer's mark has been reached, in order */
 
     /* Anti-amplification tracking */
     int peer_authed;
@@ -499,11 +505,21 @@ int px_kcp_wait_snd(const px_kcp_t *k) {
     return k ? (k->nsnd_buf + k->nsnd_que) : 0;
 }
 
+/* 1 when this side's end mark is the only segment not yet acknowledged and the peer's window is
+ * open: every byte has arrived, and the mark can be sent again at any time.  When it stays
+ * unacknowledged then, its acknowledgements are being lost or the peer has gone; a peer that
+ * only reads slowly keeps data unacknowledged or its window shut, and is waited for. */
+int px_kcp_only_end_waits(const px_kcp_t *k) {
+    if (!k || k->nsnd_buf + k->nsnd_que != 1 || k->rmt_wnd <= 0) return 0;
+    return k->nsnd_buf == 1 ? (k->snd_buf[0].end != 0) : (k->snd_queue[0].end != 0);
+}
+
 /* Queue stream bytes for reliable transmission. Returns bytes queued (>=0) or -EAGAIN if queue full. */
 long px_kcp_send(px_kcp_t *k, const unsigned char *data, long len) {
     long sent = 0;
     if (!k || (!data && len > 0) || len < 0) return -EINVAL;
     if (len == 0) return 0;
+    if (k->end_queued) return -EPIPE;
     while (sent < len && k->nsnd_que < PX_KCP_MAX_SEG) {
         long rem = len - sent;
         int chunk = rem > k->mss ? k->mss : (int)rem;
@@ -518,6 +534,43 @@ long px_kcp_send(px_kcp_t *k, const unsigned char *data, long len) {
         sent += chunk;
     }
     return sent > 0 ? sent : -EAGAIN;
+}
+
+/* Ends this side's direction: an end mark goes out behind everything sent so far, as a segment
+ * of its own (no data, frg 255), so it is delivered in order and repeated until acknowledged.
+ * Returns 0 (also when already asked for), or -EAGAIN while the send queue is full: ask again.
+ * The mark has arrived when px_kcp_wait_snd is 0.  A peer that does not know the mark takes it
+ * for an empty segment and acknowledges it. */
+int px_kcp_send_end(px_kcp_t *k) {
+    px_kcp_seg_t *seg;
+    if (!k) return -EINVAL;
+    if (k->end_queued) return 0;
+    if (k->nsnd_que >= PX_KCP_MAX_SEG) return -EAGAIN;
+    seg = &k->snd_queue[k->nsnd_que++];
+    pxk_zero(seg, (long)sizeof(*seg));
+    seg->end = 1;
+    k->end_queued = 1;
+    return 0;
+}
+
+/* Segments without bytes at the head of the receive queue are taken off here, so that an end
+ * mark is seen without a read (a reader whose buffer was full at the last data byte asks
+ * px_kcp_rx_avail first, and that is 0 for the mark). */
+static void pxk_take_marks(px_kcp_t *k) {
+    while (k->nrcv_que > 0 && k->rcv_queue[0].off >= k->rcv_queue[0].len) {
+        if (k->rcv_queue[0].end) k->peer_end = 1;
+        if (k->rcv_queue[0].data) mm_free(k->rcv_queue[0].data);
+        if (k->nrcv_que > 1) {
+            mm_move(&k->rcv_queue[0], (long)sizeof(px_kcp_seg_t) * PX_KCP_MAX_SEG,
+                    &k->rcv_queue[1], (long)sizeof(px_kcp_seg_t) * (k->nrcv_que - 1));
+        }
+        k->nrcv_que--;
+    }
+}
+
+/* 1 when the peer has ended its direction and every byte before its mark has been read. */
+int px_kcp_peer_ended(const px_kcp_t *k) {
+    return k && k->peer_end && k->nrcv_que == 0;
 }
 
 /* Read ordered stream bytes from rcv_queue. Returns bytes read (>0) or -EAGAIN if empty. */
@@ -536,6 +589,7 @@ long px_kcp_recv(px_kcp_t *k, unsigned char *out, long cap) {
         seg->off += (int)take;
         got += take;
         if (seg->off >= seg->len) {
+            if (seg->end) k->peer_end = 1;
             if (seg->data) mm_free(seg->data);
             if (k->nrcv_que > 1) {
                 mm_move(&k->rcv_queue[0], (long)sizeof(px_kcp_seg_t) * PX_KCP_MAX_SEG,
@@ -557,6 +611,7 @@ long px_kcp_recv(px_kcp_t *k, unsigned char *out, long cap) {
         k->rcv_nxt++;
     }
 
+    pxk_take_marks(k);
     if (recover && k->nrcv_que < k->rcv_wnd) {
         k->probe |= 2U; /* tell peer window opened */
     }
@@ -641,9 +696,10 @@ static void pxk_parse_fastack(px_kcp_t *k, unsigned maxack) {
     }
 }
 
-static void pxk_parse_data(px_kcp_t *k, unsigned sn, const unsigned char *data, int len) {
+static void pxk_parse_data(px_kcp_t *k, unsigned sn, const unsigned char *data, int len, int end) {
     int i, pos = k->nrcv_buf;
     unsigned char *cp;
+    if (k->peer_end) return;   /* nothing follows the peer's end mark */
     if (pxk_itimediff(sn, k->rcv_nxt + (unsigned)k->rcv_wnd) >= 0 ||
         pxk_itimediff(sn, k->rcv_nxt) < 0) return;
     for (i = 0; i < k->nrcv_buf; i++) {
@@ -662,6 +718,7 @@ static void pxk_parse_data(px_kcp_t *k, unsigned sn, const unsigned char *data, 
     k->rcv_buf[pos].sn = sn;
     k->rcv_buf[pos].len = len;
     k->rcv_buf[pos].data = cp;
+    k->rcv_buf[pos].end = end;
     k->nrcv_buf++;
 
     while (k->nrcv_buf > 0 && k->nrcv_que < k->rcv_wnd && k->nrcv_que < PX_KCP_MAX_SEG) {
@@ -674,6 +731,7 @@ static void pxk_parse_data(px_kcp_t *k, unsigned sn, const unsigned char *data, 
         k->nrcv_buf--;
         k->rcv_nxt++;
     }
+    pxk_take_marks(k);
 }
 
 /* Feed one incoming UDP datagram. Silently rejects invalid/unauthenticated datagrams (0 reply bytes). */
@@ -846,7 +904,7 @@ int px_kcp_input(px_kcp_t *k, const unsigned char *pkt, long len, long now_ms) {
                     k->nacks++;
                 }
                 if (pxk_itimediff(sn, k->rcv_nxt) >= 0) {
-                    pxk_parse_data(k, sn, payload, slen);
+                    pxk_parse_data(k, sn, payload, slen, slen == 0 && payload[5 - PX_KCP_OVERHEAD] == PX_KCP_FRG_END);
                 }
             }
         } else if (cmd == PX_KCP_CMD_WASK) {
@@ -975,7 +1033,7 @@ static void pxk_flush_unvalidated(px_kcp_t *k, long now_ms, unsigned wnd) {
     seg->xmit++;
     seg->resendts = now_ms + (long)seg->rto;
     seg->ts = (unsigned)now_ms;
-    pkt_len = pxk_encode_hdr(pkt, k->conv, PX_KCP_CMD_PUSH, 0, wnd, seg->ts, seg->sn, k->rcv_nxt, (unsigned)seg->len);
+    pkt_len = pxk_encode_hdr(pkt, k->conv, PX_KCP_CMD_PUSH, seg->end ? PX_KCP_FRG_END : 0, wnd, seg->ts, seg->sn, k->rcv_nxt, (unsigned)seg->len);
     if (seg->len > 0 && seg->data) {
         mm_copy(pkt + pkt_len, max_raw - pkt_len, seg->data, seg->len);
         pkt_len += seg->len;
@@ -1093,7 +1151,7 @@ void px_kcp_flush(px_kcp_t *k, long now_ms) {
                 pkt_len = 0;
             }
             seg->ts = (unsigned)now_ms;
-            pkt_len += pxk_encode_hdr(pkt + pkt_len, k->conv, PX_KCP_CMD_PUSH, 0, wnd,
+            pkt_len += pxk_encode_hdr(pkt + pkt_len, k->conv, PX_KCP_CMD_PUSH, seg->end ? PX_KCP_FRG_END : 0, wnd,
                                       seg->ts, seg->sn, k->rcv_nxt, (unsigned)seg->len);
             if (seg->len > 0 && seg->data) {
                 mm_copy(pkt + pkt_len, max_raw - pkt_len, seg->data, seg->len);
