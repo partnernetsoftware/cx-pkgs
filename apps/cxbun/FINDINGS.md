@@ -913,6 +913,28 @@ The twenty-eighth part, `@container` (`rules/container.rs`; 60 lines more in
   ninety lines instead of a second copy of nine hundred, but nothing checks that a
   feature read under one table is never printed under the other.
 
+The twenty-ninth part, `@page` (`rules/page.rs`, 368 lines; 210 lines more in
+`bun/cssrule.cx`). 60,000 random sheets with `@page` rules among the others (9.5 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.07 s | 0.98 s | 0.64 s | 0.32 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 7 60000 page > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.3 times optimized C, best of five runs each, Tape 9%
+  ahead; both builds give the bytes of the gcc build.
+- 126 sheets written by hand (85 plain, 41 hard ones with comments and gaps in every
+  place) gave Bun's bytes or "not ported", none a different answer, and 260,000 random
+  ones gave no difference. Bun's own tests passing stay at 383: its `@page` cases set
+  `margin`, a property not ported yet.
+- No new finding about the compiler. One mistake of mine that the language let through
+  and a test caught at once: the block reader scans ahead for the end of an item with
+  the same parser object that holds the name of the token just read, so the name of a
+  margin rule was gone by the time it was looked up. In the original the name is a
+  borrowed slice the scan cannot touch; here it is a field of a struct that every
+  helper may overwrite, and nothing says which calls keep it (F6: no slices).
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
