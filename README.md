@@ -204,7 +204,7 @@ followed, loops reported), binary files, standard input and the standard's exit 
 come from Myers' linear-space algorithm (O((N+M)*D) time, O(N+M) memory) and are minimal unless a
 search passes its documented limit. `ports/diff` is a separate GNU-style port.
 See [apps/cxdiff/README.md](apps/cxdiff/README.md).
-Verification: `cx apps/cxdiff/tests/check-cxdiff.cx --` (offline).
+Verification: `cx apps/cxdiff/tests/check-cxdiff.cx --` (offline), with `check-cxdiff-random.cx` and `check-cxdiff-random2.cx` beside it for the random pairs.
 
 ### cxsort app
 

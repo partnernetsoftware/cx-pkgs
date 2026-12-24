@@ -151,7 +151,7 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 实现默认格式、`-e`、`-f`、复制上下文与统一上下文格式、`-b`、带 `-r` 的目录比较（跟随符号链接、报告目录环）、二进制文件、标准输入与规范规定的退出状态。
 差异由 Myers 线性空间算法求得（时间 O((N+M)·D)，内存 O(N+M)），除非搜索超过文档中的上限，结果都是最小的。`ports/diff` 是另一个 GNU 风格的移植。
 详见 [apps/cxdiff/README.md](apps/cxdiff/README.md)。
-验证：`cx apps/cxdiff/tests/check-cxdiff.cx --`（离线）。
+验证：`cx apps/cxdiff/tests/check-cxdiff.cx --`（离线），随机用例在同目录的 `check-cxdiff-random.cx` 和 `check-cxdiff-random2.cx` 中运行。
 
 ### cxsort 应用
 
