@@ -935,6 +935,32 @@ The twenty-ninth part, `@page` (`rules/page.rs`, 368 lines; 210 lines more in
   borrowed slice the scan cannot touch; here it is a field of a struct that every
   helper may overwrite, and nothing says which calls keep it (F6: no slices).
 
+The thirtieth part, margin, padding and inset (`properties/margin_padding.rs`, 1,225
+lines; `bun/cssbox.cx`, 150 lines, and 190 more in `bun/cssrule.cx`). 20,000 random
+sheets full of such declarations (9.1 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.72 s | 1.69 s | 1.10 s | 0.53 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 20000 box > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.2 times optimized C, best of five runs each, Tape 2%
+  ahead; both builds give the bytes of the gcc build.
+- Bun's own tests passing rise from 383 to 451 of 1,065. 111 sheets written by hand
+  gave Bun's bytes and 260,000 random ones gave no difference.
+- No new finding about the compiler. Upstream writes the 55 properties and four
+  handlers with macros over one generic handler type; here it is one table of names,
+  a family number and a role number in each declaration, and one handler function
+  that takes them (F6: no generics, again answered with a table and a flag).
+- Two things the tests found. Bun's own case 289 (`margin:0.50px /**/ min(1e30px,...)`)
+  showed a mistake that part 24 left in `bun/csscalc.cx`: a math function kept as
+  written took a comment before it into its text. It is fixed here, and `width` had
+  it too. And random sheets showed that upstream's handlers outlive a rule: the first
+  20,000 gave 42 differences, all from a rule that began with what the rule before it
+  had left (logical or physical). Nothing in the source says so in one place; it
+  follows from a flush that leaves one field alone.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
