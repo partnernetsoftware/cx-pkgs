@@ -8,6 +8,6 @@
 
 从 cx-pkgs 仓根分别构建 `ports/gzip-check/gzip-check.cx` 和 `ports/gzip-check/tests/check-gzip-check.cx`，运行检查时传入端口可执行文件的绝对路径。
 
-Windows 原生运行仍覆盖固定读块边界，但现有适配器无法按读取消费时点分两次写入。活管道短读的四项断言在 Windows 为 `UNVERIFIED`，不把其余断言通过记作整格通过。
+Windows 原生运行覆盖全部用例，包括活管道短读：`sy_pipe2` 在 Windows 上建管道，测试在子进程消费前缀后（`sy_poll` 报告读端已空）再写其余部分。检查共 36 项，无 `UNVERIFIED`。
 
 这是带固定预算的单成员校验子集，不是通用 `gzip` 的替代品。格式行为仅参考 [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)（DEFLATE 由仓内既有库处理），未使用上游工具源码；检查夹具为自制。cx-pkgs 的许可及声明仍待核定。
