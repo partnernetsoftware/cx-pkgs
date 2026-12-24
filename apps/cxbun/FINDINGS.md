@@ -1013,6 +1013,31 @@ lines, with `values/angle.rs`; `bun/cssxform.cx`, 600 lines, and 60 more in
   struct with every field any variant needs (136 bytes a function where upstream's
   largest variant, the 4x4 matrix, takes about 68).
 
+The thirty-third part, transitions and `color-scheme` (`properties/transition.rs`, 864
+lines, `values/easing.rs`, `values/time.rs`, `properties/ui.rs`; `bun/csstrans.cx`, 410
+lines, and 130 more in `bun/cssrule.cx`). 40,000 random sheets full of such
+declarations (12 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.11 s | 2.19 s | 1.31 s | 0.68 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 40000 transition > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.1 times optimized C, best of five runs each, Tape 4%
+  behind; all four builds give the same bytes.
+- Bun's own tests passing rise from 608 to 696 of 1,065. 234 sheets written by hand
+  gave Bun's bytes on the first build, vendor prefixes aside, and 260,000 random ones
+  found one thing the hand sheets had not: upstream's enum keeps the `all` it puts in
+  itself apart from one that was written, which shows only when two rules would merge.
+- No new finding about the compiler. What the language made me write by hand again
+  (F6): upstream's handler is two macros over four `Option<(SmallList<T, 1>,
+  VendorPrefix)>` fields of four element types; here the four lists are one item type
+  with every field, and a property number says which field of an item a list means.
+  The time arithmetic, like the angle arithmetic of part 32, was there already from
+  part 21: one numeric `calc()` with a unit kind as a parameter stands for upstream's
+  `Calc<V>` over five types.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
