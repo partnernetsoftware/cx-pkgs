@@ -849,6 +849,27 @@ with `@media` rules (11 MB):
   the sheet by hand while a nested list is minified, and a copy of a rule is a copy of
   the whole struct with its query inside, 136 bytes at a time.
 
+The twenty-sixth part, `@supports` rules (`bun/csssup.cx`, 200 lines, from
+`src/css/rules/supports.rs`; 60 lines more in `bun/cssrule.cx`), is the smallest so far.
+60,000 random sheets with `@supports` and `@media` rules (15 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.47 s | 1.38 s | 0.90 s | 0.44 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 3 60000 supports > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.4 times optimized C, best of five runs each, Tape 6%
+  ahead; both builds give the bytes of the gcc build.
+- The module gave Bun's bytes for the first 15 sheets at the first build. Of 33 harder
+  ones written by hand 1 differed (a comment before a condition), and the same mistake
+  was then found in part 25's media queries, which 260,000 random sheets had passed:
+  the generator never put a comment there. After the fix, 260,000 sheets of the new mode,
+  which puts a gap wherever one may stand, gave no difference.
+- No new finding about cx. One about the method: random cases prove only what the
+  generator can write, and a hand-written list of hard cases found in a minute what a
+  quarter of a million generated ones had not.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
