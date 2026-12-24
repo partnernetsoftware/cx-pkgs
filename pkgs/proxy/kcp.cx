@@ -864,6 +864,109 @@ static unsigned pxk_wnd_unused(const px_kcp_t *k) {
     return 0U;
 }
 
+/* Flush of a server whose peer has not proved yet that it receives our datagrams.
+
+   Such a server may emit no more bytes than it has received (anti-amplification), and the only
+   proof is the peer's acknowledgement of one of our PUSH segments.  The normal flush does not
+   get there after a short request: it packs the acknowledgements and a full first segment into
+   one datagram, the guard drops it, the peer has nothing left to retransmit, and the session
+   stands still for ever.  So until the proof arrives the allowance is spent on that one thing:
+   - there is data: the first segment goes alone in a datagram, with no ACK segment in front of
+     it (its own `una` acknowledges the request).  If it does not fit, it is split and one byte
+     goes, in 25 bytes; if not even that fits, nothing goes and the peer's retransmission of
+     its unacknowledged request raises the allowance.
+   - there is no data yet: acknowledgements go only while room for those 25 bytes is left.
+   Nothing here raises what is emitted above what was received: pxk_emit_dgram still decides. */
+static void pxk_flush_unvalidated(px_kcp_t *k, long now_ms, unsigned wnd) {
+    unsigned char pkt[PX_KCP_MTU_MAX];
+    long room = k->unauthed_rx_bytes - k->unauthed_tx_bytes;
+    int ovhd = k->crypt != PX_KCP_CRYPT_NONE ? PX_KCP_AEAD_OVHD : 0;
+    int max_raw = k->mtu - ovhd;
+    int pkt_len = 0, i;
+    px_kcp_seg_t *seg;
+
+    if (k->nsnd_buf == 0 && k->nsnd_que > 0) {
+        seg = &k->snd_buf[k->nsnd_buf++];
+        *seg = k->snd_queue[0];
+        if (k->nsnd_que > 1) {
+            mm_move(&k->snd_queue[0], (long)sizeof(px_kcp_seg_t) * PX_KCP_MAX_SEG,
+                    &k->snd_queue[1], (long)sizeof(px_kcp_seg_t) * (k->nsnd_que - 1));
+        }
+        k->nsnd_que--;
+        seg->sn = k->snd_nxt++;
+        seg->ts = (unsigned)now_ms;
+        seg->rto = (unsigned)k->rx_rto;
+        seg->resendts = now_ms;
+        seg->fastack = 0;
+        seg->xmit = 0;
+    }
+
+    if (k->nsnd_buf == 0) {
+        /* nothing to say yet: acknowledge, but keep room for the first byte of the answer */
+        int n = k->nacks;
+        if (k->probe & 2U) {
+            /* a window question is answered as before, in its own 24 bytes */
+            k->probe = 0;
+            pkt_len = pxk_encode_hdr(pkt, k->conv, PX_KCP_CMD_WINS, 0, wnd, 0, 0, k->rcv_nxt, 0);
+            pxk_emit_dgram(k, pkt, pkt_len);
+            return;
+        }
+        if (n <= 0) return;
+        if (n * PX_KCP_OVERHEAD > max_raw) n = max_raw / PX_KCP_OVERHEAD;
+        if ((long)n * PX_KCP_OVERHEAD + ovhd + PX_KCP_OVERHEAD + 1 + ovhd > room) return;
+        for (i = 0; i < n; i++) {
+            pkt_len += pxk_encode_hdr(pkt + pkt_len, k->conv, PX_KCP_CMD_ACK, 0, wnd,
+                                      k->acks[i].ts, k->acks[i].sn, k->rcv_nxt, 0);
+        }
+        pxk_emit_dgram(k, pkt, pkt_len);
+        if (n < k->nacks) mm_move(&k->acks[0], (long)sizeof(k->acks), &k->acks[n], (long)sizeof(k->acks[0]) * (k->nacks - n));
+        k->nacks -= n;
+        return;
+    }
+
+    seg = &k->snd_buf[0];
+    if (seg->xmit != 0 && now_ms < seg->resendts) return;
+    if (PX_KCP_OVERHEAD + seg->len + ovhd > room) {
+        /* the whole segment does not fit: one byte of it does, or nothing */
+        unsigned char *rest;
+        px_kcp_seg_t *q;
+        if (PX_KCP_OVERHEAD + 1 + ovhd > room) return;
+        if (seg->len > 1) {
+            if (k->nsnd_que >= PX_KCP_MAX_SEG) return;
+            rest = (unsigned char *)mm_alloc((long)seg->len - 1);
+            if (!rest) return;
+            mm_copy(rest, (long)seg->len - 1, seg->data + 1, (long)seg->len - 1);
+            if (k->nsnd_que > 0) {
+                mm_move(&k->snd_queue[1], (long)sizeof(px_kcp_seg_t) * (PX_KCP_MAX_SEG - 1),
+                        &k->snd_queue[0], (long)sizeof(px_kcp_seg_t) * k->nsnd_que);
+            }
+            q = &k->snd_queue[0];
+            pxk_zero(q, (long)sizeof(*q));
+            q->data = rest;
+            q->len = seg->len - 1;
+            k->nsnd_que++;
+            seg->len = 1;
+        }
+    }
+    if (seg->xmit == 0) {
+        seg->rto = (unsigned)k->rx_rto;
+    } else {
+        if (!k->nodelay) seg->rto += (unsigned)k->rx_rto;
+        else seg->rto += seg->rto / 2;
+        if ((int)seg->rto > PX_KCP_RTO_MAX) seg->rto = PX_KCP_RTO_MAX;
+    }
+    seg->xmit++;
+    seg->resendts = now_ms + (long)seg->rto;
+    seg->ts = (unsigned)now_ms;
+    pkt_len = pxk_encode_hdr(pkt, k->conv, PX_KCP_CMD_PUSH, 0, wnd, seg->ts, seg->sn, k->rcv_nxt, (unsigned)seg->len);
+    if (seg->len > 0 && seg->data) {
+        mm_copy(pkt + pkt_len, max_raw - pkt_len, seg->data, seg->len);
+        pkt_len += seg->len;
+    }
+    pxk_emit_dgram(k, pkt, pkt_len);
+    k->nacks = 0;   /* the segment's una said it */
+}
+
 void px_kcp_flush(px_kcp_t *k, long now_ms) {
     unsigned char pkt[PX_KCP_MTU_MAX];
     int pkt_len = 0;
@@ -875,6 +978,11 @@ void px_kcp_flush(px_kcp_t *k, long now_ms) {
     k->current_ms = now_ms;
     max_raw = k->mtu - (k->crypt != PX_KCP_CRYPT_NONE ? PX_KCP_AEAD_OVHD : 0);
     wnd = pxk_wnd_unused(k);
+
+    if (k->is_server && !k->peer_authed) {
+        pxk_flush_unvalidated(k, now_ms, wnd);
+        return;
+    }
 
     /* 1. Flush pending ACKs */
     for (i = 0; i < k->nacks; i++) {
