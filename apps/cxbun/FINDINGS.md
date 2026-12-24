@@ -1919,6 +1919,10 @@ backends; no version is named for that either.
 
 ## F30. 256 struct types in a program, and no more
 
+cc's answer (12-24): not staying. The fixed table of struct types in the default x86_64
+backend becomes a growing one in v0.5.155, and the refusal will name the limit. After the
+thirty-fourth part cxbun has room for three more struct types on that backend.
+
 ```c
 typedef struct { int a; } t0;
 typedef struct { int a; } t1;
