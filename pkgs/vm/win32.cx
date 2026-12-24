@@ -1364,8 +1364,13 @@ static void w3_share_closed(long fd) {
     if (g_fdside[fd]) XS(LX_close, g_fdside[fd] - 1, 0, 0, 0, 0);
     g_fdshare[fd] = 0; g_fdside[fd] = 0;
 }
+static int g_dw_n;                          /* directories watched through ReadDirectoryChangesW */
+static void w3_dw_scan(void);
+static void w3_dw_closed(long fd);
+static int w3_dw_cancel(long fd);
 static void w3_fd_closed(long fd) {
     if (fd < 0 || fd >= W3_NFD) return;
+    if (g_dw_n) w3_dw_closed(fd);
     if (g_fdshare[fd]) w3_share_closed(fd);
     if (g_pend_n) {
         w3_pend_cancel(fd, 0);
@@ -1929,7 +1934,7 @@ static U w3_create_file(const char *hp0, unsigned access, unsigned disp, unsigne
     }
     long have = w3_stat(hp, st, !nofollow);
     if (have == 0 && (disp == 2 || disp == 5) && (ST_MODE(st) & 0xf000) == 0x8000 && (ST_MODE(st) & 0200)) w3_ads_drop(hp);
-    if (flags & 0x40000000) w3_die_arg("CreateFile", "FILE_FLAG_OVERLAPPED on a file, flags", flags);
+    if ((flags & 0x40000000) && !(have == 0 && (ST_MODE(st) & 0xf000) == 0x4000)) w3_die_arg("CreateFile", "FILE_FLAG_OVERLAPPED on a file, flags", flags);   /* on a directory it is for ReadDirectoryChangesW */
     if (inherit) fl = 0;
     if (have == 0 && (ST_MODE(st) & 0xf000) == 0x4000) {              /* a directory */
         if (disp == 1) { w3_seterr(80); return W3_INVALID; }
@@ -4151,12 +4156,13 @@ static U w3_wait_many(U n, U *hs, int all, unsigned ms) {
         U ready = 0, first = n;
         if (g_pend_n) w3_pump(0);
         if (g_sel_n) w3_sel_scan(0);
+        if (g_dw_n) w3_dw_scan();
         for (U i = 0; i < n; i++) if (w3_wait_try(hs[i], 0) == 0) { ready++; if (first == n) first = i; }
         if (all ? ready == n : ready > 0) {
             if (all) { for (U i = 0; i < n; i++) w3_wait_try(hs[i], 1); return 0; }
             if (w3_wait_try(hs[first], 1) == 0) return first;         /* else another process took it first: wait on */
         }
-        if (only_ev && ms == 0xffffffffu && !g_pend_n && !g_sel_n && !g_mt) w3_die_arg("WaitFor*Object*", "wait for ever on events that no thread can set, handle", hs[0]);
+        if (only_ev && ms == 0xffffffffu && !g_pend_n && !g_sel_n && !g_dw_n && !g_mt) w3_die_arg("WaitFor*Object*", "wait for ever on events that no thread can set, handle", hs[0]);
         U now = w3_mono_ns();
         if (ms != 0xffffffffu && now >= end) return 0x102;            /* WAIT_TIMEOUT */
         long ts[2];
@@ -6355,6 +6361,8 @@ static U w3_cmd_one(char *c, U level) {
                 if (w3_ieq(word, "-n") || w3_ieq(word, "/n")) { p = w3_cmd_word(p, word, sizeof word); cnt = 0; for (const char *d = word; *d >= '0' && *d <= '9'; d++) cnt = cnt * 10 + (U)(*d - '0'); }
             }
             if (cnt > 1) w3_sleep_ms((cnt - 1) * 1000);
+        } else if (w3_ieq(word, "cls")) {                               /* a terminal is cleared; anything else gets the form feed cmd writes */
+            w3_puts(1, w3_isatty(1) ? "\x1b[2J\x1b[H" : "\f");
         } else if (w3_ieq(word, "ver")) {
             w3_puts(1, "\r\nMicrosoft Windows [Version 10.0.19045.0]\r\n");
         } else if (w3_ieq(word, "copy")) {                              /* one file to a name or into a directory */
@@ -7068,13 +7076,14 @@ static U k_GetOverlappedResult(U *a) {
 static U k_CancelIoEx(U *a) {
     long fd = w3_h2fd(a[0]);
     if (fd < 0) { w3_seterr(6); return 0; }
-    if (!w3_pend_cancel(fd, a[1])) { w3_seterr(1168); return 0; }     /* ERROR_NOT_FOUND */
+    if (!(w3_pend_cancel(fd, a[1]) + (g_dw_n ? w3_dw_cancel(fd) : 0))) { w3_seterr(1168); return 0; }     /* ERROR_NOT_FOUND */
     return 1;
 }
 static U k_CancelIo(U *a) {
     long fd = w3_h2fd(a[0]);
     if (fd < 0) { w3_seterr(6); return 0; }
     w3_pend_cancel(fd, 0);
+    if (g_dw_n) w3_dw_cancel(fd);
     return 1;
 }
 
@@ -15303,8 +15312,235 @@ static U k_SearchPathW(U *a) {
     return n;
 }
 static U k_OutputDebugStringW(U *a) { (void)a; return 0; }           /* no debugger is attached: the text goes nowhere, as on Windows */
-static U k_SleepEx(U *a) { return k_Sleep(a); }                       /* nothing here queues an APC, so an alertable wait is a wait */
-static U k_WaitForSingleObjectEx(U *a) { return k_WaitForSingleObject(a); }
+/* ---- user APCs and directory changes ----
+   An APC is a call (function, three arguments) queued for one thread; the thread makes the calls when it waits
+   alertably (SleepEx, WaitForSingleObjectEx, WaitForMultipleObjectsEx with bAlertable) and the wait then returns
+   WAIT_IO_COMPLETION. QueueUserAPC queues one; the completion routine of ReadDirectoryChangesW is another. */
+struct w3_apc { U tid, fn, a0, a1, a2; };
+enum { W3_NAPC = 64 };
+static struct w3_apc g_apc[W3_NAPC];
+static int g_apc_n;
+static void w3_apc_put(U tid, U fn, U a0, U a1, U a2) {
+    for (int i = 0; i < W3_NAPC; i++)
+        if (!g_apc[i].fn) { g_apc[i].tid = tid; g_apc[i].a0 = a0; g_apc[i].a1 = a1; g_apc[i].a2 = a2; g_apc[i].fn = fn; g_apc_n++; return; }
+    w3_die_arg("APC", "more than 64 calls queued, function", fn);
+}
+/* the calling thread makes its queued calls, oldest first; returns how many */
+static int w3_apc_run(void) {
+    U me = w3_tid();
+    int n = 0;
+    if (!g_apc_n) return 0;
+    for (int i = 0; i < W3_NAPC; i++)
+        if (g_apc[i].fn && g_apc[i].tid == me) {
+            struct w3_apc c;
+            c.fn = g_apc[i].fn; c.a0 = g_apc[i].a0; c.a1 = g_apc[i].a1; c.a2 = g_apc[i].a2;
+            g_apc[i].fn = 0; g_apc_n--; n++;
+            w3_ms(c.fn, c.a0, c.a1, c.a2, 0);
+            i = -1;                                                   /* the call may have queued or run others */
+        }
+    return n;
+}
+static U k_QueueUserAPC(U *a) {
+    struct w3_thr *t = w3_thr_of(a[1]);
+    if (!a[0]) { w3_seterr(87); return 0; }
+    if (!t && a[1] != (U)-2L) { w3_seterr(6); return 0; }
+    w3_apc_put(t ? (U)(unsigned)t->tid : w3_tid(), a[0], a[2], 0, 0);
+    return 1;
+}
+
+/* ReadDirectoryChangesW on a directory handle: an inotify descriptor per handle, with a watch on the directory and,
+   for a whole tree, on every directory below it. What the host reports is turned into FILE_NOTIFY_INFORMATION
+   records at once and kept, as Windows keeps changes between two calls; a call takes the records that fit. A
+   request with OVERLAPPED is answered later: through its event, or its completion routine as an APC of the
+   calling thread. A directory tied to a completion port is not written. */
+enum { W3_NDW = 8, W3_DW_NWD = 512 };
+struct w3_dw { long fd, ino; int subtree, over, pending, nwd; unsigned filter, len, qn; U buf, ov, fn, tid; int wd[W3_DW_NWD]; char *rel[W3_DW_NWD]; unsigned char q[32768]; };
+static struct w3_dw *g_dw[W3_NDW];
+static struct w3_dw *w3_dw_of(long fd) { for (int i = 0; i < W3_NDW; i++) if (g_dw[i] && g_dw[i]->fd == fd) return g_dw[i]; return 0; }
+/* watch the directory REL below the handle (empty for the directory itself) and, for a tree, those below it */
+static void w3_dw_add(struct w3_dw *d, const char *rel, int depth) {
+    char hp[W3_PATH + 64];
+    long n, wd, dfd;
+    if (d->nwd >= W3_DW_NWD) w3_die_arg("ReadDirectoryChangesW", "more than 512 directories in the tree, handle", w3_fd2h(d->fd));
+    w3_proc_fd(d->fd, hp); n = w3_len(hp);
+    if (rel[0]) { hp[n++] = '/'; w3_copy(hp + n, rel, w3_len(rel) + 1); for (char *c = hp + n; *c; c++) if (*c == '\\') *c = '/'; }
+    wd = XS(254, d->ino, hp, 0x3c6 | 0x1000000, 0, 0);                /* inotify_add_watch: IN_MODIFY, ATTRIB, MOVED_FROM, MOVED_TO, CREATE, DELETE; IN_ONLYDIR */
+    if (wd < 0) return;
+    for (int i = 0; i < d->nwd; i++) if (d->wd[i] == (int)wd) return;
+    d->wd[d->nwd] = (int)wd; d->rel[d->nwd] = strdup(rel); d->nwd++;
+    if (!d->subtree || depth > 24) return;
+    dfd = XS(LX_openat, -100, hp, 0x80000 | 0x10000, 0, 0);
+    if (dfd < 0) return;
+    for (;;) {
+        unsigned char e[4096];
+        long got = XS(LX_getdents64, dfd, e, sizeof e, 0, 0), o = 0;
+        if (got <= 0) break;
+        while (o < got) {
+            unsigned reclen = (unsigned)(e[o + 16] | e[o + 17] << 8);
+            const char *nm = (const char *)e + o + 19;
+            if (e[o + 18] == 4 && !(nm[0] == '.' && (!nm[1] || (nm[1] == '.' && !nm[2])))) {
+                char sub[W3_PATH];
+                long k = w3_len(rel);
+                if (k + w3_len(nm) + 2 < W3_PATH) {
+                    w3_copy(sub, rel, k); if (k) sub[k++] = '\\';
+                    w3_copy(sub + k, nm, w3_len(nm) + 1);
+                    w3_dw_add(d, sub, depth + 1);
+                }
+            }
+            o += reclen;
+        }
+    }
+    XS(LX_close, dfd, 0, 0, 0, 0);
+}
+/* keep one record: [size][action][name bytes][name] */
+static void w3_dw_rec(struct w3_dw *d, unsigned action, const char *rel) {
+    W16 w[W3_PATH];
+    long n = w3_u2w(rel, -1, w, W3_PATH) - 1;
+    unsigned sz;
+    if (n < 0 || d->over) return;
+    sz = (12 + (unsigned)n * 2 + 3) & ~3U;
+    if (d->qn + sz > sizeof d->q) { d->over = 1; d->qn = 0; return; }  /* too many: the next call is told to look itself */
+    w3_st32(d->q + d->qn, sz); w3_st32(d->q + d->qn + 4, action); w3_st32(d->q + d->qn + 8, (unsigned)n * 2);
+    memcpy(d->q + d->qn + 12, w, (U)n * 2);
+    d->qn += sz;
+}
+/* read what the host has for D into its records */
+static void w3_dw_read(struct w3_dw *d) {
+    static unsigned char e[8192];
+    for (;;) {
+        long got = XS(LX_read, d->ino, e, sizeof e, 0, 0), o = 0;
+        if (got <= 0) return;
+        while (o + 16 <= got) {
+            int wd = (int)w3_ld32(e + o), dir, i;
+            unsigned m = w3_ld32(e + o + 4), ln = w3_ld32(e + o + 12), act = 0;
+            const char *nm = (const char *)e + o + 16;
+            char rel[W3_PATH];
+            long k;
+            o += 16 + ln;
+            for (i = 0; i < d->nwd; i++) if (d->wd[i] == wd) break;
+            if (i == d->nwd) continue;
+            if (m & 0x8000) { free(d->rel[i]); d->nwd--; d->wd[i] = d->wd[d->nwd]; d->rel[i] = d->rel[d->nwd]; continue; }   /* IN_IGNORED: the directory is gone */
+            if (m & 0x4000) { d->over = 1; d->qn = 0; continue; }     /* IN_Q_OVERFLOW */
+            if (!ln || !nm[0]) continue;
+            dir = (m & 0x40000000) != 0;
+            k = w3_len(d->rel[i]);
+            if (k + w3_len(nm) + 2 >= W3_PATH) continue;
+            w3_copy(rel, d->rel[i], k); if (k) rel[k++] = '\\';
+            w3_copy(rel + k, nm, w3_len(nm) + 1);
+            if (m & 0x100) { act = 1; if (dir && d->subtree) w3_dw_add(d, rel, 1); }
+            else if (m & 0x200) act = 2;
+            else if (m & 0x40) act = 4;
+            else if (m & 0x80) { act = 5; if (dir && d->subtree) w3_dw_add(d, rel, 1); }
+            else if (m & 0x2) { if (d->filter & 0x18) act = 3; else continue; }     /* size, last write */
+            else if (m & 0x4) { if (d->filter & 0x14) act = 3; else continue; }     /* attributes, last write */
+            if (act != 3 && !(d->filter & (dir ? 2U : 1U))) continue;  /* names of files, names of directories */
+            if (act) w3_dw_rec(d, act, rel);
+        }
+    }
+}
+/* move the records that fit into the caller's buffer; returns the bytes */
+static unsigned w3_dw_take(struct w3_dw *d, unsigned char *buf, unsigned len) {
+    unsigned o = 0, q = 0, last = 0;
+    if (d->over) { d->over = 0; return 0; }
+    while (q < d->qn) {
+        unsigned sz = w3_ld32(d->q + q);
+        if (o + sz > len) break;
+        memcpy(buf + o, d->q + q, sz);
+        w3_st32(buf + o, sz);
+        last = o; o += sz; q += sz;
+    }
+    if (o) { w3_st32(buf + last, 0); o = last + 12 + w3_ld32(buf + last + 8); }   /* measured: the last record is not padded */
+    if (!o && d->qn) { d->qn = 0; return 0; }                         /* the first record does not fit: nothing is told */
+    memmove(d->q, d->q + q, d->qn - q); d->qn -= q;
+    return o;
+}
+static void w3_dw_end(struct w3_dw *d, U status, unsigned n) {
+    d->pending = 0;
+    w3_ov_set(d->ov, status, n);
+    if (d->fn) w3_apc_put(d->tid, d->fn, status == 0 ? 0 : 995, n, d->ov);
+}
+static void w3_dw_scan(void) {
+    for (int i = 0; i < W3_NDW; i++) {
+        struct w3_dw *d = g_dw[i];
+        if (!d) continue;
+        w3_dw_read(d);
+        if (d->pending && (d->qn || d->over)) w3_dw_end(d, 0, w3_dw_take(d, (unsigned char *)d->buf, d->len));
+    }
+}
+static int w3_dw_cancel(long fd) {
+    struct w3_dw *d = w3_dw_of(fd);
+    if (!d || !d->pending) return 0;
+    w3_dw_end(d, 0xC0000120UL, 0);                                    /* STATUS_CANCELLED */
+    return 1;
+}
+static void w3_dw_closed(long fd) {
+    for (int i = 0; i < W3_NDW; i++)
+        if (g_dw[i] && g_dw[i]->fd == fd) {
+            struct w3_dw *d = g_dw[i];
+            if (d->pending) w3_dw_end(d, 0xC0000120UL, 0);
+            XS(LX_close, d->ino, 0, 0, 0, 0);
+            for (int k = 0; k < d->nwd; k++) free(d->rel[k]);
+            free(d); g_dw[i] = 0; g_dw_n--;
+        }
+}
+/* ReadDirectoryChangesW(directory, buffer, bytes, whole tree, filter, bytes returned, OVERLAPPED, completion routine) */
+static U k_ReadDirectoryChangesW(U *a) {
+    long fd = w3_h2fd(a[0]);
+    unsigned char st[144];
+    unsigned filter = (unsigned)a[4], len = (unsigned)a[2];
+    struct w3_dw *d;
+    if (fd < 0 || XS(LX_fstat, fd, st, 0, 0, 0) < 0 || (ST_MODE(st) & 0xf000) != 0x4000) { w3_seterr(6); return 0; }
+    if (!a[1] || !filter || (filter & ~0x17fU)) { w3_seterr(87); return 0; }
+    if (a[6] && !a[7] && fd < W3_NFD && g_fdport[fd]) w3_die_arg("ReadDirectoryChangesW", "a directory tied to a completion port, handle", a[0]);
+    if (a[7] && !a[6]) { w3_seterr(87); return 0; }
+    d = w3_dw_of(fd);
+    if (!d) {
+        int i;
+        for (i = 0; i < W3_NDW && g_dw[i]; i++) ;
+        if (i == W3_NDW) w3_die_arg("ReadDirectoryChangesW", "more than 8 directories watched, handle", a[0]);
+        d = calloc(1, sizeof *d);
+        if (!d) { w3_seterr(8); return 0; }
+        d->ino = XS(294, 0x80800, 0, 0, 0, 0);                        /* inotify_init1(IN_NONBLOCK | IN_CLOEXEC) */
+        if (d->ino < 0) { free(d); w3_seterr(8); return 0; }
+        d->fd = fd; d->subtree = (unsigned)a[3] != 0; d->filter = filter;
+        g_dw[i] = d; g_dw_n++;
+        w3_dw_add(d, "", 0);
+    }
+    if (d->pending) w3_die_arg("ReadDirectoryChangesW", "a second request while one is pending, handle", a[0]);
+    d->filter = filter;
+    if (!a[6]) {                                                      /* no OVERLAPPED: wait here for the first change */
+        unsigned n;
+        for (;;) { w3_dw_read(d); if (d->qn || d->over) break; w3_sleep_ms(2); }
+        n = w3_dw_take(d, (unsigned char *)a[1], len);
+        if (a[5]) w3_st32((void *)a[5], n);
+        return 1;
+    }
+    d->buf = a[1]; d->len = len; d->ov = a[6]; d->fn = a[7]; d->tid = w3_tid(); d->pending = 1;
+    w3_ov_set(a[6], 0x103, 0);
+    return 1;
+}
+/* an alertable wait: the thread's APCs are made as soon as there are any, and the wait ends with WAIT_IO_COMPLETION */
+static U w3_wait_alertable(U n, U *hs, int all, unsigned ms) {
+    U end = w3_mono_ns() + (U)ms * 1000000UL;
+    for (;;) {
+        U r, now;
+        unsigned slice = 2;
+        if (g_dw_n) w3_dw_scan();
+        if (w3_apc_run()) return 0xC0;                                /* WAIT_IO_COMPLETION */
+        now = w3_mono_ns();
+        if (ms != 0xffffffffu) { if (now >= end) slice = 0; else if ((end - now) / 1000000UL < slice) slice = (unsigned)((end - now) / 1000000UL) + 1; }
+        if (n) { r = w3_wait_many(n, hs, all, slice); if (r != 0x102) return r; }
+        else if (slice) w3_sleep_ms(slice);
+        if (ms != 0xffffffffu && w3_mono_ns() >= end) { if (g_dw_n) w3_dw_scan(); return w3_apc_run() ? 0xC0 : n ? 0x102 : 0; }
+    }
+}
+static U k_SleepEx(U *a) { if (!(unsigned)a[1]) return k_Sleep(a); return w3_wait_alertable(0, 0, 0, (unsigned)a[0]); }
+static U k_WaitForSingleObjectEx(U *a) { U h = a[0]; if (!(unsigned)a[2]) return k_WaitForSingleObject(a); return w3_wait_alertable(1, &h, 0, (unsigned)a[1]); }
+static U k_WaitForMultipleObjectsEx(U *a) {
+    if (!(unsigned)a[4]) return k_WaitForMultipleObjects(a);
+    if ((unsigned)a[0] == 0 || (unsigned)a[0] > 64) { w3_seterr(87); return 0xffffffffUL; }
+    return w3_wait_alertable((unsigned)a[0], (U *)a[1], (unsigned)a[2] != 0, (unsigned)a[3]);
+}
 static U k_CreateMutexA(U *a) { return k_CreateMutexW(a); }
 static U k_LoadLibraryExA(U *a) {
     if (a[2] & (0x2UL | 0x20 | 0x40)) w3_die_arg("LoadLibraryEx", "flags", a[2]);
@@ -19463,6 +19699,14 @@ static U k_GetTimeZoneInformation(U *a) {
     for (int i = 0; i < 3; i++) { w3_st16(z + 4 + 2 * i, (unsigned char)nm[i]); w3_st16(z + 88 + 2 * i, (unsigned char)nm[i]); }
     return 0;
 }
+/* the same zone with its registry key name (432 bytes): UTC, no daylight time */
+static U k_GetDynamicTimeZoneInformation(U *a) {
+    unsigned char *z = (unsigned char *)a[0];
+    static const char nm[] = "UTC";
+    w3_zero(z, 432);
+    for (int i = 0; i < 3; i++) { w3_st16(z + 4 + 2 * i, (unsigned char)nm[i]); w3_st16(z + 88 + 2 * i, (unsigned char)nm[i]); w3_st16(z + 172 + 2 * i, (unsigned char)nm[i]); }
+    return 0;
+}
 /* Relative: neither a leading backslash (which covers \\server\share) nor a drive letter with a colon. */
 static U sw_PathIsRelativeA(U *a) {
     const char *p = (const char *)a[0];
@@ -20835,7 +21079,7 @@ static const struct w3_api w3_api[] = {
     {"GetThreadPriority", k_GetThreadPriority}, {"SetThreadPriority", k_SetThreadPriority},
     {"__wgetmainargs", c___wgetmainargs}, {"_hypot", c__hypot}, {"hypot", c__hypot}, {"_nextafter", c__nextafter}, {"nextafter", c__nextafter},
     {"_ultoa", c__ultoa}, {"_ui64toa", c__ui64toa}, {"_wassert", c__wassert}, {"_mkgmtime64", c__mktime64}, {"_mkgmtime", c__mktime64},
-    {"CreateSemaphoreA", k_CreateSemaphoreA}, {"GetTimeZoneInformation", k_GetTimeZoneInformation},
+    {"CreateSemaphoreA", k_CreateSemaphoreA}, {"GetTimeZoneInformation", k_GetTimeZoneInformation}, {"GetDynamicTimeZoneInformation", k_GetDynamicTimeZoneInformation},
     {"PathIsRelativeA", sw_PathIsRelativeA}, {"PathIsRelativeW", sw_PathIsRelativeW},
     {"FindWindowA", u_FindWindowA}, {"FindWindowW", u_FindWindowW},
     {"CryptProtectMemory", cr_CryptProtectMemory}, {"CryptUnprotectMemory", cr_CryptProtectMemory},
@@ -21078,7 +21322,7 @@ static const struct w3_api w3_api[] = {
     {"GetUserDefaultUILanguage", k_GetUserDefaultLangID}, {"LCIDToLocaleName", k_LCIDToLocaleName}, {"GetLocaleInfoW", k_GetLocaleInfoW},
     {"GetLocalTime", k_GetLocalTime}, {"GetSystemTime", k_GetLocalTime}, {"GetSystemDirectoryW", k_GetSystemDirectoryW},
     {"GetWindowsDirectoryW", k_GetWindowsDirectoryW}, {"OutputDebugStringW", k_OutputDebugStringW},
-    {"SleepEx", k_SleepEx}, {"WaitForSingleObjectEx", k_WaitForSingleObjectEx}, {"CreateMutexA", k_CreateMutexA},
+    {"SleepEx", k_SleepEx}, {"WaitForSingleObjectEx", k_WaitForSingleObjectEx}, {"WaitForMultipleObjectsEx", k_WaitForMultipleObjectsEx}, {"QueueUserAPC", k_QueueUserAPC}, {"ReadDirectoryChangesW", k_ReadDirectoryChangesW}, {"CreateMutexA", k_CreateMutexA},
     {"LoadLibraryExA", k_LoadLibraryExA}, {"CreateFileMappingW", k_CreateFileMappingW}, {"FindFirstFileExW", k_FindFirstFileExW},
     {"GetModuleHandleExW", k_GetModuleHandleExW}, {"RtlPcToFileHeader", k_RtlPcToFileHeader}, {"RtlLookupFunctionEntry", k_RtlLookupFunctionEntry},
     {"wcscmp", c_wcscmp}, {"wcsstr", c_wcsstr}, {"_purecall", c__purecall}, {"?terminate@@YAXXZ", c_terminate},
