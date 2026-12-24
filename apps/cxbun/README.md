@@ -1161,6 +1161,33 @@ properties `none`) replace it as well, and other tokens stay beside it as a fall
 `tests/vectors/css-shadow-compare.txt` keeps 3,000 sheets with Bun's answers (1,563
 written the same, 713 refused by both, 724 not ported).
 
+Part 42 adds the word `style`: the sheets of `container`, where seven of eight
+`@container` rules have a condition made of `style()` queries: one declaration, or
+declarations in parentheses joined by `not`, `and` and `or`, the declarations from a
+list of custom properties, known properties and forms that are no declaration:
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 style > cases.txt
+
+260,000 such sheets (seeds 3 to 15) gave 109,786 written the same, 108,429 refused by
+both, none different and 41,785 not ported. Inside `style(` stands one declaration or a
+condition; a declaration is read like one of a rule and written the same way, so
+`style(margin: 1px 1px 1px 1px)` is `style(margin:1px)` and `style(COLOR: #FF0000)` is
+`style(color:red)`. Three things differ from a rule. The white space after the colon
+is skipped, so an empty custom property is written `--a:` and not `--a: `. A `{}`
+block is part of the value of any property, not only of a custom one. And
+`!important` is read and dropped, but upstream's typed reader runs to the end of the
+block, so before an `!important` no typed value ends and the tokens are kept:
+`style(color:blue !important)` is `style(color:blue)`, while `style(color:blue)` is
+`style(color:#00f)`. A condition puts each declaration in parentheses; an operation
+inside another keeps its parentheses when its word differs, `not` takes one
+parenthesised operand, and parentheses around a single declaration are dropped
+(`style((--a: 1))` is `style(--a:1)`). What is no style query is kept as written,
+byte for byte, when its brackets are closed: a name without a value (`style(--a)`), a
+comparison (`style(--a > 1)`), a semicolon, `and` mixed with `or`. A declaration of a
+property that is not ported (`display`) makes the sheet "not ported".
+`tests/vectors/css-style-compare.txt` keeps 3,000 sheets with Bun's answers (1,248
+written the same, 1,288 refused by both, 464 not ported).
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
