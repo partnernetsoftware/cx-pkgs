@@ -1043,6 +1043,44 @@ declarations (12 MB):
   part 21: one numeric `calc()` with a unit kind as a parameter stands for upstream's
   `Calc<V>` over five types.
 
+The thirty-fourth part, backgrounds with gradients, images and positions
+(`properties/background.rs`, 1,185 lines, `values/gradient.rs`, 1,518,
+`values/image.rs`, `values/position.rs` and the image half of `small_list.rs`;
+`bun/cssbg.cx`, 1,364 lines, and 245 more in `bun/cssrule.cx`). 30,000 random sheets
+full of such declarations (13 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.51 s | 2.51 s | 1.50 s | 0.76 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 background > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.3 times optimized C, best of five runs each, Tape level
+  with the default backend; all four builds give the same bytes.
+- Bun's own tests passing rise from 696 to 808 of 1,065, the largest step of any part.
+  Of 414 sheets written by hand 411 gave Bun's bytes and three are answered "not
+  ported" (`url()`, the prefixed clip). 260,000 random sheets then found three things neither
+  the reading nor the hand sheets had: a list of images with a prefixed gradient in it
+  is written again for each prefix (code I had read as "only with browser targets":
+  with no targets the function hands a prefix back as it came, and the copies are
+  made all the same); an unread `background-clip` does not count as a property already
+  written, though every other unread background property does, because one table
+  upstream has no row for it; and a function that is no image fails the whole sheet
+  when the input ends inside it, because upstream enters the function before it looks
+  at the name. The third showed in six sheets of the 260,000.
+- F30 shaped this part's types. Upstream has seven gradient types, three direction
+  types, two shape types and four position types, more than a dozen `struct`s and
+  `enum`s with fields, for what one struct with a kind number and every field any kind
+  needs does here:
+  seven new struct types went in, and the build for Windows x86_64 has room for three
+  more. The next part with a value type of its own must first free places again.
+- What the language made me write by hand again (F6): upstream's `get_fallbacks<T:
+  ImageFallback>` serves a list of images and a list of whole layers through one trait;
+  here both lists are lists of layers, an image list being layers of which only the
+  image is looked at, which is also what let one handler array hold all nine
+  properties. `SmallList<T, 1>` (one item kept inline) is a pointer and a count from
+  the sheet's arena each time.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler

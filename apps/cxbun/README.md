@@ -889,8 +889,8 @@ are none:
 
     cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 background > cases.txt
 
-260,000 such sheets (seeds 3 to 15) gave @R_SAME@ written the same, @R_REF@ refused by
-both, none different and @R_U@ not ported. Upstream's ways here: a layer of the
+260,000 such sheets (seeds 3 to 15) gave 123,859 written the same, 56,927 refused by
+both, none different and 79,214 not ported. Upstream's ways here: a layer of the
 shorthand takes its parts in any order, each once, and a size only after a position
 and a `/`; one box is the origin and the clip, two are origin then clip; what a layer
 leaves out is not written, and a layer of nothing but defaults is `0 0` minified and
@@ -912,10 +912,13 @@ images), and before the list itself comes one copy for each of `-webkit-`, `-moz
 `-o-` that an image of it has, with every linear and radial gradient of the list given
 that prefix, and an unprefixed direction turned into what the old functions meant by
 it (`0deg` becomes `90deg`, `to top left` becomes `bottom right`); this happens once
-in a rule, not again after a background property has been written. `url()` and
+in a rule, not again after a background property has been written. A function that
+is no image is entered before its name is looked at, so `background: foo(1` with the
+input ending there fails the sheet, where `background-size: foo(1` is closed and
+kept. `url()` and
 `image-set()` images, and `-webkit-background-clip`, are answered "not ported".
 `tests/vectors/css-background-compare.txt` keeps 3,000 sheets with Bun's answers
-(@S_SAME@ written the same, @S_REF@ refused by both, @S_U@ not ported).
+(1,466 written the same, 653 refused by both, 881 not ported).
 
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
