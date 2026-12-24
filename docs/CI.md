@@ -121,6 +121,13 @@ lines, the replacement exists, a verifier is named, exactly four columns) apply 
 without such a row is refused as before. A row with a commit sha still works for a PR that is merged with a merge
 commit.
 
+On a pull request the gate also checks the squash: with `CX_SHRINK_SQUASH` set (CI sets it for pull requests) it
+hashes the lines deleted per file over the whole diff from the merge base to the head, as one commit, and only
+a hash row can cover that; a row with a commit sha cannot, because the squash commit does not exist yet. If two
+commits of a PR delete lines from the same file, the squash has a third hash: the gate prints it as the `HINT`
+of the squash step, and the row for it goes beside the per-commit rows. A hash row also covers a later deletion
+of the same text from the same file. The table `facts/test-replacements.tsv` may be up to 262,144 bytes.
+
 Rules:
 
 1. Never commit `docs/api/` or `facts/ci-test-ledger.tsv`. If your branch still has them from
@@ -135,6 +142,14 @@ Rules:
    is in the header of `tools/gen-prd.cx`.
 4. Keep workflow step bodies short: put the logic in a `.cx` tool or script under the app, so two
    PRs to one workflow file touch different files.
+
+## Short Linux jobs on the TH host pool
+
+The hosted limit (about 20 jobs at once, shared with cx) is what pull requests wait for. Repository
+variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates` and `Windows user mode` jobs of same-repository
+events to `[self-hosted, cxq-runner, cxq-lnx-x64]`; fork pull requests stay hosted. Unset or any other
+value keeps the hosted runners, so setting the variable back is the whole way out if the pool is down. The
+host has 4 cores: keep the pool at two jobs at a time.
 
 ## lnx/x86_64 on the cxq KVM host
 
