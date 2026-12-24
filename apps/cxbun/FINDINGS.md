@@ -47,6 +47,7 @@ between two runs.
 | F28 | The math library is thin and the two backends do not agree. The default backend has no `cbrt`, `atan2`, `fmod`, `hypot` and no function of `float` at all; Tape has those four and `sqrtf`, no other `float` function. Where both have a function their answers differ in the last place (`cos`, `tan`, `asin`, `pow`). std has no shortest printing of a `float` | missing, backends differ, value differs by backend |
 | F29 | On the default backend (x86_64) every `float` operation converts both operands from double and the result back: `a * 0.5f + 1.0f` is two operations and nine conversions, and runs 4 times slower than the same line in `double`. Tape does it as unoptimized C does. The values are right | slow |
 | F30 | The default backend for x86_64 refuses a program with more than 256 struct types ("type-capacity", no file, no name); arm64 and Tape take them. cxbun reached it at part 33 | refused |
+| F31 | Two modules may not use each other, and a module may not declare a function that another defines: code that calls both ways needs a function pointer handed over at run time, or one module | language |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -1290,6 +1291,31 @@ random sheets of these declarations (11.2 MB), cx 0.5.150:
   takes a list takes three pointers and a count; comparing two lists takes eight
   arguments. The limit now shapes the code of each new part.
 
+The forty-second part, `style()` queries in the condition of an `@container`
+(`StyleQuery` of `rules/container.rs`; 60 more lines in `bun/cssmq.cx` and 80 in
+`bun/cssrule.cx`). 30,000 random sheets with such rules (7.8 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.12 s | 1.01 s | 0.73 s | 0.35 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 style > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.5 times unoptimized C and 3.2 times optimized C, best of five runs each; all four
+  builds give the same bytes. Tape is 10% ahead of the default backend here.
+- Bun's own tests passing rise from 946 to 959 of 1,065. Of 71 sheets written by hand,
+  69 gave Bun's bytes at the first build, one is not ported (`display`) and one
+  differed (an empty value after a space). The random sheets found the rule the hand
+  sheets missed, at the first 6,000: before `!important` a value stays tokens.
+  260,000 sheets after that fix found nothing.
+- F31 is new. Upstream's condition reader in `media_query.rs` calls the declaration
+  reader in `properties/`, and the rules call the condition reader. In cx the rule
+  module uses the media-query module, so the way back is a function pointer in the
+  context struct, with `void *` for the sheet. It worked on both backends at the first
+  build.
+- That one function pointer took one of the two places left for struct types on
+  win/x86_64 (F30 has the measurement): room for one.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -2142,7 +2168,26 @@ backend becomes a growing one in v0.5.155, and the refusal will name the limit. 
 thirty-fourth part cxbun had room for three more struct types on that backend, after the
 thirty-fifth for one. The thirty-sixth moved six look-alike types onto two shared ones and
 added two of its own: room for three. The thirty-seventh keeps its values in the struct
-of the thirty-sixth and added one type: room for two.
+of the thirty-sixth and added one type: room for two. The forty-second added no struct
+and declared the port's first function pointer: room for one. A function pointer type
+needs a place in the same table, and the refusal has another name:
+
+```c
+typedef struct { int a; } t1;
+/* ... 256 of them in all ... */
+typedef struct { int a; } t256;
+static int (*fp)(void *, char **);
+int main(void) { return 0; }
+```
+
+    cx build t.cx -o t                  # cx:1: CXM-fnptr-decl signature capacity
+    cx build --via-tape t.cx -o t       # builds
+    cx build -b lnx/arm64 t.cx -o t     # builds
+
+With 255 struct types the same file builds, and so does one with 255 and two function
+pointers of different types (cx 0.5.150 and 0.5.152). cc's answer (12-24): fixed in
+v0.5.155 together with the struct types, with messages that name the file, the type and
+the limit.
 
 ```c
 typedef struct { int a; } t0;
@@ -2188,3 +2233,43 @@ nesting levels, and says nothing of the number of types), but 256 is small for a
 of 50,000 lines, and a program meets it without warning on the day one more module is
 added. Together with F27 (64 members in a struct) it is the second fixed table of the
 x86_64 default backend that this port has filled. Tape has neither.
+
+## F31. Modules may not use each other
+
+cc's answer (12-24): it stays as it is for now, and a second concrete case would reopen
+the question.
+
+Bun's CSS code is one crate, and its files call each other freely: the condition of an
+`@container` (`rules/container.rs`, read by `media_query.rs`) holds declarations, which
+`properties/` reads, and the rules that hold those declarations hold conditions. C does
+the same across files with a prototype. cx has neither way:
+
+```c
+/* a.cx */
+#pragma cx module a
+#pragma cx use b
+int a_f(int n) { return n <= 0 ? 0 : b_f(n - 1) + 1; }
+
+/* b.cx */
+#pragma cx module b
+#pragma cx use a
+int b_f(int n) { return n <= 0 ? 0 : a_f(n - 1) + 2; }
+```
+
+    cx run main.cx                      # cx: module cycle: a -> b -> a
+
+and with `int b_f(int n);` in `a.cx` in place of the `use`:
+
+    cx run main.cx                      # cx: a.cx:2: module a declares b_f but does not define it
+                                        #     (a module exports its own definitions)
+
+Both backends, cx 0.5.150 and 0.5.152, and both messages say plainly what is wrong.
+What is left is to put both sides into one module, or to hand the lower module a
+function pointer at run time. cxbun's rule module is 3,700 lines and its media-query
+module 1,000, so the port took the pointer: `cmq_ctx` carries
+`int (*style_decl)(void *env, char **min, long *min_n, char **pretty, long *pretty_n)`,
+set once when a sheet is opened. The cost is small and real: the sheet travels as
+`void *`, the call cannot be inlined, and the declaration comes back as two texts
+because the lower module cannot name the type of a declaration. A rule that modules
+form a tree is a fair rule; a way to declare "this function is defined in a module
+that uses me" would keep it and remove the pointer.
