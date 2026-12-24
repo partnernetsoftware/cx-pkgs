@@ -439,6 +439,9 @@ plan for these packages ended with it. They are ordinary cx-pkgs packages now.
 
 ## Known issues in earlier versions
 
+- `crypto.bn` 0.1.1 and earlier and `crypto.rsa` 0.1.1 and earlier (since initial import):
+  bignum limb-capacity checks did not reject all oversized inputs at the fixed-width boundary
+  before arithmetic operations. Fixed in `crypto.bn` 0.1.2 and `crypto.rsa` 0.1.2.
 - `http.tlsconn` 0.3.0 and earlier (since initial TLS 1.3 client support) and `proxy.tlsclient`
   0.3.2 and earlier (since initial TLS 1.3 transport support): during a TLS 1.3 handshake,
   post-ServerHello handshake messages were not restricted to encrypted records only. Fixed in
