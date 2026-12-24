@@ -1150,6 +1150,44 @@ The thirty-sixth part, the flex properties with their vendor prefixes
   node:path, semver and the shell) became two shared types in `bun/bytes.cx`, which
   gave room for five on Windows x86_64; the part added two, so three are left.
 
+The thirty-seventh part, the alignment and gap properties (`properties/align.rs`,
+1,490 lines; `bun/cssalign.cx`, 436 lines, and 187 more in `bun/cssrule.cx`). 30,000
+random sheets full of such declarations (9.8 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.09 s | 2.47 s | 1.42 s | 0.81 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 align > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.5 times unoptimized C and 2.6 times optimized C, best of five runs each; all four
+  builds give the same bytes. Tape is 18% behind the default backend: the gap was
+  nothing at the thirty-fourth part, 6% at the thirty-fifth and 14% at the
+  thirty-sixth. I do not know why it grows. It is not the larger declaration struct
+  passed by value: a struct of 720 bytes passed to a function and copied into an
+  array 3 million times takes 0.15 s on the default backend, 0.13 s under Tape and
+  0.13 s as `gcc -O0`.
+- Bun's own tests passing rise from 884 to 904 of 1,065. At the first build the port gave Bun's bytes on
+  777 of 780 sheets written by hand (the other three hold a property that is not
+  ported), and then on 520,000 random sheets: this is the first CSS part where the random sheets found nothing I had
+  not read in the source. The odd thing here was found by reading: `PlaceContent::parse`
+  reads its second value without `try_parse`, so one token that is no value is
+  swallowed (`place-content: center 5px` is `place-content:center`).
+- F26 again, measured on the port's own habit. Every value reader here saves the place
+  in the text, looks at a token and goes back when it is not what it wanted, and
+  `bco_save` returns two fields by value. That loop alone, 40 million rounds: 3.21 s
+  on the default backend, 1.16 s under Tape, 0.70 s as `gcc -O0`. With the state
+  filled in through a pointer and only passed back by value it is 1.53 s, with
+  pointers both ways 0.87 s (Tape 1.04 s, `gcc -O0` 0.65 s). So on the default backend
+  a struct of 16 bytes costs about 21 ns to return (80 million returns, 1.68 s), and
+  passing it costs most of the rest. In this part's run the port saves 2.9 million
+  times and goes back 1.7 million times, which by those numbers is about 0.1 s of the
+  2.09 s: some 5%, not the reason the default backend is 1.5 times `gcc -O0` here.
+- F30: no new value type. An alignment value is a number in a member of the flex
+  module's value struct, and the declaration struct got one more member of that type
+  for the column of `gap`; the handler is the one new struct type. Room on Windows
+  x86_64 after this part: two.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -1992,7 +2030,8 @@ cc's answer (12-24): not staying. The fixed table of struct types in the default
 backend becomes a growing one in v0.5.155, and the refusal will name the limit. After the
 thirty-fourth part cxbun had room for three more struct types on that backend, after the
 thirty-fifth for one. The thirty-sixth moved six look-alike types onto two shared ones and
-added two of its own: room for three.
+added two of its own: room for three. The thirty-seventh keeps its values in the struct
+of the thirty-sixth and added one type: room for two.
 
 ```c
 typedef struct { int a; } t0;
