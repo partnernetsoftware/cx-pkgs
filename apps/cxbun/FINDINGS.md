@@ -1244,6 +1244,28 @@ declarations (13.3 MB):
   radius is a pointer to the tree `bun/csscalc.cx` makes, so a corner is two pointers
   and the shorthand eight. Without the limit this would have been a struct of its own.
 
+The fortieth part, `opacity`, `aspect-ratio`, `box-sizing` and `border-spacing` (`values/
+alpha.rs`, `values/ratio.rs`, `values/size.rs` and two types of `properties/size.rs`;
+new module `bun/cssmisc.cx`, 160 lines, and 40 more in `bun/cssrule.cx`). 30,000
+random sheets of these declarations (7.6 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.68 s | 1.96 s | 1.00 s | 0.50 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 misc > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.4 times optimized C, best of five runs each; all four
+  builds give the same bytes. Tape is 17% behind the default backend; I did not look
+  for the cause again here (the thirty-ninth part found `strlen` for sheets of words).
+- Bun's own tests passing rise from 920 to 936 of 1,065. All 164 sheets written by
+  hand gave Bun's bytes at the first build, and 260,000 random sheets found nothing:
+  the readers of numbers, percentages, math functions and lengths were all there from
+  the parts before, and upstream gives these four to no handler.
+- No new struct type (F30; room on win/x86_64 stays at two): the four values share the
+  value struct of `bun/cssflex.cx`, a number in one of its floats, a ratio in two.
+  That works and reads badly: a field named for flex-grow holds an opacity.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
