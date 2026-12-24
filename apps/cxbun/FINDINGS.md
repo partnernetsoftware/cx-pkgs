@@ -1372,6 +1372,36 @@ such rules (4.3 MB), cx 0.5.150:
 - The room on win/x86_64 is still one struct type (measured: one more builds, two are
   refused).
 
+The forty-fifth part, `url()` values (`values/url.rs`, 86 lines upstream, and what the
+tokenizer, the token list and the image reader do with a url; 150 more lines in
+`bun/csstok.cx`, `bun/csstl.cx` and `bun/cssbg.cx`). 30,000 random sheets with such
+values (3.3 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.77 s | 0.68 s | 0.46 s | 0.25 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 url > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.1 times optimized C on the default backend, best of
+  five runs each; all four builds give the same bytes. Tape is 12% faster than the
+  default backend on this file.
+- Bun's own tests passing rise from 980 to 987 of 1,065. Of 201 sheets written by
+  hand, 180 gave Bun's bytes and 21 are not ported; none differed, and 260,000 random
+  sheets found nothing either. One mistake was caught by the first build: the
+  tokenizer cleared the name it had just read (`url`) before it knew whether a quote
+  follows, so `url("a")` lost its name.
+- No compiler problem met this part. F30 shaped it a third time: upstream's image is
+  an enum of a url, a gradient and an image set. Here a url is one more kind of the
+  gradient struct, with two fields no gradient uses, because a struct for it would be
+  the 257th type on win/x86_64 with the default backend.
+- What the part could not port is not a matter of the compiler: `bun build` loads the
+  file a `url()` names and writes the name of its copy. cxbun has no bundler, so it
+  answers "not ported" for such a url when it stands in for `bun build`, and writes
+  the url as it stands only where Bun's own tests do (they bundle nothing).
+- The room on win/x86_64 is still one struct type (measured: one more builds, two are
+  refused).
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
