@@ -14,6 +14,8 @@
 #pragma cx export syn_win_dup_socket
 // api: returns-neg-errno	windows	std/sys/tests/check-fdpass.cx
 #pragma cx export syn_win_adopt_socket
+// api: returns-neg-errno	windows	std/sys/tests/check-aio-herd.cx
+#pragma cx export syn_win_accept_now
 #pragma cx dock
 /* Internal L0 Winsock bridge. Operation numbers are shared with sys.net. */
 enum {
@@ -498,4 +500,95 @@ int syn_win_dup_socket(int fd, int pid, void *info) {
 int syn_win_adopt_socket(const void *info) {
     if (!info) return -EINVAL;
     return synw_pass_os(-1, 0, (void *)info);
+}
+
+/* ---- accept that cannot wait (AcceptEx) ----
+   accept() on Windows can wait although the socket is non-blocking: it looks whether a connection
+   is there and then waits for it in a second step, and when another process that holds the same
+   listener takes the connection between the two, the wait lasts until the next connection comes.
+   Seen on native Windows with worker processes on one listener: 4 to 7 s inside accept() of a
+   non-blocking socket, also with the mode set again just before the call. So a connection is
+   taken with an overlapped AcceptEx: when it does not complete at once it is cancelled, and the
+   answer is -EAGAIN. Nothing here waits for a peer; the one wait is for the cancelled request to
+   come back, which the system answers at once.
+
+   The connection on listener token FD as a new token (blocking mode, like a socket from socket()),
+   the peer into ADDR/ALEN when ADDR is given. -EAGAIN when none is waiting; -ENOSYS when the
+   host has no AcceptEx (then the caller uses accept()) and off Windows; else -errno. */
+static long synw_accept_now_os(int fd, void *addr, int *alen) {
+#if defined(_WIN32) && defined(__UNISA__)
+    static synw_word fn_ax, fn_cancel, fn_result, fn_event, fn_close, fn_err;
+    static int no_ax;
+    synw_word lock[2], a[12], ls, as, ev, ov[4];
+    struct synw_slot *p;
+    unsigned char local[128], buf[256];
+    unsigned int got = 0, code = 0;
+    int rc, i, n = (int)sizeof local, ok;
+    if (no_ax) return -ENOSYS;
+    rc = synw_enter(lock);
+    if (rc) return rc;
+    p = synw_find((synw_word)(unsigned int)fd);
+    ls = p ? p->socket : 0;
+    if (!p) { synw_release(lock); return -EBADF; }
+    if (!fn_ax && !no_ax) {   /* under the table lock: another thread sees all of them or none */
+        /* AcceptEx by name from mswsock.dll, loaded from the system directory only */
+        static const unsigned short ms_name[] = {'m','s','w','s','o','c','k','.','d','l','l',0};
+        synw_word f = 0, load = (synw_word)sy_win_sym("LoadLibraryExW"), dll;
+        dll = load ? synw_host(load, (synw_word)ms_name, 0, 0x800, 0, 0, 0) : 0;
+        if (dll) f = synw_sym(dll, "AcceptEx");   /* the library stays loaded for the process */
+        fn_cancel = (synw_word)sy_win_sym("CancelIoEx");
+        fn_result = (synw_word)sy_win_sym("GetOverlappedResult");
+        fn_event = (synw_word)sy_win_sym("CreateEventW");
+        fn_close = (synw_word)sy_win_sym("CloseHandle");
+        fn_err = (synw_word)sy_win_sym("GetLastError");
+        if (!f || !fn_cancel || !fn_result || !fn_event || !fn_close || !fn_err) no_ax = 1;
+        else fn_ax = f;
+    }
+    synw_release(lock);
+    if (no_ax) return -ENOSYS;
+    memset(local, 0, sizeof local);
+    if ((int)synw_host(synw_fns[SYNW_LOCAL], ls, (synw_word)local, (synw_word)&n, 0, 0, 0) != 0) return synw_failure();   /* getsockname: the family */
+    as = synw_host(synw_fns[SYNW_SOCKET], (synw_word)*(unsigned short *)local, 1ULL, 0, 0, 0, 0);
+    if (as == ~0ULL) return synw_failure();
+    ev = synw_host(fn_event, 0, 1ULL, 0, 0, 0, 0);   /* manual reset, not set */
+    if (!ev) { synw_host(synw_fns[SYNW_CLOSE], as, 0, 0, 0, 0, 0); return -ENOMEM; }
+    /* OVERLAPPED: the event with its low bit set, so that a listener tied to a completion port
+       gets no packet for this request */
+    ov[0] = 0; ov[1] = 0; ov[2] = 0; ov[3] = ev | 1ULL;
+    for (i = 0; i < 12; i++) a[i] = 0ULL;
+    a[0] = ls; a[1] = as; a[2] = (synw_word)buf; a[3] = 0ULL; a[4] = 128ULL; a[5] = 128ULL;   /* room for the longest address (a unix socket's, 110) plus 16 each */
+    a[6] = (synw_word)&got; a[7] = (synw_word)ov;
+    ok = (unsigned int)sy_win_hostcall12(fn_ax, a, 8) != 0U;
+    if (!ok) {
+        code = (unsigned int)synw_host(synw_fns[SYNW_ERROR], 0, 0, 0, 0, 0, 0);
+        if (code == 997U) {   /* pending: nobody is waiting to be accepted; take the request back */
+            (void)synw_host(fn_cancel, ls, (synw_word)ov, 0, 0, 0, 0);
+            ok = (unsigned int)synw_host(fn_result, ls, (synw_word)ov, (synw_word)&got, 1ULL, 0, 0) != 0U;
+            if (!ok) code = (unsigned int)synw_host(fn_err, 0, 0, 0, 0, 0, 0);
+        }
+    }
+    (void)synw_host(fn_close, ev, 0, 0, 0, 0, 0);
+    if (!ok) {
+        synw_host(synw_fns[SYNW_CLOSE], as, 0, 0, 0, 0, 0);
+        if (code == 995U || code == 997U) return -EAGAIN;   /* ERROR_OPERATION_ABORTED: cancelled, no connection */
+        if (code == 64U || code == 10054U) return -EAGAIN;   /* the peer left before it was accepted: no connection, look again */
+        return code ? syn_win_errno((int)code) : -EIO;
+    }
+    /* SO_UPDATE_ACCEPT_CONTEXT (0x700B): the new socket takes over the listener's properties,
+       without which shutdown and the address calls refuse it */
+    if ((int)synw_host(synw_fns[SYNW_SETOPT], as, 0xffffULL, 0x700BULL, (synw_word)&ls, 8ULL, 0) != 0) {
+        rc = synw_failure();
+        synw_host(synw_fns[SYNW_CLOSE], as, 0, 0, 0, 0, 0);
+        return rc;
+    }
+    if (addr && alen) (void)synw_host(synw_fns[SYNW_PEER], as, (synw_word)addr, (synw_word)alen, 0, 0, 0);   /* getpeername */
+    return synw_add(lock, as);
+#else
+    (void)fd; (void)addr; (void)alen;
+    return -ENOSYS;
+#endif
+}
+
+long syn_win_accept_now(int fd, void *addr, int *alen) {
+    return synw_accept_now_os(fd, addr, alen);
 }
