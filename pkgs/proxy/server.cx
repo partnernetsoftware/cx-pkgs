@@ -67,6 +67,9 @@ enum {
     PX_SRV_MAX_CONNS = 28,
     PX_SRV_BUF_CAP   = 32768,
     PX_SRV_HOP_LINGER_MS = 3000,   /* a finished relay waits this long for its hop to end the connection */
+    PX_SRV_KCP_LINGER = 16,        /* ended KCP sessions remembered (pxs_kcp_linger_put) */
+    PX_SRV_KCP_LINGER_MS = 10000,  /* for this long */
+    PX_SRV_KCP_END_MS = 3000,      /* both sides ended: the wait for the last acknowledgement */
     PXS_WAIT_HDR_ROOM = 2048,   /* see pxs_c2u_space */
     /* a gRPC stream's reassembly buffer: the largest message px accepts and its 5-byte prefix
        (with less, a message of the last 5 sizes could never become whole and the stream would wait for ever) */
@@ -202,6 +205,7 @@ typedef struct {
     int ssh_refused_logged;     /* count of refused non-tunnel requests already logged */
     px_kcp_t *srv_kcp;          /* non-NULL for KCP UDP listener sessions */
     unsigned kcp_conv;          /* KCP conversation ID */
+    long kcp_end_ms;            /* KCP end: both sides have ended and only the mark's acknowledgement is missing: until when it is waited for */
     sy_addr_t kcp_peer;         /* KCP client UDP peer address */
     void *srv_owner;            /* back-pointer to px_srv_t for virtual child streams */
     int parent_cid;             /* >= 0 for virtual mux/h2/grpc child stream, -1 otherwise */
@@ -300,6 +304,8 @@ typedef struct {
     long next_reap_ms;
     long total_accepted;
     long total_rejected;
+    /* KCP sessions that have ended, kept a short time without a slot: see pxs_kcp_linger_put */
+    struct { px_kcp_t *k; int svc_idx; unsigned conv; sy_addr_t peer; long until_ms; } kcp_linger[PX_SRV_KCP_LINGER];
     px_metrics_t metrics;
     px_api_cfg_t api_cfg;
     int api_fd;
@@ -515,6 +521,7 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
     return s;
 }
 
+static void pxs_sync_events(px_srv_t *s, int cid);
 static void pxs_close_conn(px_srv_t *s, int cid) {
     px_conn_t *c;
     if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
@@ -586,6 +593,14 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
             px_ssh_chan_close(p->srv_ssh, c->stream_sid);
             px_ssh_chan_free(p->srv_ssh, c->stream_sid);
         }
+        /* the stream's end is now queued in the carrier's engine: the carrier must be asked for
+           writing, or the end waits until its socket has other news (a child can close outside
+           the carrier's own pump, which is where its events are set otherwise) */
+        if (p->cli_fd >= 0 &&
+            ((p->state == PX_ST_MUX_CARRIER && p->srv_mux && !p->srv_mux->closed) ||
+             (p->state == PX_ST_H2_CARRIER && p->srv_h2 && !p->srv_h2->closed) ||
+             (p->state == PX_ST_SSH_CARRIER && p->srv_ssh && !p->srv_ssh->closed)))
+            pxs_sync_events(s, c->parent_cid);
         c->parent_cid = -1;
     }
     if (c->grpc_rx) {
@@ -770,6 +785,9 @@ void px_srv_free(px_srv_t *s) {
     int i;
     if (!s) return;
     px_srv_close(s);
+    for (i = 0; i < PX_SRV_KCP_LINGER; i++) {
+        if (s->kcp_linger[i].k) { px_kcp_free(s->kcp_linger[i].k); mm_free(s->kcp_linger[i].k); s->kcp_linger[i].k = 0; }
+    }
     if (s->svcs) {
         for (i = 0; i < s->nsvcs && i < PX_CFG_MAX_SERVICES; i++) {
             px_svc_cfg_t *c = &s->svcs[i].cfg;
@@ -1349,7 +1367,9 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
         if (c->up_stream) {
             /* a hop whose stream the peer has ended is still read, to its connection's own end, when
                it has a layer with a send window: the window updates of an upload that goes on
-               come on this connection, and so does the end that a finished relay waits for */
+               come on this connection, and so does the end that a finished relay waits for.
+               A KCP hop is one of them: the acknowledgements of what this side still
+               sends, its own end mark too, come there */
             if (allow_up_rd && (!c->up_eof || (!c->up_stream->wire_eof && px_stream_has_window(c->up_stream))) &&
                 pxs_up_rd_room(c) && px_stream_wire_rx_space(c->up_stream) > 0)
                 uev |= PX_EV_READ;
@@ -1499,6 +1519,56 @@ static void pxs_kcp_flush_srv(px_srv_t *s, px_conn_t *c, long now_ms) {
     while ((dlen = px_kcp_pop_tx(c->srv_kcp, dg, (long)sizeof dg)) > 0) {
         sy_udp_send_to(lfd, dg, dlen, &c->kcp_peer);
     }
+}
+
+/* A KCP session of a listener that has ended in both directions gives its slot back at once.
+ * Its last acknowledgement may be lost, and the client then sends its end mark again; late
+ * packets of the session may still arrive too.  So the session's KCP state is kept here for a
+ * short time, outside the connection table and its limit: a datagram of that conversation and
+ * peer is answered from it (the acknowledgement again) and never opens a session.  The table is
+ * small and bounded; when it is full the oldest entry goes. */
+static void pxs_kcp_linger_put(px_srv_t *s, px_conn_t *c, long now_ms) {
+    int i, at = 0;
+    if (!c->srv_kcp) return;
+    pxs_kcp_flush_srv(s, c, now_ms);   /* the acknowledgement of the peer's end mark goes out first */
+    for (i = 0; i < PX_SRV_KCP_LINGER; i++) {
+        if (!s->kcp_linger[i].k) { at = i; break; }
+        if (s->kcp_linger[i].until_ms < s->kcp_linger[at].until_ms) at = i;
+    }
+    if (s->kcp_linger[at].k) { px_kcp_free(s->kcp_linger[at].k); mm_free(s->kcp_linger[at].k); }
+    s->kcp_linger[at].k = c->srv_kcp;
+    s->kcp_linger[at].svc_idx = c->svc_idx;
+    s->kcp_linger[at].conv = c->kcp_conv;
+    s->kcp_linger[at].peer = c->kcp_peer;
+    s->kcp_linger[at].until_ms = now_ms + PX_SRV_KCP_LINGER_MS;
+    c->srv_kcp = 0;
+}
+
+/* A datagram for an ended session that is still remembered: 1 when it was one (and answered). */
+static int pxs_kcp_linger_input(px_srv_t *s, int svc_idx, unsigned conv, const sy_addr_t *from,
+                                const unsigned char *pkt, long len, long now_ms) {
+    int i;
+    for (i = 0; i < PX_SRV_KCP_LINGER; i++) {
+        px_kcp_t *k = s->kcp_linger[i].k;
+        unsigned char dg[PX_KCP_MTU_MAX + 64];
+        long dlen;
+        int lfd;
+        if (!k) continue;
+        if (now_ms >= s->kcp_linger[i].until_ms) {
+            px_kcp_free(k); mm_free(k); s->kcp_linger[i].k = 0;
+            continue;
+        }
+        if (s->kcp_linger[i].svc_idx != svc_idx || s->kcp_linger[i].conv != conv ||
+            s->kcp_linger[i].peer.port != from->port || s->kcp_linger[i].peer.family != from->family ||
+            !mm_same(s->kcp_linger[i].peer.ip, from->ip, from->family == SY_AF_INET6 ? 16 : 4)) continue;
+        lfd = s->svcs[svc_idx].listen_fd;
+        if (px_kcp_input(k, pkt, len, now_ms) >= 0 && lfd >= 0) {
+            px_kcp_flush(k, now_ms);
+            while ((dlen = px_kcp_pop_tx(k, dg, (long)sizeof dg)) > 0) sy_udp_send_to(lfd, dg, dlen, &s->kcp_linger[i].peer);
+        }
+        return 1;
+    }
+    return 0;
 }
 
 static void pxs_carrier_drain_tx(px_srv_t *s, int cid);
@@ -2757,7 +2827,15 @@ static int pxs_carrier_finished(const px_srv_t *s, int cid) {
     if (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) != 0) return 0;
     if (c->srv_mux && c->srv_mux->tx_len != 0) return 0;
     if (c->srv_h2 && c->srv_h2->tx_len != 0) return 0;
-    if (c->srv_ssh) return c->srv_ssh->tx_len == 0;      /* SSH: as before, the transport's end ends it */
+    if (c->srv_ssh) {
+        /* SSH: as before, the transport's end ends it.  Over KCP the end is the client's end
+           mark, which ends only its direction: the channels live on until their replies have
+           gone out and KCP has had them acknowledged (the channel's own EOF, which the client
+           sends before the mark, is what ends an upload at its target) */
+        if (c->srv_ssh->tx_len != 0) return 0;
+        if (c->srv_kcp) return pxs_carrier_children(s, cid) == 0 && px_kcp_wait_snd(c->srv_kcp) == 0;
+        return 1;
+    }
     /* before the streams were told (car_peer_gone) bytes may still be on their way in; after
        that what is left is a fragment */
     if (!c->car_peer_gone && pxs_carrier_inbound_left(c)) return 0;
@@ -3143,7 +3221,12 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
     /* 4. Flush carrier frames, sync read-pause backpressure, and handle carrier EOF */
     pxs_carrier_drain_tx(s, cid);
     if (c->state != PX_ST_FREE) pxs_sync_events(s, cid);
-    if (c->state != PX_ST_FREE && pxs_carrier_finished(s, cid)) pxs_close_conn(s, cid);
+    if (c->state != PX_ST_FREE && pxs_carrier_finished(s, cid)) {
+        /* over KCP the acknowledgement of the client's end mark goes out first, and the
+           conversation is remembered, so that a repeated mark is answered and opens nothing */
+        if (c->srv_kcp) pxs_kcp_linger_put(s, c, sy_now_ms());
+        pxs_close_conn(s, cid);
+    }
 }
 
 /* What a KCP session has received goes to its connection: through pxs_carried_in, so that a
@@ -3162,6 +3245,11 @@ static void pxs_kcp_take_run(px_srv_t *s, int cid) {
             kr = px_kcp_recv(kc->srv_kcp, dst, sp);
             if (kr > 0) pxs_carried_in_add(kc, kr);
         }
+        /* the client's end mark, behind every byte it sent */
+        if (!kc->cli_eof && px_kcp_peer_ended(kc->srv_kcp)) {
+            kc->cli_eof = 1;
+            if (kc->cli_stream) kc->cli_stream->peer_eof = 1;
+        }
         if (kc->state != PX_ST_RELAY && pxs_carried_in_open(kc) < 0) { pxs_close_conn(s, cid); return; }
         if (kc->state == PX_ST_SSH_CARRIER) {
             pxs_carrier_pump(s, cid);
@@ -3177,6 +3265,8 @@ static void pxs_kcp_take_run(px_srv_t *s, int cid) {
 }
 static void pxs_kcp_take(px_srv_t *s, int cid) {
     pxs_kcp_take_run(s, cid);
+    /* an upload that has ended: its end goes on to the target once all of it has */
+    if (s->conns[cid].state == PX_ST_RELAY && s->conns[cid].cli_eof) pxs_check_relay_done(s, cid);
     /* what the upstream did not take now waits for its write event: the session has no
        descriptor of its own whose events would bring the relay back here */
     if (s->conns[cid].state == PX_ST_RELAY) pxs_sync_events(s, cid);
@@ -4410,6 +4500,30 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
     pxs_sync_events(s, cid);
 }
 
+/* Both sides of a KCP session have ended and only the acknowledgement of this side's end mark is
+ * missing (ONLY_END: every byte before the mark is acknowledged and the peer's window is open).
+ * Lost, it can stay missing for good (the peer has freed its session), and nothing is lost with
+ * it.  1 when that has lasted PX_SRV_KCP_END_MS.
+ * Data that is not acknowledged is never given up here: a peer whose reader pauses keeps its
+ * window shut for as long as it likes, and its bytes wait (the idle time ends a peer that is
+ * gone). */
+static int pxs_kcp_end_overdue(px_conn_t *c, int only_end, int peer_ended) {
+    long now;
+    if (!peer_ended || !only_end) { c->kcp_end_ms = 0; return 0; }
+    now = sy_now_ms();
+    if (!c->kcp_end_ms) {
+        c->kcp_end_ms = now + PX_SRV_KCP_END_MS;
+        return 0;
+    }
+    return now >= c->kcp_end_ms;
+}
+
+static int pxs_stream_has_ssh(const px_up_stream_t *st) {
+    int k;
+    for (k = 0; k < st->nlayers; k++) if (st->layers[k].type == PX_LAYER_SSH) return 1;
+    return 0;
+}
+
 static void pxs_check_relay_done(px_srv_t *s, int cid) {
     px_conn_t *c = &s->conns[cid];
     if (c->state != PX_ST_RELAY) return;
@@ -4419,7 +4533,37 @@ static void pxs_check_relay_done(px_srv_t *s, int cid) {
                asks again).  Its UDP socket is never shut for writing: the session still needs
                it for acknowledgements, and for the rest of what it holds. */
             if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
-            if (px_stream_wire_tx_len(c->up_stream) == 0 && px_stream_kcp_wait_snd(c->up_stream) == 0) c->up_shut_wr = 1;
+            /* then the end of what is carried above KCP (an SSH channel's EOF; nothing for
+               Shadowsocks), and behind all of it the KCP end mark; a peer that knows the mark
+               ends its target's connection on it, one that does not acknowledges it like data */
+            if (px_stream_wire_tx_len(c->up_stream) == 0 && c->up_stream->nlayers > 1 && !c->up_stream->close_sent) {
+                px_stream_queue_close(c->up_stream);
+                if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+            }
+            /* An SSH session needs its transport in both directions for as long as it lives: it
+               answers what it reads (window adjustments, the channel's close), and after the mark
+               KCP takes nothing more from this side.  So under SSH the upload's end is the
+               channel's EOF alone.  The mark waits until the download has ended and all of it
+               has gone to the client; then this side closes the channel, after which SSH has
+               nothing left to send, and the mark behind that ends the transport. */
+            int mark_waits = 0;
+            if (c->up_stream->nlayers > 1 && pxs_stream_has_ssh(c->up_stream)) {
+                if (!c->cli_shut_wr) {
+                    c->kcp_end_ms = 0;
+                    mark_waits = 1;
+                } else if (px_stream_wire_tx_len(c->up_stream) == 0) {
+                    /* not before everything this side still holds for the channel has gone
+                       (a hop inside it may have bytes that wait for SSH's window): a channel
+                       that is closed takes no more */
+                    px_stream_ssh_close_chan(c->up_stream);
+                    if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                }
+            }
+            if (!mark_waits && px_stream_wire_tx_len(c->up_stream) == 0 && px_stream_kcp_send_end(c->up_stream) == 0) {
+                int w = px_stream_kcp_wait_snd(c->up_stream);
+                if (w == 0) c->up_shut_wr = 1;
+                else if (pxs_kcp_end_overdue(c, px_stream_kcp_only_end_waits(c->up_stream), px_stream_kcp_peer_ended(c->up_stream))) c->up_shut_wr = 1;
+            }
         } else if (c->up_stream) {
             if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
             if (px_stream_wire_tx_len(c->up_stream) == 0) {
@@ -4441,6 +4585,17 @@ static void pxs_check_relay_done(px_srv_t *s, int cid) {
            before the stream's end does; while the carrier takes no more, the end waits */
         if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
     }
+    if (c->up_eof && c->u2c.len == 0 && !c->cli_shut_wr && c->srv_kcp) {
+        /* a KCP session: the end mark behind everything, also behind what a layer above KCP
+           (Shadowsocks, SSH) still holds; this side is finished when all of it is acknowledged */
+        if (c->cli_stream && pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+        if ((!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0) && px_kcp_send_end(c->srv_kcp) == 0) {
+            int w;
+            pxs_kcp_flush_srv(s, c, sy_now_ms());
+            w = px_kcp_wait_snd(c->srv_kcp);
+            if (w == 0 || pxs_kcp_end_overdue(c, px_kcp_only_end_waits(c->srv_kcp), c->cli_eof && c->up_shut_wr)) c->cli_shut_wr = 1;
+        }
+    } else
     if (c->up_eof && c->u2c.len == 0 && !c->cli_shut_wr &&
         !(c->parent_cid >= 0 && c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) {
         if (c->parent_cid >= 0) {
@@ -4496,6 +4651,10 @@ static void pxs_check_relay_done(px_srv_t *s, int cid) {
             if (!c->up_linger_ms) c->up_linger_ms = now + PX_SRV_HOP_LINGER_MS;
             if (now < c->up_linger_ms) { pxs_sync_events(s, cid); return; }
         }
+        /* an ended KCP session gives its slot back now and is remembered for late packets */
+        if (c->srv_kcp) pxs_kcp_linger_put(s, c, sy_now_ms());
+        /* and a KCP hop sends the acknowledgement of its peer's end mark before its socket goes */
+        if (c->up_stream && c->up_stream->is_udp) px_stream_kcp_flush_udp(c->up_stream, sy_now_ms());
         pxs_close_conn(s, cid);
         return;
     }
@@ -5433,6 +5592,7 @@ static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
                 int lim = (u->max_conns > 0 && u->max_conns < s->max_conns) ? u->max_conns : s->max_conns;
                 /* a datagram of no session opens one only with data from a conversation's start:
                    no slot, no dial and no reply for a lone ACK, a window probe or a late packet */
+                if (pxs_kcp_linger_input(s, svc_idx, conv, &from, s->udp_pkt, r, now)) continue;
                 if (!opens) { s->total_rejected++; continue; }
                 if (u->kcp_crypt != 0 && svc->kcp_replay &&
                     px_kcp_salt_replay_seen(svc->kcp_replay, pkt_salt)) {
@@ -6055,20 +6215,24 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
         }
     }
     if (wait_ms < 0) wait_ms = 0;
-    /* A carrier whose engine holds frames for its peer (a window update that a child's read
-       made, a reply) and is not registered for writing would keep them until its socket has
-       something else to say: the peer waits for that window, so nothing does. Every path that
-       queues such frames is meant to set the carrier's events afterwards; one did not, once in
-       a run on a slow host (the before-sleep check named it, "stale-events-client" on an HTTP/2
-       carrier, read registered where read and write were due). So it is settled here, where a
-       miss would turn into a wait. */
+    /* A carrier whose engine holds frames for its peer and is not registered for writing would
+       keep them until its socket has something else to say. Every path that queues such frames
+       sets the carrier's events afterwards; the one that did not was a child closing outside
+       the carrier's pump (pxs_close_conn: the end of its stream stayed queued), which the
+       before-sleep check named as "stale-events-client". A miss of that kind turns into a wait
+       exactly here, so it is settled here whatever the path, and with the check on it is put
+       on record as held, so that a new such path does not stay hidden behind this guard. */
     if (wait_ms > 0) {
         for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
             px_conn_t *c = &s->conns[i];
             if ((c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER || c->state == PX_ST_SSH_CARRIER) && c->cli_fd >= 0 &&
                 ((c->srv_mux && c->srv_mux->tx_len > 0) || (c->srv_h2 && c->srv_h2->tx_len > 0) || (c->srv_ssh && c->srv_ssh->tx_len > 0)) &&
-                !(px_ev_events(&s->ev, c->cli_fd) & PX_EV_WRITE))
+                !(px_ev_events(&s->ev, c->cli_fd) & PX_EV_WRITE)) {
+                if (pxs_idle_check_on())
+                    pxs_idle_say(s, i, "carrier-frames-without-write-event", px_ev_events(&s->ev, c->cli_fd),
+                                 c->srv_h2 ? c->srv_h2->tx_len : c->srv_mux ? c->srv_mux->tx_len : c->srv_ssh->tx_len);
                 pxs_sync_events(s, i);
+            }
         }
     }
     if (wait_ms > 0 && pxs_idle_check_on()) pxs_idle_check(s);
@@ -6177,6 +6341,9 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
                 (px_kcp_rx_avail(c->srv_kcp) > 0 || (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream)))) {
                 pxs_kcp_take(s, i);
             }
+            /* a side that has ended waits here for its last bytes and its mark to be acknowledged */
+            if (c->state == PX_ST_RELAY && c->srv_kcp && (c->up_eof || c->cli_eof)) pxs_check_relay_done(s, i);
+            if (c->state == PX_ST_FREE) continue;
         }
         if (c->state == PX_ST_RELAY &&
             ((c->up_stream && px_stream_close_due(c->up_stream, now) != 0) ||
@@ -6197,8 +6364,11 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
             if (c->state == PX_ST_RELAY && px_stream_has_buffered_rx(c->up_stream)) {
                 if (pxs_pump_up_to_cli(c) < 0) { pxs_close_conn(s, i); continue; }
             }
-            /* an upload that has ended waits here for KCP to deliver its last segments */
-            if (c->state == PX_ST_RELAY && c->cli_eof && !c->up_shut_wr) pxs_check_relay_done(s, i);
+            /* an upload that has ended waits here for KCP to deliver its last segments; and a
+               download whose end mark the pump above has just read, with nothing left for the
+               client, ends the client's side here: no event of a descriptor would do it */
+            if (c->state == PX_ST_RELAY && ((c->cli_eof && !c->up_shut_wr) || (c->up_eof && !c->cli_shut_wr)))
+                pxs_check_relay_done(s, i);
             /* what the timer moved changes what each side may be asked for */
             if (c->state == PX_ST_RELAY && (c->c2u.len != c2u_was || c->u2c.len != u2c_was)) pxs_sync_events(s, i);
         }

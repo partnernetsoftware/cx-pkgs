@@ -1431,6 +1431,35 @@ cx 0.5.150:
 - The room on win/x86_64 is still one struct type (measured: one more builds, two are
   refused).
 
+The forty-seventh part, `border-image` and its five longhands
+(`properties/border_image.rs`, 728 lines upstream, and the part of the border handler
+that drives them; 465 more lines in `bun/cssrule.cx`, 30 in `bun/cssbg.cx`). 30,000
+random sheets with such declarations (10.6 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.74 s | 2.61 s | 1.62 s | 0.78 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 bimage > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.5 times optimized C on the default backend, best of
+  five runs each; all four builds give the same bytes. Tape is 5% faster than the
+  default backend on this file.
+- 3.5 is the widest gap to optimized C of the CSS parts. The same two builds on
+  30,000 sheets of the generator's `border` mode are 3.2 apart and on its `radius`
+  mode 2.5, so the border handler's code is where the gap is widest, and
+  border-image adds to it. A likely cause, read from the code and not profiled: with
+  no struct of its own (F30) the image value is twelve numbers, twelve kinds and
+  twelve pointers in the declaration, which now has 43 members, and the handler
+  copies whole declarations where upstream moves five small values.
+- Bun's own tests passing rise from 998 to 1,006 of 1,065. Of 315 sheets written by
+  hand, 308 gave Bun's bytes at the first build and 7 are not ported; none differed,
+  and 260,000 random sheets found nothing.
+- No compiler problem met this part. F30 shaped it a fifth time, as above: no new
+  struct type, the handler's state in the border handler's own struct.
+- The room on win/x86_64 is still one struct type (measured: one more builds, two are
+  refused).
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
