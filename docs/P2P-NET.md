@@ -14,7 +14,7 @@ still open. Code: `pkgs/p2p`; module map and evidence in `docs/P2P.md`.
 | Finding peers without a server | Kademlia, bootstrap lists, `p2p.disco` (advertise and look up a name through DHT providers) | done |
 | Reaching peers behind NATs | circuit relay v2, DCUtR, `lph_punch`, AutoNAT v1/v2 | done; namespace lab only, real consumer NAT untested |
 | Data path for IP packets | see "Decisions" | not started |
-| Virtual network interface | see "TUN" | not started |
+| Virtual network interface | `net.tun` (Linux: open, address, MTU, packet read and write; checked in a network namespace), see "TUN" | Linux done; macOS, Windows, BSD not started |
 | Names, subnet routers, exit nodes | | later |
 
 ## Decisions
@@ -51,8 +51,8 @@ still open. Code: `pkgs/p2p`; module map and evidence in `docs/P2P.md`.
 
 ## TUN: calls per system, and what needs rights
 
-These are the OS interfaces the interface layer must call. They are listed from the systems' documentation; none of this has been
-run from cx yet.
+These are the OS interfaces the interface layer must call. The Linux row is `net.tun` and has run (in a network namespace, as root);
+the other rows are listed from the systems' documentation and have not been run from cx.
 
 | System | Calls | Rights |
 |---|---|---|
