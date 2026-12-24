@@ -1,0 +1,194 @@
+#pragma cx module dgram
+#pragma cx use mem.bytes
+#pragma cx use sys.syscall
+#pragma cx use sys.time
+#pragma cx use crypto.x25519
+#pragma cx use crypto.hkdf
+#pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.ct
+#pragma cx use p2p.host
+#pragma cx use p2p.mf
+/* p2p.dgram -- an unreliable, encrypted datagram channel between two authenticated peers (WireGuard-style), for IP packets.
+ *
+ * The socket is the caller's (a punched UDP socket, a relay path); this module seals and opens datagrams and holds the keys, the
+ * counter and the replay window. Nothing here retransmits or orders: a lost packet is the inner protocol's business, which is the
+ * point (TCP inside a reliable link collapses under loss; here it sees plain packet loss).
+ *
+ *   frame = type 0x61 | counter u64 big-endian | ChaCha20-Poly1305(payload) | tag 16      overhead 25 bytes
+ *   nonce = 4 zero bytes | counter; the header is the AEAD's associated data; one key per direction.
+ *   replay window: 2048 packets behind the highest counter seen. A frame is recorded only after its tag verified.
+ *   An empty payload is a keepalive (dg_keepalive); it opens to length 0.
+ *
+ * Keys come from a key exchange that runs over an already authenticated and encrypted libp2p stream (/cx/dgram/1.0.0): each side
+ * sends a fresh X25519 public key; the 64 key bytes are HKDF-SHA256 of the DH result, salted with both peer ids and both ephemeral
+ * keys (initiator's first). Forward secrecy comes from the ephemeral keys, authentication from the stream.
+ *
+ *   dg_kx_begin(kx)                                   fresh ephemeral key pair
+ *   dg_kx_end(kx, peer_eph32, initiator, my_id32, peer_id32, d)   derive the session; 0 or -errno
+ *   dg_kx_stream(c, my_id32, d)                       initiator over a live connection: 0 or -errno
+ *   dg_kx_serve                                       lph_fn_t for the responder: dg_resp_init(&r, my_id); lph_handle(c, "/cx/dgram/1.0.0", dg_kx_serve, &r);
+ *                                                     then dg_resp_ready(&r) and dg_resp_session(&r) give the session
+ *   dg_seal(d, in, n, out, cap)  -> frame length or -errno      dg_open(d, frame, n, out, cap) -> payload length or -errno
+ *   dg_keepalive(d, out, cap)    -> frame length                dg_needs_rekey(d, now_ms) -> 1 after 120 s or 2^32 packets
+ * Rekey by running the exchange again and swapping in the new session; sealing stops (-ESTALE) at 2^60 packets.
+ * Endpoint roaming is the caller's: take a new source address from the first frame that opens. */
+
+enum { DG_OVER = 25, DG_MAXPAY = 1400, DG_WIN = 2048, DG_TYPE = 0x61 };
+
+typedef struct {
+    unsigned char ks[32], kr[32];
+    unsigned long long sent, high;
+    unsigned long long win[DG_WIN / 64];
+    int have_high;
+    long born_ms;
+} dg_t;
+
+typedef struct { unsigned char priv[32], pub[32]; } dg_kx_t;
+typedef struct { dg_t d; int ready, failed; } dg_slot_t;
+
+static void dg_be64(unsigned char *p, unsigned long long v) { int i; for (i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (56 - 8 * i)); }
+static unsigned long long dg_rd64(const unsigned char *p) { unsigned long long v = 0; int i; for (i = 0; i < 8; i++) v = (v << 8) | p[i]; return v; }
+
+int dg_kx_begin(dg_kx_t *k) {
+    sy_random(k->priv, 32);
+    cs_x25519_clamp(k->priv);
+    return cs_x25519_base(k->priv, k->pub);
+}
+
+int dg_kx_end(dg_kx_t *k, const unsigned char peer_eph[32], int initiator, const unsigned char my_id[32], const unsigned char peer_id[32], dg_t *d) {
+    unsigned char dh[32], salt[128], keys[64];
+    const unsigned char *ia, *ra, *ie, *re;
+    int rc;
+    if (!k || !peer_eph || !my_id || !peer_id || !d) return -EINVAL;
+    if (cs_x25519(k->priv, peer_eph, dh) != 0) return -EBADMSG;
+    { int z = 1, i; for (i = 0; i < 32; i++) if (dh[i]) z = 0; if (z) return -EBADMSG; }      /* low-order peer key */
+    ia = initiator ? my_id : peer_id;       ra = initiator ? peer_id : my_id;
+    ie = initiator ? k->pub : peer_eph;     re = initiator ? peer_eph : k->pub;
+    memcpy(salt, ia, 32); memcpy(salt + 32, ra, 32); memcpy(salt + 64, ie, 32); memcpy(salt + 96, re, 32);
+    rc = cs_hkdf_sha256(salt, 128, dh, 32, "cx-dgram-v1", 11, keys, 64);
+    cs_ct_wipe(dh, 32);
+    if (rc != 0) return -EIO;
+    memset(d, 0, sizeof *d);
+    memcpy(d->ks, keys + (initiator ? 0 : 32), 32);
+    memcpy(d->kr, keys + (initiator ? 32 : 0), 32);
+    d->born_ms = sy_now_ms();
+    cs_ct_wipe(keys, 64);
+    return 0;
+}
+
+int dg_seal(dg_t *d, const void *in, long n, unsigned char *out, long cap) {
+    unsigned char nonce[12];
+    if (!d || n < 0 || n > DG_MAXPAY || (!in && n > 0)) return -EINVAL;
+    if (cap < n + DG_OVER) return -ERANGE;
+    if (d->sent >= (1ULL << 60)) return -ESTALE;
+    out[0] = DG_TYPE;
+    dg_be64(out + 1, d->sent);
+    memset(nonce, 0, 4); memcpy(nonce + 4, out + 1, 8);
+    if (cs_chacha20poly1305_seal(d->ks, nonce, out, 9, in, n, out + 9, out + 9 + n) != 0) return -EIO;
+    d->sent++;
+    return (int)(n + DG_OVER);
+}
+
+int dg_keepalive(dg_t *d, unsigned char *out, long cap) { return dg_seal(d, 0, 0, out, cap); }
+
+/* replay window: is `c` fresh? (does not record) */
+static int dg_fresh(const dg_t *d, unsigned long long c) {
+    unsigned long long back;
+    if (!d->have_high || c > d->high) return 1;
+    back = d->high - c;
+    if (back >= DG_WIN) return 0;
+    return !((d->win[back / 64] >> (back % 64)) & 1);
+}
+static void dg_record(dg_t *d, unsigned long long c) {
+    int i;
+    if (!d->have_high) { memset(d->win, 0, sizeof d->win); d->have_high = 1; d->high = c; d->win[0] = 1; return; }
+    if (c > d->high) {
+        unsigned long long sh = c - d->high;
+        if (sh >= DG_WIN) memset(d->win, 0, sizeof d->win);
+        else {
+            int words = (int)(sh / 64), bits = (int)(sh % 64);
+            for (i = DG_WIN / 64 - 1; i >= 0; i--) {
+                unsigned long long v = 0;
+                if (i - words >= 0) {
+                    v = d->win[i - words] << bits;
+                    if (bits && i - words - 1 >= 0) v |= d->win[i - words - 1] >> (64 - bits);
+                }
+                d->win[i] = v;
+            }
+        }
+        d->high = c; d->win[0] |= 1;
+    } else {
+        unsigned long long back = d->high - c;
+        d->win[back / 64] |= 1ULL << (back % 64);
+    }
+}
+
+int dg_open(dg_t *d, const unsigned char *f, long n, unsigned char *out, long cap) {
+    unsigned char nonce[12];
+    unsigned long long c;
+    long pl;
+    if (!d || !f || n < DG_OVER) return -EBADMSG;
+    if (f[0] != DG_TYPE) return -EBADMSG;
+    pl = n - DG_OVER;
+    if (pl > DG_MAXPAY) return -EBADMSG;
+    if (cap < pl) return -ERANGE;
+    c = dg_rd64(f + 1);
+    if (!dg_fresh(d, c)) return -EEXIST;                      /* replayed, or too old */
+    memset(nonce, 0, 4); memcpy(nonce + 4, f + 1, 8);
+    if (cs_chacha20poly1305_open(d->kr, nonce, f, 9, f + 9, pl, out, f + 9 + pl) != 0) return -EBADMSG;
+    dg_record(d, c);
+    return (int)pl;
+}
+
+int dg_needs_rekey(const dg_t *d, long now_ms) { return d->sent >= (1ULL << 32) || now_ms - d->born_ms >= 120000; }
+
+void dg_wipe(dg_t *d) { cs_ct_wipe(d, (long)sizeof *d); }
+
+/* ---- key exchange over a libp2p stream ---- */
+static const char DG_PROTO[] = "/cx/dgram/1.0.0";
+
+int dg_kx_stream(lph_conn_t *c, const unsigned char my_id[32], dg_t *d) {
+    dg_kx_t k;
+    unsigned char peer[40], pid[32];
+    long n;
+    int sid, rc;
+    if (dg_kx_begin(&k) != 0) return -EIO;
+    sid = lph_open(c, DG_PROTO);
+    if (sid <= 0) return -EPROTO;
+    if (lph_write_msg(c, sid, k.pub, 32) < 0) return -EIO;
+    n = lph_read_msg(c, sid, peer, (long)sizeof peer);
+    if (n != 32) return -EBADMSG;
+    lph_remote_id(c, pid);
+    rc = dg_kx_end(&k, peer, 1, my_id, pid, d);
+    cs_ct_wipe(&k, (long)sizeof k);
+    return rc;
+}
+
+/* responder: ctx = a dg_slot_t whose `my_id` is set through dg_slot_init */
+typedef struct { dg_slot_t s; unsigned char my_id[32]; } dg_resp_t;
+void dg_resp_init(dg_resp_t *r, const unsigned char my_id[32]) { memset(r, 0, sizeof *r); memcpy(r->my_id, my_id, 32); }
+int dg_resp_ready(const dg_resp_t *r) { return r->s.ready; }
+dg_t *dg_resp_session(dg_resp_t *r) { return &r->s.d; }
+
+int dg_kx_serve(lph_conn_t *c, int sid, void *ctx) {
+    dg_resp_t *r = (dg_resp_t *)ctx;
+    const unsigned char *p;
+    long avail = lph_peek(c, sid, &p);
+    unsigned long long l;
+    int k;
+    dg_kx_t kx;
+    unsigned char pid[32];
+    if (avail <= 0) return 0;
+    k = mf_uv_get(p, avail, &l);
+    if (k <= 0 || l != 32) { lph_skip(c, sid, avail); r->s.failed = 1; return 1; }
+    if (avail < k + 32) return 0;
+    if (dg_kx_begin(&kx) != 0) { r->s.failed = 1; lph_skip(c, sid, k + 32); return 1; }
+    lph_remote_id(c, pid);
+    if (dg_kx_end(&kx, p + k, 0, r->my_id, pid, &r->s.d) == 0) {
+        lph_write_msg(c, sid, kx.pub, 32);
+        r->s.ready = 1;
+    } else r->s.failed = 1;
+    cs_ct_wipe(&kx, (long)sizeof kx);
+    lph_skip(c, sid, k + 32);
+    return 1;
+}
