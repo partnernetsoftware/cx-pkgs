@@ -820,6 +820,75 @@ properties (`properties/size.rs`, 160 lines more in `bun/cssrule.cx`), is the fi
   tree (a time in `transition`, an angle in `transform`) means a unit field wide enough for
   all, or a third copy. That is F6 from another side.
 
+The twenty-fifth part, `@media` rules and their queries (`bun/cssmq.cx`, 900 lines, from
+`src/css/media_query.rs`; 370 lines more in `bun/cssrule.cx` for rules inside rules, from
+`rules/media.rs`, `rules/mod.rs`, `rules/mangle.rs` and the bundler's
+`findDuplicateCSSRules.rs`), is the first where a rule holds rules. 60,000 random sheets
+with `@media` rules (11 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.60 s | 1.51 s | 0.97 s | 0.48 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 3 60000 media > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.65 times unoptimized C and 3.4 times optimized C, best of five runs each, Tape 5%
+  ahead: the same ratios as parts 22 to 24.
+- The module built on both compilers and both backends at the first try, and both builds
+  give the bytes of the gcc build for the 60,000 sheets. Of the first 38 sheets tried
+  against Bun, 4 differed: one was upstream behaviour not yet read (the bundler's cut of a
+  repeated rule), three were one mistake of the port in the unwrapping of nested rules.
+  After that 260,000 random sheets gave no difference. One more mistake was found by hand
+  afterwards, where the generator had not looked: a comment before a condition kept as
+  written was kept with it.
+- No new finding. Two old ones from another side. Upstream derives the equality of two
+  media queries (`#[derive(PartialEq)]` over five nested types); here it is 55 lines
+  written by hand (`cmq_list_eq` and what it calls), and every new value kind has to be
+  remembered there (F6). And a rule that holds rules is, in Rust, a `Vec` inside an enum;
+  here the rule struct carries a pointer and a count, the lists are swapped in and out of
+  the sheet by hand while a nested list is minified, and a copy of a rule is a copy of
+  the whole struct with its query inside, 136 bytes at a time.
+
+The twenty-sixth part, `@supports` rules (`bun/csssup.cx`, 200 lines, from
+`src/css/rules/supports.rs`; 60 lines more in `bun/cssrule.cx`), is the smallest so far.
+60,000 random sheets with `@supports` and `@media` rules (15 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.47 s | 1.38 s | 0.90 s | 0.44 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 3 60000 supports > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.4 times optimized C, best of five runs each, Tape 6%
+  ahead; both builds give the bytes of the gcc build.
+- The module gave Bun's bytes for the first 15 sheets at the first build. Of 33 harder
+  ones written by hand 1 differed (a comment before a condition), and the same mistake
+  was then found in part 25's media queries, which 260,000 random sheets had passed:
+  the generator never put a comment there. After the fix, 260,000 sheets of the new mode,
+  which puts a gap wherever one may stand, gave no difference.
+- No new finding about cx. One about the method: random cases prove only what the
+  generator can write, and a hand-written list of hard cases found in a minute what a
+  quarter of a million generated ones had not.
+
+The twenty-seventh part, `@layer` (`rules/layer.rs`; 180 lines more in `bun/cssrule.cx`,
+where the pass that runs before the minifier is now one function over a list of rules,
+as upstream's `mangle_rules` is). 60,000 random sheets with `@layer`, `@supports` and
+`@media` rules (8 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.00 s | 0.98 s | 0.61 s | 0.31 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 3 60000 layer > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.3 times optimized C, best of five runs each, Tape 3%
+  ahead; both builds give the bytes of the gcc build.
+- 64 of 65 sheets written by hand gave Bun's bytes at the first build (the last is
+  answered "not ported"), and 260,000 random ones gave no difference; the four older
+  modes were run again after the pass was rewritten, 120,000 sheets, none different.
+- No new finding. The part adds no passing case of Bun's own tests (368 before and
+  after): the rows that mention `@layer` need `@import` or properties not ported yet.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler

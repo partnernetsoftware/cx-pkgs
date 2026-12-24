@@ -35,6 +35,7 @@
  *                                   for a bad target and for an empty or bad ALLOW (no list: no start)
  *   vr_host_step(H, MS)             keep IDLE connections dialled (DIAL returns an fd or -errno),
  *                                   answer 'G', pipe; returns the number of pipes
+ *   vr_probe_proxy(TARGET, NAME, MSG, CAP)  0 when the real proxy never answers a request after a tunnel's far side closed, else -1 and MSG
  *   vr_guest_init(G, LISTEN_LOCAL, LISTEN_RELAY)  two listening descriptors (local TCP, relay vsock)
  *   vr_guest_step(G, MS)            accept relay connections into the idle pool, pair local
  *                                   connections with an idle one; returns the number of pipes */
@@ -58,11 +59,17 @@ typedef struct vr_dir {
 typedef struct vr_pair {
     int a, b;       /* -1: free */
     vr_dir ab, ba;
+    int gate;       /* gated sets: 0 collects the guest's one TLS ClientHello, 1 waits for the far side's ServerHello, 2 open */
+    int64_t gt;     /* when the tunnel opened (gate 0) / the ClientHello went out (gate 1) */
+    int gn, bn;     /* bytes of the ClientHello / of the answer collected so far */
+    char sni[128];  /* the name the guest asked for in its CONNECT: the ClientHello must name the same */
 } vr_pair;
 
 typedef struct vr_set {
     vr_pair p[VR_PAIRS];
     int inited;
+    int gated;      /* the host's tunnels: see vr_gate_flight */
+    char nextname[128]; /* for the next vr_add on a gated set: the CONNECT name */
 } vr_set;
 
 void vr_init(vr_set *s) {
@@ -81,6 +88,8 @@ int vr_add(vr_set *s, int a, int b) {
         memset(q, 0, sizeof *q);
         q->a = a;
         q->b = b;
+        q->gt = sy_mono_ns();
+        snprintf(q->sni, sizeof q->sni, "%s", s->nextname);
         (void)sy_fd_nonblock(a, 1);
         (void)sy_fd_nonblock(b, 1);
         return 0;
@@ -120,6 +129,58 @@ static int vr_move(int src, int dst, vr_dir *d, short rev_src, short rev_dst) {
     return 0;
 }
 
+static int vr_lc(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+/* A tunnel the host opened for the guest carries TLS (port 443). After the upstream proxy's 2xx the bytes go through raw, so a proxy
+   that answered 200 without dialing and then reads requests again would take a guest's next CONNECT as a new one, and one that
+   dials what the ClientHello names would take the name from the guest. A gated tunnel therefore lets exactly one thing out first:
+   one complete TLS ClientHello record (collected until complete, 5 s), well formed, naming exactly the host of the CONNECT as its one
+   server_name, with nothing after it; and nothing more until the far side answers with a ServerHello record (10 s). An alert, any
+   other bytes or silence end the tunnel. vr_gate_flight: -1 the bytes are not that, 1 more are needed, 0 a good ClientHello. */
+static int vr_gate_flight(const unsigned char *b, int n, const char *host) {
+    int l, p, end, sni = 0, k, i;
+    long hl = (long)strlen(host);
+    if (n >= 1 && b[0] != 0x16) return -1;
+    if (n >= 2 && b[1] != 3) return -1;
+    if (n >= 3 && b[2] > 4) return -1;
+    if (n >= 6 && b[5] != 1) return -1;
+    if (n < 9) return 1;
+    l = (b[3] << 8) | b[4];
+    if (l < 45 || l > VR_BUF - 5) return -1;
+    if (((b[6] << 16) | (b[7] << 8) | b[8]) != l - 4 || n > 5 + l) return -1;
+    if (n < 5 + l) return 1;
+    end = 5 + l;
+    p = 9 + 2 + 32;                                   /* client_version, random */
+    if (p + 1 > end) return -1;
+    p += 1 + b[p];                                    /* session_id */
+    if (p + 2 > end) return -1;
+    p += 2 + ((b[p] << 8) | b[p + 1]);                /* cipher_suites */
+    if (p + 1 > end) return -1;
+    p += 1 + b[p];                                    /* compression_methods */
+    if (p + 2 > end) return -1;
+    k = (b[p] << 8) | b[p + 1];
+    p += 2;
+    if (p + k != end) return -1;                      /* the extensions are the rest of the record */
+    while (p + 4 <= end) {
+        int type = (b[p] << 8) | b[p + 1], len = (b[p + 2] << 8) | b[p + 3];
+        p += 4;
+        if (p + len > end) return -1;
+        if (type == 0) {
+            int ll, nl;
+            sni++;
+            if (len < 5) return -1;
+            ll = (b[p] << 8) | b[p + 1];
+            nl = (b[p + 3] << 8) | b[p + 4];
+            if (ll + 2 != len || b[p + 2] != 0 || nl + 3 != ll || nl != hl) return -1;
+            for (i = 0; i < nl; i++)
+                if (vr_lc(b[p + 5 + i]) != host[i]) return -1;
+        }
+        p += len;
+    }
+    if (p != end || sni != 1) return -1;
+    return 0;
+}
+
 int vr_step(vr_set *s, int ms) {
     sy_pollfd_t pf[VR_PAIRS * 2];
     int idx[VR_PAIRS], i, n = 0, live = 0;
@@ -129,11 +190,11 @@ int vr_step(vr_set *s, int ms) {
         idx[i] = n;
         pf[n].fd = q->a;
         pf[n].revents = 0;
-        pf[n].events = (short)((q->ab.n == q->ab.off && !q->ab.eof ? SY_POLLIN : 0) | (q->ba.n > q->ba.off ? SY_POLLOUT : 0));
+        pf[n].events = (short)((q->ab.n == q->ab.off && !q->ab.eof && !(s->gated && q->gate == 1) && !(s->gated && q->gate == 0 && q->gn >= VR_BUF) ? SY_POLLIN : 0) | (q->ba.n > q->ba.off ? SY_POLLOUT : 0));
         n++;
         pf[n].fd = q->b;
         pf[n].revents = 0;
-        pf[n].events = (short)((q->ba.n == q->ba.off && !q->ba.eof ? SY_POLLIN : 0) | (q->ab.n > q->ab.off ? SY_POLLOUT : 0));
+        pf[n].events = (short)((q->ba.n == q->ba.off && !q->ba.eof && !(s->gated && q->gate == 0) ? SY_POLLIN : 0) | (q->ab.n > q->ab.off ? SY_POLLOUT : 0));
         n++;
     }
     if (n == 0) {
@@ -147,6 +208,57 @@ int vr_step(vr_set *s, int ms) {
         if (q->a < 0) continue;
         ra = pf[idx[i]].revents;
         rb = pf[idx[i] + 1].revents;
+        if (s->gated && q->gate == 0) {
+            int v;
+            if (ra & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                long k = sy_read(q->a, q->ab.buf + q->gn, VR_BUF - q->gn);
+                if (k > 0) q->gn += (int)k;
+                else if (k == 0 || (k != -EAGAIN && k != -EINTR)) {
+                    vr_close_pair(q);
+                    continue;
+                }
+            }
+            v = vr_gate_flight(q->ab.buf, q->gn, q->sni);
+            if (v < 0 || (v > 0 && sy_mono_ns() - q->gt > 5000000000LL)) {
+                sy_eprintf("cxemu: vsock proxy: the first bytes of a tunnel to %s were not one TLS ClientHello naming it, tunnel closed\n", q->sni);
+                vr_close_pair(q);
+                continue;
+            }
+            if (v == 0) {
+                q->ab.n = q->gn;
+                q->ab.off = 0;
+                q->gate = 1;
+                q->gt = sy_mono_ns();
+            }
+        }
+        if (s->gated && q->gate == 1) {
+            if (rb & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                long k = sy_read(q->b, q->ba.buf + q->bn, 64 - q->bn);
+                if (k > 0) q->bn += (int)k;
+                else if (k == 0 || (k != -EAGAIN && k != -EINTR)) {
+                    vr_close_pair(q);
+                    continue;
+                }
+            }
+            if (q->bn >= 6) {
+                if (q->ba.buf[0] != 0x16 || q->ba.buf[1] != 3 || q->ba.buf[2] > 4 || q->ba.buf[5] != 2) {
+                    sy_eprintf("cxemu: vsock proxy: the far side of a tunnel to %s did not answer with a ServerHello, tunnel closed\n", q->sni);
+                    vr_close_pair(q);
+                    continue;
+                }
+                q->ba.n = q->bn;
+                q->ba.off = 0;
+                q->gate = 2;
+            } else if (sy_mono_ns() - q->gt > 10000000000LL) {
+                sy_eprintf("cxemu: vsock proxy: no answer from the far side of a tunnel to %s, tunnel closed\n", q->sni);
+                vr_close_pair(q);
+                continue;
+            }
+        }
+        if (s->gated && q->gate < 2) {
+            ra = (short)(ra & ~(SY_POLLIN | SY_POLLHUP | SY_POLLERR));
+            rb = (short)(rb & ~(SY_POLLIN | SY_POLLHUP | SY_POLLERR));
+        }
         if ((ra & SY_POLLNVAL) || (rb & SY_POLLNVAL) || vr_move(q->a, q->b, &q->ab, ra, rb) < 0 || vr_move(q->b, q->a, &q->ba, rb, ra) < 0 ||
             (q->ab.done && q->ba.done))
             vr_close_pair(q);
@@ -157,7 +269,6 @@ int vr_step(vr_set *s, int ms) {
 
 /* ---- the request filter ---- */
 
-static int vr_lc(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
 /* 1 when HOST (lower case) is on the comma list ALLOW: an entry NAME matches exactly, "*.SUFFIX" matches any name below SUFFIX. */
 static int vr_on_list(const char *host, const char *allow) {
@@ -279,6 +390,7 @@ typedef struct vr_pend {
     int fd, n, t, st;
     int64_t t0;
     char buf[VR_HEAD];
+    char name[128];     /* the CONNECT name, for the gate */
 } vr_pend;
 
 typedef struct vr_host {
@@ -302,6 +414,7 @@ int vr_host_init(vr_host *h, vr_dial_fn dial, void *ctx, const char *target, con
     long port, n;
     memset(h, 0, sizeof *h);
     vr_init(&h->set);
+    h->set.gated = 1;
     h->dial = dial;
     h->ctx = ctx;
     if (!vr_allow_ok(allow) || strlen(allow) >= sizeof h->allow) return -EINVAL;
@@ -314,6 +427,127 @@ int vr_host_init(vr_host *h, vr_dial_fn dial, void *ctx, const char *target, con
     port = atol(c + 1);
     if (port < 1 || port > 65535) return -EINVAL;
     return sy_addr_parse(&h->target, ip, (int)port);
+}
+
+/* ---- the proxy probe ---- */
+
+/* Wait up to MS for bytes of FD and append them to BUF (N held, CAP in all). 1 data, 0 nothing yet, -1 the far side closed or failed. */
+static int vr_pr_read(int fd, unsigned char *buf, int *n, int cap, int ms) {
+    sy_pollfd_t pf[1];
+    long k;
+    pf[0].fd = fd;
+    pf[0].events = SY_POLLIN;
+    pf[0].revents = 0;
+    (void)sy_poll(pf, 1, ms);
+    if (!(pf[0].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR))) return 0;
+    if (*n >= cap) *n = 0; /* only the first bytes matter: keep reading into the front */
+    k = sy_read(fd, buf + *n, cap - *n);
+    if (k > 0) { *n += (int)k; return 1; }
+    if (k == -EAGAIN || k == -EINTR) return 0;
+    return -1;
+}
+
+/* A ClientHello for NAME that a real TLS server answers with a ServerHello (TLS 1.2 suites, x25519/P-256, no 1.3 key share). Its length. */
+static int vr_pr_hello(unsigned char *o, const char *name) {
+    static const unsigned char tail[] = {
+        0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17,            /* supported_groups */
+        0x00, 0x0b, 0x00, 0x02, 0x01, 0x00,                                    /* ec_point_formats */
+        0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, /* signature_algorithms */
+        0xff, 0x01, 0x00, 0x01, 0x00                                           /* renegotiation_info */
+    };
+    int nl = (int)strlen(name), p = 43, ext, el = nl + 5;
+    memset(o, 0, 512);
+    o[0] = 0x16; o[1] = 3; o[2] = 1; o[5] = 1; o[9] = 3; o[10] = 3;
+    memset(o + 11, 0x5a, 32);
+    o[p++] = 0;                                           /* session_id */
+    o[p++] = 0; o[p++] = 6; o[p++] = 0xc0; o[p++] = 0x2f; o[p++] = 0xc0; o[p++] = 0x2b; o[p++] = 0x00; o[p++] = 0x9c; /* suites */
+    o[p++] = 1; o[p++] = 0;                               /* compression */
+    ext = p;
+    p += 2;
+    o[p++] = 0; o[p++] = 0; o[p++] = (unsigned char)(el >> 8); o[p++] = (unsigned char)el;
+    o[p++] = (unsigned char)((nl + 3) >> 8); o[p++] = (unsigned char)(nl + 3); o[p++] = 0;
+    o[p++] = (unsigned char)(nl >> 8); o[p++] = (unsigned char)nl;
+    memcpy(o + p, name, (size_t)nl);
+    p += nl;
+    memcpy(o + p, tail, sizeof tail);
+    p += (int)sizeof tail;
+    o[ext] = (unsigned char)((p - ext - 2) >> 8);
+    o[ext + 1] = (unsigned char)(p - ext - 2);
+    o[3] = (unsigned char)((p - 5) >> 8);
+    o[4] = (unsigned char)(p - 5);
+    o[6] = 0; o[7] = (unsigned char)((p - 9) >> 8); o[8] = (unsigned char)(p - 9);
+    return p;
+}
+
+static int vr_pr_has(const unsigned char *b, int n, const char *s) {
+    int i, l = (int)strlen(s);
+    for (i = 0; i + l <= n; i++) if (!memcmp(b + i, s, (size_t)l)) return 1;
+    return 0;
+}
+
+/* The name to probe with: the first entry of the allow list (a "*." prefix dropped). */
+void vr_probe_name(const char *allow, char *out, int cap) {
+    const char *p = allow;
+    int k = 0;
+    if (p[0] == '*' && p[1] == '.') p += 2;
+    while (*p && *p != ',' && k < cap - 1) out[k++] = *p++;
+    out[k] = 0;
+}
+
+/* Probe the real proxy at TARGET with NAME (a name on the allow list), before any guest is served: the gate only vets the bytes up to the
+   far side's ServerHello, so a proxy that goes back to reading requests once the far side closes would answer a second CONNECT of the guest.
+   Opens a real tunnel to NAME:443, waits for the ServerHello, sends junk and at once a second CONNECT NAME:443 on the same connection, and
+   requires a prompt close (VR_PROBE_CLOSE_MS after the junk) with no HTTP reply anywhere after the first head: a proxy that reads again either answers
+   (HTTP seen), or reads for a while and closes late. Anything else, silence included, fails. 0 when the proxy ends the connection like that; -1 (MSG). */
+enum { VR_PROBE_CLOSE_MS = 1500 };
+
+int vr_probe_proxy(const sy_addr_t *target, const char *name, char *msg, int cap) {
+    unsigned char b[2048], h[512], junk[256];
+    char req[300];
+    int t, n = 0, r, k, hl, eof = 0, http = 0;
+    int64_t t0;
+    t = sy_tcp_connect_to(target, 5000);
+    if (t < 0) { snprintf(msg, (size_t)cap, "the proxy does not answer"); return -1; }
+    k = snprintf(req, sizeof req, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", name, name);
+    if (sy_write_all(t, req, k) < 0) { snprintf(msg, (size_t)cap, "cannot send to the proxy"); sy_close(t); return -1; }
+    t0 = sy_mono_ns();
+    while (!vr_pr_has(b, n, "\r\n\r\n") && n < (int)sizeof b - 1) {
+        if (sy_mono_ns() - t0 > 15000000000LL || vr_pr_read(t, b, &n, (int)sizeof b - 1, 500) < 0) { snprintf(msg, (size_t)cap, "no answer to CONNECT %s:443", name); sy_close(t); return -1; }
+    }
+    if (!vr_pr_has(b, n, "\r\n\r\n")) { snprintf(msg, (size_t)cap, "the answer to CONNECT %s:443 has no end of head within %d bytes", name, (int)sizeof b - 1); sy_close(t); return -1; }
+    if (n < 10 || memcmp(b, "HTTP/1.", 7) != 0 || b[9] != '2') { snprintf(msg, (size_t)cap, "CONNECT %s:443 was not answered 2xx", name); sy_close(t); return -1; }
+    {   /* bytes after the head belong to the tunnel */
+        unsigned char *e = 0;
+        int i;
+        for (i = 0; i + 4 <= n; i++) if (!memcmp(b + i, "\r\n\r\n", 4)) { e = b + i + 4; break; }
+        n -= (int)(e - b);
+        memmove(b, e, (size_t)n);
+    }
+    hl = vr_pr_hello(h, name);
+    if (sy_write_all(t, h, hl) < 0) { snprintf(msg, (size_t)cap, "cannot send a ClientHello through the tunnel"); sy_close(t); return -1; }
+    t0 = sy_mono_ns();
+    while (n < 6) {
+        r = sy_mono_ns() - t0 > 15000000000LL ? -1 : vr_pr_read(t, b, &n, (int)sizeof b, 500);
+        if (r < 0) { snprintf(msg, (size_t)cap, "the tunnel to %s ended before a ServerHello", name); sy_close(t); return -1; }
+    }
+    if (b[0] != 0x16 || b[1] != 3 || b[5] != 2) { snprintf(msg, (size_t)cap, "the far side of %s did not answer with a ServerHello", name); sy_close(t); return -1; }
+    /* junk, then a second request at once and again: the far side drops the connection, a proxy that reads on takes the request */
+    memset(junk, 0x58, sizeof junk);
+    n = 0;
+    t0 = sy_mono_ns();
+    if (sy_write_all(t, junk, (long)sizeof junk) < 0) eof = 1;
+    while (!eof && !http && sy_mono_ns() - t0 < (int64_t)VR_PROBE_CLOSE_MS * 1000000LL) {
+        /* the second request again every 100 ms: the first one is taken as tunnel data while the far side is still open (about 0.2 s), a proxy that reads
+           on with an idle timeout of a second or less must meet one after the close; a refused write is the answer we hope for */
+        if (sy_write_all(t, req, k) < 0) { eof = 1; break; }
+        r = vr_pr_read(t, b, &n, (int)sizeof b - 1, 100);
+        if (n > 0 && vr_pr_has(b, n, "HTTP/")) http = 1;
+        if (r < 0) eof = 1;
+    }
+    sy_close(t);
+    if (http) { snprintf(msg, (size_t)cap, "after the far side of %s closed, the proxy answered a second request (HTTP reply)", name); return -1; }
+    if (!eof) { snprintf(msg, (size_t)cap, "the proxy did not end the connection within %d ms after the far side's close (it may read a second request; inconclusive)", VR_PROBE_CLOSE_MS); return -1; }
+    return 0;
 }
 
 static void vr_reply(int fd, const char *status) {
@@ -340,6 +574,7 @@ static void vr_judge(vr_host *h, int i, int complete) {
     int r, fd = q->fd, t, keep = 0;
     if (!complete) r = -2;
     else r = vr_check_connect(q->buf, q->n, h->allow, name, (int)sizeof name);
+    if (r == 0 && strlen(name) >= sizeof q->name) r = -3;
     if (r != 0) {
         h->rejected++;
         vr_logname(q->buf, q->n, shown, (int)sizeof shown);
@@ -350,17 +585,20 @@ static void vr_judge(vr_host *h, int i, int complete) {
         t = sy_tcp_connect_to(&h->target, 5000);
         if (t < 0) {
             h->refused++;
+            sy_eprintf("cxemu: vsock proxy: no tunnel to %s: cannot connect to the upstream proxy (%s)\n", name, strerror((int)-t));
             vr_reply(fd, "502 Bad Gateway");
             sy_close(fd);
         } else {
             int n = snprintf(req, sizeof req, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", name, name);
             if (sy_write_all(t, req, n) < 0) {
                 h->refused++;
+                sy_eprintf("cxemu: vsock proxy: no tunnel to %s: cannot send CONNECT to the upstream proxy\n", name);
                 vr_reply(fd, "502 Bad Gateway");
                 sy_close(fd);
                 sy_close(t);
             } else {
                 q->t = t;
+                snprintf(q->name, sizeof q->name, "%s", name);
                 q->st = 1;
                 q->n = 0;
                 q->t0 = sy_mono_ns();
@@ -430,10 +668,12 @@ int vr_host_step(vr_host *h, int ms) {
             }
             if (ok && sy_write_all(q->fd, q->buf, q->n) == 0) {
                 h->served++;
+                snprintf(h->set.nextname, sizeof h->set.nextname, "%s", q->name);
                 (void)vr_add(&h->set, q->fd, q->t);
             } else {
                 h->refused++;
-                sy_eprintf("cxemu: vsock proxy: the upstream proxy did not accept the tunnel (%s)\n", complete ? "status not 2xx" : "no complete answer");
+                sy_eprintf("cxemu: vsock proxy: no tunnel to %s: the upstream proxy did not accept it (%s after %lld ms)\n", q->name,
+                           complete ? "status not 2xx" : bad ? "closed without a complete answer" : "no complete answer", (long long)((sy_mono_ns() - q->t0) / 1000000LL));
                 vr_reply(q->fd, "502 Bad Gateway");
                 sy_close(q->fd);
                 sy_close(q->t);
@@ -447,6 +687,7 @@ int vr_host_step(vr_host *h, int ms) {
             else break;
         }
         if (k == 0 && q->n < VR_HEAD && sy_readable(q->fd, 0) > 0) { /* the guest closed before the head ended */
+            sy_eprintf("cxemu: vsock proxy: the guest closed a connection before its CONNECT head ended\n");
             sy_close(q->fd);
             h->pend[i] = h->pend[--h->npend];
             continue;
@@ -457,6 +698,7 @@ int vr_host_step(vr_host *h, int ms) {
         else if (q->n >= VR_HEAD) done = 1;
         else if (sy_mono_ns() - q->t0 > (int64_t)VR_HEAD_MS * 1000000LL) { /* too slow: dropped without an answer */
             h->rejected++;
+            sy_eprintf("cxemu: vsock proxy: a connection of the guest sent no complete CONNECT head in %d ms, dropped\n", VR_HEAD_MS);
             sy_close(q->fd);
             h->pend[i] = h->pend[--h->npend];
             continue;
