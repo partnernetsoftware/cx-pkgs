@@ -47,7 +47,8 @@ enum {
     PX_DNS_TCP_NONE     = 0,
     PX_DNS_TCP_CONN     = 1,
     PX_DNS_TCP_WR       = 2,
-    PX_DNS_TCP_RD       = 3
+    PX_DNS_TCP_RD       = 3,
+    PX_DNS_UDP_RD       = 4     /* a query's own UDP socket, waiting for the reply */
 };
 
 typedef struct {
@@ -112,6 +113,8 @@ typedef struct {
     char qname[PX_DNS_MAX_NAME];
     px_dns_cfg_t cfg;
     px_dns_tcp_buf_t *tbuf;
+    unsigned char sent[PX_DNS_MAX_NAME];   /* the question name as sent over UDP, letter case included */
+    int sent_len;
 } px_dns_inflight_t;
 
 typedef struct {
@@ -260,6 +263,45 @@ static int pxd_decode_name(const unsigned char *pkt, long plen, long off,
     return 0;
 }
 
+enum { PXD_MAX_ALIAS = 8 };
+
+static int pxd_name_in(char names[][PX_DNS_MAX_NAME], int n, const char *s) {
+    long sl = tx_len(s, PX_DNS_MAX_NAME);
+    int i;
+    for (i = 0; i < n; i++)
+        if (tx_len(names[i], PX_DNS_MAX_NAME) == sl && tx_same(names[i], sl, s, sl)) return 1;
+    return 0;
+}
+
+/* The question name and the names its CNAME records in the AN answers at OFF lead to. */
+static int pxd_alias_names(const unsigned char *pkt, long plen, long off, unsigned an,
+                           char names[][PX_DNS_MAX_NAME]) {
+    int n = 1, grew = 1, pass;
+    unsigned i;
+    for (pass = 0; pass < PXD_MAX_ALIAS && grew; pass++) {   /* records may come in any order */
+        long o = off;
+        grew = 0;
+        for (i = 0; i < an && i < 64U; i++) {
+            char owner[PX_DNS_MAX_NAME], to[PX_DNS_MAX_NAME];
+            unsigned rtype, rclass, rdlen;
+            if (pxd_decode_name(pkt, plen, o, owner, (long)sizeof owner, &o) != 0 || o + 10 > plen) return n;
+            rtype = pxd_u16(pkt + o);
+            rclass = pxd_u16(pkt + o + 2);
+            rdlen = pxd_u16(pkt + o + 8);
+            o += 10;
+            if (o + (long)rdlen > plen) return n;
+            if (rtype == 5U && (int)rclass == PX_DNS_QCLASS_IN && n <= PXD_MAX_ALIAS && pxd_name_in(names, n, owner) &&
+                pxd_decode_name(pkt, plen, o, to, (long)sizeof to, 0) == 0 && !pxd_name_in(names, n, to)) {
+                mm_copy(names[n], PX_DNS_MAX_NAME, to, tx_len(to, PX_DNS_MAX_NAME - 1) + 1);
+                n++;
+                grew = 1;
+            }
+            o += (long)rdlen;
+        }
+    }
+    return n;
+}
+
 /* Parse an RFC 1035 DNS response and verify TXID, QR=1, and Question match. */
 int px_dns_parse_resp(const unsigned char *pkt, long plen, unsigned expect_txid,
                       const char *expect_qname, int expect_qtype, px_dns_res_t *out) {
@@ -304,10 +346,16 @@ int px_dns_parse_resp(const unsigned char *pkt, long plen, unsigned expect_txid,
         return 0;
     }
 
+    {
+        char names[PXD_MAX_ALIAS + 1][PX_DNS_MAX_NAME];
+        int nnames;
+        mm_copy(names[0], PX_DNS_MAX_NAME, norm_q, norm_len + 1);
+        nnames = pxd_alias_names(pkt, plen, off, an, names);
     for (i = 0; i < an && i < 64U; i++) {
         unsigned rtype, rclass, rdlen;
         unsigned ttl;
-        if (pxd_decode_name(pkt, plen, off, 0, 0, &off) != 0) return -EBADMSG;
+        char owner[PX_DNS_MAX_NAME];
+        if (pxd_decode_name(pkt, plen, off, owner, (long)sizeof owner, &off) != 0) return -EBADMSG;
         if (off + 10 > plen) return -EBADMSG;
         rtype = pxd_u16(pkt + off);
         rclass = pxd_u16(pkt + off + 2);
@@ -316,7 +364,7 @@ int px_dns_parse_resp(const unsigned char *pkt, long plen, unsigned expect_txid,
         off += 10;
         if (off + (long)rdlen > plen) return -EBADMSG;
 
-        if ((int)rclass == PX_DNS_QCLASS_IN && out->naddrs < PX_DNS_MAX_ANS) {
+        if ((int)rclass == PX_DNS_QCLASS_IN && out->naddrs < PX_DNS_MAX_ANS && pxd_name_in(names, nnames, owner)) {
             if ((int)rtype == PX_DNS_QTYPE_A && rdlen == 4U) {
                 sy_addr_t *a = &out->addrs[out->naddrs++];
                 pxd_zero(a, (long)sizeof(*a));
@@ -332,6 +380,7 @@ int px_dns_parse_resp(const unsigned char *pkt, long plen, unsigned expect_txid,
             }
         }
         off += (long)rdlen;
+    }
     }
 
     if (!got_ttl) min_ttl = PX_DNS_MIN_TTL_S;
@@ -704,6 +753,41 @@ static int pxd_start_slot_tcp(px_dns_mux_t *m, int slot_idx, long now_ms) {
     return 0;
 }
 
+/* Send the question name in random letter case: a reply must echo it (RFC 1035 servers copy the
+ * question), which a sender who has not seen the query cannot do. */
+static void pxd_mix_case(unsigned char *q, long qlen, px_dns_inflight_t *sl) {
+    unsigned char bits[PX_DNS_MAX_NAME];
+    long n = qlen - 16, i = 0;   /* header 12, QTYPE and QCLASS 4 */
+    sl->sent_len = 0;
+    if (n <= 0 || n > (long)sizeof sl->sent || sy_random(bits, n) != 0) return;
+    while (i < n && q[12 + i]) {
+        long end = i + 1 + q[12 + i];
+        for (i++; i < end && i < n; i++) {
+            unsigned char c = q[12 + i];
+            if (c >= 'a' && c <= 'z' && (bits[i] & 1)) q[12 + i] = (unsigned char)(c - 'a' + 'A');
+        }
+    }
+    mm_copy(sl->sent, (long)sizeof sl->sent, q + 12, n);
+    sl->sent_len = (int)n;
+}
+
+/* A socket for one query, so that the source port differs from query to query; -1 to use the
+ * shared socket (no event loop bound, or it is full). */
+static int pxd_query_socket(px_dns_mux_t *m, int slot_idx, int family) {
+    sy_addr_t any;
+    int fd;
+    if (!m->ev) return -1;
+    pxd_zero(&any, (long)sizeof any);
+    any.family = family;
+    fd = sy_udp_bind(&any);
+    if (fd < 0) return -1;
+    if (px_set_nonblock(fd) < 0 || px_ev_add(m->ev, fd, PX_EV_READ, m->tcp_ev_tag, slot_idx) != 0) {
+        sy_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static int pxd_start_slot(px_dns_mux_t *m, int slot_idx, long now_ms) {
     px_dns_inflight_t *sl;
     const px_dns_srv_t *sv;
@@ -725,10 +809,14 @@ static int pxd_start_slot(px_dns_mux_t *m, int slot_idx, long now_ms) {
     {
         unsigned char qbuf[512];
         long qlen;
+        int own;
         if (m->udp_fd < 0 && px_dns_mux_open(m) < 0) return -EIO;
         qlen = px_dns_build_query(sl->txid, sl->qname, sl->qtype, qbuf, (long)sizeof qbuf);
         if (qlen < 0) return (int)qlen;
-        if (sy_udp_send_to(m->udp_fd, qbuf, qlen, &sv->addr) < 0) return -EIO;
+        pxd_mix_case(qbuf, qlen, sl);
+        own = pxd_query_socket(m, slot_idx, sv->addr.family);
+        if (own >= 0) { sl->tcp_fd = own; sl->tcp_state = PX_DNS_UDP_RD; }
+        if (sy_udp_send_to(own >= 0 ? own : m->udp_fd, qbuf, qlen, &sv->addr) < 0) return -EIO;
         sl->deadline_ms = now_ms + (sl->cfg.timeout_ms > 0 ? sl->cfg.timeout_ms : 2000);
     }
     return 0;
@@ -796,6 +884,28 @@ int px_dns_mux_submit(px_dns_mux_t *m, const px_dns_cfg_t *cfg, px_dns_cache_t *
     }
 }
 
+/* A UDP reply R for slot MATCH, whose id and sender fit.  1: the lookup is over, *RES has its
+ * result; 0: the slot goes on. */
+static int pxd_udp_reply(px_dns_mux_t *m, px_dns_cache_t *cache, int match, const unsigned char *pkt,
+                         long r, long now_ms, px_dns_res_t *res) {
+    px_dns_inflight_t *sl = &m->slots[match];
+    if (px_dns_parse_resp(pkt, r, sl->txid, sl->qname, sl->qtype, res) != 0)
+        return 0; /* ignore spoofed/corrupt packet; keep waiting until deadline */
+    if (res->tc || (sl->sent_len > 0 && (r < 12 + sl->sent_len || !mm_same(pkt + 12, sl->sent, sl->sent_len)))) {
+        /* truncated (RFC 1035), or the letter case of the question not echoed: ask again over TCP */
+        int rc;
+        sl->force_tcp = 1;
+        rc = pxd_start_slot(m, match, now_ms);
+        if (rc == 0) return 0;
+        return pxd_failover_or_finish(m, match, now_ms, rc, res) != 0;
+    }
+    if (res->rcode == PX_DNS_RCODE_SERVFAIL && sl->srv_idx + 1 < sl->cfg.nservers)
+        return pxd_failover_or_finish(m, match, now_ms, -EIO, res) != 0;
+    if (cache && res->err == 0) px_dns_cache_put(cache, sl->qname, sl->qtype, res, now_ms);
+    pxd_slot_free(m, sl);
+    return 1;
+}
+
 /* Drain all pending UDP responses on m->udp_fd without blocking.
  * Writes completed (conn_id, res) pairs into done_cids/done_res up to cap; returns count. */
 int px_dns_mux_on_readable(px_dns_mux_t *m, px_dns_cache_t *cache, long now_ms,
@@ -828,34 +938,8 @@ int px_dns_mux_on_readable(px_dns_mux_t *m, px_dns_cache_t *cache, long now_ms,
         if (match < 0) continue;
 
         {
-            px_dns_inflight_t *sl = &m->slots[match];
-            int cid = sl->conn_id;
-            if (px_dns_parse_resp(pkt, r, sl->txid, sl->qname, sl->qtype, &res) != 0) {
-                continue; /* ignore spoofed/corrupt packet; keep waiting until deadline */
-            }
-            if (res.tc) {
-                /* RFC 1035 TC=1 truncated reply: escalate asynchronously to non-blocking TCP on evloop */
-                int rc;
-                sl->force_tcp = 1;
-                rc = pxd_start_slot(m, match, now_ms);
-                if (rc == 0) continue;
-                if (pxd_failover_or_finish(m, match, now_ms, rc, &res) == 0) continue;
-                if (ndone < cap) {
-                    done_cids[ndone] = cid;
-                    done_res[ndone] = res;
-                    ndone++;
-                }
-                continue;
-            }
-            if (res.rcode == PX_DNS_RCODE_SERVFAIL && sl->srv_idx + 1 < sl->cfg.nservers) {
-                if (pxd_failover_or_finish(m, match, now_ms, -EIO, &res) == 0) continue;
-            } else {
-                if (cache && res.err == 0) {
-                    px_dns_cache_put(cache, sl->qname, sl->qtype, &res, now_ms);
-                }
-                pxd_slot_free(m, sl);
-            }
-            if (ndone < cap) {
+            int cid = m->slots[match].conn_id;
+            if (pxd_udp_reply(m, cache, match, pkt, r, now_ms, &res) && ndone < cap) {
                 done_cids[ndone] = cid;
                 done_res[ndone] = res;
                 ndone++;
@@ -876,7 +960,24 @@ int px_dns_mux_on_tcp(px_dns_mux_t *m, px_dns_cache_t *cache, int slot_idx, int 
 
     if (!m || slot_idx < 0 || slot_idx >= PX_DNS_MAX_INFLIGHT) return 0;
     sl = &m->slots[slot_idx];
-    if (!sl->active || sl->tcp_fd < 0 || !sl->tbuf) return 0;
+    if (!sl->active || sl->tcp_fd < 0) return 0;
+    if (sl->tcp_state == PX_DNS_UDP_RD) {
+        unsigned char pkt[PX_DNS_MAX_PKT];
+        sy_addr_t from;
+        cid = sl->conn_id;
+        while (sl->active && sl->tcp_state == PX_DNS_UDP_RD) {
+            long r = sy_udp_recv_from(sl->tcp_fd, pkt, (long)sizeof pkt, &from, 0);
+            if (r < 0) break;
+            if (r < 12 || pxd_u16(pkt) != sl->txid || !pxd_addr_eq(&from, &sl->cfg.servers[sl->srv_idx].addr)) continue;
+            if (pxd_udp_reply(m, cache, slot_idx, pkt, r, now_ms, &res)) {
+                if (done_cid) *done_cid = cid;
+                if (done_res) *done_res = res;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (!sl->tbuf) return 0;
     tb = sl->tbuf;
     cid = sl->conn_id;
 
