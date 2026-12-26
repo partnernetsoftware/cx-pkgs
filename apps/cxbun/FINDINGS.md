@@ -48,6 +48,8 @@ between two runs.
 | F29 | On the default backend (x86_64) every `float` operation converts both operands from double and the result back: `a * 0.5f + 1.0f` is two operations and nine conversions, and runs 4 times slower than the same line in `double`. Tape does it as unoptimized C does. The values are right | slow |
 | F30 | The default backend for x86_64 refuses a program with more than 256 struct types ("type-capacity", no file, no name); arm64 and Tape take them. cxbun reached it at part 33 | refused |
 | F31 | Two modules may not use each other, and a module may not declare a function that another defines: code that calls both ways needs a function pointer handed over at run time, or one module | language |
+| F32 | Tape takes at most about 8,192 data records in a program (8,171 different string literals are refused, ".str: invalid data record or data limit") and refuses one `&&` chain of 66 terms ("unresolved branch target"); the default backend builds both. cxbun's own check met both | open: cx 0.5.150 to 0.5.155, x86_64 and arm64; cc plans v0.5.157 |
+| F33 | The default backend for arm64 takes at most 4,095 pointers to string literals in initialised arrays in a whole program ("arm64 reject at merged:N near ...", no limit named); x86_64 and Tape take more. cxbun's case generator met it at part 54 | open: cx 0.5.152 and 0.5.155, lnx/arm64 and osx/arm64 |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -1630,6 +1632,66 @@ with a namespace, `::picker()`, the `::view-transition-*()` functions; 120 more 
 - No compiler problem met this part. The Windows x86_64 build passes with the count
   of struct types unchanged.
 
+The fifty-fourth part, `rgb()` and `hsl()` whose alpha is not resolved (`UnresolvedColor`
+of `properties/custom.rs`; 70 lines in `bun/color.cx`, 50 in `bun/csstl.cx`). 30,000
+random sheets with such colours (3.1 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.44 s | 1.38 s | 0.77 s | 0.34 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 ucolor > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.9 times unoptimized C and 4.2 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. It is the widest
+  gap of the CSS parts. In instructions on the first 3,000 sheets: 1,813 million for
+  cx, 1,951 million through Tape, 484 million for `gcc -O2`, 3.7 times.
+- Counted apart, the gap grows with the share of `float` work: 3.4 times on the 1,381
+  sheets with plain channels, 3.7 times on the 515 with `calc()` and 4.0 times on the
+  1,104 with a relative colour, which converts its origin between colour spaces. That
+  agrees with F29 (a `float` operation on the default backend goes through `double`)
+  but does not prove it: no single function stands out, and Tape, which F29 does not
+  touch, runs 8% more instructions and still finishes 4% sooner.
+- Bun's own tests passing rise from 1,050 to 1,055 of 1,065. Of 75 sheets written by
+  hand before the port, 74 gave Bun's bytes at the first build and one is not ported
+  (a `url()` beside the colour); of 260,000 random sheets none differed, at the first
+  run.
+- The colour module keeps its readers `static`, so the token-list module could not
+  read three channels and stop at the `/`. The port adds one function to the colour
+  module that does only that. A module cannot hand out a group of its internals to
+  one other module; it is all callers or none.
+- One struct member more (three channels in the token item), no new struct type
+  (F30). The Windows x86_64 build passes.
+- No compiler problem met this part.
+
+The fifty-fifth part, style rules inside style rules (`NestedRuleParser` of
+`css_parser.rs`, `rules/style.rs`, `rules/nesting.rs`; 190 lines in `bun/cssrule.cx`,
+54 in `bun/cssel.cx`). 30,000 random sheets with nesting (2.6 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.68 s | 0.77 s | 0.46 s | 0.28 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 nest > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.5 times unoptimized C and 2.4 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. In instructions
+  on the first 3,000 sheets: 1,418 million for cx, 1,483 million through Tape, 540
+  million for `gcc -O2`, 2.6 times. It is the narrowest gap of the late CSS parts:
+  these sheets are mostly structure and short declarations, with little number work.
+- Bun's own tests passing rise from 1,055 to 1,059 of 1,065. Of 124 sheets written by
+  hand before the port, 112 gave Bun's bytes at the first build and 12 are not ported;
+  of 260,000 random sheets none differed, at the first run. The port follows
+  upstream's three passes (read, minify, write) function by function, and that is
+  what made a first run without a difference possible.
+- The reader of a rule list calls itself for the block of a style rule and swaps the
+  list it fills in and out of the sheet by hand, member by member, before and after. cx has no way to say "this group of members, saved for the length of this
+  call"; a struct member that is itself a struct would do it, but costs a struct type,
+  and none is left on Windows x86_64 until v0.5.155 (F30).
+- Four members more in the sheet, one rule kind, no new struct type. The Windows
+  x86_64 build passes.
+- No compiler problem met this part.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -2587,3 +2649,90 @@ set once when a sheet is opened. The cost is small and real: the sheet travels a
 because the lower module cannot name the type of a declaration. A rule that modules
 form a tree is a fair rule; a way to declare "this function is defined in a module
 that uses me" would keep it and remove the pointer.
+
+## F32. Tape takes about 8,192 data records and 65 terms in an `&&` chain
+
+`apps/cxbun/tests/check-cxbun.cx` is one file of 10,500 lines and about a megabyte, most
+of it string literals: the 2,300 cases with the text Bun wrote for each. The default
+backend builds and runs it. Through Tape, with the cases of parts 54 and 55, it is
+refused:
+
+    $ cx build --via-tape apps/cxbun/tests/check-cxbun.cx -o check
+    REFUSE x64-lower: line 450203: .str: invalid data record or data limit
+    cx: CXM-tape-unsupported lowerer rejected tape for target=lnx/x86_64
+    REFUSE a64-lower: line 449198: .str: invalid data record or data limit     (-b lnx/arm64)
+
+Seen with cx 0.5.150, 0.5.152, 0.5.154 and 0.5.155. A generated program shows what the
+limit counts: N different string literals of 8 bytes, 200 a function, each passed to
+`strlen`.
+
+| N | `--via-tape` (cx 0.5.155) | default backend |
+| --- | --- | --- |
+| 8,170 | builds and runs | builds |
+| 8,171 | refused, the record that does not fit is a `.bss` of the runtime | builds |
+| 8,175 to 60,000 | refused at a `.str` | builds |
+
+- It is the number of data records and not their size: 2,500 literals of 400 bytes, a
+  megabyte of string data, build. 8,170 of the program's own and what the runtime
+  brings come to about 8,192, which looks like a fixed table. The check has 8,319
+  different literals.
+- Branches are not it: 40,000 `if (a && b)` build through Tape, in one function or 200.
+- The message names a line of the Tape text, which the user never sees, and neither
+  the limit nor the count. F30 was the same kind of wall on the other backend (256
+  struct types): a fixed table, met by a large program, reported without a number.
+- The check one part earlier, with 7,472 different literals, is refused for another
+  reason, "REFUSE x64-lower: unresolved branch target L13889": a chain of `&&` that is
+  too long. `if (a1 && a2 && ... && a66) ...` is refused through Tape with cx 0.5.155
+  and 65 terms build; cc counts the edge one term later and finds `||` chains fine up
+  to 600. The check writes its files in chains of `ccb_text_file(...) && ...`, some of
+  them longer than that. Splitting a chain, or nesting it to the right as
+  `a && (b && (c && ...))`, goes around it.
+- cc confirmed both (company-dev-hub #9, comment 8086186901) and plans the fixes for
+  v0.5.157. Until then the ways around are fewer different literals or the default
+  backend.
+
+It went unseen at least since part 53, because the pre-push script looked for lines with
+"FAIL" and a refused build prints none. So this check runs on the default backend only
+for now. cxbun itself built with `--via-tape` is still compared by hand each part: for
+part 55 it passes the same 1,059 of Bun's CSS tests and writes the same bytes as the
+default build on 30,000 random sheets.
+
+## F33. 4,095 string pointers in arrays on arm64, and no more
+
+`apps/cxbun/tools/gen-css-cases.cx` makes random style sheets from lists of pieces, each
+list a `static const char *const names[] = { "a", "b", ... }` inside the function that
+uses it. With the lists of parts 54 and 55 the default backend for arm64 refused the
+file, at a list that part 53 had added and that had built until then:
+
+    $ cx build -b lnx/arm64 apps/cxbun/tools/gen-css-cases.cx -o gen
+    cx: arm64 reject at merged:3965 near '"::after", ":-webkit-foo", ":-moz-foo", "::-webk'
+    cx: CXM-legacy-reject target=lnx/arm64
+
+A generated program shows the limit: one function with one such array of N strings.
+
+| N | default, lnx/arm64 and osx/arm64 | default, lnx/x86_64 | `--via-tape`, lnx/arm64 |
+| --- | --- | --- | --- |
+| 4,095 | builds | builds | builds |
+| 4,096 | refused | builds | builds |
+| 2 arrays of 2,048 | refused | builds | builds |
+
+- The count is over the whole program, not one array: 200 arrays of 20 are refused
+  where 100 of 20 build. 5,000 different string literals passed to a function build, so
+  it is the pointers in initialised data that are counted, 4,096 of them, which looks
+  like a fixed table. Seen with cx 0.5.152 and 0.5.155.
+- The message points into the merged source at the place where the table ran over,
+  which is some list that is not at fault, and names neither the limit nor the count.
+  Removing that list would only move the message to the next one.
+- It reached CI and not the desk: the pre-push script cross-built cxbun for the six
+  targets but not its tools, and the generator is built by the check on each target.
+  The script builds the tools for arm64 now.
+- Way around it, taken here: the lists of the newest modes are one string each, the
+  items parted by line ends, with two small functions to count the items and to add one
+  (`gs_pkn`, `gs_pk`). The generator writes the same bytes as before for every mode and
+  seed tried, so the stored case files stand. Lists of new modes should be written
+  this way until the limit is gone.
+- With F30 (256 struct types, x86_64 default) and F32 (8,192 data records and 65 `&&`
+  terms, Tape) this is the third fixed table a growing cxbun has run into, each on one
+  backend only and each reported without its number. A program that fits one backend
+  and not another is the cost; one shared set of limits, with messages that say
+  "limit N, have M", would remove most of it.

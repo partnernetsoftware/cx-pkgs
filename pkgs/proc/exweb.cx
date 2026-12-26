@@ -1,0 +1,177 @@
+/* proc.exweb -- the smallest multi-process web program on proc.super: what a web base for a program
+ * such as acctbook starts from. Read pkgs/proc/README.md ("A web program on proc.super") first.
+ *
+ * One program, two roles (the same binary started again by the supervisor):
+ *   supervisor   owns the listening socket, starts N workers, reloads on SIGHUP and stops on SIGTERM
+ *                (Unix; elsewhere the program calls sup_reload / sup_stop itself), and passes every message
+ *                a worker sends to all workers
+ *   worker       net.httpd on the inherited socket (hs_listen_on), stepped from a timer on the worker's own
+ *                loop, drained with hs_drain, and four routes:
+ *                  /          pid, slot and generation of the worker that answered
+ *                  /hit       a hit counter in shared memory (sys.shm), the same for every worker
+ *                  /say/TEXT  sends TEXT to the supervisor, which broadcasts it to every worker
+ *                  /last      the last text a worker was given
+ *
+ * exweb_worker_main()                       the worker role; returns an exit code
+ * exweb_shm_make(name, cap)                 creates the shared counter object, fills NAME ("exweb-<pid>"), puts
+ *                                           its name into the environment the workers inherit
+ * exweb_cfg(&cfg, argv, lfd, n, self_log)   a sup_cfg_t for N workers of ARGV with the relay installed
+ * exweb_serve(argv0, port, n)               the whole supervisor role; returns when the supervisor is stopped
+ */
+#pragma cx module exweb
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.net
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.mem
+#pragma cx use sys.shm
+#pragma cx use sys.aio
+#pragma cx use ipc.chan
+#pragma cx use proc.super
+#pragma cx use net.httpd
+#pragma cx use text.fmt
+
+enum { EXW_SHM_SIZE = 64 };
+
+static wrk_t g_exw;
+static hs_server *g_exw_srv;
+static sy_aio_op_t g_exw_tick, g_exw_dl;
+static int g_exw_shmfd = -1, g_exw_draining;
+static long *g_exw_hits;
+static char g_exw_last[256];
+
+/* the counter lives in a shared mapping; sy_flock on the object's descriptor makes the increment one step */
+static long exw_hit(void) {
+    long n;
+    if (!g_exw_hits) return -1;
+    (void)sy_flock(g_exw_shmfd, 2);
+    n = ++g_exw_hits[0];
+    (void)sy_flock(g_exw_shmfd, 8);
+    return n;
+}
+
+static int exw_app(void *ud, void *req, void *res) {
+    char body[400];
+    const char *p = hs_req_path(req);
+    int n;
+    (void)ud;
+    if (strcmp(p, "/hit") == 0)
+        n = snprintf(body, sizeof body, "pid %d slot %d gen %d hits %ld", (int)sy_pid(), g_exw.slot, g_exw.gen, exw_hit());
+    else if (strncmp(p, "/say/", 5) == 0) {
+        (void)wrk_send(&g_exw, p + 5, (long)strlen(p + 5));
+        n = snprintf(body, sizeof body, "said %s", p + 5);
+    } else if (strcmp(p, "/last") == 0)
+        n = snprintf(body, sizeof body, "last %s", g_exw_last[0] ? g_exw_last : "-");
+    else
+        n = snprintf(body, sizeof body, "pid %d slot %d gen %d", (int)sy_pid(), g_exw.slot, g_exw.gen);
+    (void)hs_res_header(res, "Content-Type", "text/plain");
+    (void)hs_res_send(res, body, n > 0 ? n : 0);
+    return HS_HANDLED;
+}
+
+static void exw_finish(sy_aio_t *L) {
+    sy_aio_cancel(L, &g_exw_tick);
+    if (g_exw_srv) { (void)hs_close(g_exw_srv, 0); g_exw_srv = 0; }
+    sy_aio_stop(L);
+}
+
+static void exw_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)op; (void)ctx;
+    if (res < 0 || !g_exw_srv) return;
+    (void)hs_step(g_exw_srv, exw_app, 0, 0);
+    if (g_exw_draining && hs_open_conns(g_exw_srv) == 0) { sy_aio_cancel(L, &g_exw_dl); exw_finish(L); }
+}
+
+static void exw_late(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) { (void)op; (void)res; (void)ctx; exw_finish(L); }
+
+/* the supervisor asks the worker to drain: stop accepting, answer what is open, then exit (not for ever) */
+static void exw_drain(sy_aio_t *L, void *ctx) {
+    (void)ctx;
+    if (g_exw_srv) (void)hs_drain(g_exw_srv);   /* not hs_close: it drops the connections already accepted */
+    g_exw_draining = 1;
+    sy_aio_timer(L, &g_exw_dl, 5000, 0, exw_late, 0);
+}
+
+static void exw_msg(const void *buf, long n, void *ctx) {
+    (void)ctx;
+    if (n >= (long)sizeof g_exw_last) n = (long)sizeof g_exw_last - 1;
+    memcpy(g_exw_last, buf, (size_t)n);
+    g_exw_last[n] = 0;
+}
+
+int exweb_worker_main(void) {
+    sy_aio_t *L;
+    hs_config_t cfg;
+    const char *shm = sy_env("EXWEB_SHM");
+    void *map = 0;
+    if (wrk_init(&g_exw) < 0 || g_exw.nlisten < 1) return 90;
+    if (shm && *shm && sy_shm_open(shm, &g_exw_shmfd) == 0 && sy_map_shared(g_exw_shmfd, EXW_SHM_SIZE, &map) == 0)
+        g_exw_hits = (long *)map;
+    if (sy_aio_new(&L, SY_AIO_BACKEND_AUTO) < 0) return 91;
+    hs_config_init(&cfg);
+    cfg.serve_mode = HS_SERVE_INLINE;
+    if (hs_listen_on(&g_exw_srv, &cfg, g_exw.listen_fd[0]) < 0) return 92;
+    if (wrk_attach(&g_exw, L, exw_drain, exw_msg, 0) < 0) return 93;
+    if (sy_aio_timer(L, &g_exw_tick, 1, 2, exw_tick, 0) < 0) return 94;
+    (void)wrk_ready(&g_exw);
+    sy_aio_run(L);
+    return 0;
+}
+
+/* ---- supervisor role ---- */
+
+static int g_exw_done;
+
+static void exw_relay(sup_t *s, int slot, int gen, const void *buf, long n, void *ctx) {
+    (void)slot; (void)gen; (void)ctx;
+    (void)sup_broadcast(s, buf, n);             /* every worker, the sender too */
+}
+
+static void exw_done(sup_t *s, void *ctx) { (void)s; (void)ctx; g_exw_done = 1; }
+
+int exweb_shm_make(char *name, int cap) {
+    int fd, rc;
+    snprintf(name, (size_t)cap, "exweb-%d", (int)sy_pid());
+    (void)sy_shm_unlink(name);
+    rc = sy_shm_create(name, EXW_SHM_SIZE, &fd);
+    if (rc < 0) return rc;
+    (void)sy_close(fd);                         /* workers open it by name */
+    return sy_setenv("EXWEB_SHM", name, 1);
+}
+
+void exweb_cfg(sup_cfg_t *cfg, char **argv, int lfd, int n) {
+    sup_cfg_init(cfg);
+    cfg->argv = argv;
+    cfg->nworkers = n;
+    cfg->nlisten = 1;
+    cfg->listen_fd[0] = lfd;
+    cfg->on_msg = exw_relay;
+    cfg->on_done = exw_done;
+    cfg->signals = 1;                           /* SIGHUP reloads, SIGTERM and SIGINT stop (Unix) */
+}
+
+int exweb_serve(const char *argv0, int port, int n) {
+    sy_aio_t *L;
+    sup_t *s;
+    sup_cfg_t cfg;
+    char shm[64], self[1024];
+    char *wargv[3];
+    int lfd, rc;
+    if (sy_self_path(self, (int)sizeof self) < 0) snprintf(self, sizeof self, "%s", argv0);
+    wargv[0] = self; wargv[1] = "worker"; wargv[2] = 0;
+    lfd = sy_tcp_listen(port, 256);
+    if (lfd < 0) return 81;
+    if (exweb_shm_make(shm, (int)sizeof shm) < 0) return 82;
+    if (sy_aio_new(&L, SY_AIO_BACKEND_AUTO) < 0) return 83;
+    exweb_cfg(&cfg, wargv, lfd, n);
+    if (sup_new(&s, L, &cfg) < 0) return 84;
+    g_exw_done = 0;
+    while (!g_exw_done) (void)sy_aio_step(L, 50);
+    (void)sy_aio_step(L, 20);
+    rc = sup_free(s);
+    (void)sy_shm_unlink(shm);
+    (void)sy_close(lfd);
+    return rc == 0 ? 0 : 85;
+}
