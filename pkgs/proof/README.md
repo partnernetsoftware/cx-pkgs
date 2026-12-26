@@ -328,12 +328,19 @@ overlap `in`.
 four table lookups, the `|` of two parts and all the arithmetic stay in range for every accepted length,
 with no axiom. Assumed: the two facts that the length limit fits the type, 256 <= MAX, every input byte is
 below 256, `out` does not overlap `in`, and the ghost products `3 * q` and `4 * q` are at most MAX (true
-whenever the invariant holds). The decoder is not proved yet.
+whenever the invariant holds).
 
 `corpus/range.pf`: the character values of the two decoders (`cs_b64_val`, `cs_hex_val`) are at most 63 and 15
 when they are not refused.
 
 `corpus/hexd.pf`: `cs_hex_decode` with the invariant `i == 2 * q && i <= n`. The evenness test on the length is
 what keeps the second read `in[i + 1]` inside the buffer; the check refuses the code without it.
+
+`corpus/b64d.pf`: `cs_b64_decode` with the invariant `i == 4 * q && o == 3 * q && i <= data`, where data is the
+number of characters before the padding. With this file every function of crypto/b64 is covered: no index,
+addition, multiplication or shift in the module leaves its range. Assumed: the limit on the number of groups
+fits the type (`4 * CS_B64_MAX_GROUPS + 8 <= MAX`), 256 <= MAX, the length is at most MAX, every input byte is
+below 256, `out` does not overlap `in`, and the ghost products fit. Not covered: that the decoder returns the
+right bytes, and that the loop ends.
 
 A term nested more than 2000 calls deep, as text or during reduction, is refused with `term too deep`.
