@@ -266,6 +266,19 @@ static int send_pause_n(int fd, unsigned long long *sum_out) {
     return bad ? -1 : 0;
 }
 
+/* sy_tcp_send_until commits a short count when the socket takes only a part: a nonblocking
+   socket on a busy macOS took 7672 of 8192 bytes, and a helper that counted that as a failure
+   ended its stream early with a clean end.  Every send of this file goes on to the deadline. */
+static long send_rest_until(int fd, const void *buf, long n, sy_deadline_t d) {
+    long off = 0;
+    while (off < n) {
+        long k = sy_tcp_send_until(fd, (const unsigned char *)buf + off, n - off, d);
+        if (k <= 0) return off > 0 ? off : k;
+        off += k;
+    }
+    return off;
+}
+#define sy_tcp_send_until send_rest_until
 static int send_all(int fd, const void *buf, long n, long timeout_ms) {
     return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
 }
@@ -1011,6 +1024,62 @@ static int dg_has_mark(const unsigned char *d, long n) {
     }
     return 0;
 }
+/* A second relay: of every conversation it lets the client's first KEEP datagrams through and
+   drops the rest, so the SSH handshake on KCP stops in its middle and the client gives the
+   dial up.  A client has no end mark to send then (its stream does not exist yet). */
+/* A relay sends the server's datagrams to the client of their own conversation.  It used to
+   send them to the last client it had heard: a client of an ended session that was still
+   acknowledging took the next session's replies, and that session's client, with nothing left
+   to send, never got its reply (osx/x86_64 under load: 7 of 8 replies). */
+static unsigned g_rl_conv[32];
+static sy_addr_t g_rl_addr[32];
+static int g_rl_next;
+static void relay_note(unsigned conv, const sy_addr_t *from) {
+    int i;
+    for (i = 0; i < 32; i++) if (g_rl_conv[i] == conv && conv != 0U) { g_rl_addr[i] = *from; return; }
+    g_rl_conv[g_rl_next] = conv;
+    g_rl_addr[g_rl_next] = *from;
+    g_rl_next = (g_rl_next + 1) % 32;
+}
+static int relay_find(unsigned conv, sy_addr_t *out) {
+    int i;
+    for (i = 0; i < 32; i++) if (g_rl_conv[i] == conv && conv != 0U) { *out = g_rl_addr[i]; return 1; }
+    return 0;
+}
+typedef struct { int fd; int srv_port; int keep; } relay_cut_args;
+static int relay_cut_child(void *arg) {
+    relay_cut_args *a = (relay_cut_args *)arg;
+    sy_addr_t srv, cli, from;
+    unsigned char *d = (unsigned char *)mm_alloc(2048);
+    unsigned convs[64];
+    int seen[64];
+    long end_ms = sy_now_ms() + 120000;
+    int nconv = 0, have_cli = 0, k;
+    if (!d) return 1;
+    sy_addr_loopback(&srv, SY_AF_INET4, a->srv_port);
+    sy_write_all(1, "RELAY\n", 6);
+    while (sy_now_ms() < end_ms) {
+        long n = sy_udp_recv_from(a->fd, d, 2048, &from, 100);
+        unsigned conv;
+        int at = -1;
+        if (n <= 0) continue;
+        if (from.port == srv.port && n >= 4) {
+            sy_addr_t own;
+            if (relay_find((unsigned)d[0] | ((unsigned)d[1] << 8) | ((unsigned)d[2] << 16) | ((unsigned)d[3] << 24), &own)) { sy_udp_send_to(a->fd, d, n, &own); continue; }
+        }
+        if (from.port == srv.port) { if (have_cli) sy_udp_send_to(a->fd, d, n, &cli); continue; }
+        cli = from; have_cli = 1;
+        conv = n >= 4 ? (unsigned)d[0] | ((unsigned)d[1] << 8) | ((unsigned)d[2] << 16) | ((unsigned)d[3] << 24) : 0U;
+        relay_note(conv, &from);
+        for (k = 0; k < nconv; k++) if (convs[k] == conv) at = k;
+        if (at < 0 && nconv < 64) { at = nconv++; convs[at] = conv; seen[at] = 0; }
+        if (at < 0 || seen[at] >= a->keep) continue;
+        seen[at]++;
+        sy_udp_send_to(a->fd, d, n, &srv);
+    }
+    mm_free(d);
+    return 0;
+}
 static int relay_child(void *arg) {
     relay_args *a = (relay_args *)arg;
     sy_addr_t srv, cli, from;
@@ -1026,9 +1095,14 @@ static int relay_child(void *arg) {
         unsigned conv;
         int is_gone = 0;
         if (n <= 0) continue;
+        if (from.port == srv.port && n >= 4) {
+            sy_addr_t own;
+            if (relay_find((unsigned)d[0] | ((unsigned)d[1] << 8) | ((unsigned)d[2] << 16) | ((unsigned)d[3] << 24), &own)) { sy_udp_send_to(a->fd, d, n, &own); continue; }
+        }
         if (from.port == srv.port) { if (have_cli) sy_udp_send_to(a->fd, d, n, &cli); continue; }
         cli = from; have_cli = 1;
         conv = n >= 4 ? (unsigned)d[0] | ((unsigned)d[1] << 8) | ((unsigned)d[2] << 16) | ((unsigned)d[3] << 24) : 0U;
+        relay_note(conv, &from);
         for (k = 0; k < ngone; k++) if (gone[k] == conv) is_gone = 1;
         if (is_gone) continue;
         sy_udp_send_to(a->fd, d, n, &srv);
@@ -1126,6 +1200,101 @@ int main(void) {
             }
             stop_child(c2_pid, c2_fds[0]);
             stop_child(r_pid, r_fds[0]);
+        }
+        /* Dials given up in the handshake: a third client px reaches the listener through a
+           relay that drops all but the first datagrams of each conversation.  Thirteen such
+           dials leave thirteen sessions without a channel at the server, whose client is never
+           heard again.  They kept their places until the idle time and the listener of 12 was
+           shut; now each is gone when its client has said nothing for 3 s. */
+        {
+            int r_fds[2] = {-1, -1}, c3_fds[2] = {-1, -1}, r_pid = -1, c3_pid = -1, rport = 0, cp3 = 0, ufd, gave_up = 0;
+            relay_cut_args ra;
+            px_child_args ca3;
+            sy_addr_t me3, la;
+            sy_addr_loopback(&me3, SY_AF_INET4, 0);
+            ufd = sy_udp_bind(&me3);
+            if (ufd >= 0) {
+                if (sy_sock_local(ufd, &la) == 0) rport = la.port;
+                ra.fd = ufd; ra.srv_port = sps[0]; ra.keep = 3;
+                r_pid = rport > 0 ? sy_fork_session(relay_cut_child, &ra, r_fds) : -1;
+            }
+            if (!(r_pid > 0 && read_line_fd(r_fds[0], line, (long)sizeof line, 4000) > 0)) rport = 0;
+            if (ufd >= 0) sy_close(ufd);
+            mm_fill(&ca3, (long)sizeof ca3, 0, (long)sizeof ca3);
+            n = tx_fmt(cli_toml, 4096UL, "[px]\nmax_conns = 24\nservices = [\"c0\"]\n"
+                       "[hop.h0]\naddr = \"ssh+kcp://alice:sshpass123@127.0.0.1:%d?hostkey=%s\"\n"
+                       "[hop.h1]\naddr = \"ss://aes-256-gcm:hop2pw@127.0.0.1:%d\"\n[chain.ch0]\nhops = [\"h0\",\"h1\"]\n"
+                       "[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\ntimeout_ms = 300\n", rport, host_fp, sps[1]);
+            ca3.toml = cli_toml; ca3.toml_len = n; ca3.now_s = 1780272000L; ca3.who = "client-px-behind-the-cutting-relay"; ca3.small = 1;
+            c3_pid = rport > 0 ? sy_fork_session(px_srv_child, &ca3, c3_fds) : -1;
+            if (c3_pid > 0 && read_line_fd(c3_fds[0], line, (long)sizeof line, 4000) > 0) parse_ints(line, &cp3, 1);
+            tk_ok(rport > 0 && cp3 > 0, "start-cutting-relay-and-a-client-px-behind-it");
+            if (cp3 > 0) {
+                int after = 0;
+                for (i = 0; i < 13; i++) {
+                    int fd = s5_connect(cp3, "127.0.0.1", back_port);
+                    if (fd < 0) gave_up++;
+                    else sy_close(fd);
+                }
+                sy_sleep_ms(3600);
+                for (i = 0; i < 3; i++) after += test_upload_in_one_send(cp, back_port, b_fds[0], "after-dials-given-up", 4096, 1);
+                if (gave_up != 13 || after != 3) sy_eprintf("SSHCHAIN_FAIL dials given up in the handshake: %d of 13 gave up, then %d of 3 uploads\n", gave_up, after);
+                tk_ok(gave_up == 13 && after == 3, "13-dials-given-up-in-the-handshake-leave-the-12-slots-free");
+            }
+            stop_child(c3_pid, c3_fds[0]);
+            stop_child(r_pid, r_fds[0]);
+        }
+        /* A client that is not px: it opens its channel, sends the transport's end mark with
+           the channel still open or only ended (EOF), and is gone.  It never sends the CHANNEL_CLOSE it owes and
+           never acknowledges the server's, so the session cannot finish by the book; the server
+           gives it up once the peer has been quiet for 3 s.  13 of them through 12 slots. */
+        {
+            sy_addr_t qa, ql;
+            int qfd, qport = 0, opened = 0, after = 0, kind;
+            char hop[320];
+            sy_addr_loopback(&qa, SY_AF_INET4, 0);
+            qfd = sy_tcp_listen_at(&qa, 32, SY_LISTEN_REUSEADDR);     /* a target that says nothing and ends */
+            if (qfd >= 0 && sy_sock_local(qfd, &ql) == 0) qport = ql.port;
+            tx_fmt(hop, (unsigned long)sizeof hop, "ssh+kcp://alice:sshpass123@127.0.0.1:%d?hostkey=%s", sps[0], host_fp);
+            for (kind = 0; kind < 2; kind++) {
+            opened = 0; after = 0;
+            for (i = 0; i < 13 && qport > 0; i++) {
+                px_url_t *u = (px_url_t *)mm_zalloc((long)sizeof(px_url_t));
+                px_chain_t *ch = (px_chain_t *)mm_zalloc((long)sizeof(px_chain_t));
+                px_up_stream_t *st = 0;
+                char err[160];
+                int fd = -1;
+                err[0] = 0;
+                if (u && ch && px_url_parse(hop, 1, u) == 0) {
+                    px_chain_init(ch);
+                    if (px_chain_add(ch, u) == 0 &&
+                        px_chain_dial_stream_ex(ch, "127.0.0.1", qport, 5000, 1, 0, 0, 0, 1780272000L - sy_wall_s(), &fd, &st, err,
+                                                (long)sizeof err) == 0 && st) {
+                        int tfd = sy_tcp_accept(qfd, 2000);
+                        /* the second 13 end their channel first (EOF, as px does) and then owe
+                           only the CLOSE; the first 13 leave the channel open */
+                        if (kind == 1) { (void)px_stream_queue_close(st); (void)px_stream_kcp_flush_udp(st, sy_now_ms()); }
+                        (void)px_stream_kcp_send_end(st);
+                        if (tfd >= 0) opened++;
+                        sy_sleep_ms(40);                     /* the mark is on its way; nothing is read again */
+                        px_stream_free(st, 1);
+                        sy_sleep_ms(40);
+                        if (tfd >= 0) sy_close(tfd);         /* the target ends: the server closes the channel */
+                    } else if (err[0]) {
+                        sy_eprintf("SSHCHAIN_FAIL foreign client %d: %s\n", i, err);
+                    }
+                }
+                if (u) mm_free(u);
+                if (ch) mm_free(ch);
+            }
+            sy_sleep_ms(3600);
+            for (i = 0; i < 3; i++) after += test_upload_in_one_send(cp, back_port, b_fds[0], "after-foreign-clients", 4096, 1);
+            if (opened != 13 || after != 3) sy_eprintf("SSHCHAIN_FAIL clients that end without their close (%s): %d of 13 opened, then %d of 3 uploads\n",
+                                                       kind ? "channel ended" : "channel open", opened, after);
+            tk_ok(opened == 13 && after == 3, kind ? "13-clients-ending-with-eof-but-without-their-close-leave-the-12-slots-free-after-3s"
+                                                   : "13-clients-ending-with-their-channel-open-leave-the-12-slots-free-after-3s");
+            }
+            if (qfd >= 0) sy_close(qfd);
         }
         /* SSH's window is 256 KiB and is refilled after half of it has been taken: with the
            target taking nothing, 393216 bytes of the channel can go.  392301 bytes of upload

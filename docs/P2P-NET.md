@@ -38,7 +38,12 @@ still open. Code: `pkgs/p2p`; module map and evidence in `docs/P2P.md`.
    The PSK cannot revoke one member; changing it removes everyone. A peer is admitted only after the whole exchange succeeded (one
    that claims a newer list admits itself by sending it). The caller must keep the newest list across restarts (`mem_crl_save`,
    `mem_crl_load`; a missing or damaged file is an error). Limit: revocation reaches a node only through a peer that has the list, and a
-   peer can withhold it; short certificate lifetimes are the real bound.
+   peer can withhold it; short certificate lifetimes are the real bound. The library enforces that bound: `mem_issue_short` makes a
+   24-hour certificate (`MEM_LIFE_DEFAULT`), `mem_cert_due` says when to renew (past half of the lifetime), and a node refuses any
+   certificate that lasts longer than 7 days (`MEM_LIFE_MAX`, `MEM_E_LIFE`) unless the product calls `mem_set_max_life` on purpose.
+   A key admitted over a connection is given back when the last connection that admitted it closes (the host runs the hook in
+   `lph_close`, which every end of a connection goes through), so the 64-key set cannot fill up with peers that have left, and a
+   product has nothing to call.
 4. **Addresses.** Each node derives its private-network address from its public key (fixed prefix, hash of the key), so no address
    allocation service is needed. Names (MagicDNS-like) come later from signed records in the DHT.
 5. **No-admin mode.** Without a virtual interface a node can still forward chosen TCP ports through the network (what cxlink does
