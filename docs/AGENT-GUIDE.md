@@ -183,6 +183,7 @@ Common calls (all targets):
 | memory | `mem.heap` `mm_alloc`, `mm_zalloc`, `mm_free`; `mem.grow`, `mem.map`, `mem.arena` |
 | JSON | `json.json`: parse `js_parse` (or `js_parse_ex`), read `js_get`, `js_at`, `js_str`, `js_num`; build `js_mk_obj`, `js_mk_num`, `js_obj_set(o, key, v)`; `js_emit(v, out, cap)` returns the length, no NUL; `js_free` |
 | argv options | `argx.args` (`ax_parse`, `ax_usage`) |
+| small general packages (tar, paths, TSV, URLs, TOML, logging, HTTP server, SQLite, ...) | [PKGS-GUIDE.md](PKGS-GUIDE.md): import table, pitfalls, tested examples |
 | HTTP(S) | `http.httpc` (HTTP/1.1, TLS 1.3 with a 1.2 fallback, pool, HTTP/2) |
 | tests in this repo | `testx.check` (`tk_ok`, `tk_end`, `tk_run`, `tk_scratch`) |
 
@@ -201,8 +202,8 @@ Common calls (all targets):
   unit vs 1024/4096/2048 on x86_64): split very large files.
 - Put logic you want to test in a module (`#pragma cx module NAME`, no `main`); both the program
   and its `*_test.cx` import it. A test cannot import a file that has `main`.
-- Multi-file programs: use modules. `cx run a.cx b.c` does not link `b.c`; `cx build a.cx b.c -o app`
-  does.
+- Multi-file programs: use modules. `cx build a.cx b.c -o app` links both files, and so does
+  `cx run a.cx b.c ARGS` for source files that directly follow the first one (checked on v0.5.152 and v0.5.156).
 - Pass argv arrays to child processes, never a shell string.
 - A test is a program that exits 0 on success and prints what failed otherwise. `cx test` runs
   `*_test.cx` / `*_test.c`. Registry-internal gates are `tools/check-<name>.cx` and
