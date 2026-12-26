@@ -28,6 +28,7 @@
  */
 #pragma cx use vm.virtio
 #pragma cx use sys.fs
+#pragma cx use sys.io
 #pragma cx use mem.heap
 
 enum { VBK_T_IN = 0, VBK_T_OUT = 1, VBK_T_FLUSH = 4, VBK_T_GET_ID = 8 };
@@ -43,15 +44,19 @@ typedef struct vbk_dev {
     long reads, writes, errors;
     int cow_on;            /* 1: copy-on-write overlay (fd) over a read-only base image (base_fd) */
     int base_fd;
-    uint64_t *cow;         /* copy-on-write: one bit per cluster held by the overlay (fd) */
-    long cow_words;
-    int cow_dirty;         /* bits changed since the map was last written */
+    uint32_t **ct;         /* copy-on-write: per guest cluster 0 = the base's, 1 = zeros (no data), n >= 2 = slot n-2 of the overlay (fd) */
+    long ct_l1;            /* entries of ct (each covers VBK_CT_L2 clusters) */
+    uint32_t nslots;       /* overlay slots in use: the overlay file is dense, a new cluster is appended */
+    int map_fd;            /* OVERLAY.map: header + an append-only log of (cluster, value) records */
+    int cow_dirty;         /* log bytes not yet synced */
     char cow_map[1024];    /* OVERLAY.map */
     long cow_copies;       /* clusters copied up from the base */
     char path[1024];       /* absolute path of the image (the base of a fork disk): a snapshot can refer to it */
 } vbk_dev;
 
 #define VBK_CLUSTER 4096L
+#define VBK_CT_L2 4096L
+#define VBK_MAP_MAGIC "CXOVL2\n\0"
 
 static int vbk_rw(int fd, uint64_t off, unsigned char *p, long n, int wr) {
     long r = sy_lseek(fd, (long)off, SEEK_SET);
@@ -68,28 +73,60 @@ static int vbk_all_zero(const unsigned char *p, long n) {
     return 1;
 }
 
-static int vbk_cow_has(const vbk_dev *b, uint64_t k) { return (int)((b->cow[k >> 6] >> (k & 63)) & 1); }
+/* The cluster table (ct): two levels, the second allocated when a cluster in its 16 MiB is first held. */
+static uint32_t vbk_ct_get(const vbk_dev *b, uint64_t k) {
+    uint32_t *pg = b->ct[k / (uint64_t)VBK_CT_L2];
+    return pg ? pg[k % (uint64_t)VBK_CT_L2] : 0;
+}
 
-/* Copy-on-write I/O inside cluster K: reads from the overlay or the base; a write to a cluster the
-   overlay does not hold yet first copies the whole cluster up from the base. */
+static int vbk_ct_set(vbk_dev *b, uint64_t k, uint32_t v) {
+    uint32_t **pp = &b->ct[k / (uint64_t)VBK_CT_L2];
+    if (!*pp && !(*pp = (uint32_t *)mm_zalloc(VBK_CT_L2 * 4))) return -ENOMEM;
+    (*pp)[k % (uint64_t)VBK_CT_L2] = v;
+    return 0;
+}
+
+/* Record that cluster K now has VALUE in the table and in the log (a later record of a cluster wins). */
+static int vbk_ct_put(vbk_dev *b, uint64_t k, uint32_t v) {
+    unsigned char rec[8];
+    int i, r;
+    if ((r = vbk_ct_set(b, k, v)) < 0) return r;
+    for (i = 0; i < 4; i++) {
+        rec[i] = (unsigned char)((uint32_t)k >> (8 * i));
+        rec[4 + i] = (unsigned char)(v >> (8 * i));
+    }
+    if (sy_write_all(b->map_fd, rec, 8) < 0) return -EIO;
+    b->cow_dirty = 1;
+    return 0;
+}
+
+/* Copy-on-write I/O inside cluster K: reads come from the overlay, from nowhere (zeros) or from the base; a
+   write to a cluster the overlay does not hold yet first builds its content (base or zeros), then appends it
+   to the overlay file. A write of a whole cluster of zeros holds no data at all. */
 static int vbk_cow_io(vbk_dev *b, uint64_t k, long at, unsigned char *p, long n, int wr) {
     static unsigned char cl[VBK_CLUSTER];
-    uint64_t off = k * (uint64_t)VBK_CLUSTER;
+    uint64_t off = k * (uint64_t)VBK_CLUSTER, total = b->sectors * 512;
+    uint32_t v = vbk_ct_get(b, k);
     int r;
-    if (vbk_cow_has(b, k)) return vbk_rw(b->fd, off + (uint64_t)at, p, n, wr);
-    if (!wr) return vbk_rw(b->base_fd, off + (uint64_t)at, p, n, 0);
-    if (n == VBK_CLUSTER && vbk_all_zero(p, n) && off + VBK_CLUSTER <= b->sectors * 512) {
-        /* a whole cluster of zeros: hold it without writing (the overlay file is sparse, the hole reads as zeros);
-           Windows writes gigabytes of zeros with ordinary writes, and each one would take a disk block */
-        b->cow[k >> 6] |= 1ULL << (k & 63);
-        b->cow_dirty = 1;
-        return 0;
+    if (!wr) {
+        if (v == 0) return vbk_rw(b->base_fd, off + (uint64_t)at, p, n, 0);
+        if (v == 1) {
+            memset(p, 0, (size_t)n);
+            return 0;
+        }
+        return vbk_rw(b->fd, (uint64_t)(v - 2) * (uint64_t)VBK_CLUSTER + (uint64_t)at, p, n, 0);
     }
-    if (n < VBK_CLUSTER && (r = vbk_rw(b->base_fd, off, cl, VBK_CLUSTER, 0)) < 0) return r;
+    if (n == VBK_CLUSTER && off + VBK_CLUSTER <= total && vbk_all_zero(p, n)) return v == 1 ? 0 : vbk_ct_put(b, k, 1);
+    if (v >= 2) return vbk_rw(b->fd, (uint64_t)(v - 2) * (uint64_t)VBK_CLUSTER + (uint64_t)at, p, n, 1);
+    memset(cl, 0, sizeof cl);
+    if (v == 0 && n < VBK_CLUSTER) {
+        long len = total - off < (uint64_t)VBK_CLUSTER ? (long)(total - off) : VBK_CLUSTER;
+        if ((r = vbk_rw(b->base_fd, off, cl, len, 0)) < 0) return r;
+    }
     memcpy(cl + at, p, (size_t)n);
-    if ((r = vbk_rw(b->fd, off, cl, VBK_CLUSTER, 1)) < 0) return r;
-    b->cow[k >> 6] |= 1ULL << (k & 63);
-    b->cow_dirty = 1;
+    if ((r = vbk_rw(b->fd, (uint64_t)b->nslots * (uint64_t)VBK_CLUSTER, cl, VBK_CLUSTER, 1)) < 0) return r;
+    if ((r = vbk_ct_put(b, k, b->nslots + 2)) < 0) return r;
+    b->nslots++;
     b->cow_copies++;
     return 0;
 }
@@ -109,11 +146,17 @@ static int vbk_pio(vbk_dev *b, uint64_t off, unsigned char *p, long n, int wr) {
     return 0;
 }
 
-/* Write the overlay's cluster map (copy-on-write devices); 0 or -errno. */
+/* The log to stable storage (copy-on-write devices); 0 or -errno. */
+/* fdatasync, or fsync where std has no fdatasync (Windows). */
+static int vbk_sync_fd(int fd) {
+    int r = sy_fdatasync(fd);
+    return r == -ENOSYS ? sy_fsync(fd) : r;
+}
+
 static int vbk_cow_sync(vbk_dev *b) {
     int r;
-    if (!b->cow_on || !b->cow_dirty) return 0;
-    r = sy_write_file(b->cow_map, b->cow, b->cow_words * 8, 0600);
+    if (!b->cow_on || !b->cow_dirty || b->map_fd < 0) return 0;
+    r = vbk_sync_fd(b->map_fd);
     if (r >= 0) b->cow_dirty = 0;
     return r < 0 ? r : 0;
 }
@@ -124,9 +167,8 @@ int vbk_io(vbk_dev *b, uint64_t off, unsigned char *p, long n, int wr) {
     return vbk_pio(b, off, p, n, wr);
 }
 
-/* LEN bytes of zeros at byte offset OFF (NVMe Write Zeroes). On a fork disk a cluster the overlay does not
-   hold yet and that the range covers whole is only marked as held: the overlay file is sparse, so the hole
-   reads as zeros and the guest's zeroing (Windows does gigabytes of it) costs no disk space. */
+/* LEN bytes of zeros at byte offset OFF (NVMe Write Zeroes). On a fork disk a whole cluster of zeros holds no
+   data at all (a map entry), whatever the cluster held before. */
 int vbk_zero(vbk_dev *b, uint64_t off, uint64_t len) {
     static unsigned char z[65536];
     int r;
@@ -135,14 +177,13 @@ int vbk_zero(vbk_dev *b, uint64_t off, uint64_t len) {
         uint64_t k = off / (uint64_t)VBK_CLUSTER;
         long at = (long)(off % (uint64_t)VBK_CLUSTER);
         uint64_t n = len > sizeof z ? sizeof z : len;
-        if (b->cow_on && at == 0 && len >= (uint64_t)VBK_CLUSTER && !vbk_cow_has(b, k) && (k + 1) * (uint64_t)VBK_CLUSTER <= b->sectors * 512) {
-            b->cow[k >> 6] |= 1ULL << (k & 63);
-            b->cow_dirty = 1;
+        if (b->cow_on && at == 0 && len >= (uint64_t)VBK_CLUSTER && (k + 1) * (uint64_t)VBK_CLUSTER <= b->sectors * 512) {
+            if (vbk_ct_get(b, k) != 1 && (r = vbk_ct_put(b, k, 1)) < 0) return r;
             off += (uint64_t)VBK_CLUSTER;
             len -= (uint64_t)VBK_CLUSTER;
             continue;
         }
-        if (n > (uint64_t)VBK_CLUSTER - (uint64_t)at && b->cow_on) n = (uint64_t)VBK_CLUSTER - (uint64_t)at; /* stay inside one cluster in the overlay case */
+        if (b->cow_on && n > (uint64_t)VBK_CLUSTER - (uint64_t)at) n = (uint64_t)VBK_CLUSTER - (uint64_t)at;
         if ((r = vbk_pio(b, off, z, (long)n, 1)) < 0) return r;
         off += n;
         len -= n;
@@ -155,7 +196,7 @@ int vbk_flush(vbk_dev *b) {
     int r;
     if (!b || b->fd < 0) return -EBADF;
     if (b->readonly) return 0;
-    r = sy_fdatasync(b->fd);
+    r = vbk_sync_fd(b->fd);
     return r < 0 ? r : vbk_cow_sync(b);
 }
 
@@ -208,7 +249,7 @@ static unsigned char vbk_status(vbk_dev *b, const vio_chain *c, uint32_t *writte
         b->writes++;
         return VBK_S_OK;
     }
-    if (type == VBK_T_FLUSH) return sy_fdatasync(b->fd) < 0 || vbk_cow_sync(b) < 0 ? VBK_S_IOERR : VBK_S_OK;
+    if (type == VBK_T_FLUSH) return vbk_sync_fd(b->fd) < 0 || vbk_cow_sync(b) < 0 ? VBK_S_IOERR : VBK_S_OK;
     if (type == VBK_T_GET_ID) {
         char id[20];
         memset(id, 0, sizeof id);
@@ -238,6 +279,7 @@ int vbk_open(vbk_dev *b, const char *path, int readonly) {
     memset(b, 0, sizeof *b);
     b->fd = -1;
     b->base_fd = -1;
+    b->map_fd = -1;
     fd = sy_open(path, readonly ? O_RDONLY : O_RDWR, 0);
     if (fd < 0) return fd;
     if (sy_realpath(path, b->path, (int)sizeof b->path) < 0) snprintf(b->path, sizeof b->path, "%s", path);
@@ -269,42 +311,73 @@ static int vbk_set_size(int fd, long sz) {
     return sy_write_all(fd, z, 1);
 }
 
+/* Replay the log MAP (header + records) of an overlay of B into its cluster table; 0 or -errno. */
+static int vbk_replay(vbk_dev *b, const unsigned char *m, long mn, long nk) {
+    long i;
+    if (mn < 8 || memcmp(m, VBK_MAP_MAGIC, 8)) {
+        sy_eprintf("cxemu: disk overlay map %s is in an older format (a snapshot of an older cxemu): take the snapshot again\n", b->cow_map);
+        return -EPROTO;
+    }
+    for (i = 8; i + 8 <= mn; i += 8) {
+        uint32_t k = 0, v = 0;
+        int j;
+        for (j = 0; j < 4; j++) {
+            k |= (uint32_t)m[i + j] << (8 * j);
+            v |= (uint32_t)m[i + 4 + j] << (8 * j);
+        }
+        if ((long)k >= nk) return -EINVAL; /* not an overlay of this base */
+        if (vbk_ct_set(b, k, v) < 0) return -ENOMEM;
+        if (v >= 2 && v - 1 > b->nslots) b->nslots = v - 1;
+    }
+    return 0;
+}
+
 /* Open a copy-on-write fork disk: reads come from the raw image BASE (never written) until the
-   guest writes, writes go to OVERLAY. A missing OVERLAY is created (sparse, BASE's size, with an
-   empty OVERLAY.map); an existing one is opened with its map, so the fork's disk survives a
-   restart. Cost up front: none, whatever the size of BASE. */
+   guest writes, writes go to OVERLAY, a dense file that grows by one cluster per cluster written (a cluster
+   of zeros takes no space). A missing OVERLAY is created empty with an empty OVERLAY.map; an existing one is
+   opened with its map, so the fork's disk survives a restart. Cost up front: none, whatever the size of BASE. */
 int vbk_open_cow(vbk_dev *b, const char *base, const char *overlay) {
     unsigned char *m = 0;
     int64_t mn = 0;
-    long sz, words;
-    int r, fd;
+    long sz, nk;
+    int r, fd, mfd;
     if ((r = vbk_open(b, base, 1)) < 0) return r;
     b->base_fd = b->fd;
     b->fd = -1;
+    b->map_fd = -1;
     b->cow_on = 1;
     if (snprintf(b->cow_map, sizeof b->cow_map, "%s.map", overlay) >= (int)sizeof b->cow_map) {
         r = -ENAMETOOLONG;
         goto fail;
     }
     sz = (long)(b->sectors * 512);
-    words = (sz / VBK_CLUSTER + 64) / 64;
-    b->cow = (uint64_t *)mm_zalloc(words * 8);
-    if (!b->cow) {
+    nk = (sz + VBK_CLUSTER - 1) / VBK_CLUSTER;
+    b->ct_l1 = nk / VBK_CT_L2 + 1;
+    b->ct = (uint32_t **)mm_zalloc(b->ct_l1 * (long)sizeof(uint32_t *));
+    if (!b->ct) {
         r = -ENOMEM;
         goto fail;
     }
-    b->cow_words = words;
     fd = sy_open(overlay, O_RDWR, 0);
     if (fd >= 0) {
-        r = sy_read_file(b->cow_map, &m, &mn, words * 8);
-        if (r < 0 || mn != words * 8 || sy_lseek(fd, 0, SEEK_END) != sz) {
-            if (m) mm_free(m);
+        r = sy_read_file(b->cow_map, &m, &mn, 1L << 31);
+        if (r < 0) {
             sy_close(fd);
-            r = r < 0 && r != -ENOENT ? r : -EINVAL; /* not an overlay of BASE (or no map) */
+            r = r == -ENOENT ? -EINVAL : r; /* no map: not an overlay */
             goto fail;
         }
-        memcpy(b->cow, m, (size_t)(words * 8));
+        r = vbk_replay(b, m, (long)mn, nk);
         mm_free(m);
+        if (r < 0) {
+            sy_close(fd);
+            goto fail;
+        }
+        mfd = sy_open(b->cow_map, O_WRONLY | O_APPEND, 0);
+        if (mfd < 0) {
+            sy_close(fd);
+            r = mfd;
+            goto fail;
+        }
     } else {
         if (fd != -ENOENT) {
             r = fd;
@@ -315,13 +388,17 @@ int vbk_open_cow(vbk_dev *b, const char *base, const char *overlay) {
             r = fd;
             goto fail;
         }
-        if ((r = vbk_set_size(fd, sz)) < 0) {
+        mfd = sy_open(b->cow_map, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (mfd < 0 || sy_write_all(mfd, VBK_MAP_MAGIC, 8) < 0) {
             sy_close(fd);
+            if (mfd >= 0) sy_close(mfd);
+            r = mfd < 0 ? mfd : -EIO;
             goto fail;
         }
         b->cow_dirty = 1;
     }
     b->fd = fd;
+    b->map_fd = mfd;
     b->readonly = 0;
     b->vio.features &= ~VBK_F_RO;
     if ((r = vbk_cow_sync(b)) < 0) goto fail;
@@ -332,13 +409,20 @@ fail:
 }
 
 void vbk_close(vbk_dev *b) {
+    long i;
     vbk_cow_sync(b);
     if (b->fd >= 0) sy_close(b->fd);
     b->fd = -1;
+    if (b->map_fd >= 0) sy_close(b->map_fd);
+    b->map_fd = -1;
     if (b->cow_on && b->base_fd >= 0) sy_close(b->base_fd);
     b->base_fd = -1;
-    if (b->cow) mm_free(b->cow);
-    b->cow = 0;
+    if (b->ct) {
+        for (i = 0; i < b->ct_l1; i++)
+            if (b->ct[i]) mm_free(b->ct[i]);
+        mm_free(b->ct);
+    }
+    b->ct = 0;
     b->cow_on = 0;
 }
 
@@ -409,9 +493,32 @@ int vbk_save_ref(vbk_dev *b, const char *path) {
     return vbk_side_write(path, b, (long)(b->sectors * 512));
 }
 
+/* Records of a map being written, buffered (one save at a time). */
+static int vbk_mw_fd, vbk_mw_n, vbk_mw_err;
+static unsigned char vbk_mw_buf[8192];
+
+static void vbk_mapw_flush(void) {
+    if (vbk_mw_n > 0 && sy_write_all(vbk_mw_fd, vbk_mw_buf, vbk_mw_n) < 0) vbk_mw_err = 1;
+    vbk_mw_n = 0;
+}
+
+static void vbk_mapw_put(uint32_t k, uint32_t v) {
+    int i;
+    if (vbk_mw_n + 8 > (int)sizeof vbk_mw_buf) vbk_mapw_flush();
+    for (i = 0; i < 4; i++) {
+        vbk_mw_buf[vbk_mw_n + i] = (unsigned char)(k >> (8 * i));
+        vbk_mw_buf[vbk_mw_n + 4 + i] = (unsigned char)(v >> (8 * i));
+    }
+    vbk_mw_n += 8;
+}
+
+/* A fork disk's snapshot: PATH holds the data of the clusters the overlay holds, densely in cluster order;
+   PATH.map names them (a record per cluster: 1 = zeros, else slot + 2, in the format of an overlay's log);
+   PATH.base names the base image. A cluster of zeros costs a record, no data. */
 int vbk_save_delta(vbk_dev *b, const char *path) {
     static unsigned char cl[VBK_CLUSTER];
-    long sz, nk, k, hole_end = 0;
+    long sz, nk, k;
+    uint32_t nslot = 0;
     int out, r = 0;
     char side[1100];
     if (!b || !b->cow_on || b->fd < 0 || !b->path[0]) return -EINVAL;
@@ -419,39 +526,68 @@ int vbk_save_delta(vbk_dev *b, const char *path) {
     nk = (sz + VBK_CLUSTER - 1) / VBK_CLUSTER;
     out = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (out < 0) return out;
-    /* sparse: a zero cluster stays a hole (its bit in the map says the overlay holds it); the file still reaches
-       the end of the last cluster the overlay holds, so a fork reads every held cluster */
+    snprintf(side, sizeof side, "%s.map", path);
+    vbk_mw_n = 0;
+    vbk_mw_err = 0;
+    vbk_mw_fd = sy_open(side, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (vbk_mw_fd < 0) {
+        sy_close(out);
+        return vbk_mw_fd;
+    }
+    if (sy_write_all(vbk_mw_fd, VBK_MAP_MAGIC, 8) < 0) r = -EIO;
     for (k = 0; k < nk && r >= 0; k++) {
-        long len = sz - k * VBK_CLUSTER < VBK_CLUSTER ? sz - k * VBK_CLUSTER : VBK_CLUSTER;
-        if (!vbk_cow_has(b, (uint64_t)k)) continue;
-        if ((r = vbk_rw(b->fd, (uint64_t)k * VBK_CLUSTER, cl, len, 0)) < 0) break;
-        if (vbk_all_zero(cl, len)) {
-            hole_end = k * VBK_CLUSTER + len;
+        uint32_t v = vbk_ct_get(b, (uint64_t)k);
+        if (v == 0) continue;
+        if (v == 1) {
+            vbk_mapw_put((uint32_t)k, 1);
             continue;
         }
-        hole_end = 0;
-        if (sy_lseek(out, k * VBK_CLUSTER, SEEK_SET) < 0) r = -EIO;
-        else r = sy_write_all(out, cl, len);
+        if ((r = vbk_rw(b->fd, (uint64_t)(v - 2) * VBK_CLUSTER, cl, VBK_CLUSTER, 0)) < 0) break;
+        if ((r = vbk_rw(out, (uint64_t)nslot * VBK_CLUSTER, cl, VBK_CLUSTER, 1)) < 0) break;
+        vbk_mapw_put((uint32_t)k, nslot + 2);
+        nslot++;
     }
-    if (r >= 0 && hole_end) r = vbk_set_size(out, hole_end);
+    vbk_mapw_flush();
     sy_close(out);
-    if (r >= 0) {
-        snprintf(side, sizeof side, "%s.map", path);
-        r = sy_write_file(side, b->cow, b->cow_words * 8, 0600);
-        if (r >= 0) r = vbk_side_write(path, b, sz);
+    sy_close(vbk_mw_fd);
+    if (r >= 0 && vbk_mw_err) r = -EIO;
+    if (r >= 0) r = vbk_side_write(path, b, sz);
+    return r < 0 ? r : 0;
+}
+
+/* Copy file SRC to DST (created or truncated); 0 or -errno. */
+static int vbk_copy_file(const char *src, const char *dst) {
+    static unsigned char buf[1L << 18];
+    int in, out, r = 0;
+    long got;
+    in = sy_open(src, O_RDONLY, 0);
+    if (in < 0) return in;
+    out = sy_open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out < 0) {
+        sy_close(in);
+        return out;
     }
+    for (;;) {
+        got = sy_read(in, buf, sizeof buf);
+        if (got < 0) {
+            r = (int)got;
+            break;
+        }
+        if (got == 0) break;
+        if ((r = sy_write_all(out, buf, got)) < 0) break;
+    }
+    sy_close(in);
+    sy_close(out);
     return r < 0 ? r : 0;
 }
 
 /* The fork disk of snapshot disk SNAP over OVERLAY: with SNAP.base (a delta) the base image it names, the
-   overlay seeded from the saved clusters when it does not exist yet; without it SNAP itself is the base. */
+   overlay a copy of the saved clusters (data file and map) when it does not exist yet; without it SNAP itself
+   is the base. */
 int vbk_open_fork(vbk_dev *b, const char *snap, const char *overlay) {
-    static unsigned char cl[VBK_CLUSTER];
-    char base[1024], mapp[1100];
-    long size = 0, nk, k, words;
-    unsigned char *m = 0;
-    int64_t mn = 0;
-    int r, ofd, sfd;
+    char base[1024], mapp[1100], mapo[1100];
+    long size = 0;
+    int r, ofd;
     if (vbk_snap_base(snap, base, sizeof base, &size) < 0) return vbk_open_cow(b, snap, overlay);
     ofd = sy_open(overlay, O_RDONLY, 0);
     if (ofd >= 0) {
@@ -460,40 +596,8 @@ int vbk_open_fork(vbk_dev *b, const char *snap, const char *overlay) {
     }
     if (ofd != -ENOENT) return ofd;
     snprintf(mapp, sizeof mapp, "%s.map", snap);
-    words = (size / VBK_CLUSTER + 64) / 64;
-    if ((r = sy_read_file(mapp, &m, &mn, words * 8)) < 0) return r;
-    if (mn != words * 8) {
-        mm_free(m);
-        return -EBADMSG;
-    }
-    sfd = sy_open(snap, O_RDONLY, 0);
-    if (sfd < 0) {
-        mm_free(m);
-        return sfd;
-    }
-    ofd = sy_open(overlay, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (ofd < 0) {
-        sy_close(sfd);
-        mm_free(m);
-        return ofd;
-    }
-    r = vbk_set_size(ofd, size);
-    nk = (size + VBK_CLUSTER - 1) / VBK_CLUSTER;
-    for (k = 0; k < nk && r >= 0; k++) {
-        long len = size - k * VBK_CLUSTER < VBK_CLUSTER ? size - k * VBK_CLUSTER : VBK_CLUSTER;
-        if (!((((uint64_t *)m)[k >> 6] >> (k & 63)) & 1)) continue;
-        if ((r = vbk_rw(sfd, (uint64_t)k * VBK_CLUSTER, cl, len, 0)) < 0) break;
-        if (vbk_all_zero(cl, len)) continue; /* a hole in the new overlay reads as zeros too */
-        r = vbk_rw(ofd, (uint64_t)k * VBK_CLUSTER, cl, len, 1);
-    }
-    sy_close(sfd);
-    sy_close(ofd);
-    if (r >= 0) {
-        snprintf(mapp, sizeof mapp, "%s.map", overlay);
-        r = sy_write_file(mapp, m, words * 8, 0600);
-    }
-    mm_free(m);
-    if (r < 0) return r;
+    snprintf(mapo, sizeof mapo, "%s.map", overlay);
+    if ((r = vbk_copy_file(snap, overlay)) < 0 || (r = vbk_copy_file(mapp, mapo)) < 0) return r;
 open:
     r = vbk_open_cow(b, base, overlay);
     if (r == 0 && (long)(b->sectors * 512) != size) {
