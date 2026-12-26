@@ -12,7 +12,7 @@ owner's account, so a red run on any branch, however temporary, lands in the own
 | Workflow | Runs on | Purpose |
 |---|---|---|
 | `ci.yml` | push to `main` and `lane/**`, every pull request, manual | std + apps on six targets, static gates (with the backend split matrix), `ci-ok` |
-| `ci-rerun.yml` | after a failed CI run | one rerun when every failure is infra |
+| `ci-rerun.yml` | after a failed CI run, when a main run ends, and every 30 minutes | one rerun when every failure is infra; a cell the M4's priority rule held back ("runner-priority: probe job held back" in its "Set up runner" step) is repeated on its own: at once only the first time, then by the sweep (end of a main run, and every 30 minutes), up to four reruns in all, while all failures of the attempt are such cells and no main job waits for the Mac; the sweep looks at pull request runs of the last 24 hours |
 | `tls-interop.yml` | push to `main` and `lane/**`, manual | TLS against pinned peers |
 | `ports-native.yml`, `px-windows.yml` | nightly; PR and `main` only when `compat.tsv`, `ports/**` or `apps/px/**` change | native port and px checks |
 | `bench-shell.yml` | tags, manual | shell benchmarks |
