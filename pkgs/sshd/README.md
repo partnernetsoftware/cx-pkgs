@@ -29,9 +29,11 @@ exit codes and stderr pass.
 - `authorized_keys` that others can write, and a host key that others can read, are refused on
   POSIX. Windows rights are not checked: keep the directory private to the account. Only the
   first 64 keys are read (logged). Lines with options or other key types are skipped.
-- Before login at most 6 connections are kept; a new one drops the oldest. Silent idle clients
-  therefore do not lock out logins, but a client that reconnects all the time still can crowd
-  real logins out until per-address limits exist (open). At most `max_conns` (8) logged-in connections.
+- Before login at most 6 connections are kept, and one address holds at most 4 of those places (its
+  own oldest goes when it asks for another; when the room is full the oldest connection of the
+  address with the most places goes). A client that reconnects in a loop churns its own places, and
+  a login from another address still finds room (behind one NAT address, all share its 4). At most
+  `max_conns` (8) logged-in connections.
 - Windows: pipes cannot be made non-blocking, so output is read only when poll says there is
   some. A command's stdin is a named pipe made for it: the server's end is overlapped (a write
   takes what fits and never blocks), the command's end a plain synchronous read-only handle

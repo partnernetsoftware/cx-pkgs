@@ -6,6 +6,10 @@
 #pragma cx use proxy.chain
 #pragma cx use sys.io
 #pragma cx use sys.env
+#pragma cx use proxy.mux
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.fmt
 
 /* PX_DIAG_STEPS=1 names each check on stderr before it is evaluated.  stderr is written
    through while stdout redirected to a file is buffered on Windows, so a process that dies
@@ -16,6 +20,267 @@ static void px_diag_step(const char *name) {
     if (on) sy_eprintf("STEP\t%s\n", name);
 }
 #define tk_ok(c, n) (px_diag_step(n), tk_ok((c), (n)))
+
+/* A stream of two mux layers, one inside the other, against the two server ends driven by
+ * hand: what a layer has to send for itself (the inner mux's window updates) while the layer
+ * below it cannot take a byte.  The outer server end stops reading for a while, so the outer
+ * send window of the client is used up by an upload; in that time a download makes the inner
+ * client mux owe window updates.  They were taken out of the mux and dropped when the layer
+ * below took none or a part; the inner server then never got its window back and the download
+ * stopped after the first window, or its frames were cut in the middle. */
+enum { OWN_DOWN_N = 900000 };
+
+typedef struct {
+    px_up_stream_t *st;
+    px_mux_t *os, *is;          /* the server ends of the outer and the inner session */
+    unsigned osid, isid;
+    long up_sunk, down_got, down_bad, down_sent;
+    int err;
+    int wire_cut;               /* the client's wire no longer reaches the server (it is filled or emptied by hand) */
+    unsigned char carry[8192];  /* inner server frames the outer server end has not taken yet */
+    long carry_len;
+} own_t;
+
+/* A mux takes as much of BUF as its input buffer has room for (like the socket of a peer that
+   reads slowly); the count taken. */
+static long own_feed(own_t *o, px_mux_t *m, const unsigned char *buf, long n, int who) {
+    long room = PX_MUX_RX_CAP - m->rx_len;
+    long take = n < room ? n : room;
+    if (take < 0) take = 0;
+    if (take > 0 || (m->rx_len > 0 && !m->rx_paused)) {
+        if (px_mux_feed(m, take > 0 ? buf : 0, take, 1000) < 0 && m->closed) o->err = who;
+    }
+    return take;
+}
+
+/* client -> server on the wire */
+static void own_c2s(own_t *o) {
+    px_up_stream_t *st = o->st;
+    long n = own_feed(o, o->os, st->wire_tx + st->wire_tx_off, st->wire_tx_len, 1);
+    st->wire_tx_off += n; st->wire_tx_len -= n;
+    if (st->wire_tx_len == 0) st->wire_tx_off = 0;
+    if (!o->osid) o->osid = px_mux_accept_stream(o->os);
+}
+
+/* the outer server end reads its stream: the bytes are the inner session's, for its server end */
+static void own_outer_reads(own_t *o) {
+    unsigned char b[8192];
+    for (;;) {
+        long r, room = PX_MUX_RX_CAP - o->is->rx_len;
+        if (!o->osid) break;
+        (void)own_feed(o, o->os, 0, 0, 1);
+        if (room > (long)sizeof b) room = (long)sizeof b;
+        r = room > 0 ? px_mux_stream_read(o->os, o->osid, b, room) : 0;
+        if (r > 0) (void)own_feed(o, o->is, b, r, 2);
+        else (void)own_feed(o, o->is, 0, 0, 2);
+        if (!o->isid) o->isid = px_mux_accept_stream(o->is);
+        for (;;) {
+            long u = o->isid ? px_mux_stream_read(o->is, o->isid, b, (long)sizeof b) : 0;
+            if (u <= 0) break;
+            o->up_sunk += u;
+            r = 1;
+        }
+        if (r <= 0) break;
+    }
+}
+
+/* server -> client: the inner server's frames go into the outer stream, the outer server's
+   frames onto the wire, and the client decodes and takes what has come */
+static void own_s2c(own_t *o) {
+    px_up_stream_t *st = o->st;
+    unsigned char w[4096], app[8192];
+    int pass;
+    for (pass = 0; pass < 64; pass++) {
+        long n, k, got, moved = 0;
+        if (o->carry_len < (long)sizeof o->carry / 2) {
+            n = px_mux_take_tx(o->is, o->carry + o->carry_len, (long)sizeof o->carry - o->carry_len);
+            if (n > 0) { o->carry_len += n; moved = 1; }
+        }
+        if (o->carry_len > 0 && o->osid) {
+            n = px_mux_stream_write(o->os, o->osid, o->carry, o->carry_len, 1000);
+            if (n > 0) {
+                if (n < o->carry_len) mm_move(o->carry, (long)sizeof o->carry, o->carry + n, o->carry_len - n);
+                o->carry_len -= n;
+                moved = 1;
+            }
+        }
+        if (st->wire_rx_len == 0) st->wire_rx_off = 0;
+        if (st->wire_rx_off == 0 && st->wire_rx_len + (long)sizeof w <= PX_STREAM_BUF_CAP) {
+            n = px_mux_take_tx(o->os, w, (long)sizeof w);
+            if (n > 0) {
+                mm_copy(st->wire_rx + st->wire_rx_len, PX_STREAM_BUF_CAP - st->wire_rx_len, w, n);
+                st->wire_rx_len += n;
+                moved = 1;
+            }
+        }
+        if (px_stream_pump_decode(st) < 0) o->err = 3;
+        for (;;) {
+            got = px_stream_take_app(st, app, (long)sizeof app);
+            if (got <= 0) break;
+            for (k = 0; k < got && o->down_bad < 0; k++)
+                if (app[k] != (unsigned char)(((o->down_got + k) * 31L + 7L) & 0xffL)) o->down_bad = o->down_got + k;
+            o->down_got += got;
+            moved = 1;
+            if (px_stream_pump_decode(st) < 0) o->err = 3;
+        }
+        if (!o->wire_cut) {
+            if (px_stream_flush_pend(st) < 0) o->err = 4;
+            own_c2s(o);
+        }
+        if (!moved) break;
+    }
+}
+
+/* the inner server sends more of the download, as far as its window allows */
+static void own_send_down(own_t *o) {
+    unsigned char b[4096];
+    while (o->isid && o->down_sent < OWN_DOWN_N) {
+        long part = OWN_DOWN_N - o->down_sent > (long)sizeof b ? (long)sizeof b : OWN_DOWN_N - o->down_sent, k, n;
+        for (k = 0; k < part; k++) b[k] = (unsigned char)(((o->down_sent + k) * 31L + 7L) & 0xffL);
+        n = px_mux_stream_write(o->is, o->isid, b, part, 1000);
+        if (n <= 0) break;
+        o->down_sent += n;
+        own_s2c(o);
+    }
+}
+
+static void test_layer_own_packets(int kind, const char *name) {
+    own_t o;
+    px_up_stream_t *st = px_stream_new(-1);
+    px_mux_t *oc = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    px_mux_t *ic = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    px_mux_t *os = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    px_mux_t *is = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    unsigned char blk[4096];
+    char nm[96];
+    long up_sent = 0, stalled_at, credit = 0, i;
+    int k;
+    mm_fill(&o, sizeof o, 0, sizeof o);
+    o.st = st; o.os = os; o.is = is; o.down_bad = -1;
+    for (i = 0; i < 4096; i++) blk[i] = (unsigned char)(i * 3 + 1);
+    px_mux_init(oc, kind, 0, 1000); px_mux_init(os, kind, 1, 1000);
+    px_mux_init(ic, kind, 0, 1000); px_mux_init(is, kind, 1, 1000);
+    st->wire_rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    st->wire_tx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    for (k = 0; k < 2; k++) {
+        px_layer_t *ly = &st->layers[k];
+        mm_fill(ly, sizeof *ly, 0, sizeof *ly);
+        ly->type = PX_LAYER_MUX;
+        ly->mux = k == 0 ? oc : ic;
+        ly->stream_sid = (unsigned)px_mux_open_stream(ly->mux, 1000);
+        ly->rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    }
+    st->nlayers = 2;
+    /* both sessions open, a first byte each way */
+    up_sent += px_stream_encode(st, blk, 16);
+    own_c2s(&o); own_outer_reads(&o); own_s2c(&o);
+    /* the upload goes on while the outer server end reads nothing: its window fills */
+    /* (in ever smaller pieces at the end, so that the wire buffer is left with less room than
+       the encoder asks for before it takes anything, however small) */
+    for (k = 0; k < 4 && !o.err; k++) {
+        long piece = k == 0 ? 4096 : k == 1 ? 512 : k == 2 ? 64 : 1;
+        for (i = 0; i < 2000; i++) {
+            long n = px_stream_encode(st, blk, piece);
+            own_c2s(&o);
+            if (n < 0) { o.err = 5; break; }
+            if (n == 0) break;
+            up_sent += n;
+        }
+    }
+    /* now the download: the inner client owes window updates that cannot go down yet */
+    own_send_down(&o);
+    stalled_at = o.down_got;
+    /* the outer server end reads again; everything that waited goes, and the download goes on */
+    for (i = 0; i < 4000 && o.down_got < OWN_DOWN_N && !o.err; i++) {
+        own_outer_reads(&o);
+        own_s2c(&o);
+        own_send_down(&o);
+    }
+    own_outer_reads(&o);
+    own_s2c(&o);
+    own_outer_reads(&o);
+    /* every window update has arrived: the inner server may send more than half a window
+       again without hearing anything more (updates go out at half a window; one that was
+       dropped leaves the sender that much short for good) */
+    for (i = 0; i < 100 && o.isid; i++) {
+        unsigned char sink[8192];
+        long n = px_mux_stream_write(is, o.isid, blk, 4096, 1000);
+        while (px_mux_take_tx(is, sink, (long)sizeof sink) > 0) { }
+        if (n <= 0) break;
+        credit += n;
+    }
+    tx_fmt(nm, (unsigned long)sizeof nm, "stream-%s-in-%s-own-packets-wait-for-the-layer-below", name, name);
+    if (!(o.err == 0 && o.down_got == OWN_DOWN_N && o.down_bad < 0 && o.up_sunk == up_sent && stalled_at >= 131072 && up_sent >= 131072 && credit > 131072))
+        sy_printf("INFO %s err=%d down=%ld of %d first-wrong=%ld up=%ld of %ld download-before-the-outer-end-read=%ld window-left-at-the-end=%ld closed=%d/%d\n",
+                  nm, o.err, o.down_got, OWN_DOWN_N, o.down_bad, o.up_sunk, up_sent, stalled_at, credit, os->closed, is->closed);
+    tk_ok(o.err == 0 && o.down_got == OWN_DOWN_N && o.down_bad < 0 && o.up_sunk == up_sent && stalled_at >= 131072 && up_sent >= 131072 && credit > 131072, nm);
+    px_stream_free(st, 0);
+    px_mux_free(os); mm_free(os);
+    px_mux_free(is); mm_free(is);
+}
+
+/* A layer's own packets are moved by px_stream_flush_pend also while data waits for a window.
+ * The same two sessions: the upload has used the outer window up and bytes wait in front of
+ * the layers, the download has made the outer client mux owe window updates, and the wire
+ * buffer was full, so they stayed in the mux.  Then the wire drains.  A flush must put them on
+ * the wire; it returned as soon as it saw data waiting for a window, and they stayed until
+ * the next read happened to move them. */
+static void test_flush_moves_own_packets(int kind, const char *name) {
+    own_t o;
+    px_up_stream_t *st = px_stream_new(-1);
+    px_mux_t *oc = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    px_mux_t *ic = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    px_mux_t *os = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    px_mux_t *is = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    unsigned char blk[4096];
+    char nm[96];
+    long i, owed, waiting, left, wire;
+    int k;
+    mm_fill(&o, sizeof o, 0, sizeof o);
+    o.st = st; o.os = os; o.is = is; o.down_bad = -1;
+    for (i = 0; i < 4096; i++) blk[i] = (unsigned char)(i * 3 + 1);
+    px_mux_init(oc, kind, 0, 1000); px_mux_init(os, kind, 1, 1000);
+    px_mux_init(ic, kind, 0, 1000); px_mux_init(is, kind, 1, 1000);
+    st->wire_rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    st->wire_tx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    for (k = 0; k < 2; k++) {
+        px_layer_t *ly = &st->layers[k];
+        mm_fill(ly, sizeof *ly, 0, sizeof *ly);
+        ly->type = PX_LAYER_MUX;
+        ly->mux = k == 0 ? oc : ic;
+        ly->stream_sid = (unsigned)px_mux_open_stream(ly->mux, 1000);
+        ly->rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    }
+    st->nlayers = 2;
+    (void)px_stream_encode(st, blk, 16);
+    own_c2s(&o); own_outer_reads(&o); own_s2c(&o);
+    /* the upload until the outer window is shut: the server grants nothing (from here on the
+       wire is emptied by hand and never reaches it), and bytes are left in front of layer 0 */
+    o.wire_cut = 1;
+    for (i = 0; i < 4000 && !o.err; i++) {
+        long n = px_stream_encode(st, blk, 4096);
+        st->wire_tx_len = 0; st->wire_tx_off = 0;
+        if (n < 0) o.err = 5;
+        if (n == 0 && px_stream_flush_pend(st) == 1 && st->wire_tx_len == 0) break;
+    }
+    waiting = st->layers[0].tx_pend_len;
+    /* the wire is full, and the download makes the outer client mux owe window updates */
+    st->wire_tx_len = PX_STREAM_BUF_CAP; st->wire_tx_off = 0;
+    own_send_down(&o);
+    owed = oc->tx_len;
+    /* the wire drains */
+    st->wire_tx_len = 0; st->wire_tx_off = 0;
+    for (i = 0; i < 5; i++) if (px_stream_flush_pend(st) < 0) o.err = 4;
+    left = oc->tx_len;
+    wire = st->wire_tx_len;
+    tx_fmt(nm, (unsigned long)sizeof nm, "stream-%s-in-%s-a-flush-moves-own-packets-while-data-waits-for-a-window", name, name);
+    if (!(o.err == 0 && owed > 0 && waiting > 0 && left == 0 && wire >= owed))
+        sy_printf("INFO %s err=%d owed-before=%ld data-waiting=%ld left-in-the-mux=%ld on-the-wire=%ld\n", nm, o.err, owed, waiting, left, wire);
+    tk_ok(o.err == 0 && owed > 0 && waiting > 0 && left == 0 && wire >= owed, nm);
+    px_stream_free(st, 0);
+    px_mux_free(os); mm_free(os);
+    px_mux_free(is); mm_free(is);
+}
 
 int main(void) {
     px_chain_t c;
@@ -84,6 +349,11 @@ int main(void) {
     sy_close(afd);
     sy_close(cfd);
     sy_close(lfd);
+
+    test_layer_own_packets(PX_MUX_YAMUX, "yamux");
+    test_layer_own_packets(PX_MUX_SMUX2, "smux2");
+    test_flush_moves_own_packets(PX_MUX_YAMUX, "yamux");
+    test_flush_moves_own_packets(PX_MUX_SMUX2, "smux2");
 
     return tk_end("CHAIN", 0);
 }

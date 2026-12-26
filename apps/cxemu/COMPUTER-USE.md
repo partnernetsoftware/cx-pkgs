@@ -40,6 +40,7 @@ mean, what comes back, and what holds on every guest. The server is `apps/cxemu/
 | `release_all` | | every held key and button released |
 | `cursor_position` | | pointer, buttons held, key codes held |
 | `clipboard_get` / `clipboard_set` | `text` | the guest clipboard text / `clipboard set (N bytes)` |
+| `set_clock` | `unix` (optional, default: the host's time) | `done`; sets the guest wall clock through the agent (Linux and Windows agents). Call it first in a fork of a snapshot: the guest clock stopped when the snapshot was taken |
 | `a11y_tree` / `a11y_find` / `a11y_at` / `a11y_act` | see section 4 | element lines |
 | `exec` / `spawn` / `read_file` / `write_file` | `argv`, `path`, `text` or `base64` | output, pid, data |
 | `record_start` / `record_stop` | `dir` (host), `fps` (5), `frames` (true) | where, and counts |
