@@ -176,7 +176,19 @@ typedef struct {
     int max_auth_tries;              /* server: failed attempts before disconnect, 0=default (3) */
     const unsigned char *auth_keys;  /* server: n_auth_keys raw Ed25519 public keys, 32 bytes each (caller-owned) */
     int n_auth_keys;
+    /* Key re-exchange (RFC 4253 sec.9). Off by default: a peer KEXINIT after login closes the connection. */
+    int allow_rekey;                 /* 1: answer a peer KEXINIT and start our own after rekey_bytes */
+    long rekey_bytes;                /* payload bytes in both directions between key exchanges, 0=1 GiB */
 } px_ssh_cfg_t;
+
+typedef struct {
+    int rekeying;
+    int kex_hold;
+    unsigned char *hold;
+    long hold_len;
+    long kex_bytes;
+    long n_rekeys;
+} px_ssh_rk_t;
 
 typedef struct {
     int is_server;
@@ -244,6 +256,8 @@ typedef struct {
     /* Session channel requests waiting for the caller (px_ssh_pop_request) */
     unsigned char *req_q;
     long req_len;
+
+    px_ssh_rk_t rk;
 
     /* Wire buffers */
     unsigned char *rx_wire;
@@ -581,7 +595,7 @@ static void pxsh_seq_nonce(unsigned seq, unsigned char nonce[12]) {
 }
 
 /* Emit one SSHv2 binary packet (plaintext before NEWKEYS, AEAD after NEWKEYS). */
-static int pxsh_send_pkt(px_ssh_t *s, const unsigned char *payload, long plen) {
+static int pxsh_send_pkt1(px_ssh_t *s, const unsigned char *payload, long plen) {
     unsigned char pkt[PX_SSH_WIRE_MAX_PKT + 64];
     long align, pad_len, body_len, total;
 
@@ -648,6 +662,40 @@ static int pxsh_send_pkt(px_ssh_t *s, const unsigned char *payload, long plen) {
         s->tx_ciph.seq++;
         return pxsh_tx_raw(s, pkt, total);
     }
+}
+
+static int pxsh_rekey_start(px_ssh_t *s);
+static const int PX_SSH_HOLD_CAP               = 131072;
+
+/* Connection-layer packet while our KEXINIT is out: keep it until our NEWKEYS has gone. */
+static int pxsh_hold_pkt(px_ssh_t *s, const unsigned char *payload, long plen) {
+    if (!s->rk.hold) {
+        s->rk.hold = (unsigned char *)mm_alloc(PX_SSH_HOLD_CAP);
+        if (!s->rk.hold) return -ENOMEM;
+        s->rk.hold_len = 0;
+    }
+    if (s->rk.hold_len + 4 + plen > PX_SSH_HOLD_CAP) {
+        pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh too much queued during key exchange");
+        return PX_SSH_ERR_FLOW;
+    }
+    pxsh_put_be32(s->rk.hold + s->rk.hold_len, (unsigned)plen);
+    mm_copy(s->rk.hold + s->rk.hold_len + 4, PX_SSH_HOLD_CAP - s->rk.hold_len - 4, payload, plen);
+    s->rk.hold_len += 4 + plen;
+    return 0;
+}
+
+static int pxsh_send_pkt(px_ssh_t *s, const unsigned char *payload, long plen) {
+    int rc;
+    if (s && payload && plen > 0 && s->rk.kex_hold && payload[0] >= 50) return pxsh_hold_pkt(s, payload, plen);
+    rc = pxsh_send_pkt1(s, payload, plen);
+    if (rc == 0 && s->cfg.allow_rekey && plen > 0) {
+        long lim = s->cfg.rekey_bytes > 0 ? s->cfg.rekey_bytes : 1073741824;
+        s->rk.kex_bytes += plen;
+        if (!s->rk.rekeying && s->state == PX_SSH_ST_READY &&
+            (s->rk.kex_bytes >= lim || s->tx_ciph.seq >= 0x40000000U || s->rx_ciph.seq >= 0x40000000U))
+            pxsh_rekey_start(s);
+    }
+    return rc;
 }
 
 static void pxsh_send_disconnect(px_ssh_t *s, unsigned reason, const char *desc) {
@@ -833,7 +881,32 @@ static int pxsh_send_newkeys(px_ssh_t *s) {
     s->tx_ciph.seq = next_seq;
     cs_ct_wipe(&s->pend_tx_ciph, (long)sizeof s->pend_tx_ciph);
     s->newkeys_sent = 1;
+    if (s->rk.rekeying) {
+        long off = 0;
+        s->rk.kex_hold = 0;
+        while (off + 4 <= s->rk.hold_len) {
+            long n = (long)pxsh_be32(s->rk.hold + off);
+            int r2 = pxsh_send_pkt1(s, s->rk.hold + off + 4, n);
+            if (r2 != 0) { s->rk.hold_len = 0; return r2; }
+            off += 4 + n;
+        }
+        s->rk.hold_len = 0;
+    }
     return 0;
+}
+
+/* Start a key re-exchange from our side (also used when the peer's KEXINIT comes first). */
+static int pxsh_rekey_start(px_ssh_t *s) {
+    int rc;
+    if (!s->cfg.allow_rekey || s->rk.rekeying || s->closed || s->state != PX_SSH_ST_READY || !s->authed) return -EPERM;
+    s->rk.rekeying = 1;
+    s->rk.kex_hold = 1;
+    s->newkeys_sent = 0;
+    s->peer_kexinit_seen = 0;
+    s->state = PX_SSH_ST_KEXINIT;
+    rc = pxsh_send_kexinit(s);
+    if (rc != 0) pxsh_set_err(s, rc, "ssh rekey KEXINIT failed");
+    return rc;
 }
 
 static int pxsh_send_userauth_req(px_ssh_t *s) {
@@ -989,6 +1062,7 @@ void px_ssh_free(px_ssh_t *s) {
         mm_free(s->chans);
     }
     if (s->req_q) mm_free(s->req_q);
+    if (s->rk.hold) mm_free(s->rk.hold);
     if (s->rx_wire) mm_free(s->rx_wire);
     if (s->tx_wire) mm_free(s->tx_wire);
     cs_ct_wipe(&s->cfg, (long)sizeof s->cfg);
@@ -1017,12 +1091,21 @@ static int pxsh_handle_kexinit(px_ssh_t *s, const unsigned char *pl, long plen) 
     long our_clen = tx_len(our_ciph, 128);
 
     /* Peer-initiated rekey KEXINIT is unsupported: disconnect cleanly instead of entering undefined state */
-    if (s->peer_kexinit_seen || s->newkeys_recvd || s->state != PX_SSH_ST_KEXINIT) {
+    if (!s->rk.rekeying && s->cfg.allow_rekey && s->newkeys_recvd && s->authed && s->state == PX_SSH_ST_READY) {
+        int rc0 = pxsh_rekey_start(s);   /* the peer asked first: answer with our KEXINIT */
+        if (rc0 != 0) return rc0;
+    }
+    if (s->rk.rekeying) {
+        if (s->peer_kexinit_seen || s->state != PX_SSH_ST_KEXINIT) {
+            pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh unexpected KEXINIT during key exchange");
+            return PX_SSH_ERR_PROTO;
+        }
+    } else if (s->peer_kexinit_seen || s->newkeys_recvd || s->state != PX_SSH_ST_KEXINIT) {
         pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh rekey KEXINIT not supported; closing connection");
         return PX_SSH_ERR_PROTO;
     }
     /* Strict kex: initial KEXINIT MUST be the very first binary packet (seq 0 before increment) */
-    if (s->rx_ciph.seq != 1U) {
+    if (!s->rk.rekeying && s->rx_ciph.seq != 1U) {
         pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh strict kex violation: KEXINIT was not first packet");
         return PX_SSH_ERR_PROTO;
     }
@@ -1054,7 +1137,7 @@ static int pxsh_handle_kexinit(px_ssh_t *s, const unsigned char *pl, long plen) 
         const char *want_strict = s->is_server
             ? "kex-strict-c-v00@openssh.com"
             : "kex-strict-s-v00@openssh.com";
-        if (!pxsh_name_in_list(kex, kex_l, want_strict)) {
+        if (!s->rk.rekeying && !pxsh_name_in_list(kex, kex_l, want_strict)) {   /* the marker is only in the first KEXINIT */
             pxsh_send_disconnect(s, 3, "strict kex required (CVE-2023-48795)");
             pxsh_set_err(s, PX_SSH_ERR_ALG, "ssh peer lacks strict kex (CVE-2023-48795)");
             return PX_SSH_ERR_ALG;
@@ -1553,6 +1636,13 @@ static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
         s->rx_ciph = s->pend_rx_ciph;
         s->rx_ciph.seq = next_seq;
         cs_ct_wipe(&s->pend_rx_ciph, (long)sizeof s->pend_rx_ciph);
+        if (s->rk.rekeying) {
+            s->rk.rekeying = 0;
+            s->rk.kex_bytes = 0;
+            s->rk.n_rekeys++;
+            s->state = PX_SSH_ST_READY;
+            return 0;
+        }
         s->newkeys_recvd = 1;
         s->state = PX_SSH_ST_SVC_AUTH;
         if (!s->is_server) {
@@ -1610,7 +1700,7 @@ static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
     }
 
     /* Require completed authentication for all connection-layer messages */
-    if (!s->authed || s->state != PX_SSH_ST_READY) {
+    if (!s->authed || (s->state != PX_SSH_ST_READY && !s->rk.rekeying)) {
         pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh connection message before authentication");
         return PX_SSH_ERR_AUTH;
     }
@@ -2024,6 +2114,7 @@ int px_ssh_feed(px_ssh_t *s, const unsigned char *wire, long len) {
 
         if (s->rx_ciph.alg == PX_SSH_CIPH_AES256GCM) pxsh_inc_gcm_iv(s->rx_ciph.iv);
         s->rx_ciph.seq++;
+        s->rk.kex_bytes += plen;
         pos += wire_need;
         {
             int rc = pxsh_handle_pkt(s, payload, plen);
@@ -2173,7 +2264,7 @@ long px_ssh_chan_write(px_ssh_t *s, unsigned local_id, const unsigned char *data
     if (ch->state != PX_SSH_CH_OPEN) return -EPIPE;
     if (len == 0) return 0;
 
-    while (sent < len && ch->send_win > 0) {
+    while (sent < len && ch->send_win > 0 && !s->rk.kex_hold) {
         long chunk = len - sent;
         long maxp = (long)ch->peer_max_pkt;
         long tx_avail;
@@ -2328,7 +2419,7 @@ long px_ssh_chan_write_ext(px_ssh_t *s, unsigned local_id, const unsigned char *
     ch = pxsh_find_chan(s, local_id);
     if (!ch || ch->local_eof || ch->local_closed || ch->state != PX_SSH_CH_OPEN) return -EPIPE;
     if (len == 0) return 0;
-    while (sent < len && ch->send_win > 0) {
+    while (sent < len && ch->send_win > 0 && !s->rk.kex_hold) {
         long chunk = len - sent;
         long maxp = (long)ch->peer_max_pkt;
         unsigned char pl[16400];
@@ -2384,11 +2475,22 @@ int px_ssh_chan_exit_signal(px_ssh_t *s, unsigned local_id, const char *name) {
 long px_ssh_chan_send_room(px_ssh_t *s, unsigned local_id) {
     px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
     long room;
-    if (!s || s->closed || !ch || ch->state != PX_SSH_CH_OPEN || ch->local_eof || ch->local_closed) return 0;
+    if (!s || s->closed || !ch || ch->state != PX_SSH_CH_OPEN || ch->local_eof || ch->local_closed || s->rk.kex_hold) return 0;
     pxsh_compact_tx(s);
     room = PX_SSH_TX_CAP - s->tx_len - 128;
     if (room > ch->send_win) room = ch->send_win;
     return room > 0 ? room : 0;
+}
+
+/* Start a key re-exchange now (needs cfg.allow_rekey, a logged-in connection, none running): 0, or -EPERM. */
+int px_ssh_rekey(px_ssh_t *s) {
+    if (!s) return -EINVAL;
+    return pxsh_rekey_start(s);
+}
+
+/* Key exchanges finished after the first one. */
+long px_ssh_rekeys(const px_ssh_t *s) {
+    return s ? s->rk.n_rekeys : 0;
 }
 
 /* Client: open a "session" channel. */

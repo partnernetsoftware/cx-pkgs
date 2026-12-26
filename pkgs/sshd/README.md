@@ -40,5 +40,6 @@ exit codes and stderr pass.
   (`sy_pipe_connect_sync`). A command that never reads cannot stall the server.
   A command containing a double quote is refused when the shell is `cmd /c` (the argument
   quoting of a process start cannot be read by cmd); use cxsh (`-c`) as the shell for those.
-- No key re-exchange yet: the client's rekey request closes the connection (OpenSSH starts one
-  after about 1 GiB).
+- Keys are re-exchanged (RFC 4253 sec. 9) when the client asks (OpenSSH does after 1 GiB, or its
+  RekeyLimit) and by the server after 1 GiB or 2^30 packets (`rekey_bytes` in the config). Checked
+  with OpenSSH at RekeyLimit 32K. The tunnel server proxy.ssh keeps refusing a rekey (opt-in).
