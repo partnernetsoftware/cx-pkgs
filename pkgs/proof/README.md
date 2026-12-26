@@ -244,7 +244,7 @@ The proof found one precondition the code leaves unwritten: `*pos + 4 > len` its
 4 of the largest `long`; the theorems carry `len + 4 <= MAX`. The callers bound `len` by the packet size.
 
 What it assumes and does not cover:
-- `pxsh_be32` (shifts and `|`) is not translated. `ssh0.pf` states it as an unknown function that reads
+- `pxsh_be32` is not translated (the translator reads shifts and `|` of `(x << k) | e` since; not yet tried on it). `ssh0.pf` states it as an unknown function that reads
   `p[0] .. p[3]`; that is an axiom, and the checks list it as the only one these proofs use. Its result is
   assumed to fit in a `long` (`hfit` in `get_u32_fit`, `get_str_safe`): an unsigned 32-bit number is below
   the largest `long`.
@@ -311,5 +311,29 @@ Order of value for the cost: structs and fields first (it reaches `mg_buf`, the 
 then loops, then bit operations; pointers last, because the memory model is a large new assumption and most
 size bugs are caught by the arithmetic guards that this stage already covers. In the survey (SURVEY.md) five guards are
 proved; the next dozen need fields only.
+
+## A general loop, proved in three pieces
+
+`cf_loop` (cfront.cx) cuts a function that holds one `for (i = e; C; i++)` loop into three straight
+functions, with an invariant given by the caller: entry (the invariant holds at the start), step (one turn
+keeps it) and exit (what follows, knowing the invariant and not C). Each goes through the usual translator.
+First use: `cs_hex_encode` of crypto/b64 with the invariant `i <= n`, proved in `corpus/hex.pf` for every
+length, with no axiom. No index, no multiplication or addition leaves its range. A length whose output does
+not fit in `int` is refused by the code itself. What is still assumed: the constant of that limit is small
+enough for the type (`2 * CS_HEX_MAX_IN + 1 <= MAX`), every input byte is at most MAX, and `out` does not
+overlap `in`.
+
+`cs_b64_encode` is proved the same way (`corpus/b64e.pf`), with the invariant
+`i == 3 * q && o == 4 * q && i <= n` where q counts the turns (a ghost number of cf_loop): every index, the
+four table lookups, the `|` of two parts and all the arithmetic stay in range for every accepted length,
+with no axiom. Assumed: the two facts that the length limit fits the type, 256 <= MAX, every input byte is
+below 256, `out` does not overlap `in`, and the ghost products `3 * q` and `4 * q` are at most MAX (true
+whenever the invariant holds). The decoder is not proved yet.
+
+`corpus/range.pf`: the character values of the two decoders (`cs_b64_val`, `cs_hex_val`) are at most 63 and 15
+when they are not refused.
+
+`corpus/hexd.pf`: `cs_hex_decode` with the invariant `i == 2 * q && i <= n`. The evenness test on the length is
+what keeps the second read `in[i + 1]` inside the buffer; the check refuses the code without it.
 
 A term nested more than 2000 calls deep, as text or during reduction, is refused with `term too deep`.
