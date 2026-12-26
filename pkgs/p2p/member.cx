@@ -1,6 +1,8 @@
 #pragma cx module member
 #pragma cx use mem.bytes
 #pragma cx use sys.time
+#pragma cx use sys.fs
+#pragma cx use mem.heap
 #pragma cx use crypto.sha256
 #pragma cx use crypto.ed25519sign
 #pragma cx use crypto.ct
@@ -36,13 +38,17 @@
  *   mem_admit(m, c)       initiator side: 0 when the remote is admitted, -EACCES when it or we refuse
  *   mem_push_crl(m, c)    send our CRL to the peer over a live connection
  *   mem_gate(m, c)        1 when the remote of c is currently admitted: serve application protocols only then
+ *   mem_gate_fn(c, m)     the same as a callback (p2p.dgram's dg_resp_gate / dg_kx_stream_gated)
+ *   mem_crl_save(m, path) / mem_crl_load(m, path)   keep the newest list across restarts (see the section near the end: the caller MUST)
+ * A peer is admitted only after the whole exchange succeeded (a peer that claims a newer list admits itself by sending it). The set holds 64
+ * keys; expired ones go first, then a new peer is refused with MEM_E_FULL, nobody connected is pushed out. List seq 0 is never issued.
  * Not done: certificate renewal (issue a new one with a later window), delegated issuers, and CRL distribution beyond direct
  * connections (a gossip topic can carry the same bytes). */
 
 enum {
     MEM_CERT = 141, MEM_MAXREV = 256, MEM_ADM = 64, MEM_SKEW = 300,
     MEM_E_FORMAT = -1001, MEM_E_NET = -1002, MEM_E_SIG = -1003, MEM_E_SUBJECT = -1004,
-    MEM_E_EXPIRED = -1005, MEM_E_NOTYET = -1006, MEM_E_REVOKED = -1007, MEM_E_NOCERT = -1008
+    MEM_E_EXPIRED = -1005, MEM_E_NOTYET = -1006, MEM_E_REVOKED = -1007, MEM_E_NOCERT = -1008, MEM_E_FULL = -1009
 };
 enum { MEM_CRL_MAX = 1 + 16 + 8 + 8 + 2 + MEM_MAXREV * 40 + 64 };
 
@@ -58,6 +64,7 @@ typedef struct {
     unsigned char adm[MEM_ADM][32];
     unsigned long long adm_end[MEM_ADM];        /* not-after of the certificate each admitted key showed */
     int nadm, adm_next;
+    unsigned char pend[8][32]; unsigned long long pend_end[8], pend_seq[8]; int npend;   /* peers that claimed a newer list: admitted when it arrives */
     long (*now)(void);                  /* unix seconds; 0 = the wall clock (tests set it) */
 } mem_t;
 
@@ -127,7 +134,7 @@ int mem_cert_check(const mem_t *m, const unsigned char *cert, const unsigned cha
     if (subject && memcmp(cert + 17, subject, 32) != 0) return MEM_E_SUBJECT;
     serial = mem_rd64(cert + 49); nb = mem_rd64(cert + 57); na = mem_rd64(cert + 65);
     if ((unsigned long long)(now + MEM_SKEW) < nb) return MEM_E_NOTYET;
-    if ((unsigned long long)now > na + MEM_SKEW) return MEM_E_EXPIRED;
+    if (now > MEM_SKEW && (unsigned long long)now - MEM_SKEW > na) return MEM_E_EXPIRED;       /* written so that a not-after near 2^64 cannot wrap */
     if (mem_revoked(m, cert + 17, serial)) return MEM_E_REVOKED;
     return 0;
 }
@@ -145,7 +152,7 @@ int mem_crl_issue(const unsigned char admin_seed[32], unsigned long long seq, un
     unsigned char apub[32], buf[MEM_CRL_MAX + 40];
     long len = 1 + 16 + 8 + 8 + 2 + (long)n * 40;
     int i, l;
-    if (n < 0 || n > MEM_MAXREV || !admin_seed || (n > 0 && (!pubs || !serials))) return -EINVAL;
+    if (n < 0 || n > MEM_MAXREV || !admin_seed || seq == 0 || (n > 0 && (!pubs || !serials))) return -EINVAL;     /* seq 0 means "no list" on the wire */
     if (cap < len + 64) return -ERANGE;
     cs_ed25519_pubkey(admin_seed, apub);
     out[0] = 1;
@@ -181,10 +188,11 @@ int mem_crl_apply(mem_t *m, const unsigned char *b, long n) {
     len = 1 + 16 + 8 + 8 + 2 + (long)cnt * 40;
     if (n != len + 64) return MEM_E_FORMAT;
     if (memcmp(b + 1, m->net, 16) != 0) return MEM_E_NET;
+    seq = mem_rd64(b + 17);
+    if (seq == 0) return MEM_E_FORMAT;
+    if (m->crl_len > 0 && seq <= m->crl_seq) return -EEXIST;       /* the cheap checks come before the signature: a stale list costs a comparison */
     l = mem_sig_msg(MEM_LTAG, (long)sizeof MEM_LTAG, b, len, buf, (long)sizeof buf);
     if (l < 0 || cs_ed25519_verify(m->admin, buf, l, b + len) != 0) return MEM_E_SIG;
-    seq = mem_rd64(b + 17);
-    if (m->crl_len > 0 && seq <= m->crl_seq) return -EEXIST;
     m->nrev = cnt;
     for (i = 0; i < cnt; i++) { memcpy(m->rev_pub[i], b + 35 + i * 40, 32); m->rev_serial[i] = mem_rd64(b + 35 + i * 40 + 32); }
     m->crl_seq = seq;
@@ -198,15 +206,23 @@ int mem_crl_apply(mem_t *m, const unsigned char *b, long n) {
 static int mem_adm_has(const mem_t *m, const unsigned char pub[32]) {
     int i;
     for (i = 0; i < m->nadm; i++)
-        if (memcmp(m->adm[i], pub, 32) == 0) return (unsigned long long)mem_now(m) <= m->adm_end[i] + MEM_SKEW;
+        if (memcmp(m->adm[i], pub, 32) == 0) { long now = mem_now(m); return now <= (long)MEM_SKEW || (unsigned long long)now - MEM_SKEW <= m->adm_end[i]; }
     return 0;
 }
-static void mem_adm_add(mem_t *m, const unsigned char pub[32], unsigned long long end) {
+/* 0, or MEM_E_FULL: the set holds MEM_ADM keys. Expired entries are dropped first; nobody connected is pushed out silently. */
+static int mem_adm_add(mem_t *m, const unsigned char pub[32], unsigned long long end) {
     int i;
-    for (i = 0; i < m->nadm; i++) if (memcmp(m->adm[i], pub, 32) == 0) { m->adm_end[i] = end; return; }
-    if (m->nadm < MEM_ADM) { memcpy(m->adm[m->nadm], pub, 32); m->adm_end[m->nadm++] = end; return; }
-    memcpy(m->adm[m->adm_next], pub, 32); m->adm_end[m->adm_next] = end;
-    m->adm_next = (m->adm_next + 1) % MEM_ADM;
+    for (i = 0; i < m->nadm; i++) if (memcmp(m->adm[i], pub, 32) == 0) { m->adm_end[i] = end; return 0; }
+    if (m->nadm >= MEM_ADM) {
+        long now = mem_now(m);
+        for (i = 0; i < m->nadm; ) {
+            if (now > (long)MEM_SKEW && (unsigned long long)now - MEM_SKEW > m->adm_end[i]) { memcpy(m->adm[i], m->adm[m->nadm - 1], 32); m->adm_end[i] = m->adm_end[m->nadm - 1]; m->nadm--; }
+            else i++;
+        }
+    }
+    if (m->nadm >= MEM_ADM) return MEM_E_FULL;
+    memcpy(m->adm[m->nadm], pub, 32); m->adm_end[m->nadm++] = end;
+    return 0;
 }
 
 int mem_gate(const mem_t *m, const lph_conn_t *c) {
@@ -214,6 +230,12 @@ int mem_gate(const mem_t *m, const lph_conn_t *c) {
     lph_remote_id(c, pub);
     return mem_adm_has(m, pub);
 }
+static int mem_key_revoked(const mem_t *m, const unsigned char pub[32]);
+/* the admitted set, for callers that check a certificate themselves (a pinned peer) and for tests */
+int mem_is_admitted(const mem_t *m, const unsigned char pub[32]) { return mem_adm_has(m, pub); }
+int mem_admit_key(mem_t *m, const unsigned char pub[32], unsigned long long not_after) { return mem_key_revoked(m, pub) ? MEM_E_REVOKED : mem_adm_add(m, pub, not_after); }
+/* the same as a callback for p2p.dgram's dg_resp_gate / dg_kx_stream_gated: ctx = the mem_t */
+int mem_gate_fn(const lph_conn_t *c, void *ctx) { return mem_gate((const mem_t *)ctx, c); }
 
 /* ---- messages ---- */
 enum { MEM_HELLO = 1, MEM_CRL = 2, MEM_REJECT = 3 };
@@ -236,8 +258,8 @@ static void mem_send_reject(lph_conn_t *c, int sid, int why) {
     lph_write_msg(c, sid, b, 2);
 }
 
-/* a HELLO from the remote: 0 and the sequence it holds, or the MEM_E_* reason */
-static int mem_take_hello(mem_t *m, lph_conn_t *c, const unsigned char *msg, long n, unsigned long long *theirs) {
+/* a HELLO from the remote, checked but NOT yet admitted: 0 with the sequence it holds and the end of its certificate, or the MEM_E_* reason */
+static int mem_take_hello(mem_t *m, lph_conn_t *c, const unsigned char *msg, long n, unsigned long long *theirs, unsigned long long *end) {
     unsigned char pub[32];
     int rc;
     if (n != 1 + MEM_CERT + 8 || msg[0] != MEM_HELLO) return MEM_E_FORMAT;
@@ -245,42 +267,64 @@ static int mem_take_hello(mem_t *m, lph_conn_t *c, const unsigned char *msg, lon
     rc = mem_cert_check(m, msg + 1, pub, mem_now(m));
     if (rc != 0) return rc;
     *theirs = mem_rd64(msg + 1 + MEM_CERT);
-    mem_adm_add(m, pub, mem_rd64(msg + 1 + 65));
+    *end = mem_rd64(msg + 1 + 65);
+    return 0;
+}
+static int mem_pend_find(const mem_t *m, const unsigned char pub[32]) {
+    int i;
+    for (i = 0; i < m->npend; i++) if (memcmp(m->pend[i], pub, 32) == 0) return i;
+    return -1;
+}
+static void mem_pend_drop(mem_t *m, int i) { if (i >= 0 && i < m->npend) { memcpy(m->pend[i], m->pend[m->npend - 1], 32); m->pend_end[i] = m->pend_end[m->npend - 1]; m->pend_seq[i] = m->pend_seq[m->npend - 1]; m->npend--; } }
+
+static int mem_key_revoked(const mem_t *m, const unsigned char pub[32]) {
+    int i;
+    for (i = 0; i < m->nrev; i++) if (memcmp(m->rev_pub[i], pub, 32) == 0) return 1;
     return 0;
 }
 
+/* initiator. The remote is admitted only when the whole exchange succeeded, including its list when it holds a newer one. The stream is
+ * ended and released on every path (a connection holds 128). */
 int mem_admit(mem_t *m, lph_conn_t *c) {
-    unsigned char msg[1 + MEM_CRL_MAX];
-    unsigned long long theirs = 0;
+    unsigned char msg[1 + MEM_CRL_MAX], pub[32], pcert[MEM_CERT];
+    unsigned long long theirs = 0, end = 0;
     long n;
-    int sid, rc;
+    int sid, rc, res = 0;
     if (!m->have_cert) return MEM_E_NOCERT;
     sid = lph_open(c, MEM_PROTO);
     if (sid <= 0) return -EPROTO;
-    if (mem_send_hello(m, c, sid) < 0) return -EIO;
+    if (mem_send_hello(m, c, sid) < 0) { res = -EIO; goto done; }
     n = lph_read_msg(c, sid, msg, (long)sizeof msg);
-    if (n < 2) return -EIO;
-    if (msg[0] == MEM_REJECT) return -EACCES;
-    rc = mem_take_hello(m, c, msg, n, &theirs);
-    if (rc != 0) return -EACCES;
-    if (m->crl_len > 0 && m->crl_seq > theirs) { if (mem_send_crl(m, c, sid) < 0) return -EIO; }
+    if (n < 2) { res = -EIO; goto done; }
+    if (msg[0] == MEM_REJECT) { res = -EACCES; goto done; }
+    rc = mem_take_hello(m, c, msg, n, &theirs, &end);
+    if (rc != 0) { res = -EACCES; goto done; }
+    memcpy(pcert, msg + 1, MEM_CERT);
+    if (m->crl_len > 0 && m->crl_seq > theirs) { if (mem_send_crl(m, c, sid) < 0) { res = -EIO; goto done; } }
     else if (theirs > (m->crl_len > 0 ? m->crl_seq : 0)) {
         n = lph_read_msg(c, sid, msg, (long)sizeof msg);
-        if (n < 2 || msg[0] != MEM_CRL) return -EIO;
+        if (n < 2 || msg[0] != MEM_CRL) { res = -EIO; goto done; }        /* it claimed a newer list and did not send it: nobody is admitted */
         rc = mem_crl_apply(m, msg + 1, n - 1);
-        if (rc != 0 && rc != -EEXIST) return -EACCES;
-        { unsigned char pub[32]; lph_remote_id(c, pub); if (!mem_adm_has(m, pub)) return -EACCES; }   /* their list may revoke them too */
+        if (rc != 0 && rc != -EEXIST) { res = -EACCES; goto done; }
+        if (m->crl_len <= 0 || m->crl_seq < theirs) { res = -EACCES; goto done; }     /* -EEXIST means "not newer than ours": it proves nothing about the number they claimed */
     }
-    return 0;
+    lph_remote_id(c, pub);
+    if (mem_cert_check(m, pcert, pub, mem_now(m)) != 0) { res = -EACCES; goto done; }   /* their own list may revoke them too */
+    if (mem_adm_add(m, pub, end) != 0) res = -ENOSPC;
+done:
+    lph_fin(c, sid); lph_release(c, sid);
+    return res;
 }
 
 int mem_push_crl(mem_t *m, lph_conn_t *c) {
-    int sid = lph_open(c, MEM_PROTO);
+    int sid = lph_open(c, MEM_PROTO), rc;
     if (sid <= 0) return -EPROTO;
-    return mem_send_crl(m, c, sid);
+    rc = mem_send_crl(m, c, sid);
+    lph_fin(c, sid); lph_release(c, sid);
+    return rc < 0 ? rc : 0;
 }
 
-/* responder: whole messages arrive through peek/skip */
+/* responder: whole messages arrive through peek/skip. A peer that shows a newer list is admitted only when that list arrives. */
 int mem_serve(lph_conn_t *c, int sid, void *ctx) {
     mem_t *m = (mem_t *)ctx;
     const unsigned char *p;
@@ -295,19 +339,39 @@ int mem_serve(lph_conn_t *c, int sid, void *ctx) {
         if (l >= 1) {
             const unsigned char *msg = p + k;
             if (msg[0] == MEM_HELLO) {
-                unsigned long long theirs = 0;
+                unsigned long long theirs = 0, end = 0, ours = m->crl_len > 0 ? m->crl_seq : 0;
+                unsigned char pub[32];
                 int rc;
                 if (!m->have_cert) { mem_send_reject(c, sid, MEM_E_NOCERT); }
                 else {
-                    rc = mem_take_hello(m, c, msg, (long)l, &theirs);
+                    rc = mem_take_hello(m, c, msg, (long)l, &theirs, &end);
+                    lph_remote_id(c, pub);
+                    if (rc == 0) {
+                        if (theirs > ours) {                              /* wait for their list before admitting */
+                            int pi = mem_pend_find(m, pub);
+                            if (pi < 0) { if (m->npend >= 8) mem_pend_drop(m, 0); pi = m->npend++; memcpy(m->pend[pi], pub, 32); }
+                            m->pend_end[pi] = end; m->pend_seq[pi] = theirs;
+                        } else rc = mem_adm_add(m, pub, end);
+                    }
                     if (rc != 0) mem_send_reject(c, sid, rc);
                     else {
                         mem_send_hello(m, c, sid);
-                        if (m->crl_len > 0 && m->crl_seq > theirs) mem_send_crl(m, c, sid);
+                        if (ours > theirs) mem_send_crl(m, c, sid);
                     }
                 }
             } else if (msg[0] == MEM_CRL) {
-                mem_crl_apply(m, msg + 1, (long)l - 1);
+                unsigned char pub[32]; int pi;
+                lph_remote_id(c, pub);
+                pi = mem_pend_find(m, pub);
+                if (pi >= 0 || mem_adm_has(m, pub)) {                    /* lists from strangers are not looked at */
+                    int rc = mem_crl_apply(m, msg + 1, (long)l - 1);
+                    if (pi >= 0) {
+                        unsigned long long end = m->pend_end[pi], claimed = m->pend_seq[pi];
+                        mem_pend_drop(m, pi);
+                        /* admitted only when we now hold a list at least as new as the one the peer claimed: an older list it sent instead (-EEXIST) is no proof */
+                        if ((rc == 0 || rc == -EEXIST) && m->crl_len > 0 && m->crl_seq >= claimed && !mem_key_revoked(m, pub)) mem_adm_add(m, pub, end);
+                    }
+                }
             }
         }
         lph_skip(c, sid, used);
@@ -315,4 +379,34 @@ int mem_serve(lph_conn_t *c, int sid, void *ctx) {
         avail = lph_peek(c, sid, &p);
     }
     return did;
+}
+
+/* ---- the newest list survives a restart ----
+ * The list is the only record of who was removed, and it lives in memory: after a restart revoked certificates check as valid again and
+ * an older signed list is accepted. The CALLER must therefore keep it: mem_crl_save after every accepted list (mem_crl_apply returning 0),
+ * mem_crl_load right after mem_init, before any connection is served. A missing or damaged file is an ERROR (-ENOENT, MEM_E_*), never
+ * an empty list; a first start with no list yet is the caller's explicit decision (it knows the file does not exist yet).
+ * Limit: revocation reaches a node only through a peer that has the list, and a peer can withhold it. Short certificate lifetimes are
+ * the real bound; the admin's list carries `issued`, which the caller may use to refuse an old list. */
+int mem_crl_save(const mem_t *m, const char *path) {
+    char tmp[512]; int n, rc;
+    if (!m || !path || m->crl_len <= 0) return -ENODATA;
+    n = (int)strlen(path);
+    if (n + 5 > (int)sizeof tmp) return -ENAMETOOLONG;
+    memcpy(tmp, path, (size_t)n); memcpy(tmp + n, ".tmp", 5);
+    rc = sy_write_file(tmp, m->crl, m->crl_len, 0600);
+    if (rc != 0) return rc < 0 ? rc : -EIO;
+    rc = sy_rename(tmp, path);
+    if (rc != 0) { sy_unlink(tmp); return rc < 0 ? rc : -EIO; }
+    return 0;
+}
+int mem_crl_load(mem_t *m, const char *path) {
+    unsigned char *buf = 0; int64_t len = 0; int rc;
+    if (!m || !path) return -EINVAL;
+    rc = sy_read_file(path, &buf, &len, MEM_CRL_MAX);
+    if (rc != 0) return rc < 0 ? rc : -ENOENT;
+    if (len <= 0) { mm_free(buf); return MEM_E_FORMAT; }
+    rc = mem_crl_apply(m, buf, (long)len);
+    mm_free(buf);
+    return rc == -EEXIST ? 0 : rc;                                   /* the same or a newer list is already held */
 }
