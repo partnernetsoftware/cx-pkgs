@@ -2935,3 +2935,31 @@ cases, each a start of cxbun, took more than the 80 s the check gives them (1,61
 passed at the deadline in the run on main). The check now runs
 the groups before `@font-face` and the groups from it on as two processes at the same
 time and reads both outputs; no case was dropped and no limit raised.
+
+## Part 61: the tar reader
+
+- All 119,136 answers upstream records for its 2,482 archives came out the same.
+- F30 decided the shape of this part before its size did. cxbun.cx, as committed, has room
+  for about 11 more struct types on lnx/x86_64 (cx 0.5.150) and for 1 on win/x86_64 (0.5.152
+  and 0.5.156). The inflate package alone brings 3, the reader 6. So the reader is a program
+  of its own, `cxtar.cx`. A port of this size cannot stay one program on Windows x86_64
+  until the limit goes (planned for v0.5.158).
+- A second limit of the same backend, members of one struct (F27), made the reader's state
+  nest its pax, entry and size fields in structs of their own.
+- Copying a struct member that is itself a struct into a local variable
+  (`btr_buf raw = r->en.path;`) was refused on x86_64 with "x86_64 codegen error"; a pointer
+  and a length in locals did it instead.
+- `pkgs/archive/tar.cx` reads and writes plain ustar. It does not read pax, GNU long names
+  or sparse files, which is most of what this reader is, so it was not used.
+- Replaying the 45,744 stored answers: cx 2.29 s, `--via-tape` 2.34 s, gcc -O0 1.40 s, -O2
+  0.59 s (1.6 and 3.9 times).
+- F30 counted (asked by cc), on the source of part 60, by adding empty struct types until
+  the build is refused. Room left, `typedef struct` / tag only: lnx/x86_64 10 / 21 (cx
+  0.5.150), win/x86_64 1 / 3, lnx/arm64 265 / 267, win/arm64 263 / 263 (0.5.156). On arm64
+  there are two tables of 512, typedef names (any typedef counts; about 247 used) and
+  records (about 245 used). The typedef one says so (`CXM-typedef-capacity`); the record
+  one answers "arm64 rt reject i=2 name=getenv", which names something else.
+- What the parts added, counted as struct and union definitions in cxbun's own files (238 in
+  all): a part that opened a new area added 6 to 27 (YAML 23, diff 24 and 27, XML 16); the
+  CSS parts added 0 to 10, and parts 39 to 60 added none, because by then each was shaped
+  to add none. At about 10 a new area, arm64 has room for some 25 more areas.
