@@ -179,6 +179,14 @@ Unknown types are ignored, so later versions can add messages. The reference cli
 `apps/cxemu/check-cqstream.cx`; the KVM run in `tests/run-desktop-gpu.cx` prints the measured
 input-to-frame and PING latencies.
 
+## Faults: run a program on a bad machine
+
+- `cxemu fw --arch arm64 ... --disk-fault cut=N[,torn=BYTES][,volatile][,seed=S]`: the power fails inside the Nth write that
+  reaches a writable NVMe disk; its first BYTES (whole sectors) land, the guest gets no completion for it or anything later, and
+  cxemu exits 0 with the image as a real disk would be left. `volatile` keeps writes in a drive cache until the guest flushes, so
+  unflushed ones are lost at the cut; with `seed` each of them survives with even odds, the same ones for the same seed.
+- `--net user,loss=PCT,delay=MS,seed=N`: PCT percent of frames are dropped each way; frames to the guest arrive MS late.
+
 ## 8. The app lab: test your app in a clean guest
 
 `cxemu-lab` (apps/cxemu/cxemu-lab.cx) is how an app's own thread or agent tries the app the way a
