@@ -474,6 +474,8 @@ These are the places where a pass here can still fail on Windows, or the reverse
   A reset connection stays reset: every later `recv` fails with `WSAECONNRESET`.
 - Sockets: `SO_REUSEADDR` needs the option on both sockets to share a port; a job's process
   memory limit is an address-space limit (stricter than a commit limit).
+- `GetComputerNameEx` answers from the host's node name: the part before the first dot is the DNS host
+  name, the rest the domain; the NetBIOS name is the host name in upper case, 15 characters at most.
 - Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
   that keys files by process id can meet a stale one. `wincheck` gives every check its own
   temp directory for this reason.
