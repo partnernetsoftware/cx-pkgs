@@ -1,0 +1,2876 @@
+#pragma cx module jq
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.num
+#pragma cx use text.fmt
+#pragma cx use regex.regex
+#pragma cx use json.json
+/* pkgs/json/jq.cx -- a jq-compatible filter language over pkgs/json trees (the subset scripts use).
+ *
+ *   jq_prog *jq_compile(const char *src, long len, char *err, long errcap)   0 and a message in ERR on a
+ *                                   syntax error or on a feature outside the subset ("not supported: ...")
+ *   int  jq_bind(prog, "name", value)   bind $name (the value is copied); also $ENV, $ARGS
+ *   int  jq_run(prog, input, fn, ctx, err, errcap)   run the filter on INPUT, call FN(ctx, output) for each
+ *                                   output (return nonzero to stop); 0, or JQ_E_RUNTIME with the message in
+ *                                   ERR (outputs before the error were already delivered); an output is valid
+ *                                   only during the call
+ *   void jq_free(prog)
+ *   jq_dump / jq_value_text         jq's output format (indent, sorted keys, jq number printing)
+ *   jq_next_value                   splits a stream of concatenated JSON texts
+ *
+ * Supported: paths (.a .[n] .[] .[a:b] .. ?), pipes, comma, // and or not, comparisons, arithmetic on all
+ * types as in jq, string interpolation and @formats (@text @json @csv @tsv @html @uri @sh @base64 @base64d),
+ * object/array construction, if/elif/else, try/catch, `as $x` bindings, reduce, foreach, path expressions
+ * and the assignment operators (= |= += -= *= /= %= //=), and the builtins listed in jq_builtins below.
+ * Not supported (reported by name, never a wrong answer): def, label/break, import/include, destructuring,
+ * ?//, input/inputs, $__loc__, date functions, SQL-style functions, getpath-based streaming (tostream ...).
+ * Written from the jq manual's description of the language and observed behaviour, not from jq's source. */
+
+enum { JQ_E_COMPILE = 3, JQ_E_RUNTIME = 5 };
+
+typedef struct jq_buf { char *p; long n; long cap; } jq_buf;
+
+/* ---- small helpers ---- */
+static void jb_grow(jq_buf *b, long need) {
+    long c = b->cap ? b->cap : 256;
+    while (c < b->n + need + 1) c *= 2;
+    if (c != b->cap) { b->p = (char *)mm_grow(b->p, c); b->cap = c; }
+}
+static void jb_put(jq_buf *b, const char *s, long n) {
+    if (n <= 0) return;
+    jb_grow(b, n);
+    mm_copy(b->p + b->n, n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+static void jb_ch(jq_buf *b, int c) { char ch = (char)c; jb_put(b, &ch, 1); }
+static void jb_z(jq_buf *b, const char *s) { jb_put(b, s, (long)strlen(s)); }
+void jq_buf_put(jq_buf *b, const char *s, long n) { jb_put(b, s, n); }
+void jq_buf_free(jq_buf *b) { if (b->p) mm_free(b->p); b->p = 0; b->n = 0; b->cap = 0; }
+
+/* jq's number text: 17 significant digits shortest, plain up to 1e17, d[.ddd]e+XX beyond. */
+static void jq_fmt_num(jq_buf *b, double d) {
+    char dg[32]; int n, k = 0, i, x;
+    if (d != d) { jb_z(b, "null"); return; }
+    if (d > 1.7976931348623157e308) { jb_z(b, "1.7976931348623157e+308"); return; }
+    if (d < -1.7976931348623157e308) { jb_z(b, "-1.7976931348623157e+308"); return; }
+    if (d == 0) { unsigned long long bits = 0; mm_copy(&bits, 8, &d, 8); jb_z(b, (bits >> 63) ? "-0" : "0"); return; }
+    if (d < 0) { jb_ch(b, '-'); d = -d; }
+    n = tx_dtoa_shortest(d, dg, (int)sizeof dg, &k, TX_TIE_EVEN);
+    if (n <= 0) { jb_z(b, "0"); return; }
+    if (k <= -4 || k > n + 15) {
+        char eb[8]; int en = 0;
+        jb_ch(b, dg[0]);
+        if (n > 1) { jb_ch(b, '.'); jb_put(b, dg + 1, n - 1); }
+        x = k - 1;
+        jb_ch(b, 'e'); jb_ch(b, x < 0 ? '-' : '+');
+        if (x < 0) x = -x;
+        do { eb[en++] = (char)('0' + x % 10); x /= 10; } while (x);
+        if (en < 2) eb[en++] = '0';
+        while (en > 0) jb_ch(b, eb[--en]);
+    } else if (k <= 0) {
+        jb_z(b, "0.");
+        for (i = k; i < 0; i++) jb_ch(b, '0');
+        jb_put(b, dg, n);
+    } else if (n <= k) {
+        jb_put(b, dg, n);
+        for (i = n; i < k; i++) jb_ch(b, '0');
+    } else {
+        jb_put(b, dg, k); jb_ch(b, '.'); jb_put(b, dg + k, n - k);
+    }
+}
+/* A parsed number keeps its source text; jq prints a plain decimal literal unchanged. */
+static int jq_plain_literal(const char *s, long n) {
+    long i = 0;
+    if (i < n && s[i] == '-') i++;
+    if (i >= n || s[i] < '0' || s[i] > '9') return 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    if (i < n && s[i] == '.') {
+        i++;
+        if (i >= n || s[i] < '0' || s[i] > '9') return 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    return i == n;
+}
+static void jq_put_num(jq_buf *b, const js_val *v) {
+    long tl = 0; const char *t = js_num_text(v, &tl);
+    if (t && tl > 0 && jq_plain_literal(t, tl)) jb_put(b, t, tl);
+    else jq_fmt_num(b, v->num);
+}
+static void jq_put_str(jq_buf *b, const char *s, long n) {
+    static const char hx[] = "0123456789abcdef";
+    long i, run = 0;
+    jb_ch(b, '"');
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 0x20 && c != '"' && c != '\\' && c != 0x7f) continue;
+        jb_put(b, s + run, i - run);
+        run = i + 1;
+        if (c == '"') jb_z(b, "\\\"");
+        else if (c == '\\') jb_z(b, "\\\\");
+        else if (c == '\n') jb_z(b, "\\n");
+        else if (c == '\t') jb_z(b, "\\t");
+        else if (c == '\r') jb_z(b, "\\r");
+        else if (c == '\b') jb_z(b, "\\b");
+        else if (c == '\f') jb_z(b, "\\f");
+        else { jb_z(b, "\\u00"); jb_ch(b, hx[c >> 4]); jb_ch(b, hx[c & 15]); }
+    }
+    jb_put(b, s + run, n - run);
+    jb_ch(b, '"');
+}
+static int jq_keycmp(const js_val *o, long a, long b) {
+    long la = o->klens[a], lb = o->klens[b], m = la < lb ? la : lb;
+    int r = m > 0 ? mm_cmp(o->keys[a], o->keys[b], m) : 0;
+    if (r) return r < 0 ? -1 : 1;
+    return la < lb ? -1 : (la > lb ? 1 : 0);
+}
+/* indices of the members of object O in key order (stable) */
+static long *jq_sorted_keys(const js_val *o) {
+    long n = o->n, i, j, *ix = (long *)mm_alloc((n > 0 ? n : 1) * (long)sizeof(long));
+    for (i = 0; i < n; i++) {
+        long t = i;
+        for (j = i; j > 0 && jq_keycmp(o, ix[j - 1], t) > 0; j--) ix[j] = ix[j - 1];
+        ix[j] = t;
+    }
+    return ix;
+}
+static void jq_put_val(jq_buf *b, const js_val *v, int indent, int sort, int lvl) {
+    long i;
+    if (!v || v->kind == JS_NULL || v->kind == JS_NONE) { jb_z(b, "null"); return; }
+    if (v->kind == JS_BOOL) { jb_z(b, v->b ? "true" : "false"); return; }
+    if (v->kind == JS_NUM) { jq_put_num(b, v); return; }
+    if (v->kind == JS_STR) { jq_put_str(b, v->s, v->slen); return; }
+    if (v->n == 0) { jb_z(b, v->kind == JS_ARR ? "[]" : "{}"); return; }
+    {
+        int obj = v->kind == JS_OBJ;
+        long *ix = (obj && sort) ? jq_sorted_keys(v) : 0;
+        jb_ch(b, obj ? '{' : '[');
+        for (i = 0; i < v->n; i++) {
+            long j = ix ? ix[i] : i;
+            if (i) jb_ch(b, ',');
+            if (indent) {
+                long k;
+                jb_ch(b, '\n');
+                if (indent < 0) for (k = 0; k <= lvl; k++) jb_ch(b, '\t');
+                else for (k = 0; k < (long)indent * (lvl + 1); k++) jb_ch(b, ' ');
+            }
+            if (obj) { jq_put_str(b, v->keys[j], v->klens[j]); jb_ch(b, ':'); if (indent) jb_ch(b, ' '); }
+            jq_put_val(b, v->items[j], indent, sort, lvl + 1);
+        }
+        if (indent) {
+            long k;
+            jb_ch(b, '\n');
+            if (indent < 0) for (k = 0; k < lvl; k++) jb_ch(b, '\t');
+            else for (k = 0; k < (long)indent * lvl; k++) jb_ch(b, ' ');
+        }
+        jb_ch(b, obj ? '}' : ']');
+        if (ix) mm_free(ix);
+    }
+}
+/* Append V in jq's output format: INDENT 0 compact, N spaces, -1 tab; SORT orders object keys. */
+void jq_dump(jq_buf *b, const js_val *v, int indent, int sort) { jq_put_val(b, v, indent, sort, 0); }
+
+/* ---- program tree ---- */
+enum {
+    Q_ID = 1, Q_RECURSE, Q_FIELD, Q_INDEX, Q_SLICE, Q_ITER, Q_TRYQ, Q_LIT, Q_STR, Q_FMT, Q_NEG, Q_PIPE, Q_COMMA,
+    Q_ALT, Q_AND, Q_OR, Q_ARITH, Q_CMP, Q_ASSIGN, Q_IF, Q_TRY, Q_VAR, Q_AS, Q_OBJ, Q_ARR, Q_CALL, Q_REDUCE, Q_FOREACH
+};
+typedef struct jn {
+    int op, sub;
+    struct jn *a, *b, *c, *d;
+    char *s; long slen;
+    js_val *lit;
+    struct jn **list; long nlist;
+    struct jn *chain;
+} jn;
+typedef struct jq_env { const char *name; js_val *val; struct jq_env *next; } jq_env;
+typedef struct jq_prog { jn *root; jn *nodes; jq_env *globals; } jq_prog;
+typedef struct jq_rt {
+    jq_prog *prog;
+    js_val **arena; long an, acap;
+    js_val *errv;
+    long stopid, nextid;
+    js_val *vnull, *vtrue, *vfalse;
+    int halted; long halt_code; js_val *halt_msg;
+    long steps;
+    void *rx_prog; void *rx_work; long rx_worksz; char *rx_pat; long rx_patlen; int rx_flags;
+} jq_rt;
+typedef struct jq_k {
+    int (*fn)(jq_rt *rt, struct jq_k *k, const js_val *v, js_val *path);
+    void *p; void *q; void *r; void *s; void *t;
+    long n, m;
+    double d;
+} jq_k;
+enum { R_OK = 0, R_STOP = 1, R_ERR = 2 };
+static js_val g_badpath_v;             /* tracking a path, but the value has none */
+#define BADPATH (&g_badpath_v)
+
+static js_val *A(jq_rt *rt, js_val *v) {
+    if (!v) return v;
+    if (rt->an >= rt->acap) {
+        rt->acap = rt->acap ? rt->acap * 2 : 1024;
+        rt->arena = (js_val **)mm_grow(rt->arena, rt->acap * (long)sizeof(js_val *));
+    }
+    rt->arena[rt->an++] = v;
+    return v;
+}
+static js_val *mk_num(jq_rt *rt, double d) { return A(rt, js_mk_num(d)); }
+static js_val *mk_str(jq_rt *rt, const char *s, long n) { return A(rt, js_mk_str(s, n)); }
+static js_val *mk_bool(jq_rt *rt, int b) { return b ? rt->vtrue : rt->vfalse; }
+static js_val *mk_arr(jq_rt *rt) { return A(rt, js_mk_arr()); }
+static js_val *mk_obj(jq_rt *rt) { return A(rt, js_mk_obj()); }
+static js_val *own(const js_val *v) { return js_clone(v); }                /* an owned copy for a container */
+static void arr_add(js_val *a, const js_val *v) { js_arr_push(a, own(v)); }
+static void arr_add_new(js_val *a, js_val *v) { js_arr_push(a, v); }
+static void obj_add(js_val *o, const char *k, long kn, const js_val *v) { js_obj_setn(o, k, kn, own(v)); }
+static int truthy(const js_val *v) { return !(v->kind == JS_NULL || v->kind == JS_NONE || (v->kind == JS_BOOL && !v->b)); }
+static const char *tname(const js_val *v) {
+    switch (v->kind) {
+    case JS_BOOL: return "boolean"; case JS_NUM: return "number"; case JS_STR: return "string";
+    case JS_ARR: return "array"; case JS_OBJ: return "object"; default: return "null";
+    }
+}
+/* value dump cut to BUFSZ-1 bytes with "..." as jq does in error messages */
+static void trunc_dump(const js_val *v, long bufsz, char *out) {
+    jq_buf b; long n;
+    b.p = 0; b.n = 0; b.cap = 0;
+    jq_put_val(&b, v, 0, 0, 0);
+    n = b.n;
+    if (n > bufsz - 1) {
+        mm_copy(out, bufsz, b.p, bufsz - 1);
+        out[bufsz - 1] = 0;
+        out[bufsz - 2] = '.'; out[bufsz - 3] = '.'; out[bufsz - 4] = '.';
+    } else if (n > 0) { mm_copy(out, bufsz, b.p, n); out[n] = 0; } else out[0] = 0;
+    jq_buf_free(&b);
+}
+static int err_msg(jq_rt *rt, const char *m) { rt->errv = mk_str(rt, m, -1); return R_ERR; }
+static int err_val(jq_rt *rt, const js_val *v) { rt->errv = A(rt, own(v)); return R_ERR; }
+static int err_binop(jq_rt *rt, const js_val *a, const js_val *b, const char *what) {
+    char da[16], db[16], m[160];
+    trunc_dump(a, 15, da); trunc_dump(b, 15, db);
+    tx_snprintf(m, sizeof m, "%s (%s) and %s (%s) %s", tname(a), da, tname(b), db, what);
+    return err_msg(rt, m);
+}
+static int err_one(jq_rt *rt, const js_val *a, const char *what) {
+    char da[16], m[160];
+    trunc_dump(a, 15, da);
+    tx_snprintf(m, sizeof m, "%s (%s) %s", tname(a), da, what);
+    return err_msg(rt, m);
+}
+
+/* ---- ordering and equality (null < false < true < numbers < strings < arrays < objects) ---- */
+static int jq_rank(const js_val *v) {
+    switch (v->kind) {
+    case JS_BOOL: return v->b ? 3 : 2; case JS_NUM: return 4; case JS_STR: return 5;
+    case JS_ARR: return 6; case JS_OBJ: return 7; default: return 1;
+    }
+}
+static int jq_cmp(const js_val *a, const js_val *b) {
+    int ra = jq_rank(a), rb = jq_rank(b);
+    long i;
+    if (ra != rb) return ra < rb ? -1 : 1;
+    if (ra == 4) return a->num < b->num ? -1 : (a->num == b->num ? 0 : (a->num != a->num ? -1 : 1));
+    if (ra == 5) {
+        long m = a->slen < b->slen ? a->slen : b->slen;
+        int r = m > 0 ? mm_cmp(a->s, b->s, m) : 0;
+        if (r) return r < 0 ? -1 : 1;
+        return a->slen < b->slen ? -1 : (a->slen > b->slen ? 1 : 0);
+    }
+    if (ra == 6) {
+        for (i = 0; i < a->n && i < b->n; i++) {
+            int r = jq_cmp(a->items[i], b->items[i]);
+            if (r) return r;
+        }
+        return a->n < b->n ? -1 : (a->n > b->n ? 1 : 0);
+    }
+    if (ra == 7) {
+        long *ka = jq_sorted_keys(a), *kb = jq_sorted_keys(b);
+        int r = 0;
+        for (i = 0; i < a->n && i < b->n && !r; i++) {
+            long la = a->klens[ka[i]], lb = b->klens[kb[i]], m = la < lb ? la : lb;
+            int c = m > 0 ? mm_cmp(a->keys[ka[i]], b->keys[kb[i]], m) : 0;
+            if (c) r = c < 0 ? -1 : 1; else if (la != lb) r = la < lb ? -1 : 1;
+        }
+        if (!r && a->n != b->n) r = a->n < b->n ? -1 : 1;
+        for (i = 0; i < a->n && i < b->n && !r; i++) r = jq_cmp(a->items[ka[i]], b->items[kb[i]]);
+        mm_free(ka); mm_free(kb);
+        return r;
+    }
+    return 0;
+}
+/* stable merge sort of the pointers V[0..n) with CMP */
+static void jq_msort(const js_val **v, const js_val **tmp, long n, int (*cmp)(const js_val *, const js_val *)) {
+    long m, i, j, k;
+    if (n < 2) return;
+    m = n / 2;
+    jq_msort(v, tmp, m, cmp);
+    jq_msort(v + m, tmp, n - m, cmp);
+    i = 0; j = m; k = 0;
+    while (i < m && j < n) tmp[k++] = cmp(v[j], v[i]) < 0 ? v[j++] : v[i++];
+    while (i < m) tmp[k++] = v[i++];
+    while (j < n) tmp[k++] = v[j++];
+    for (i = 0; i < n; i++) v[i] = tmp[i];
+}
+static void jq_sort_ptrs(const js_val **v, long n) {
+    const js_val **tmp;
+    if (n < 2) return;
+    tmp = (const js_val **)mm_alloc(n * (long)sizeof(js_val *));
+    jq_msort(v, tmp, n, jq_cmp);
+    mm_free(tmp);
+}
+/* sort KEYS/VALS pairs by key (stable) */
+typedef struct { const js_val *key; const js_val *val; } jq_kv;
+static int jq_kvcmp(const jq_kv *a, const jq_kv *b) { return jq_cmp(a->key, b->key); }
+static void jq_kvsort(jq_kv *v, long n) {
+    jq_kv *tmp; long m, i, j, k;
+    if (n < 2) return;
+    tmp = (jq_kv *)mm_alloc(n * (long)sizeof(jq_kv));
+    /* bottom-up merge sort */
+    {
+        long w;
+        jq_kv *src = v, *dst = tmp, *t;
+        for (w = 1; w < n; w *= 2) {
+            for (i = 0; i < n; i += 2 * w) {
+                m = i + w < n ? i + w : n;
+                j = m; k = i;
+                { long e = i + 2 * w < n ? i + 2 * w : n, a = i;
+                  while (a < m && j < e) dst[k++] = jq_kvcmp(&src[j], &src[a]) < 0 ? src[j++] : src[a++];
+                  while (a < m) dst[k++] = src[a++];
+                  while (j < e) dst[k++] = src[j++]; }
+            }
+            t = src; src = dst; dst = t;
+        }
+        if (src != v) for (i = 0; i < n; i++) v[i] = src[i];
+    }
+    mm_free(tmp);
+}
+
+/* ---- UTF-8 helpers ---- */
+static long u8count(const char *s, long n) {
+    long i, c = 0;
+    for (i = 0; i < n; i++) if (((unsigned char)s[i] & 0xC0) != 0x80) c++;
+    return c;
+}
+static long u8off(const char *s, long n, long cp) {      /* byte offset of codepoint index CP (clamped) */
+    long i = 0;
+    while (i < n && cp > 0) {
+        i++;
+        while (i < n && ((unsigned char)s[i] & 0xC0) == 0x80) i++;
+        cp--;
+    }
+    return i;
+}
+static void u8put(jq_buf *b, long cp) {
+    if (cp < 0x80) jb_ch(b, (int)cp);
+    else if (cp < 0x800) { jb_ch(b, (int)(0xC0 | (cp >> 6))); jb_ch(b, (int)(0x80 | (cp & 63))); }
+    else if (cp < 0x10000) { jb_ch(b, (int)(0xE0 | (cp >> 12))); jb_ch(b, (int)(0x80 | ((cp >> 6) & 63))); jb_ch(b, (int)(0x80 | (cp & 63))); }
+    else { jb_ch(b, (int)(0xF0 | (cp >> 18))); jb_ch(b, (int)(0x80 | ((cp >> 12) & 63))); jb_ch(b, (int)(0x80 | ((cp >> 6) & 63))); jb_ch(b, (int)(0x80 | (cp & 63))); }
+}
+/* decode one codepoint at S[*i] (advances *i); bad bytes decode as U+FFFD */
+static long u8get(const char *s, long n, long *i) {
+    unsigned char c = (unsigned char)s[*i];
+    long cp, need, k;
+    if (c < 0x80) { (*i)++; return c; }
+    if (c >= 0xF0 && c < 0xF8) { cp = c & 7; need = 3; }
+    else if (c >= 0xE0) { cp = c & 15; need = 2; }
+    else if (c >= 0xC0) { cp = c & 31; need = 1; }
+    else { (*i)++; return 0xFFFD; }
+    (*i)++;
+    for (k = 0; k < need; k++) {
+        if (*i >= n || ((unsigned char)s[*i] & 0xC0) != 0x80) return 0xFFFD;
+        cp = (cp << 6) | ((unsigned char)s[*i] & 63);
+        (*i)++;
+    }
+    return cp;
+}
+
+/* ---- arithmetic as in jq ---- */
+static void deep_merge(js_val *dst, const js_val *src) {
+    long i, j;
+    for (i = 0; i < src->n; i++) {
+        const js_val *sv = src->items[i];
+        long at = -1;
+        for (j = 0; j < dst->n; j++) if (dst->klens[j] == src->klens[i] && mm_same(dst->keys[j], src->keys[i], src->klens[i])) { at = j; break; }
+        if (at >= 0 && dst->items[at]->kind == JS_OBJ && sv->kind == JS_OBJ) deep_merge(dst->items[at], sv);
+        else if (at >= 0) { js_free(dst->items[at]); dst->items[at] = own(sv); }
+        else js_obj_setn(dst, src->keys[i], src->klens[i], own(sv));
+    }
+}
+static js_val *str_split(jq_rt *rt, const char *s, long n, const char *sep, long sn) {
+    js_val *r = mk_arr(rt);
+    long i = 0, from = 0;
+    if (n == 0) return r;
+    if (sn == 0) {
+        while (i < n) { long st = i; u8get(s, n, &i); arr_add_new(r, js_mk_str(s + st, i - st)); }
+        return r;
+    }
+    while (i + sn <= n) {
+        if (mm_same(s + i, sep, sn)) { arr_add_new(r, js_mk_str(s + from, i - from)); i += sn; from = i; }
+        else i++;
+    }
+    arr_add_new(r, js_mk_str(s + from, n - from));
+    return r;
+}
+static int jq_arith(jq_rt *rt, int op, const js_val *a, const js_val *b, const js_val **out) {
+    long i, j;
+    if (op == '+') {
+        if (a->kind == JS_NULL) { *out = b; return R_OK; }
+        if (b->kind == JS_NULL) { *out = a; return R_OK; }
+        if (a->kind == JS_NUM && b->kind == JS_NUM) { *out = mk_num(rt, a->num + b->num); return R_OK; }
+        if (a->kind == JS_STR && b->kind == JS_STR) {
+            jq_buf t; t.p = 0; t.n = 0; t.cap = 0;
+            jb_put(&t, a->s, a->slen); jb_put(&t, b->s, b->slen);
+            *out = mk_str(rt, t.p ? t.p : "", t.n);
+            jq_buf_free(&t);
+            return R_OK;
+        }
+        if (a->kind == JS_ARR && b->kind == JS_ARR) {
+            js_val *r = mk_arr(rt);
+            for (i = 0; i < a->n; i++) arr_add(r, a->items[i]);
+            for (i = 0; i < b->n; i++) arr_add(r, b->items[i]);
+            *out = r; return R_OK;
+        }
+        if (a->kind == JS_OBJ && b->kind == JS_OBJ) {
+            js_val *r = A(rt, own(a));
+            for (i = 0; i < b->n; i++) js_obj_putn(r, b->keys[i], b->klens[i], own(b->items[i]));
+            *out = r; return R_OK;
+        }
+        return err_binop(rt, a, b, "cannot be added");
+    }
+    if (op == '-') {
+        if (a->kind == JS_NUM && b->kind == JS_NUM) { *out = mk_num(rt, a->num - b->num); return R_OK; }
+        if (a->kind == JS_ARR && b->kind == JS_ARR) {
+            js_val *r = mk_arr(rt);
+            for (i = 0; i < a->n; i++) {
+                int hit = 0;
+                for (j = 0; j < b->n && !hit; j++) hit = jq_cmp(a->items[i], b->items[j]) == 0;
+                if (!hit) arr_add(r, a->items[i]);
+            }
+            *out = r; return R_OK;
+        }
+        return err_binop(rt, a, b, "cannot be subtracted");
+    }
+    if (op == '*') {
+        if (a->kind == JS_NUM && b->kind == JS_NUM) { *out = mk_num(rt, a->num * b->num); return R_OK; }
+        if ((a->kind == JS_STR && b->kind == JS_NUM) || (a->kind == JS_NUM && b->kind == JS_STR)) {
+            const js_val *s = a->kind == JS_STR ? a : b;
+            double d = a->kind == JS_NUM ? a->num : b->num;
+            long cnt;
+            jq_buf t;
+            if (!(d >= 0)) { *out = rt->vnull; return R_OK; }
+            cnt = (long)d;
+            if (cnt * (s->slen + 1) > (1L << 28)) return err_msg(rt, "Repeat string result too long");
+            t.p = 0; t.n = 0; t.cap = 0;
+            for (i = 0; i < cnt; i++) jb_put(&t, s->s, s->slen);
+            *out = mk_str(rt, t.p ? t.p : "", t.n);
+            jq_buf_free(&t);
+            return R_OK;
+        }
+        if (a->kind == JS_OBJ && b->kind == JS_OBJ) {
+            js_val *r = A(rt, own(a));
+            deep_merge(r, b);
+            *out = r; return R_OK;
+        }
+        return err_binop(rt, a, b, "cannot be multiplied");
+    }
+    if (op == '/') {
+        if (a->kind == JS_NUM && b->kind == JS_NUM) {
+            if (b->num == 0) return err_binop(rt, a, b, "cannot be divided because the divisor is zero");
+            *out = mk_num(rt, a->num / b->num); return R_OK;
+        }
+        if (a->kind == JS_STR && b->kind == JS_STR) { *out = str_split(rt, a->s, a->slen, b->s, b->slen); return R_OK; }
+        return err_binop(rt, a, b, "cannot be divided");
+    }
+    if (a->kind == JS_NUM && b->kind == JS_NUM) {
+        long long x, y;
+        if (a->num != a->num || b->num != b->num) { *out = mk_num(rt, a->num - a->num + b->num - b->num); return R_OK; }
+        x = a->num >= 9.2e18 ? 9223372036854775807LL : (a->num <= -9.2e18 ? -9223372036854775807LL : (long long)a->num);
+        y = b->num >= 9.2e18 ? 9223372036854775807LL : (b->num <= -9.2e18 ? -9223372036854775807LL : (long long)b->num);
+        if (y == 0) return err_binop(rt, a, b, "cannot be divided (remainder) because the divisor is zero");
+        if (y < 0) y = -y;
+        *out = mk_num(rt, (double)(x % y)); return R_OK;
+    }
+    return err_binop(rt, a, b, "cannot be divided");
+}
+
+/* ---- indexing ---- */
+static int jq_index(jq_rt *rt, const js_val *v, const js_val *ix, const js_val **out) {
+    long i;
+    if (v->kind == JS_OBJ && ix->kind == JS_STR) {
+        for (i = 0; i < v->n; i++)
+            if (v->klens[i] == ix->slen && mm_same(v->keys[i], ix->s, ix->slen)) { *out = v->items[i]; return R_OK; }
+        *out = rt->vnull; return R_OK;
+    }
+    if (v->kind == JS_ARR && ix->kind == JS_NUM) {
+        double d = ix->num;
+        long k;
+        if (d != d) { *out = rt->vnull; return R_OK; }
+        k = d > 1e15 ? (long)1e15 : (d < -1e15 ? (long)-1e15 : (long)d);
+        if (k < 0) k += v->n;
+        *out = (k >= 0 && k < v->n) ? v->items[k] : rt->vnull;
+        return R_OK;
+    }
+    if (v->kind == JS_NULL && (ix->kind == JS_STR || ix->kind == JS_NUM || ix->kind == JS_NULL)) { *out = rt->vnull; return R_OK; }
+    if (v->kind == JS_ARR && ix->kind == JS_ARR) {                    /* indices of a sub-array */
+        js_val *r = mk_arr(rt);
+        long j;
+        if (ix->n > 0)
+            for (i = 0; i + ix->n <= v->n; i++) {
+                int ok = 1;
+                for (j = 0; j < ix->n && ok; j++) ok = jq_cmp(v->items[i + j], ix->items[j]) == 0;
+                if (ok) arr_add_new(r, js_mk_num((double)i));
+            }
+        *out = r; return R_OK;
+    }
+    {
+        char m[200];
+        if (ix->kind == JS_STR) {
+            char kb[40];
+            trunc_dump(ix, 30, kb);
+            (void)kb;
+            tx_snprintf(m, sizeof m, "Cannot index %s with string \"%.100s\"", tname(v), ix->s);
+        } else tx_snprintf(m, sizeof m, "Cannot index %s with %s", tname(v), tname(ix));
+        return err_msg(rt, m);
+    }
+}
+static void slice_bounds(long len, const js_val *from, const js_val *to, long *s, long *e) {
+    double ds = from ? from->num : 0, de = to ? to->num : (double)len;
+    long a, b;
+    if (ds < 0) ds += (double)len;
+    if (de < 0) de += (double)len;
+    if (ds < 0) ds = 0;
+    if (ds > (double)len) ds = (double)len;
+    if (de > (double)len) de = (double)len;
+    a = (long)ds;                                        /* floor */
+    b = (long)de; if ((double)b < de) b++;               /* ceil */
+    if (b > len) b = len;
+    if (b < a) b = a;
+    *s = a; *e = b;
+}
+static int jq_slice(jq_rt *rt, const js_val *v, const js_val *from, const js_val *to, const js_val **out) {
+    long s, e;
+    if (v->kind == JS_NULL) { *out = rt->vnull; return R_OK; }
+    if ((from && from->kind != JS_NUM && from->kind != JS_NULL) || (to && to->kind != JS_NUM && to->kind != JS_NULL))
+        return err_msg(rt, "Start and end indices of an array slice must be numbers");
+    if (from && from->kind == JS_NULL) from = 0;
+    if (to && to->kind == JS_NULL) to = 0;
+    if (v->kind == JS_ARR) {
+        js_val *r = mk_arr(rt); long i;
+        slice_bounds(v->n, from, to, &s, &e);
+        for (i = s; i < e; i++) arr_add(r, v->items[i]);
+        *out = r; return R_OK;
+    }
+    if (v->kind == JS_STR) {
+        long cps = u8count(v->s, v->slen), bs, be;
+        slice_bounds(cps, from, to, &s, &e);
+        bs = u8off(v->s, v->slen, s); be = u8off(v->s, v->slen, e);
+        *out = mk_str(rt, v->s + bs, be - bs);
+        return R_OK;
+    }
+    {
+        char m[100];
+        tx_snprintf(m, sizeof m, "Cannot index %s with object", tname(v));
+        return err_msg(rt, m);
+    }
+}
+
+/* ---- parser ---- */
+typedef struct { const char *s; long n, i; char *err; long errcap; int failed; jn *nodes; } jq_ps;
+static int jq_find_builtin(const char *name, long nargs);
+static int jq_unsupported_name(const char *name);
+
+static void perr(jq_ps *ps, const char *msg) {
+    if (ps->failed) return;
+    ps->failed = 1;
+    if (ps->err && ps->errcap > 0) tx_snprintf(ps->err, (size_t)ps->errcap, "%s", msg);
+}
+static void perr_at(jq_ps *ps, const char *what) {
+    char m[200];
+    if (ps->failed) return;
+    if (ps->i >= ps->n) tx_snprintf(m, sizeof m, "syntax error, unexpected end of file (%s)", what);
+    else tx_snprintf(m, sizeof m, "syntax error, unexpected '%c' at position %ld (%s)", ps->s[ps->i], ps->i, what);
+    perr(ps, m);
+}
+static jn *nn(jq_ps *ps, int op) {
+    jn *n = (jn *)mm_zalloc((long)sizeof(jn));
+    n->op = op;
+    n->chain = ps->nodes;
+    ps->nodes = n;
+    return n;
+}
+static void ws(jq_ps *ps) {
+    while (ps->i < ps->n) {
+        char c = ps->s[ps->i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ps->i++;
+        else if (c == '#') { while (ps->i < ps->n && ps->s[ps->i] != '\n') ps->i++; }
+        else break;
+    }
+}
+static int idstart(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+static int idchar(int c) { return idstart(c) || (c >= '0' && c <= '9'); }
+static int pk(jq_ps *ps) { ws(ps); return ps->i < ps->n ? (unsigned char)ps->s[ps->i] : -1; }
+static int pk2(jq_ps *ps, long k) { return ps->i + k < ps->n ? (unsigned char)ps->s[ps->i + k] : -1; }
+static int at_kw(jq_ps *ps, const char *w) {
+    long l = (long)strlen(w);
+    ws(ps);
+    if (ps->i + l > ps->n || !mm_same(ps->s + ps->i, w, l)) return 0;
+    return ps->i + l >= ps->n || !idchar((unsigned char)ps->s[ps->i + l]);
+}
+static int eat_kw(jq_ps *ps, const char *w) {
+    if (!at_kw(ps, w)) return 0;
+    ps->i += (long)strlen(w);
+    return 1;
+}
+static int expect(jq_ps *ps, int c, const char *what) {
+    if (pk(ps) == c) { ps->i++; return 1; }
+    perr_at(ps, what);
+    return 0;
+}
+static jn *p_pipe(jq_ps *ps);
+static jn *p_alt(jq_ps *ps);
+static jn *p_postfix(jq_ps *ps, int allow_as);
+
+static jn *lit_node(jq_ps *ps, js_val *v) { jn *n = nn(ps, Q_LIT); n->lit = v; return n; }
+static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : (c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1)); }
+static int hex4(jq_ps *ps, long *out) {
+    long k, v = 0;
+    if (ps->i + 4 > ps->n) return 0;
+    for (k = 0; k < 4; k++) { int h = hexv((unsigned char)ps->s[ps->i + k]); if (h < 0) return 0; v = v * 16 + h; }
+    ps->i += 4; *out = v;
+    return 1;
+}
+static const char *fmt_ok(const char *f) {
+    static const char *names[] = { "text", "json", "csv", "tsv", "html", "uri", "sh", "base64", "base64d" };
+    int i;
+    for (i = 0; i < 9; i++) if (strcmp(f, names[i]) == 0) return names[i];
+    return 0;
+}
+/* a string literal at ps->i == '"'; FMT names the @format applied to interpolations (or 0) */
+static jn *p_string(jq_ps *ps, const char *fmt) {
+    jq_buf b; jn *res; jn **parts = 0; long np = 0, cap = 0;
+    b.p = 0; b.n = 0; b.cap = 0;
+    ps->i++;
+    for (;;) {
+        char c;
+        if (ps->i >= ps->n) { perr(ps, "syntax error, unterminated string literal"); jq_buf_free(&b); return 0; }
+        c = ps->s[ps->i];
+        if (c == '"') { ps->i++; break; }
+        if (c != '\\') { jb_ch(&b, c); ps->i++; continue; }
+        ps->i++;
+        if (ps->i >= ps->n) { perr(ps, "syntax error, unterminated string literal"); jq_buf_free(&b); return 0; }
+        c = ps->s[ps->i++];
+        if (c == '(') {
+            jn *e = p_pipe(ps), *lit;
+            if (ps->failed) { jq_buf_free(&b); return 0; }
+            if (!expect(ps, ')', "interpolation")) { jq_buf_free(&b); return 0; }
+            if (np + 2 > cap) { cap = cap ? cap * 2 : 8; parts = (jn **)mm_grow(parts, cap * (long)sizeof(jn *)); }
+            lit = lit_node(ps, js_mk_str(b.p ? b.p : "", b.n));
+            parts[np++] = lit; parts[np++] = e;
+            b.n = 0; if (b.p) b.p[0] = 0;
+            continue;
+        }
+        if (c == 'n') jb_ch(&b, '\n'); else if (c == 't') jb_ch(&b, '\t'); else if (c == 'r') jb_ch(&b, '\r');
+        else if (c == 'b') jb_ch(&b, '\b'); else if (c == 'f') jb_ch(&b, '\f');
+        else if (c == '"' || c == '\\' || c == '/') jb_ch(&b, c);
+        else if (c == 'u') {
+            long cp;
+            if (!hex4(ps, &cp)) { perr(ps, "syntax error, invalid \\u escape"); jq_buf_free(&b); return 0; }
+            if (cp >= 0xD800 && cp < 0xDC00 && ps->i + 1 < ps->n && ps->s[ps->i] == '\\' && ps->s[ps->i + 1] == 'u') {
+                long save = ps->i, lo;
+                ps->i += 2;
+                if (hex4(ps, &lo) && lo >= 0xDC00 && lo < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                else { ps->i = save; cp = 0xFFFD; }
+            } else if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;
+            u8put(&b, cp);
+        } else { perr(ps, "syntax error, invalid escape in string literal"); jq_buf_free(&b); return 0; }
+    }
+    if (np == 0) { res = lit_node(ps, js_mk_str(b.p ? b.p : "", b.n)); jq_buf_free(&b); return res; }
+    parts[np++] = lit_node(ps, js_mk_str(b.p ? b.p : "", b.n));
+    jq_buf_free(&b);
+    res = nn(ps, Q_STR);
+    res->list = parts; res->nlist = np;
+    res->s = (char *)(fmt ? fmt : "text");
+    return res;
+}
+static jn *p_args_call(jq_ps *ps, char *name, long nl) {
+    jn *n = nn(ps, Q_CALL), *args[4]; long na = 0, i;
+    char nm[64];
+    if (nl > 60) { perr(ps, "syntax error, name too long"); return 0; }
+    mm_copy(nm, sizeof nm, name, nl); nm[nl] = 0;
+    if (pk(ps) == '(') {
+        ps->i++;
+        for (;;) {
+            jn *a = p_pipe(ps);
+            if (ps->failed) return 0;
+            if (na >= 4) { perr(ps, "syntax error, too many arguments"); return 0; }
+            args[na++] = a;
+            if (pk(ps) == ';') { ps->i++; continue; }
+            if (!expect(ps, ')', "arguments")) return 0;
+            break;
+        }
+    }
+    {
+        int id;
+        char m[160];
+        if (jq_unsupported_name(nm)) {
+            tx_snprintf(m, sizeof m, "not supported: %s", nm);
+            perr(ps, m); return 0;
+        }
+        id = jq_find_builtin(nm, na);
+        if (id < 0) { tx_snprintf(m, sizeof m, "%s/%ld is not defined", nm, na); perr(ps, m); return 0; }
+        n->sub = id;
+    }
+    n->s = (char *)mm_alloc(nl + 1); mm_copy(n->s, nl + 1, nm, nl + 1);
+    n->list = (jn **)mm_alloc((na ? na : 1) * (long)sizeof(jn *));
+    for (i = 0; i < na; i++) n->list[i] = args[i];
+    n->nlist = na;
+    return n;
+}
+static jn *p_object(jq_ps *ps) {
+    jn *o = nn(ps, Q_OBJ); jn **l = 0; long nl = 0, cap = 0;
+    ps->i++;
+    if (pk(ps) == '}') { ps->i++; return o; }
+    for (;;) {
+        jn *key = 0, *val = 0;
+        int c = pk(ps);
+        if (c == '$') {
+            long st;
+            ps->i++; st = ps->i;
+            while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
+            if (ps->i == st) { perr_at(ps, "object key"); return 0; }
+            key = lit_node(ps, js_mk_str(ps->s + st, ps->i - st));
+            val = nn(ps, Q_VAR);
+            val->s = (char *)mm_alloc(ps->i - st + 1); mm_copy(val->s, ps->i - st + 1, ps->s + st, ps->i - st); val->s[ps->i - st] = 0;
+        } else if (idstart(c)) {
+            long st = ps->i;
+            while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
+            key = lit_node(ps, js_mk_str(ps->s + st, ps->i - st));
+            if (pk(ps) != ':') {
+                jn *f = nn(ps, Q_FIELD);
+                f->a = nn(ps, Q_ID);
+                f->s = (char *)mm_alloc(ps->i - st + 1); mm_copy(f->s, ps->i - st + 1, ps->s + st, ps->i - st); f->s[ps->i - st] = 0;
+                f->slen = ps->i - st;
+                f->lit = js_mk_str(f->s, f->slen);
+                val = f;
+            }
+        } else if (c == '"') {
+            key = p_string(ps, 0);
+            if (ps->failed) return 0;
+            if (pk(ps) != ':') {
+                jn *ix = nn(ps, Q_INDEX);
+                ix->a = nn(ps, Q_ID); ix->b = key;
+                val = ix;
+            }
+        } else if (c == '(') {
+            ps->i++;
+            key = p_pipe(ps);
+            if (ps->failed || !expect(ps, ')', "object key")) return 0;
+        } else if (c >= '0' && c <= '9') {
+            perr(ps, "syntax error, numeric object keys are not allowed"); return 0;
+        } else { perr_at(ps, "object key"); return 0; }
+        if (ps->failed) return 0;
+        if (!val) {
+            if (!expect(ps, ':', "object")) return 0;
+            val = p_alt(ps);
+            if (ps->failed) return 0;
+            while (pk(ps) == '|' && pk2(ps, 1) != '=') {
+                jn *p = nn(ps, Q_PIPE), *r;
+                ps->i++;
+                r = p_alt(ps);
+                if (ps->failed) return 0;
+                p->a = val; p->b = r; val = p;
+            }
+        }
+        if (nl + 2 > cap) { cap = cap ? cap * 2 : 8; l = (jn **)mm_grow(l, cap * (long)sizeof(jn *)); }
+        l[nl++] = key; l[nl++] = val;
+        if (pk(ps) == ',') { ps->i++; continue; }
+        if (!expect(ps, '}', "object")) return 0;
+        break;
+    }
+    o->list = l; o->nlist = nl;
+    return o;
+}
+static jn *p_number(jq_ps *ps) {
+    long st = ps->i;
+    while (ps->i < ps->n && ps->s[ps->i] >= '0' && ps->s[ps->i] <= '9') ps->i++;
+    if (ps->i < ps->n && ps->s[ps->i] == '.') { ps->i++; while (ps->i < ps->n && ps->s[ps->i] >= '0' && ps->s[ps->i] <= '9') ps->i++; }
+    if (ps->i < ps->n && (ps->s[ps->i] == 'e' || ps->s[ps->i] == 'E')) {
+        long save = ps->i;
+        ps->i++;
+        if (ps->i < ps->n && (ps->s[ps->i] == '+' || ps->s[ps->i] == '-')) ps->i++;
+        if (ps->i < ps->n && ps->s[ps->i] >= '0' && ps->s[ps->i] <= '9') while (ps->i < ps->n && ps->s[ps->i] >= '0' && ps->s[ps->i] <= '9') ps->i++;
+        else ps->i = save;
+    }
+    {
+        char tmp[64]; long l = ps->i - st; js_val *v;
+        if (l > 60) l = 60;
+        mm_copy(tmp, sizeof tmp, ps->s + st, l); tmp[l] = 0;
+        v = js_mk_numtext(tmp, l);
+        if (!v) { char *e; v = js_mk_num(tx_strtod(tmp, &e)); }
+        return lit_node(ps, v);
+    }
+}
+static jn *p_bracket(jq_ps *ps, jn *t) {          /* after '[' following term T */
+    jn *n;
+    if (pk(ps) == ']') { ps->i++; n = nn(ps, Q_ITER); n->a = t; return n; }
+    if (pk(ps) == ':') {
+        jn *e;
+        ps->i++;
+        e = p_pipe(ps);
+        if (ps->failed || !expect(ps, ']', "slice")) return 0;
+        n = nn(ps, Q_SLICE); n->a = t; n->c = e; return n;
+    }
+    {
+        jn *e = p_pipe(ps);
+        if (ps->failed) return 0;
+        if (pk(ps) == ':') {
+            jn *e2 = 0;
+            ps->i++;
+            if (pk(ps) != ']') { e2 = p_pipe(ps); if (ps->failed) return 0; }
+            if (!expect(ps, ']', "slice")) return 0;
+            n = nn(ps, Q_SLICE); n->a = t; n->b = e; n->c = e2; return n;
+        }
+        if (!expect(ps, ']', "index")) return 0;
+        n = nn(ps, Q_INDEX); n->a = t; n->b = e;
+        return n;
+    }
+}
+static jn *p_field_after_dot(jq_ps *ps, jn *t) {   /* at the first char of a name or a string after '.' */
+    jn *n;
+    if (ps->s[ps->i] == '"') {
+        jn *k = p_string(ps, 0);
+        if (ps->failed) return 0;
+        n = nn(ps, Q_INDEX); n->a = t; n->b = k;
+        return n;
+    }
+    {
+        long st = ps->i;
+        while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
+        n = nn(ps, Q_FIELD); n->a = t;
+        n->slen = ps->i - st;
+        n->s = (char *)mm_alloc(n->slen + 1); mm_copy(n->s, n->slen + 1, ps->s + st, n->slen); n->s[n->slen] = 0;
+        n->lit = js_mk_str(n->s, n->slen);
+        return n;
+    }
+}
+static jn *p_primary(jq_ps *ps) {
+    int c = pk(ps);
+    jn *n;
+    if (ps->failed) return 0;
+    if (c < 0) { perr_at(ps, "expression"); return 0; }
+    if (c == '.') {
+        if (pk2(ps, 1) == '.') { ps->i += 2; return nn(ps, Q_RECURSE); }
+        if (pk2(ps, 1) >= '0' && pk2(ps, 1) <= '9') return p_number(ps);
+        ps->i++;
+        n = nn(ps, Q_ID);
+        if (ps->i < ps->n && (idstart((unsigned char)ps->s[ps->i]) || ps->s[ps->i] == '"')) return p_field_after_dot(ps, n);
+        return n;
+    }
+    if (c >= '0' && c <= '9') return p_number(ps);
+    if (c == '"') return p_string(ps, 0);
+    if (c == '@') {
+        long st; char nm[16]; const char *f; long l;
+        ps->i++; st = ps->i;
+        while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
+        l = ps->i - st;
+        if (l <= 0 || l > 12) { perr(ps, "syntax error, unknown format"); return 0; }
+        mm_copy(nm, sizeof nm, ps->s + st, l); nm[l] = 0;
+        f = fmt_ok(nm);
+        if (!f) { char m[80]; tx_snprintf(m, sizeof m, "not supported: @%s (%s is not a defined format)", nm, nm); perr(ps, m); return 0; }
+        if (pk(ps) == '"') return p_string(ps, f);
+        n = nn(ps, Q_FMT); n->s = (char *)f;
+        return n;
+    }
+    if (c == '$') {
+        long st;
+        ps->i++; st = ps->i;
+        while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
+        if (ps->i == st) { perr_at(ps, "variable"); return 0; }
+        if (ps->i - st == 7 && mm_same(ps->s + st, "__loc__", 7)) { perr(ps, "not supported: $__loc__"); return 0; }
+        n = nn(ps, Q_VAR);
+        n->s = (char *)mm_alloc(ps->i - st + 1); mm_copy(n->s, ps->i - st + 1, ps->s + st, ps->i - st); n->s[ps->i - st] = 0;
+        return n;
+    }
+    if (c == '(') {
+        ps->i++;
+        n = p_pipe(ps);
+        if (ps->failed || !expect(ps, ')', "parenthesis")) return 0;
+        return n;
+    }
+    if (c == '[') {
+        ps->i++;
+        n = nn(ps, Q_ARR);
+        if (pk(ps) == ']') { ps->i++; return n; }
+        n->a = p_pipe(ps);
+        if (ps->failed || !expect(ps, ']', "array")) return 0;
+        return n;
+    }
+    if (c == '{') return p_object(ps);
+    if (c == '-') {
+        jn *e;
+        ps->i++;
+        e = p_postfix(ps, 1);
+        if (ps->failed) return 0;
+        n = nn(ps, Q_NEG); n->a = e;
+        return n;
+    }
+    if (idstart(c)) {
+        long st = ps->i, l;
+        while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
+        if (ps->i + 1 < ps->n && ps->s[ps->i] == ':' && ps->s[ps->i + 1] == ':') { perr(ps, "not supported: modules"); return 0; }
+        l = ps->i - st;
+#define KW(w) (l == (long)strlen(w) && mm_same(ps->s + st, w, l))
+        if (KW("if")) {
+            jn *cond = p_pipe(ps), *th, *el = 0, *top;
+            if (ps->failed) return 0;
+            if (!eat_kw(ps, "then")) { perr_at(ps, "then"); return 0; }
+            th = p_pipe(ps);
+            if (ps->failed) return 0;
+            top = nn(ps, Q_IF); top->a = cond; top->b = th;
+            n = top;
+            for (;;) {
+                if (eat_kw(ps, "elif")) {
+                    jn *c2 = p_pipe(ps), *t2, *nx;
+                    if (ps->failed) return 0;
+                    if (!eat_kw(ps, "then")) { perr_at(ps, "then"); return 0; }
+                    t2 = p_pipe(ps);
+                    if (ps->failed) return 0;
+                    nx = nn(ps, Q_IF); nx->a = c2; nx->b = t2;
+                    n->c = nx; n = nx;
+                    continue;
+                }
+                if (eat_kw(ps, "else")) { el = p_pipe(ps); if (ps->failed) return 0; n->c = el; }
+                if (!eat_kw(ps, "end")) { perr_at(ps, "end"); return 0; }
+                break;
+            }
+            return top;
+        }
+        if (KW("try")) {
+            jn *body = p_postfix(ps, 0), *h = 0;
+            if (ps->failed) return 0;
+            if (eat_kw(ps, "catch")) { h = p_postfix(ps, 0); if (ps->failed) return 0; }
+            n = nn(ps, Q_TRY); n->a = body; n->b = h;
+            return n;
+        }
+        if (KW("reduce") || KW("foreach")) {
+            int is_red = KW("reduce");
+            jn *src = p_postfix(ps, 0), *init, *upd, *ext = 0;
+            long vs, ve;
+            if (ps->failed) return 0;
+            if (!eat_kw(ps, "as")) { perr_at(ps, "as"); return 0; }
+            if (pk(ps) != '$') { perr(ps, "not supported: destructuring patterns"); return 0; }
+            ps->i++; vs = ps->i;
+            while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
+            ve = ps->i;
+            if (!expect(ps, '(', "reduce/foreach")) return 0;
+            init = p_pipe(ps);
+            if (ps->failed || !expect(ps, ';', "reduce/foreach")) return 0;
+            upd = p_pipe(ps);
+            if (ps->failed) return 0;
+            if (!is_red && pk(ps) == ';') { ps->i++; ext = p_pipe(ps); if (ps->failed) return 0; }
+            if (!expect(ps, ')', "reduce/foreach")) return 0;
+            n = nn(ps, is_red ? Q_REDUCE : Q_FOREACH);
+            n->a = src; n->b = init; n->c = upd; n->d = ext;
+            n->s = (char *)mm_alloc(ve - vs + 1); mm_copy(n->s, ve - vs + 1, ps->s + vs, ve - vs); n->s[ve - vs] = 0;
+            return n;
+        }
+        if (KW("def")) { perr(ps, "not supported: def (function definitions)"); return 0; }
+        if (KW("label") || KW("break")) { perr(ps, "not supported: label/break"); return 0; }
+        if (KW("import") || KW("include")) { perr(ps, "not supported: import/include"); return 0; }
+        if (KW("then") || KW("else") || KW("elif") || KW("end") || KW("as") || KW("catch") || KW("and") || KW("or")) {
+            ps->i = st; perr_at(ps, "keyword"); return 0;
+        }
+        if (KW("true") || KW("false") || KW("null")) {
+            return lit_node(ps, KW("null") ? js_mk_null() : js_mk_bool(KW("true")));
+        }
+        return p_args_call(ps, (char *)ps->s + st, l);
+#undef KW
+    }
+    perr_at(ps, "expression");
+    return 0;
+}
+static jn *p_postfix(jq_ps *ps, int allow_as) {
+    jn *t = p_primary(ps), *n;
+    if (ps->failed || !t) return 0;
+    for (;;) {
+        int c = ps->i < ps->n ? (unsigned char)ps->s[ps->i] : -1;
+        if (c == '.' && ps->i + 1 < ps->n && ps->s[ps->i + 1] != '.') {
+            int d = (unsigned char)ps->s[ps->i + 1];
+            if (idstart(d) || d == '"') { ps->i++; t = p_field_after_dot(ps, t); }
+            else if (d == '[') { ps->i += 2; t = p_bracket(ps, t); }
+            else break;
+        } else if (c == '[') { ps->i++; t = p_bracket(ps, t); }
+        else if (c == '?') { ps->i++; n = nn(ps, Q_TRYQ); n->a = t; t = n; }
+        else break;
+        if (ps->failed || !t) return 0;
+    }
+    if (allow_as && at_kw(ps, "as")) {
+        long vs, ve;
+        ps->i += 2;
+        if (pk(ps) != '$') { perr(ps, "not supported: destructuring patterns"); return 0; }
+        ps->i++; vs = ps->i;
+        while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
+        ve = ps->i;
+        if (ve == vs) { perr_at(ps, "variable"); return 0; }
+        if (pk(ps) == '?') { perr(ps, "not supported: ?// alternative patterns"); return 0; }
+        if (!expect(ps, '|', "as")) return 0;
+        n = nn(ps, Q_AS);
+        n->a = t;
+        n->s = (char *)mm_alloc(ve - vs + 1); mm_copy(n->s, ve - vs + 1, ps->s + vs, ve - vs); n->s[ve - vs] = 0;
+        n->b = p_pipe(ps);
+        if (ps->failed) return 0;
+        return n;
+    }
+    return t;
+}
+static jn *bin(jq_ps *ps, int op, int sub, jn *a, jn *b) {
+    jn *n = nn(ps, op);
+    n->sub = sub; n->a = a; n->b = b;
+    return n;
+}
+static jn *p_mul(jq_ps *ps) {
+    jn *l = p_postfix(ps, 1);
+    while (!ps->failed && l) {
+        int c = pk(ps);
+        if ((c == '*' || c == '/' || c == '%') && pk2(ps, 1) != '=' && !(c == '/' && pk2(ps, 1) == '/')) {
+            jn *r;
+            ps->i++;
+            r = p_postfix(ps, 1);
+            if (ps->failed || !r) return 0;
+            l = bin(ps, Q_ARITH, c, l, r);
+        } else break;
+    }
+    return l;
+}
+static jn *p_add(jq_ps *ps) {
+    jn *l = p_mul(ps);
+    while (!ps->failed && l) {
+        int c = pk(ps);
+        if ((c == '+' || c == '-') && pk2(ps, 1) != '=') {
+            jn *r;
+            ps->i++;
+            r = p_mul(ps);
+            if (ps->failed || !r) return 0;
+            l = bin(ps, Q_ARITH, c, l, r);
+        } else break;
+    }
+    return l;
+}
+static jn *p_cmp(jq_ps *ps) {
+    jn *l = p_add(ps);
+    int c, d, op = -1, adv = 0;
+    if (ps->failed || !l) return 0;
+    c = pk(ps); d = pk2(ps, 1);
+    if (c == '=' && d == '=') { op = 0; adv = 2; }
+    else if (c == '!' && d == '=') { op = 1; adv = 2; }
+    else if (c == '<' && d == '=') { op = 3; adv = 2; }
+    else if (c == '>' && d == '=') { op = 5; adv = 2; }
+    else if (c == '<') { op = 2; adv = 1; }
+    else if (c == '>') { op = 4; adv = 1; }
+    if (op >= 0) {
+        jn *r;
+        ps->i += adv;
+        r = p_add(ps);
+        if (ps->failed || !r) return 0;
+        l = bin(ps, Q_CMP, op, l, r);
+    }
+    return l;
+}
+static jn *p_and(jq_ps *ps) {
+    jn *l = p_cmp(ps);
+    while (!ps->failed && l && eat_kw(ps, "and")) {
+        jn *r = p_cmp(ps);
+        if (ps->failed || !r) return 0;
+        l = bin(ps, Q_AND, 0, l, r);
+    }
+    return l;
+}
+static jn *p_or(jq_ps *ps) {
+    jn *l = p_and(ps);
+    while (!ps->failed && l && eat_kw(ps, "or")) {
+        jn *r = p_and(ps);
+        if (ps->failed || !r) return 0;
+        l = bin(ps, Q_OR, 0, l, r);
+    }
+    return l;
+}
+static jn *p_assign(jq_ps *ps) {
+    jn *l = p_or(ps);
+    int c, d, e, op = 0, adv = 0;
+    if (ps->failed || !l) return 0;
+    c = pk(ps); d = pk2(ps, 1); e = pk2(ps, 2);
+    if (c == '=' && d != '=') { op = '='; adv = 1; }
+    else if (c == '|' && d == '=') { op = '|'; adv = 2; }
+    else if ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%') && d == '=' && !(c == '/' && e == '/')) { op = c; adv = 2; }
+    else if (c == '/' && d == '/' && e == '=') { op = '?'; adv = 3; }
+    if (op) {
+        jn *r;
+        ps->i += adv;
+        r = p_or(ps);
+        if (ps->failed || !r) return 0;
+        l = bin(ps, Q_ASSIGN, op, l, r);
+    }
+    return l;
+}
+static jn *p_alt(jq_ps *ps) {
+    jn *l = p_assign(ps);
+    if (ps->failed || !l) return 0;
+    if (pk(ps) == '/' && pk2(ps, 1) == '/' && pk2(ps, 2) != '=') {
+        jn *r;
+        ps->i += 2;
+        r = p_alt(ps);
+        if (ps->failed || !r) return 0;
+        l = bin(ps, Q_ALT, 0, l, r);
+    }
+    return l;
+}
+static jn *p_comma(jq_ps *ps) {
+    jn *l = p_alt(ps);
+    while (!ps->failed && l && pk(ps) == ',') {
+        jn *r;
+        ps->i++;
+        r = p_alt(ps);
+        if (ps->failed || !r) return 0;
+        l = bin(ps, Q_COMMA, 0, l, r);
+    }
+    return l;
+}
+static jn *p_pipe(jq_ps *ps) {
+    jn *l;
+    if (at_kw(ps, "def")) { perr(ps, "not supported: def (function definitions)"); return 0; }
+    l = p_comma(ps);
+    if (ps->failed || !l) return 0;
+    if (pk(ps) == '|' && pk2(ps, 1) != '=') {
+        jn *r;
+        ps->i++;
+        r = p_pipe(ps);
+        if (ps->failed || !r) return 0;
+        l = bin(ps, Q_PIPE, 0, l, r);
+    }
+    return l;
+}
+
+/* ---- text forms: tostring, @formats ---- */
+static js_val *tojson_val(jq_rt *rt, const js_val *v) {
+    jq_buf b; js_val *r;
+    b.p = 0; b.n = 0; b.cap = 0;
+    jq_put_val(&b, v, 0, 0, 0);
+    r = mk_str(rt, b.p ? b.p : "", b.n);
+    jq_buf_free(&b);
+    return r;
+}
+static js_val *tostring_val(jq_rt *rt, const js_val *v) {
+    if (v->kind == JS_STR) return (js_val *)v;
+    return tojson_val(rt, v);
+}
+static const char b64chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static int fmt_apply(jq_rt *rt, const char *f, const js_val *v, const js_val **out) {
+    jq_buf b; long i; int rc = R_OK;
+    b.p = 0; b.n = 0; b.cap = 0;
+    if (strcmp(f, "text") == 0) { *out = tostring_val(rt, v); return R_OK; }
+    if (strcmp(f, "json") == 0) { *out = tojson_val(rt, v); return R_OK; }
+    if (strcmp(f, "csv") == 0 || strcmp(f, "tsv") == 0) {
+        int csv = f[0] == 'c';
+        if (v->kind != JS_ARR) { char m[140], d[16]; trunc_dump(v, 15, d); tx_snprintf(m, sizeof m, "%s (%s) cannot be %s-formatted, only array", tname(v), d, f); return err_msg(rt, m); }
+        for (i = 0; i < v->n; i++) {
+            const js_val *e = v->items[i];
+            if (i) jb_ch(&b, csv ? ',' : '\t');
+            if (e->kind == JS_NUM) jq_put_num(&b, e);
+            else if (e->kind == JS_BOOL) jb_z(&b, e->b ? "true" : "false");
+            else if (e->kind == JS_NULL) { }
+            else if (e->kind == JS_STR) {
+                long j;
+                if (csv) {
+                    jb_ch(&b, '"');
+                    for (j = 0; j < e->slen; j++) { if (e->s[j] == '"') jb_ch(&b, '"'); jb_ch(&b, e->s[j]); }
+                    jb_ch(&b, '"');
+                } else for (j = 0; j < e->slen; j++) {
+                    char c = e->s[j];
+                    if (c == '\t') jb_z(&b, "\\t"); else if (c == '\n') jb_z(&b, "\\n"); else if (c == '\r') jb_z(&b, "\\r");
+                    else if (c == '\\') jb_z(&b, "\\\\"); else jb_ch(&b, c);
+                }
+            } else {
+                char d[16], m[120];
+                trunc_dump(e, 15, d);
+                tx_snprintf(m, sizeof m, "%s (%s) is not valid in a csv row", tname(e), d);
+                jq_buf_free(&b);
+                return err_msg(rt, m);
+            }
+        }
+    } else if (strcmp(f, "html") == 0 || strcmp(f, "uri") == 0) {
+        const js_val *s = tostring_val(rt, v);
+        int html = f[0] == 'h';
+        for (i = 0; i < s->slen; i++) {
+            unsigned char c = (unsigned char)s->s[i];
+            if (html) {
+                if (c == '<') jb_z(&b, "&lt;"); else if (c == '>') jb_z(&b, "&gt;"); else if (c == '&') jb_z(&b, "&amp;");
+                else if (c == '\'') jb_z(&b, "&a" "pos;"); else if (c == '"') jb_z(&b, "&quot;"); else jb_ch(&b, c);
+            } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') jb_ch(&b, c);
+            else { static const char hx[] = "0123456789ABCDEF"; jb_ch(&b, '%'); jb_ch(&b, hx[c >> 4]); jb_ch(&b, hx[c & 15]); }
+        }
+    } else if (strcmp(f, "sh") == 0) {
+        long n1 = v->kind == JS_ARR ? v->n : 1, j;
+        for (i = 0; i < n1; i++) {
+            const js_val *e = v->kind == JS_ARR ? v->items[i] : v;
+            if (i) jb_ch(&b, ' ');
+            if (e->kind == JS_STR) {
+                jb_ch(&b, '\'');
+                for (j = 0; j < e->slen; j++) { if (e->s[j] == '\'') jb_z(&b, "'\\''"); else jb_ch(&b, e->s[j]); }
+                jb_ch(&b, '\'');
+            } else if (e->kind == JS_ARR || e->kind == JS_OBJ) {
+                char d[16], m[120];
+                trunc_dump(e, 15, d);
+                tx_snprintf(m, sizeof m, "%s (%s) can not be escaped for shell", tname(e), d);
+                jq_buf_free(&b);
+                return err_msg(rt, m);
+            } else jq_put_val(&b, e, 0, 0, 0);
+        }
+    } else if (strcmp(f, "base64") == 0) {
+        const js_val *s = tostring_val(rt, v);
+        for (i = 0; i < s->slen; i += 3) {
+            unsigned long x = (unsigned char)s->s[i] << 16;
+            long left = s->slen - i;
+            if (left > 1) x |= (unsigned long)(unsigned char)s->s[i + 1] << 8;
+            if (left > 2) x |= (unsigned char)s->s[i + 2];
+            jb_ch(&b, b64chars[(x >> 18) & 63]); jb_ch(&b, b64chars[(x >> 12) & 63]);
+            jb_ch(&b, left > 1 ? b64chars[(x >> 6) & 63] : '='); jb_ch(&b, left > 2 ? b64chars[x & 63] : '=');
+        }
+    } else if (strcmp(f, "base64d") == 0) {
+        const js_val *s = tostring_val(rt, v);
+        unsigned long acc = 0; int bits = 0, bad = 0;
+        for (i = 0; i < s->slen; i++) {
+            char c = s->s[i]; int d;
+            if (c == '=') break;
+            if (c >= 'A' && c <= 'Z') d = c - 'A'; else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') d = c - '0' + 52; else if (c == '+') d = 62; else if (c == '/') d = 63;
+            else { bad = 1; break; }
+            acc = (acc << 6) | (unsigned long)d; bits += 6;
+            if (bits >= 8) { bits -= 8; jb_ch(&b, (int)((acc >> bits) & 255)); }
+        }
+        if (bad || (s->slen > 0 && b.n == 0 && s->slen % 4 == 1)) {
+            char d[16], m[120];
+            trunc_dump(v, 15, d);
+            tx_snprintf(m, sizeof m, "%s (%s) is not valid base64 data", tname(v), d);
+            jq_buf_free(&b);
+            return err_msg(rt, m);
+        }
+    }
+    *out = mk_str(rt, b.p ? b.p : "", b.n);
+    jq_buf_free(&b);
+    return rc;
+}
+
+/* ---- paths ---- */
+static js_val *pext(jq_rt *rt, js_val *path, const js_val *key) {
+    js_val *r; long i;
+    if (!path || path == BADPATH) return path;
+    r = mk_arr(rt);
+    for (i = 0; i < path->n; i++) arr_add(r, path->items[i]);
+    arr_add(r, key);
+    return r;
+}
+static int jq_getp(jq_rt *rt, const js_val *v, const js_val *path, long i, const js_val **out) {
+    const js_val *c;
+    int rc;
+    if (i >= path->n) { *out = v; return R_OK; }
+    if (v->kind == JS_NULL) { *out = rt->vnull; return R_OK; }
+    {
+        const js_val *key = path->items[i];
+        if (key->kind == JS_OBJ) {                      /* slice object */
+            const js_val *f = 0, *t = 0, *s;
+            long j;
+            for (j = 0; j < key->n; j++) {
+                if (key->klens[j] == 5 && mm_same(key->keys[j], "start", 5)) f = key->items[j];
+                if (key->klens[j] == 3 && mm_same(key->keys[j], "end", 3)) t = key->items[j];
+            }
+            rc = jq_slice(rt, v, f, t, &s);
+            if (rc) return rc;
+            return jq_getp(rt, s, path, i + 1, out);
+        }
+        rc = jq_index(rt, v, key, &c);
+        if (rc) return rc;
+        return jq_getp(rt, c, path, i + 1, out);
+    }
+}
+/* set PATH[i..] inside CUR (a node we own and may change); NEWV is an owned tree. Returns the node to keep there. */
+static js_val *jq_setp(jq_rt *rt, js_val *cur, const js_val *path, long i, js_val *newv, int *rc) {
+    const js_val *key;
+    long j;
+    if (i >= path->n) { if (cur) js_free(cur); return newv; }
+    key = path->items[i];
+    if (!cur) cur = js_mk_null();
+    if (key->kind == JS_OBJ) {                           /* a slice of an array */
+        const js_val *f = 0, *t = 0; long s, e, jj; js_val *sub, *r, *nc;
+        for (jj = 0; jj < key->n; jj++) {
+            if (key->klens[jj] == 5 && mm_same(key->keys[jj], "start", 5)) f = key->items[jj];
+            if (key->klens[jj] == 3 && mm_same(key->keys[jj], "end", 3)) t = key->items[jj];
+        }
+        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_arr(); }
+        if (cur->kind != JS_ARR) { *rc = err_msg(rt, "Cannot update field at object index of array"); js_free(newv); return cur; }
+        if (f && f->kind != JS_NUM) f = 0;
+        if (t && t->kind != JS_NUM) t = 0;
+        slice_bounds(cur->n, f, t, &s, &e);
+        sub = js_mk_arr();
+        for (jj = s; jj < e; jj++) js_arr_push(sub, own(cur->items[jj]));
+        r = jq_setp(rt, sub, path, i + 1, newv, rc);
+        if (*rc) { js_free(r); return cur; }
+        if (r->kind != JS_ARR) { *rc = err_msg(rt, "A slice of an array can only be assigned another array"); js_free(r); return cur; }
+        nc = js_mk_arr();
+        for (jj = 0; jj < s; jj++) js_arr_push(nc, cur->items[jj]);
+        for (jj = 0; jj < r->n; jj++) js_arr_push(nc, r->items[jj]);
+        for (jj = e; jj < cur->n; jj++) js_arr_push(nc, cur->items[jj]);
+        for (jj = s; jj < e; jj++) js_free(cur->items[jj]);
+        cur->n = 0; js_free(cur); r->n = 0; js_free(r);
+        return nc;
+    }
+    if (key->kind == JS_STR) {
+        long at = -1;
+        js_val *ch, *r;
+        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_obj(); }
+        if (cur->kind != JS_OBJ) {
+            char m[120];
+            tx_snprintf(m, sizeof m, "Cannot index %s with \"%.60s\"", tname(cur), key->s);
+            *rc = err_msg(rt, m); js_free(newv); return cur;
+        }
+        for (j = 0; j < cur->n; j++) if (cur->klens[j] == key->slen && mm_same(cur->keys[j], key->s, key->slen)) { at = j; break; }
+        if (at >= 0) {
+            ch = cur->items[at]; cur->items[at] = js_mk_null();
+            r = jq_setp(rt, ch, path, i + 1, newv, rc);
+            js_free(cur->items[at]); cur->items[at] = r;
+        } else {
+            r = jq_setp(rt, js_mk_null(), path, i + 1, newv, rc);
+            js_obj_setn(cur, key->s, key->slen, r);
+        }
+        return cur;
+    }
+    if (key->kind == JS_NUM) {
+        long k = key->num > 1e9 ? 1000000000L : (key->num < -1e9 ? -1000000000L : (long)key->num);
+        js_val *ch, *r;
+        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_arr(); }
+        if (cur->kind != JS_ARR) {
+            char m[120];
+            tx_snprintf(m, sizeof m, "Cannot index %s with number", tname(cur));
+            *rc = err_msg(rt, m); js_free(newv); return cur;
+        }
+        if (k < 0) { k += cur->n; if (k < 0) { *rc = err_msg(rt, "Out of bounds negative array index"); js_free(newv); return cur; } }
+        if (k > 536870911) { *rc = err_msg(rt, "Array index too large"); js_free(newv); return cur; }
+        while (cur->n <= k) js_arr_push(cur, js_mk_null());
+        ch = cur->items[k]; cur->items[k] = js_mk_null();
+        r = jq_setp(rt, ch, path, i + 1, newv, rc);
+        js_free(cur->items[k]); cur->items[k] = r;
+        return cur;
+    }
+    {
+        char m[120];
+        tx_snprintf(m, sizeof m, "Invalid path component %s", tname(key));
+        *rc = err_msg(rt, m); js_free(newv); return cur;
+    }
+}
+/* remove the element at PATH from ROOT (owned; returns the root to keep) */
+static js_val *jq_delp(jq_rt *rt, js_val *root, const js_val *path, long i, int *rc) {
+    const js_val *key;
+    long j;
+    if (!root || root->kind == JS_NULL) return root;
+    if (i >= path->n) return root;
+    key = path->items[i];
+    if (i == path->n - 1) {
+        if (root->kind == JS_OBJ && key->kind == JS_STR) {
+            for (j = 0; j < root->n; j++) if (root->klens[j] == key->slen && mm_same(root->keys[j], key->s, key->slen)) { js_obj_deln(root, key->s, key->slen); break; }
+            return root;
+        }
+        if (root->kind == JS_ARR && key->kind == JS_NUM) {
+            long k = (long)key->num;
+            if (k < 0) k += root->n;
+            if (k >= 0 && k < root->n) {
+                js_free(root->items[k]);
+                for (j = k; j < root->n - 1; j++) root->items[j] = root->items[j + 1];
+                root->n--;
+            }
+            return root;
+        }
+        if (root->kind == JS_ARR && key->kind == JS_OBJ) {      /* slice */
+            const js_val *f = 0, *t = 0; long s, e;
+            for (j = 0; j < key->n; j++) {
+                if (key->klens[j] == 5 && mm_same(key->keys[j], "start", 5)) f = key->items[j];
+                if (key->klens[j] == 3 && mm_same(key->keys[j], "end", 3)) t = key->items[j];
+            }
+            if (f && f->kind != JS_NUM) f = 0;
+            if (t && t->kind != JS_NUM) t = 0;
+            slice_bounds(root->n, f, t, &s, &e);
+            for (j = s; j < e; j++) js_free(root->items[j]);
+            for (j = e; j < root->n; j++) root->items[s + (j - e)] = root->items[j];
+            root->n -= e - s;
+            return root;
+        }
+        {
+            char m[120];
+            tx_snprintf(m, sizeof m, "Cannot delete field at %s index of %s", key->kind == JS_STR ? "object" : "array", tname(root));
+            *rc = err_msg(rt, m);
+            return root;
+        }
+    }
+    if (root->kind == JS_OBJ && key->kind == JS_STR) {
+        for (j = 0; j < root->n; j++) if (root->klens[j] == key->slen && mm_same(root->keys[j], key->s, key->slen)) { root->items[j] = jq_delp(rt, root->items[j], path, i + 1, rc); break; }
+    } else if (root->kind == JS_ARR && key->kind == JS_NUM) {
+        long k = (long)key->num;
+        if (k < 0) k += root->n;
+        if (k >= 0 && k < root->n) root->items[k] = jq_delp(rt, root->items[k], path, i + 1, rc);
+    }
+    return root;
+}
+
+/* ---- evaluator (continuation passing: every output is handed to K) ---- */
+static int ev(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k);
+static int ev_call(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k);
+#define EMIT(rt, k, v, p) ((k)->fn((rt), (k), (v), (p)))
+#define P(x) ((void *)(x))
+static js_val *np(js_val *path) { return path ? BADPATH : 0; }
+static int err_badpath(jq_rt *rt, const js_val *v) {
+    char d[40], m[120];
+    trunc_dump(v, 30, d);
+    tx_snprintf(m, sizeof m, "Invalid path expression with result %s", d);
+    return err_msg(rt, m);
+}
+typedef struct { long cnt; int down; } jq_guard;
+
+/* collect every output of N (clones) into the array ARR */
+static int cb_collect(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) { arr_add((js_val *)k->p, v); return R_OK; }
+static int collect(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *arr) {
+    jq_k kk;
+    kk.fn = cb_collect; kk.p = arr;
+    return ev(rt, n, env, v, 0, &kk);
+}
+/* the first output of N, or *got = 0 */
+typedef struct { const js_val *val; int got; long id; } jq_first;
+static int cb_first(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    jq_first *f = (jq_first *)k->p;
+    if (!f->got) { f->got = 1; f->val = v; }
+    rt->stopid = f->id;
+    return R_STOP;
+}
+static int first_out(jq_rt *rt, jn *n, jq_env *env, const js_val *v, const js_val **out, int *got) {
+    jq_k kk; jq_first f; int rc;
+    f.val = 0; f.got = 0; f.id = ++rt->nextid;
+    kk.fn = cb_first; kk.p = &f;
+    rc = ev(rt, n, env, v, 0, &kk);
+    if (rc == R_STOP && rt->stopid == f.id) rc = R_OK;
+    *got = f.got; *out = f.val;
+    return rc;
+}
+/* guard wrapper: remember that the continuation (not the body) failed */
+static int cb_guarded(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    jq_guard *g = (jq_guard *)k->q;
+    jq_k *out = (jq_k *)k->r;
+    int rc;
+    g->cnt++;
+    rc = EMIT(rt, out, v, path);
+    if (rc) g->down = 1;
+    return rc;
+}
+static int cb_alt_a(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    jq_guard *g = (jq_guard *)k->q;
+    jq_k *out = (jq_k *)k->r;
+    int rc;
+    if (!truthy(v)) return R_OK;
+    g->cnt++;
+    rc = EMIT(rt, out, v, path);
+    if (rc) g->down = 1;
+    return rc;
+}
+static int cb_field(jq_rt *rt, jq_k *k, const js_val *tv, js_val *tp) {
+    jn *n = (jn *)k->p; jq_k *out = (jq_k *)k->r; const js_val *r; int rc;
+    if (tp == BADPATH) return err_badpath(rt, tv);
+    rc = jq_index(rt, tv, n->lit, &r);
+    if (rc) return rc;
+    return EMIT(rt, out, r, pext(rt, tp, n->lit));
+}
+static int cb_index_val(jq_rt *rt, jq_k *k, const js_val *ix, js_val *ip) {
+    const js_val *tv = (const js_val *)k->p; js_val *tp = (js_val *)k->q; jq_k *out = (jq_k *)k->r; const js_val *r; int rc;
+    rc = jq_index(rt, tv, ix, &r);
+    if (rc) return rc;
+    return EMIT(rt, out, r, pext(rt, tp, ix));
+}
+static int cb_index_term(jq_rt *rt, jq_k *k, const js_val *tv, js_val *tp) {
+    jn *n = (jn *)k->p; jq_k kk;
+    if (tp == BADPATH) return err_badpath(rt, tv);
+    kk.fn = cb_index_val; kk.p = P(tv); kk.q = tp; kk.r = k->r;
+    return ev(rt, n->b, (jq_env *)k->q, (const js_val *)k->s, 0, &kk);
+}
+static int cb_slice_term(jq_rt *rt, jq_k *k, const js_val *tv, js_val *tp) {
+    jn *n = (jn *)k->p; jq_k *out = (jq_k *)k->r;
+    js_val *fa = mk_arr(rt), *ta = mk_arr(rt);
+    long i, j; int rc;
+    if (tp == BADPATH) return err_badpath(rt, tv);
+    if (n->b) { rc = collect(rt, n->b, (jq_env *)k->q, (const js_val *)k->s, fa); if (rc) return rc; } else arr_add_new(fa, js_mk_null());
+    if (n->c) { rc = collect(rt, n->c, (jq_env *)k->q, (const js_val *)k->s, ta); if (rc) return rc; } else arr_add_new(ta, js_mk_null());
+    for (j = 0; j < ta->n; j++)
+        for (i = 0; i < fa->n; i++) {
+            const js_val *r; js_val *p2 = 0;
+            rc = jq_slice(rt, tv, fa->items[i], ta->items[j], &r);
+            if (rc) return rc;
+            if (tp) {
+                js_val *key = mk_obj(rt);
+                obj_add(key, "start", 5, fa->items[i]);
+                obj_add(key, "end", 3, ta->items[j]);
+                p2 = pext(rt, tp, key);
+            }
+            rc = EMIT(rt, out, r, p2);
+            if (rc) return rc;
+        }
+    return R_OK;
+}
+static int iter_value(jq_rt *rt, const js_val *tv, js_val *tp, jq_k *out) {
+    long i; int rc;
+    if (tp == BADPATH) return err_badpath(rt, tv);
+    if (tv->kind == JS_ARR) {
+        for (i = 0; i < tv->n; i++) {
+            js_val *p2 = 0;
+            if (tp) { js_val *ix = mk_num(rt, (double)i); p2 = pext(rt, tp, ix); }
+            rc = EMIT(rt, out, tv->items[i], p2);
+            if (rc) return rc;
+        }
+        return R_OK;
+    }
+    if (tv->kind == JS_OBJ) {
+        for (i = 0; i < tv->n; i++) {
+            js_val *p2 = 0;
+            if (tp) { js_val *kv = mk_str(rt, tv->keys[i], tv->klens[i]); p2 = pext(rt, tp, kv); }
+            rc = EMIT(rt, out, tv->items[i], p2);
+            if (rc) return rc;
+        }
+        return R_OK;
+    }
+    {
+        char d[16], m[100];
+        trunc_dump(tv, 15, d);
+        tx_snprintf(m, sizeof m, "Cannot iterate over %s (%s)", tname(tv), d);
+        return err_msg(rt, m);
+    }
+}
+static int cb_iter(jq_rt *rt, jq_k *k, const js_val *tv, js_val *tp) { return iter_value(rt, tv, tp, (jq_k *)k->r); }
+static int rec_walk(jq_rt *rt, const js_val *v, js_val *path, jq_k *out) {
+    long i; int rc;
+    rc = EMIT(rt, out, v, path);
+    if (rc) return rc;
+    if (v->kind == JS_ARR)
+        for (i = 0; i < v->n; i++) {
+            js_val *p2 = 0;
+            if (path) { js_val *ix = mk_num(rt, (double)i); p2 = pext(rt, path, ix); }
+            rc = rec_walk(rt, v->items[i], p2, out);
+            if (rc) return rc;
+        }
+    else if (v->kind == JS_OBJ)
+        for (i = 0; i < v->n; i++) {
+            js_val *p2 = 0;
+            if (path) { js_val *kv = mk_str(rt, v->keys[i], v->klens[i]); p2 = pext(rt, path, kv); }
+            rc = rec_walk(rt, v->items[i], p2, out);
+            if (rc) return rc;
+        }
+    return R_OK;
+}
+static int cb_pipe(jq_rt *rt, jq_k *k, const js_val *tv, js_val *tp) {
+    return ev(rt, (jn *)k->p, (jq_env *)k->q, tv, tp, (jq_k *)k->r);
+}
+static int cb_arith_a(jq_rt *rt, jq_k *k, const js_val *av, js_val *ap) {
+    jn *n = (jn *)k->p; const js_val *bv = (const js_val *)k->s, *res; int rc;
+    if (n->op == Q_CMP) {
+        int c = jq_cmp(av, bv), r;
+        switch (n->sub) { case 0: r = c == 0; break; case 1: r = c != 0; break; case 2: r = c < 0; break; case 3: r = c <= 0; break; case 4: r = c > 0; break; default: r = c >= 0; }
+        res = mk_bool(rt, r);
+    } else {
+        rc = jq_arith(rt, n->sub, av, bv, &res);
+        if (rc) return rc;
+    }
+    return EMIT(rt, (jq_k *)k->r, res, k->n ? BADPATH : 0);
+}
+static int cb_arith_b(jq_rt *rt, jq_k *k, const js_val *bv, js_val *bp) {
+    jq_k kk;
+    kk.fn = cb_arith_a; kk.p = k->p; kk.r = k->r; kk.s = P(bv); kk.n = k->n;
+    return ev(rt, ((jn *)k->p)->a, (jq_env *)k->q, (const js_val *)k->s, 0, &kk);
+}
+static int cb_bool_b(jq_rt *rt, jq_k *k, const js_val *bv, js_val *bp) { return EMIT(rt, (jq_k *)k->r, mk_bool(rt, truthy(bv)), k->n ? BADPATH : 0); }
+static int cb_andor_a(jq_rt *rt, jq_k *k, const js_val *av, js_val *ap) {
+    jn *n = (jn *)k->p; jq_k kk;
+    int isand = n->op == Q_AND;
+    if (isand && !truthy(av)) return EMIT(rt, (jq_k *)k->r, rt->vfalse, k->n ? BADPATH : 0);
+    if (!isand && truthy(av)) return EMIT(rt, (jq_k *)k->r, rt->vtrue, k->n ? BADPATH : 0);
+    kk.fn = cb_bool_b; kk.r = k->r; kk.n = k->n;
+    return ev(rt, n->b, (jq_env *)k->q, (const js_val *)k->s, 0, &kk);
+}
+static int cb_neg(jq_rt *rt, jq_k *k, const js_val *av, js_val *ap) {
+    if (av->kind != JS_NUM) return err_one(rt, av, "cannot be negated");
+    return EMIT(rt, (jq_k *)k->r, mk_num(rt, -av->num), k->n ? BADPATH : 0);
+}
+static int cb_if(jq_rt *rt, jq_k *k, const js_val *cv, js_val *cp) {
+    jn *n = (jn *)k->p; js_val *path = (js_val *)k->t;
+    if (truthy(cv)) return ev(rt, n->b, (jq_env *)k->q, (const js_val *)k->s, path, (jq_k *)k->r);
+    if (n->c) return ev(rt, n->c, (jq_env *)k->q, (const js_val *)k->s, path, (jq_k *)k->r);
+    return EMIT(rt, (jq_k *)k->r, (const js_val *)k->s, path);
+}
+static int cb_as(jq_rt *rt, jq_k *k, const js_val *sv, js_val *sp) {
+    jn *n = (jn *)k->p; jq_env e;
+    e.name = n->s; e.val = (js_val *)sv; e.next = (jq_env *)k->q;
+    return ev(rt, n->b, &e, (const js_val *)k->s, (js_val *)k->t, (jq_k *)k->r);
+}
+/* objects: {k: v, ...} as a product over the generators in keys and values */
+typedef struct { jn *n; jq_env *env; const js_val *v; jq_k *out; long flag; } jq_obctx;
+static int ob_step(jq_rt *rt, jq_obctx *c, long i, const js_val *cur);
+static int cb_ob_val(jq_rt *rt, jq_k *k, const js_val *vv, js_val *vp) {
+    jq_obctx *c = (jq_obctx *)k->p; const js_val *key = (const js_val *)k->q; js_val *nc;
+    nc = A(rt, own((const js_val *)k->s));
+    js_obj_putn(nc, key->s, key->slen, own(vv));
+    return ob_step(rt, c, k->n + 2, nc);
+}
+static int cb_ob_key(jq_rt *rt, jq_k *k, const js_val *kv, js_val *kp) {
+    jq_obctx *c = (jq_obctx *)k->p; jq_k kk;
+    if (kv->kind != JS_STR) {
+        char d[16], m[120];
+        trunc_dump(kv, 15, d);
+        tx_snprintf(m, sizeof m, "Object keys must be strings");
+        return err_msg(rt, m);
+    }
+    kk.fn = cb_ob_val; kk.p = c; kk.q = P(kv); kk.s = k->s; kk.n = k->n;
+    return ev(rt, c->n->list[k->n + 1], c->env, c->v, 0, &kk);
+}
+static int ob_step(jq_rt *rt, jq_obctx *c, long i, const js_val *cur) {
+    jq_k kk;
+    if (i >= c->n->nlist) return EMIT(rt, c->out, cur, c->flag ? BADPATH : 0);
+    kk.fn = cb_ob_key; kk.p = c; kk.s = P(cur); kk.n = i;
+    return ev(rt, c->n->list[i], c->env, c->v, 0, &kk);
+}
+/* strings with interpolation */
+typedef struct { jn *n; jq_env *env; const js_val *v; jq_k *out; long flag; } jq_strctx;
+static int str_step(jq_rt *rt, jq_strctx *c, long i, const jq_buf *suffix);
+static int cb_str_part(jq_rt *rt, jq_k *k, const js_val *pv, js_val *pp) {
+    jq_strctx *c = (jq_strctx *)k->p; const jq_buf *suf = (const jq_buf *)k->s; jq_buf nb; const js_val *t; int rc;
+    rc = fmt_apply(rt, c->n->s, pv, &t);
+    if (rc) return rc;
+    nb.p = 0; nb.n = 0; nb.cap = 0;
+    jb_put(&nb, t->s, t->slen); jb_put(&nb, suf->p, suf->n);
+    rc = str_step(rt, c, k->n - 1, &nb);
+    jq_buf_free(&nb);
+    return rc;
+}
+/* parts are built from the last to the first, so the last interpolation is the outer loop (as jq orders them) */
+static int str_step(jq_rt *rt, jq_strctx *c, long i, const jq_buf *suffix) {
+    jq_buf nb; int rc; jq_k kk;
+    if (i < 0) return EMIT(rt, c->out, mk_str(rt, suffix->p ? suffix->p : "", suffix->n), c->flag ? BADPATH : 0);
+    {
+        jn *part = c->n->list[i];
+        if ((i % 2) == 0) {
+            nb.p = 0; nb.n = 0; nb.cap = 0;
+            jb_put(&nb, part->lit->s, part->lit->slen); jb_put(&nb, suffix->p, suffix->n);
+            rc = str_step(rt, c, i - 1, &nb);
+            jq_buf_free(&nb);
+            return rc;
+        }
+        kk.fn = cb_str_part; kk.p = c; kk.s = P(suffix); kk.n = i;
+        return ev(rt, part, c->env, c->v, 0, &kk);
+    }
+}
+typedef struct { const js_val *acc; } jq_acc;
+static int cb_red_upd(jq_rt *rt, jq_k *k, const js_val *u, js_val *up) { ((jq_acc *)k->p)->acc = u; return R_OK; }
+static int cb_red_src(jq_rt *rt, jq_k *k, const js_val *sv, js_val *sp) {
+    jn *n = (jn *)k->p; jq_acc *a = (jq_acc *)k->r; jq_env e; jq_k kk; int rc;
+    e.name = n->s; e.val = (js_val *)sv; e.next = (jq_env *)k->q;
+    kk.fn = cb_red_upd; kk.p = a;
+    {
+        const js_val *prev = a->acc;
+        a->acc = rt->vnull;
+        rc = ev(rt, n->c, &e, prev, 0, &kk);
+    }
+    return rc;
+}
+static int cb_red_init(jq_rt *rt, jq_k *k, const js_val *iv, js_val *ip) {
+    jn *n = (jn *)k->p; jq_acc a; jq_k kk; int rc;
+    a.acc = iv;
+    kk.fn = cb_red_src; kk.p = n; kk.q = k->q; kk.r = &a;
+    rc = ev(rt, n->a, (jq_env *)k->q, (const js_val *)k->s, 0, &kk);
+    if (rc) return rc;
+    return EMIT(rt, (jq_k *)k->r, a.acc, k->n ? BADPATH : 0);
+}
+typedef struct { const js_val *acc; jn *n; jq_env *env; jq_k *out; long flag; } jq_fe;
+static int cb_fe_ext(jq_rt *rt, jq_k *k, const js_val *u, js_val *up) { return EMIT(rt, (jq_k *)k->r, u, ((jq_fe *)k->p)->flag ? BADPATH : 0); }
+static int cb_fe_upd(jq_rt *rt, jq_k *k, const js_val *u, js_val *up) {
+    jq_fe *f = (jq_fe *)k->p; jq_k kk;
+    f->acc = u;
+    if (f->n->d) {
+        kk.fn = cb_fe_ext; kk.p = f; kk.r = f->out;
+        return ev(rt, f->n->d, (jq_env *)k->q, u, 0, &kk);
+    }
+    return EMIT(rt, f->out, u, f->flag ? BADPATH : 0);
+}
+static int cb_fe_src(jq_rt *rt, jq_k *k, const js_val *sv, js_val *sp) {
+    jq_fe *f = (jq_fe *)k->p; jq_env e; jq_k kk;
+    e.name = f->n->s; e.val = (js_val *)sv; e.next = f->env;
+    kk.fn = cb_fe_upd; kk.p = f; kk.q = &e;
+    return ev(rt, f->n->c, &e, f->acc, 0, &kk);
+}
+static int cb_fe_init(jq_rt *rt, jq_k *k, const js_val *iv, js_val *ip) {
+    jn *n = (jn *)k->p; jq_fe f; jq_k kk;
+    f.acc = iv; f.n = n; f.env = (jq_env *)k->q; f.out = (jq_k *)k->r; f.flag = k->n;
+    kk.fn = cb_fe_src; kk.p = &f;
+    return ev(rt, n->a, f.env, (const js_val *)k->s, 0, &kk);
+}
+/* path(f) collector */
+static int cb_paths(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    if (path == BADPATH || !path) return err_badpath(rt, v);
+    arr_add((js_val *)k->p, path);
+    return R_OK;
+}
+static int collect_paths(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *arr) {
+    jq_k kk;
+    kk.fn = cb_paths; kk.p = arr;
+    return ev(rt, n, env, v, mk_arr(rt), &kk);
+}
+static int path_cmp_desc(const js_val *a, const js_val *b) { return jq_cmp(b, a); }
+static js_val *delpaths_clone(jq_rt *rt, const js_val *v, const js_val *paths, int *rc) {
+    js_val *root = own(v);
+    const js_val **ps = (const js_val **)mm_alloc((paths->n ? paths->n : 1) * (long)sizeof(js_val *));
+    long i;
+    for (i = 0; i < paths->n; i++) ps[i] = paths->items[i];
+    if (paths->n > 1) {
+        const js_val **tmp = (const js_val **)mm_alloc(paths->n * (long)sizeof(js_val *));
+        jq_msort(ps, tmp, paths->n, path_cmp_desc);
+        mm_free(tmp);
+    }
+    for (i = 0; i < paths->n && !*rc; i++) {
+        if (ps[i]->kind != JS_ARR) { *rc = err_msg(rt, "Path must be specified as an array"); break; }
+        if (ps[i]->n == 0) { js_free(root); root = js_mk_null(); continue; }
+        root = jq_delp(rt, root, ps[i], 0, rc);
+    }
+    mm_free(ps);
+    return root;
+}
+/* assignment operators */
+typedef struct { jn *n; jq_env *env; const js_val *v; jq_k *out; long flag; js_val *paths; } jq_asg;
+static int asg_apply(jq_rt *rt, jq_asg *c, const js_val *rv) {
+    js_val *root = own(c->v); long i; int rc = R_OK; js_val *dels = mk_arr(rt);
+    int op = c->n->sub;
+    for (i = 0; i < c->paths->n && !rc; i++) {
+        const js_val *p = c->paths->items[i], *cur, *nv = 0; int got = 1;
+        rc = jq_getp(rt, root, p, 0, &cur);
+        if (rc) break;
+        if (op == '=') nv = rv;
+        else if (op == '|') { rc = first_out(rt, c->n->b, c->env, cur, &nv, &got); if (rc) break; }
+        else if (op == '?') nv = truthy(cur) ? cur : rv;
+        else { rc = jq_arith(rt, op, cur, rv, &nv); if (rc) break; }
+        if (!got) { arr_add(dels, p); continue; }
+        if (p->n == 0) { js_free(root); root = own(nv); continue; }
+        root = jq_setp(rt, root, p, 0, own(nv), &rc);
+    }
+    if (!rc && dels->n) { js_val *r2 = delpaths_clone(rt, root, dels, &rc); js_free(root); root = r2; }
+    if (rc) { js_free(root); return rc; }
+    return EMIT(rt, c->out, A(rt, root), c->flag ? BADPATH : 0);
+}
+static int cb_asg_rhs(jq_rt *rt, jq_k *k, const js_val *rv, js_val *rp) { return asg_apply(rt, (jq_asg *)k->p, rv); }
+static int ev_assign(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k) {
+    jq_asg c; jq_k kk; int rc;
+    c.n = n; c.env = env; c.v = v; c.out = k; c.flag = path ? 1 : 0; c.paths = mk_arr(rt);
+    rc = collect_paths(rt, n->a, env, v, c.paths);
+    if (rc) return rc;
+    if (n->sub == '|') return asg_apply(rt, &c, rt->vnull);
+    kk.fn = cb_asg_rhs; kk.p = &c;
+    return ev(rt, n->b, env, v, 0, &kk);
+}
+/* try / try-catch / ? */
+static int ev_try(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k) {
+    jq_guard g; jq_k kk; int rc;
+    g.cnt = 0; g.down = 0;
+    kk.fn = cb_guarded; kk.q = &g; kk.r = k;
+    rc = ev(rt, n->a, env, v, path, &kk);
+    if (rc == R_ERR && !g.down) {
+        const js_val *e = rt->errv;
+        rt->errv = 0;
+        if (n->op == Q_TRY && n->b) return ev(rt, n->b, env, e, path ? BADPATH : 0, k);
+        return R_OK;
+    }
+    return rc;
+}
+static jq_env *env_find(jq_env *e, const char *name) {
+    for (; e; e = e->next) if (strcmp(e->name, name) == 0) return e;
+    return 0;
+}
+static int ev(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k) {
+    jq_k kk; int rc;
+    switch (n->op) {
+    case Q_ID: return EMIT(rt, k, v, path);
+    case Q_RECURSE: return rec_walk(rt, v, path, k);
+    case Q_LIT: return EMIT(rt, k, n->lit, np(path));
+    case Q_FIELD:
+        kk.fn = cb_field; kk.p = n; kk.r = k;
+        return ev(rt, n->a, env, v, path, &kk);
+    case Q_INDEX:
+        kk.fn = cb_index_term; kk.p = n; kk.q = env; kk.r = k; kk.s = P(v);
+        return ev(rt, n->a, env, v, path, &kk);
+    case Q_SLICE:
+        kk.fn = cb_slice_term; kk.p = n; kk.q = env; kk.r = k; kk.s = P(v);
+        return ev(rt, n->a, env, v, path, &kk);
+    case Q_ITER:
+        kk.fn = cb_iter; kk.r = k;
+        return ev(rt, n->a, env, v, path, &kk);
+    case Q_TRYQ: case Q_TRY: return ev_try(rt, n, env, v, path, k);
+    case Q_PIPE:
+        kk.fn = cb_pipe; kk.p = n->b; kk.q = env; kk.r = k;
+        return ev(rt, n->a, env, v, path, &kk);
+    case Q_COMMA:
+        rc = ev(rt, n->a, env, v, path, k);
+        if (rc) return rc;
+        return ev(rt, n->b, env, v, path, k);
+    case Q_ALT: {
+        jq_guard g;
+        g.cnt = 0; g.down = 0;
+        kk.fn = cb_alt_a; kk.q = &g; kk.r = k;
+        rc = ev(rt, n->a, env, v, path, &kk);
+        if (rc == R_ERR && !g.down) { rt->errv = 0; rc = R_OK; }
+        if (rc) return rc;
+        if (g.cnt == 0) return ev(rt, n->b, env, v, path, k);
+        return R_OK;
+    }
+    case Q_ARITH: case Q_CMP:
+        kk.fn = cb_arith_b; kk.p = n; kk.q = env; kk.r = k; kk.s = P(v); kk.n = path ? 1 : 0;
+        return ev(rt, n->b, env, v, 0, &kk);
+    case Q_AND: case Q_OR:
+        kk.fn = cb_andor_a; kk.p = n; kk.q = env; kk.r = k; kk.s = P(v); kk.n = path ? 1 : 0;
+        return ev(rt, n->a, env, v, 0, &kk);
+    case Q_NEG:
+        kk.fn = cb_neg; kk.r = k; kk.n = path ? 1 : 0;
+        return ev(rt, n->a, env, v, 0, &kk);
+    case Q_IF:
+        kk.fn = cb_if; kk.p = n; kk.q = env; kk.r = k; kk.s = P(v); kk.t = path;
+        return ev(rt, n->a, env, v, 0, &kk);
+    case Q_VAR: {
+        jq_env *e = env_find(env, n->s);
+        if (e) return EMIT(rt, k, e->val, np(path));
+        {
+            jq_env *g = env_find(rt->prog->globals, n->s);
+            char m[100];
+            if (g) return EMIT(rt, k, g->val, np(path));
+            tx_snprintf(m, sizeof m, "$%s is not defined", n->s);
+            return err_msg(rt, m);
+        }
+    }
+    case Q_AS:
+        kk.fn = cb_as; kk.p = n; kk.q = env; kk.r = k; kk.s = P(v); kk.t = path;
+        return ev(rt, n->a, env, v, 0, &kk);
+    case Q_OBJ: {
+        jq_obctx c; c.n = n; c.env = env; c.v = v; c.out = k; c.flag = path ? 1 : 0;
+        return ob_step(rt, &c, 0, mk_obj(rt));
+    }
+    case Q_ARR: {
+        js_val *a = mk_arr(rt);
+        if (n->a) { rc = collect(rt, n->a, env, v, a); if (rc) return rc; }
+        return EMIT(rt, k, a, np(path));
+    }
+    case Q_STR: {
+        jq_strctx c; jq_buf empty; empty.p = 0; empty.n = 0; empty.cap = 0;
+        c.n = n; c.env = env; c.v = v; c.out = k; c.flag = path ? 1 : 0;
+        return str_step(rt, &c, n->nlist - 1, &empty);
+    }
+    case Q_FMT: {
+        const js_val *r;
+        rc = fmt_apply(rt, n->s, v, &r);
+        if (rc) return rc;
+        return EMIT(rt, k, r, np(path));
+    }
+    case Q_ASSIGN: return ev_assign(rt, n, env, v, path, k);
+    case Q_REDUCE:
+        kk.fn = cb_red_init; kk.p = n; kk.q = env; kk.r = k; kk.s = P(v); kk.n = path ? 1 : 0;
+        return ev(rt, n->b, env, v, 0, &kk);
+    case Q_FOREACH:
+        kk.fn = cb_fe_init; kk.p = n; kk.q = env; kk.r = k; kk.s = P(v); kk.n = path ? 1 : 0;
+        return ev(rt, n->b, env, v, 0, &kk);
+    case Q_CALL: return ev_call(rt, n, env, v, path, k);
+    }
+    return err_msg(rt, "internal error: unknown node");
+}
+enum {
+    B_empty_0, B_not_0, B_length_0, B_utf8bytelength_0, B_keys_0, B_keys_unsorted_0,
+    B_values_0, B_nulls_0, B_booleans_0, B_numbers_0, B_strings_0, B_arrays_0,
+    B_objects_0, B_iterables_0, B_scalars_0, B_add_0, B_any_0, B_all_0,
+    B_reverse_0, B_sort_0, B_unique_0, B_min_0, B_max_0, B_first_0,
+    B_last_0, B_flatten_0, B_to_entries_0, B_from_entries_0, B_tostring_0, B_tonumber_0,
+    B_tojson_0, B_fromjson_0, B_type_0, B_floor_0, B_ceil_0, B_round_0,
+    B_sqrt_0, B_fabs_0, B_abs_0, B_trunc_0, B_log_0, B_log2_0,
+    B_log10_0, B_exp_0, B_exp2_0, B_sin_0, B_cos_0, B_tan_0,
+    B_ascii_downcase_0, B_ascii_upcase_0, B_explode_0, B_implode_0, B_trim_0, B_ltrim_0,
+    B_rtrim_0, B_transpose_0, B_recurse_0, B_env_0, B_halt_0, B_halt_error_0,
+    B_infinite_0, B_nan_0, B_isinfinite_0, B_isnan_0, B_isnormal_0, B_paths_0,
+    B_paths_1, B_error_0, B_toarray_0, B_select_1, B_map_1, B_map_values_1,
+    B_path_1, B_del_1, B_has_1, B_in_1, B_contains_1, B_inside_1,
+    B_startswith_1, B_endswith_1, B_ltrimstr_1, B_rtrimstr_1, B_split_1, B_join_1,
+    B_test_1, B_sort_by_1, B_group_by_1, B_unique_by_1, B_min_by_1, B_max_by_1,
+    B_with_entries_1, B_first_1, B_last_1, B_any_1, B_all_1, B_recurse_1,
+    B_range_1, B_error_1, B_getpath_1, B_flatten_1, B_index_1, B_rindex_1,
+    B_indices_1, B_isempty_1, B_nth_1, B_walk_1, B_halt_error_1, B_delpaths_1,
+    B_limit_2, B_nth_2, B_test_2, B_sub_2, B_gsub_2, B_sub_3,
+    B_gsub_3, B_any_2, B_all_2, B_pow_2, B_setpath_2, B_range_2,
+    B_range_3
+};
+static const char *g_bi_names[] = {
+    "empty/0", "not/0", "length/0", "utf8bytelength/0", "keys/0", "keys_unsorted/0",
+    "values/0", "nulls/0", "booleans/0", "numbers/0", "strings/0", "arrays/0",
+    "objects/0", "iterables/0", "scalars/0", "add/0", "any/0", "all/0",
+    "reverse/0", "sort/0", "unique/0", "min/0", "max/0", "first/0",
+    "last/0", "flatten/0", "to_entries/0", "from_entries/0", "tostring/0", "tonumber/0",
+    "tojson/0", "fromjson/0", "type/0", "floor/0", "ceil/0", "round/0",
+    "sqrt/0", "fabs/0", "abs/0", "trunc/0", "log/0", "log2/0",
+    "log10/0", "exp/0", "exp2/0", "sin/0", "cos/0", "tan/0",
+    "ascii_downcase/0", "ascii_upcase/0", "explode/0", "implode/0", "trim/0", "ltrim/0",
+    "rtrim/0", "transpose/0", "recurse/0", "env/0", "halt/0", "halt_error/0",
+    "infinite/0", "nan/0", "isinfinite/0", "isnan/0", "isnormal/0", "paths/0",
+    "paths/1", "error/0", "toarray/0", "select/1", "map/1", "map_values/1",
+    "path/1", "del/1", "has/1", "in/1", "contains/1", "inside/1",
+    "startswith/1", "endswith/1", "ltrimstr/1", "rtrimstr/1", "split/1", "join/1",
+    "test/1", "sort_by/1", "group_by/1", "unique_by/1", "min_by/1", "max_by/1",
+    "with_entries/1", "first/1", "last/1", "any/1", "all/1", "recurse/1",
+    "range/1", "error/1", "getpath/1", "flatten/1", "index/1", "rindex/1",
+    "indices/1", "isempty/1", "nth/1", "walk/1", "halt_error/1", "delpaths/1",
+    "limit/2", "nth/2", "test/2", "sub/2", "gsub/2", "sub/3",
+    "gsub/3", "any/2", "all/2", "pow/2", "setpath/2", "range/2",
+    "range/3"
+};
+enum { B_COUNT = 121 };
+static const char *g_unsupported[] = {
+    "input", "inputs", "debug", "stderr", "input_filename", "input_line_number", "splits", "while", "until", "repeat",
+    "combinations", "todate", "fromdate", "now", "mktime", "gmtime", "localtime", "strftime", "strptime", "strflocaltime",
+    "date", "dateadd", "datesub", "tostream", "fromstream", "truncate_stream", "match", "capture", "scan", "ascii",
+    "builtins", "pick", "have_literal_numbers", "significand", "gamma", "lgamma", "frexp", "modf", "ldexp", "scalb",
+    "nearbyint", "logb", "get_search_list", "IN", "INDEX", "GROUP", "UNIQUE_BY", "atan2", "atan", "asin", "acos",
+    "sinh", "cosh", "tanh", "cbrt", "pow10", "base32", "base32d", 0
+};
+static int jq_find_builtin(const char *name, long nargs) {
+    char key[96]; long i;
+    tx_snprintf(key, sizeof key, "%s/%ld", name, nargs);
+    for (i = 0; i < B_COUNT; i++) if (strcmp(g_bi_names[i], key) == 0) return (int)i;
+    return -1;
+}
+static int jq_unsupported_name(const char *name) {
+    long i;
+    for (i = 0; g_unsupported[i]; i++) if (strcmp(g_unsupported[i], name) == 0) return 1;
+    return 0;
+}
+
+/* ---- regular expressions (POSIX ERE with \d \w \s shorthands) ---- */
+static void rx_prepare(const char *s, long n, jq_buf *out) {
+    long i; int inb = 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '\\' && i + 1 < n) {
+            char d = s[i + 1];
+            const char *rep = 0; int neg = 0;
+            if (d == 'd') rep = "0-9"; else if (d == 'D') { rep = "0-9"; neg = 1; }
+            else if (d == 'w') rep = "A-Za-z0-9_"; else if (d == 'W') { rep = "A-Za-z0-9_"; neg = 1; }
+            else if (d == 's') rep = " \t\n\r\f\v"; else if (d == 'S') { rep = " \t\n\r\f\v"; neg = 1; }
+            if (rep) {
+                if (inb && !neg) jb_z(out, rep);
+                else if (!inb) { jb_ch(out, '['); if (neg) jb_ch(out, '^'); jb_z(out, rep); jb_ch(out, ']'); }
+                else jb_z(out, rep);
+                i++; continue;
+            }
+            if (d == 't') { jb_ch(out, '\t'); i++; continue; }
+            if (d == 'n') { jb_ch(out, '\n'); i++; continue; }
+            jb_ch(out, c); jb_ch(out, d); i++; continue;
+        }
+        if (!inb && c == '(' && i + 2 < n && s[i + 1] == '?' && (s[i + 2] == ':' || (s[i + 2] == '<' && i + 3 < n && s[i + 3] != '=' && s[i + 3] != '!') || s[i + 2] == 'P')) {
+            long j = i + 2;
+            if (s[j] == ':') { jb_ch(out, '('); i = j; continue; }
+            if (s[j] == 'P') j++;
+            while (j < n && s[j] != '>') j++;
+            jb_ch(out, '('); i = j; continue;
+        }
+        if (!inb && c == '[') { inb = 1; jb_ch(out, c); if (i + 1 < n && s[i + 1] == '^') { jb_ch(out, '^'); i++; } if (i + 1 < n && s[i + 1] == ']') { jb_ch(out, ']'); i++; } continue; }
+        if (inb && c == '[' && i + 1 < n && s[i + 1] == ':') {          /* [:class:] */
+            long j = i + 2;
+            while (j + 1 < n && !(s[j] == ':' && s[j + 1] == ']')) j++;
+            if (j + 1 < n) { jb_put(out, s + i, j + 2 - i); i = j + 1; continue; }
+        }
+        if (inb && c == ']') inb = 0;
+        jb_ch(out, c);
+    }
+}
+static int rx_load(jq_rt *rt, const js_val *re, int icase, void **prog, void **work, long *worksz) {
+    jq_buf pb; long cap, rc = RX_E_NOMEM; char err[160];
+    if (rt->rx_prog && rt->rx_flags == icase && rt->rx_patlen == re->slen && mm_same(rt->rx_pat, re->s, re->slen)) {
+        *prog = rt->rx_prog; *work = rt->rx_work; *worksz = rt->rx_worksz; return R_OK;
+    }
+    if (rt->rx_prog) { mm_free(rt->rx_prog); mm_free(rt->rx_work); mm_free(rt->rx_pat); rt->rx_prog = 0; rt->rx_work = 0; rt->rx_pat = 0; }
+    pb.p = 0; pb.n = 0; pb.cap = 0;
+    rx_prepare(re->s, re->slen, &pb);
+    for (cap = 2048 + 96 * pb.n; cap <= (1L << 26); cap *= 2) {
+        rt->rx_prog = mm_alloc(cap);
+        rc = rx_compile_ere(pb.p ? pb.p : "", pb.n, icase ? RX_ICASE : 0, rt->rx_prog, cap, err, sizeof err);
+        if (rc != RX_E_NOMEM) break;
+        mm_free(rt->rx_prog); rt->rx_prog = 0;
+    }
+    jq_buf_free(&pb);
+    if (rc <= 0 || !rt->rx_prog) {
+        char m[300];
+        if (rt->rx_prog) { mm_free(rt->rx_prog); rt->rx_prog = 0; }
+        tx_snprintf(m, sizeof m, "%.100s (at offset 0) is not a valid regex: %s", re->s, rc <= 0 ? err : "too large");
+        return err_msg(rt, m);
+    }
+    rt->rx_worksz = rx_work_size(rt->rx_prog);
+    rt->rx_work = mm_alloc(rt->rx_worksz);
+    rt->rx_pat = (char *)mm_alloc(re->slen + 1); mm_copy(rt->rx_pat, re->slen + 1, re->s, re->slen);
+    rt->rx_patlen = re->slen; rt->rx_flags = icase;
+    *prog = rt->rx_prog; *work = rt->rx_work; *worksz = rt->rx_worksz;
+    return R_OK;
+}
+static int has_flag(const js_val *f, char c) {
+    long i;
+    if (!f || f->kind != JS_STR) return 0;
+    for (i = 0; i < f->slen; i++) if (f->s[i] == c) return 1;
+    return 0;
+}
+
+/* ---- builtins ---- */
+typedef struct { jn *n; jq_env *env; const js_val *v; js_val *path; jq_k *out; const js_val *a[4]; } jq_call;
+static int bval(jq_rt *rt, jq_call *c);
+static int call_args(jq_rt *rt, jq_call *c, long i);
+static int cb_call_arg(jq_rt *rt, jq_k *k, const js_val *av, js_val *ap) {
+    jq_call *c = (jq_call *)k->p;
+    c->a[k->n] = av;
+    return call_args(rt, c, k->n + 1);
+}
+static int call_args(jq_rt *rt, jq_call *c, long i) {
+    jq_k kk;
+    if (i >= c->n->nlist) return bval(rt, c);
+    kk.fn = cb_call_arg; kk.p = c; kk.n = i;
+    return ev(rt, c->n->list[i], c->env, c->v, 0, &kk);
+}
+static int out1(jq_rt *rt, jq_call *c, const js_val *r) { return EMIT(rt, c->out, r, np(c->path)); }
+static int out_num(jq_rt *rt, jq_call *c, double d) { return out1(rt, c, mk_num(rt, d)); }
+static int out_str(jq_rt *rt, jq_call *c, const char *s, long n) { return out1(rt, c, mk_str(rt, s, n)); }
+
+static int to_entries_val(jq_rt *rt, const js_val *v, const js_val **out) {
+    js_val *r = mk_arr(rt); long i;
+    if (v->kind == JS_OBJ) {
+        for (i = 0; i < v->n; i++) {
+            js_val *e = js_mk_obj();
+            js_obj_set(e, "key", js_mk_str(v->keys[i], v->klens[i]));
+            js_obj_set(e, "value", own(v->items[i]));
+            arr_add_new(r, e);
+        }
+    } else if (v->kind == JS_ARR) {
+        for (i = 0; i < v->n; i++) {
+            js_val *e = js_mk_obj();
+            js_obj_set(e, "key", js_mk_num((double)i));
+            js_obj_set(e, "value", own(v->items[i]));
+            arr_add_new(r, e);
+        }
+    } else return err_one(rt, v, "has no keys");
+    *out = r;
+    return R_OK;
+}
+static const js_val *getkey(const js_val *o, const char *k, int *has) {
+    long i, kn = (long)strlen(k);
+    if (o->kind != JS_OBJ) { *has = 0; return 0; }
+    for (i = 0; i < o->n; i++) if (o->klens[i] == kn && mm_same(o->keys[i], k, kn)) { *has = 1; return o->items[i]; }
+    *has = 0; return 0;
+}
+static int from_entries_val(jq_rt *rt, const js_val *v, const js_val **out) {
+    js_val *r = mk_obj(rt); long i;
+    static const char *kn[] = { "key", "k", "name", "Name", "K", "Key", 0 };
+    static const char *vn[] = { "value", "v", "Value", "V", 0 };
+    if (v->kind != JS_ARR && v->kind != JS_OBJ) return err_one(rt, v, "has no keys");
+    for (i = 0; i < v->n; i++) {
+        const js_val *e = v->items[i], *key = 0, *val = 0;
+        int has, j;
+        js_val *ks;
+        if (e->kind != JS_OBJ) {
+            char m[100], d[16]; trunc_dump(e, 15, d);
+            tx_snprintf(m, sizeof m, "Cannot index %s with \"key\"", tname(e));
+            return err_msg(rt, m);
+        }
+        for (j = 0; kn[j]; j++) { const js_val *x = getkey(e, kn[j], &has); if (has && x->kind != JS_NULL && !(x->kind == JS_BOOL && !x->b && j > 0)) { key = x; break; } if (has && j == 0 && x->kind == JS_BOOL) { key = x; break; } }
+        for (j = 0; vn[j]; j++) { const js_val *x = getkey(e, vn[j], &has); if (has) { val = x; break; } }
+        if (!key) key = rt->vnull;
+        if (!val) val = rt->vnull;
+        if (key->kind == JS_STR) ks = (js_val *)key;
+        else if (key->kind == JS_NULL) ks = mk_str(rt, "null", 4);
+        else ks = tojson_val(rt, key);
+        js_obj_putn(r, ks->s, ks->slen, own(val));
+    }
+    *out = r;
+    return R_OK;
+}
+typedef struct { jq_k *out; long id; long count; long want; int mode; const js_val *last; js_val *lastp; int got; } jq_lim;
+static int cb_limit(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    jq_lim *l = (jq_lim *)k->p; int rc;
+    l->count++;
+    if (l->mode == 0) {                                  /* limit / first: emit up to WANT */
+        rc = EMIT(rt, l->out, v, path);
+        if (rc) return rc;
+        if (l->count >= l->want) { rt->stopid = l->id; return R_STOP; }
+        return R_OK;
+    }
+    if (l->mode == 1) {                                  /* nth: emit the WANT-th (0-based) */
+        if (l->count - 1 == l->want) {
+            rc = EMIT(rt, l->out, v, path);
+            if (rc) return rc;
+            rt->stopid = l->id; return R_STOP;
+        }
+        return R_OK;
+    }
+    l->last = v; l->lastp = path; l->got = 1;            /* last */
+    return R_OK;
+}
+static int run_lim(jq_rt *rt, jn *f, jq_env *env, const js_val *v, js_val *path, jq_k *out, long want, int mode) {
+    jq_lim l; jq_k kk; int rc;
+    l.out = out; l.id = ++rt->nextid; l.count = 0; l.want = want; l.mode = mode; l.last = 0; l.lastp = 0; l.got = 0;
+    kk.fn = cb_limit; kk.p = &l;
+    rc = ev(rt, f, env, v, path, &kk);
+    if (rc == R_STOP && rt->stopid == l.id) rc = R_OK;
+    if (rc) return rc;
+    if (mode == 2 && l.got) return EMIT(rt, out, l.last, l.lastp);
+    return R_OK;
+}
+static int cb_recf(jq_rt *rt, jq_k *k, const js_val *v, js_val *path);
+static int rec_f(jq_rt *rt, jn *f, jq_env *env, const js_val *v, js_val *path, jq_k *out) {
+    jq_k kk; int rc;
+    rc = EMIT(rt, out, v, path);
+    if (rc) return rc;
+    kk.fn = cb_recf; kk.p = f; kk.q = env; kk.r = out;
+    return ev(rt, f, env, v, path, &kk);
+}
+static int cb_recf(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) { return rec_f(rt, (jn *)k->p, (jq_env *)k->q, v, path, (jq_k *)k->r); }
+static int cb_sel(jq_rt *rt, jq_k *k, const js_val *cv, js_val *cp) {
+    jq_call *c = (jq_call *)k->p;
+    if (!truthy(cv)) return R_OK;
+    return EMIT(rt, c->out, c->v, c->path);
+}
+typedef struct { int found; long id; int want; } jq_scan;
+static int cb_scan(jq_rt *rt, jq_k *k, const js_val *v, js_val *p) {
+    jq_scan *s = (jq_scan *)k->p;
+    if (truthy(v) == s->want) { s->found = 1; rt->stopid = s->id; return R_STOP; }
+    return R_OK;
+}
+static int cond_scan(jq_rt *rt, jn *cond, jq_env *env, const js_val *v, int want, int *found) {
+    jq_scan s; jq_k kk; int rc;
+    s.found = 0; s.id = ++rt->nextid; s.want = want;
+    kk.fn = cb_scan; kk.p = &s;
+    rc = ev(rt, cond, env, v, 0, &kk);
+    if (rc == R_STOP && rt->stopid == s.id) rc = R_OK;
+    *found = s.found;
+    return rc;
+}
+/* any/all: GEN 0 means the elements of the input; COND 0 means the element itself */
+static int anyall(jq_rt *rt, jq_call *c, jn *gen, jn *cond, int isall) {
+    js_val *elems = mk_arr(rt); long i; int rc, found = 0;
+    if (gen) { rc = collect(rt, gen, c->env, c->v, elems); if (rc) return rc; }
+    else if (c->v->kind == JS_ARR || c->v->kind == JS_OBJ) { for (i = 0; i < c->v->n; i++) arr_add(elems, c->v->items[i]); }
+    else if (c->v->kind != JS_NULL || 1) { jq_k kk; kk.fn = cb_collect; kk.p = elems; rc = iter_value(rt, c->v, 0, &kk); if (rc) return rc; }
+    for (i = 0; i < elems->n && !found; i++) {
+        const js_val *e = elems->items[i];
+        if (!cond) { if (truthy(e) == !isall) found = 1; }
+        else { rc = cond_scan(rt, cond, c->env, e, !isall, &found); if (rc) return rc; }
+    }
+    return out1(rt, c, mk_bool(rt, isall ? !found : found));
+}
+/* sort_by / group_by / unique_by / min_by / max_by */
+static int by_op(jq_rt *rt, jq_call *c, int which) {
+    const js_val *v = c->v; long n, i, j; jq_kv *kv; int rc; js_val *res;
+    if (v->kind != JS_ARR) {
+        char d[16], m[140]; trunc_dump(v, 15, d);
+        tx_snprintf(m, sizeof m, "Cannot index %s with number", tname(v));
+        return err_msg(rt, m);
+    }
+    n = v->n;
+    kv = (jq_kv *)mm_alloc((n ? n : 1) * (long)sizeof(jq_kv));
+    for (i = 0; i < n; i++) {
+        js_val *ka = mk_arr(rt);
+        rc = collect(rt, c->n->list[0], c->env, v->items[i], ka);
+        if (rc) { mm_free(kv); return rc; }
+        kv[i].key = ka; kv[i].val = v->items[i];
+    }
+    if (which == 3 || which == 4) {          /* min_by, max_by */
+        long best = 0;
+        for (i = 1; i < n; i++) {
+            int cm = jq_cmp(kv[i].key, kv[best].key);
+            if (which == 3 ? cm < 0 : cm >= 0) best = i;
+        }
+        rc = n ? out1(rt, c, kv[best].val) : out1(rt, c, rt->vnull);
+        mm_free(kv);
+        return rc;
+    }
+    jq_kvsort(kv, n);
+    res = mk_arr(rt);
+    if (which == 0) { for (i = 0; i < n; i++) arr_add(res, kv[i].val); }
+    else {
+        for (i = 0; i < n; i = j) {
+            js_val *grp = which == 1 ? js_mk_arr() : 0;
+            for (j = i; j < n && jq_cmp(kv[j].key, kv[i].key) == 0; j++) if (grp) arr_add(grp, kv[j].val);
+            if (which == 1) arr_add_new(res, grp); else arr_add(res, kv[i].val);
+        }
+    }
+    mm_free(kv);
+    return out1(rt, c, res);
+}
+static int cb_pathout(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    jq_call *c = (jq_call *)k->p;
+    if (!path || path == BADPATH) return err_badpath(rt, v);
+    return out1(rt, c, path);
+}
+static int cb_paths_all(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    jq_call *c = (jq_call *)k->p;
+    if (path->n == 0) return R_OK;
+    return out1(rt, c, path);
+}
+static int cb_paths_f(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    jq_call *c = (jq_call *)k->p; int rc; long i; js_val *outs = mk_arr(rt);
+    if (path->n == 0) return R_OK;
+    rc = collect(rt, c->n->list[0], c->env, v, outs);
+    if (rc) return rc;
+    for (i = 0; i < outs->n; i++) if (truthy(outs->items[i])) { rc = out1(rt, c, path); if (rc) return rc; }
+    return R_OK;
+}
+static int walk_rec(jq_rt *rt, jn *f, jq_env *env, const js_val *v, jq_k *out);
+typedef struct { jn *f; jq_env *env; jq_k *out; } jq_walk;
+static int cb_walk_collect(jq_rt *rt, jq_k *k, const js_val *v, js_val *p) { arr_add((js_val *)k->p, v); return R_OK; }
+static int walk_rec(jq_rt *rt, jn *f, jq_env *env, const js_val *v, jq_k *out) {
+    const js_val *nv = v; long i; int rc;
+    if (v->kind == JS_ARR) {
+        js_val *r = mk_arr(rt); jq_k kk;
+        for (i = 0; i < v->n; i++) {
+            kk.fn = cb_walk_collect; kk.p = r;
+            rc = walk_rec(rt, f, env, v->items[i], &kk);
+            if (rc) return rc;
+        }
+        nv = r;
+    } else if (v->kind == JS_OBJ) {
+        js_val *r = mk_obj(rt); jq_k kk;
+        for (i = 0; i < v->n; i++) {
+            js_val *tmp = mk_arr(rt);
+            kk.fn = cb_walk_collect; kk.p = tmp;
+            rc = walk_rec(rt, f, env, v->items[i], &kk);
+            if (rc) return rc;
+            if (tmp->n) js_obj_setn(r, v->keys[i], v->klens[i], own(tmp->items[0]));
+        }
+        nv = r;
+    }
+    return ev(rt, f, env, nv, 0, out);
+}
+static int cb_getpath_arg(jq_rt *rt, jq_k *k, const js_val *pv, js_val *pp) {
+    jq_call *c = (jq_call *)k->p; const js_val *r; int rc; js_val *np2 = c->path; long i;
+    if (pv->kind != JS_ARR) return err_msg(rt, "Path must be specified as an array");
+    if (c->path == BADPATH) return err_badpath(rt, c->v);
+    rc = jq_getp(rt, c->v, pv, 0, &r);
+    if (rc) return rc;
+    if (np2) for (i = 0; i < pv->n; i++) np2 = pext(rt, np2, pv->items[i]);
+    return EMIT(rt, c->out, r, np2);
+}
+static int cb_pathnode(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) { return R_OK; }
+static int range_emit(jq_rt *rt, jq_call *c, double from, double upto, double by) {
+    double x; int rc;
+    if (by > 0) { for (x = from; x < upto; x += by) { rc = out_num(rt, c, x); if (rc) return rc; } }
+    else if (by < 0) { for (x = from; x > upto; x += by) { rc = out_num(rt, c, x); if (rc) return rc; } }
+    else if (from < upto) { for (;;) { rc = out_num(rt, c, from); if (rc) return rc; } }
+    return R_OK;
+}
+static int ev_call(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k) {
+    jq_call c; jq_k kk; int rc; long i;
+    c.n = n; c.env = env; c.v = v; c.path = path; c.out = k;
+    switch (n->sub) {
+    case B_empty_0: return R_OK;
+    case B_select_1:
+        kk.fn = cb_sel; kk.p = &c;
+        return ev(rt, n->list[0], env, v, 0, &kk);
+    case B_values_0: return v->kind != JS_NULL ? EMIT(rt, k, v, path) : R_OK;
+    case B_nulls_0: return v->kind == JS_NULL ? EMIT(rt, k, v, path) : R_OK;
+    case B_booleans_0: return v->kind == JS_BOOL ? EMIT(rt, k, v, path) : R_OK;
+    case B_numbers_0: return v->kind == JS_NUM ? EMIT(rt, k, v, path) : R_OK;
+    case B_strings_0: return v->kind == JS_STR ? EMIT(rt, k, v, path) : R_OK;
+    case B_arrays_0: return v->kind == JS_ARR ? EMIT(rt, k, v, path) : R_OK;
+    case B_objects_0: return v->kind == JS_OBJ ? EMIT(rt, k, v, path) : R_OK;
+    case B_iterables_0: return (v->kind == JS_ARR || v->kind == JS_OBJ) ? EMIT(rt, k, v, path) : R_OK;
+    case B_scalars_0: return (v->kind != JS_ARR && v->kind != JS_OBJ) ? EMIT(rt, k, v, path) : R_OK;
+    case B_recurse_0: return rec_walk(rt, v, path, k);
+    case B_recurse_1: return rec_f(rt, n->list[0], env, v, path, k);
+    case B_map_1: {
+        js_val *r = mk_arr(rt); jq_k ck;
+        ck.fn = cb_collect; ck.p = r;
+        {   /* map(f) = [.[] | f] */
+            js_val *elems = mk_arr(rt); jq_k ik;
+            ik.fn = cb_collect; ik.p = elems;
+            rc = iter_value(rt, v, 0, &ik);
+            if (rc) return rc;
+            for (i = 0; i < elems->n; i++) {
+                rc = ev(rt, n->list[0], env, v->kind == JS_ARR ? v->items[i] : v->items[i], 0, &ck);
+                if (rc) return rc;
+            }
+        }
+        return EMIT(rt, k, r, np(path));
+    }
+    case B_map_values_1: {
+        js_val *r; const js_val *o; int got;
+        if (v->kind != JS_ARR && v->kind != JS_OBJ) { jq_k ik; ik.fn = cb_pathnode; return iter_value(rt, v, 0, &ik); }
+        r = v->kind == JS_ARR ? mk_arr(rt) : mk_obj(rt);
+        for (i = 0; i < v->n; i++) {
+            rc = first_out(rt, n->list[0], env, v->items[i], &o, &got);
+            if (rc) return rc;
+            if (!got) continue;
+            if (v->kind == JS_ARR) arr_add(r, o); else js_obj_setn(r, v->keys[i], v->klens[i], own(o));
+        }
+        return EMIT(rt, k, r, np(path));
+    }
+    case B_path_1:
+        kk.fn = cb_pathout; kk.p = &c;
+        return ev(rt, n->list[0], env, v, mk_arr(rt), &kk);
+    case B_paths_0:
+        kk.fn = cb_paths_all; kk.p = &c;
+        return rec_walk(rt, v, mk_arr(rt), &kk);
+    case B_paths_1:
+        kk.fn = cb_paths_f; kk.p = &c;
+        return rec_walk(rt, v, mk_arr(rt), &kk);
+    case B_del_1: {
+        js_val *ps = mk_arr(rt), *root;
+        rc = collect_paths(rt, n->list[0], env, v, ps);
+        if (rc) return rc;
+        root = delpaths_clone(rt, v, ps, &rc);
+        if (rc) { js_free(root); return rc; }
+        return EMIT(rt, k, A(rt, root), np(path));
+    }
+    case B_first_1: return run_lim(rt, n->list[0], env, v, path, k, 1, 0);
+    case B_last_1: return run_lim(rt, n->list[0], env, v, path, k, 0, 2);
+    case B_limit_2: {
+        js_val *ns = mk_arr(rt);
+        rc = collect(rt, n->list[0], env, v, ns);
+        if (rc) return rc;
+        for (i = 0; i < ns->n; i++) {
+            double d = ns->items[i]->kind == JS_NUM ? ns->items[i]->num : 0;
+            if (ns->items[i]->kind != JS_NUM) return err_msg(rt, "Invalid limit count");
+            if (d == 0) continue;
+            rc = run_lim(rt, n->list[1], env, v, path, k, d < 0 ? (1L << 60) : (long)d, 0);
+            if (rc) return rc;
+        }
+        return R_OK;
+    }
+    case B_nth_2: {
+        js_val *ns = mk_arr(rt);
+        rc = collect(rt, n->list[0], env, v, ns);
+        if (rc) return rc;
+        for (i = 0; i < ns->n; i++) {
+            if (ns->items[i]->kind != JS_NUM) return err_msg(rt, "Invalid nth count");
+            if (ns->items[i]->num < 0) return err_msg(rt, "Out of bounds negative array index");
+            rc = run_lim(rt, n->list[1], env, v, path, k, (long)ns->items[i]->num, 1);
+            if (rc) return rc;
+        }
+        return R_OK;
+    }
+    case B_isempty_1: {
+        const js_val *o; int got;
+        rc = first_out(rt, n->list[0], env, v, &o, &got);
+        if (rc) return rc;
+        return EMIT(rt, k, mk_bool(rt, !got), np(path));
+    }
+    case B_any_0: return anyall(rt, &c, 0, 0, 0);
+    case B_all_0: return anyall(rt, &c, 0, 0, 1);
+    case B_any_1: return anyall(rt, &c, 0, n->list[0], 0);
+    case B_all_1: return anyall(rt, &c, 0, n->list[0], 1);
+    case B_any_2: return anyall(rt, &c, n->list[0], n->list[1], 0);
+    case B_all_2: return anyall(rt, &c, n->list[0], n->list[1], 1);
+    case B_sort_by_1: return by_op(rt, &c, 0);
+    case B_group_by_1: return by_op(rt, &c, 1);
+    case B_unique_by_1: return by_op(rt, &c, 2);
+    case B_min_by_1: return by_op(rt, &c, 3);
+    case B_max_by_1: return by_op(rt, &c, 4);
+    case B_with_entries_1: {
+        const js_val *ents, *res; js_val *mapped = mk_arr(rt); jq_k ck;
+        rc = to_entries_val(rt, v, &ents);
+        if (rc) return rc;
+        ck.fn = cb_collect; ck.p = mapped;
+        for (i = 0; i < ents->n; i++) { rc = ev(rt, n->list[0], env, ents->items[i], 0, &ck); if (rc) return rc; }
+        rc = from_entries_val(rt, mapped, &res);
+        if (rc) return rc;
+        return EMIT(rt, k, res, np(path));
+    }
+    case B_walk_1: return walk_rec(rt, n->list[0], env, v, k);
+    case B_getpath_1:
+        kk.fn = cb_getpath_arg; kk.p = &c;
+        return ev(rt, n->list[0], env, v, 0, &kk);
+    case B_error_0: return err_val(rt, v);
+    }
+    return call_args(rt, &c, 0);
+}
+
+static int contains_val(const js_val *a, const js_val *b) {
+    long i, j;
+    if (a->kind == JS_OBJ && b->kind == JS_OBJ) {
+        for (i = 0; i < b->n; i++) {
+            int has; const js_val *x = getkey(a, "", &has); (void)x;
+            for (j = 0; j < a->n; j++) if (a->klens[j] == b->klens[i] && mm_same(a->keys[j], b->keys[i], b->klens[i])) break;
+            if (j >= a->n || !contains_val(a->items[j], b->items[i])) return 0;
+        }
+        return 1;
+    }
+    if (a->kind == JS_ARR && b->kind == JS_ARR) {
+        for (i = 0; i < b->n; i++) {
+            int ok = 0;
+            for (j = 0; j < a->n && !ok; j++) ok = contains_val(a->items[j], b->items[i]);
+            if (!ok) return 0;
+        }
+        return 1;
+    }
+    if (a->kind == JS_STR && b->kind == JS_STR) {
+        if (b->slen == 0) return 1;
+        for (i = 0; i + b->slen <= a->slen; i++) if (mm_same(a->s + i, b->s, b->slen)) return 1;
+        return 0;
+    }
+    return jq_cmp(a, b) == 0;
+}
+static int is_ws(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
+static int need_str(jq_rt *rt, const js_val *v, const char *what) {
+    if (v->kind == JS_STR) return R_OK;
+    return err_msg(rt, what);
+}
+static long str_find(const char *s, long n, const char *t, long tn, long from) {
+    long i;
+    if (tn == 0) return -1;
+    for (i = from; i + tn <= n; i++) if (mm_same(s + i, t, tn)) return i;
+    return -1;
+}
+static int bval(jq_rt *rt, jq_call *c) {
+    const js_val *v = c->v, *a0 = c->a[0], *a1 = c->a[1];
+    long i, j; int rc;
+    switch (c->n->sub) {
+    case B_not_0: return out1(rt, c, mk_bool(rt, !truthy(v)));
+    case B_length_0:
+        if (v->kind == JS_NULL) return out_num(rt, c, 0);
+        if (v->kind == JS_NUM) return out_num(rt, c, v->num < 0 ? -v->num : v->num);
+        if (v->kind == JS_STR) return out_num(rt, c, (double)u8count(v->s, v->slen));
+        if (v->kind == JS_ARR || v->kind == JS_OBJ) return out_num(rt, c, (double)v->n);
+        return err_one(rt, v, "has no length");
+    case B_utf8bytelength_0:
+        if (v->kind != JS_STR) return err_one(rt, v, "only strings have UTF-8 byte length");
+        return out_num(rt, c, (double)v->slen);
+    case B_keys_0: case B_keys_unsorted_0: {
+        js_val *r = mk_arr(rt);
+        if (v->kind == JS_OBJ) {
+            if (c->n->sub == B_keys_0) { long *ix = jq_sorted_keys(v); for (i = 0; i < v->n; i++) arr_add_new(r, js_mk_str(v->keys[ix[i]], v->klens[ix[i]])); mm_free(ix); }
+            else for (i = 0; i < v->n; i++) arr_add_new(r, js_mk_str(v->keys[i], v->klens[i]));
+        } else if (v->kind == JS_ARR) { for (i = 0; i < v->n; i++) arr_add_new(r, js_mk_num((double)i)); }
+        else return err_one(rt, v, "has no keys");
+        return out1(rt, c, r);
+    }
+    case B_add_0: {
+        const js_val *acc = rt->vnull; const js_val *e;
+        int allstr = 1, allarr = 1;
+        if (v->kind == JS_NULL) return out1(rt, c, rt->vnull);
+        if (v->kind != JS_ARR && v->kind != JS_OBJ) { jq_k ik; ik.fn = cb_pathnode; return iter_value(rt, v, 0, &ik); }
+        for (i = 0; i < v->n; i++) { if (v->items[i]->kind != JS_STR) allstr = 0; if (v->items[i]->kind != JS_ARR) allarr = 0; }
+        if (v->n > 1 && allstr) { jq_buf b; b.p = 0; b.n = 0; b.cap = 0; for (i = 0; i < v->n; i++) jb_put(&b, v->items[i]->s, v->items[i]->slen); rc = out_str(rt, c, b.p ? b.p : "", b.n); jq_buf_free(&b); return rc; }
+        if (v->n > 1 && allarr) { js_val *r = mk_arr(rt); for (i = 0; i < v->n; i++) for (j = 0; j < v->items[i]->n; j++) arr_add(r, v->items[i]->items[j]); return out1(rt, c, r); }
+        for (i = 0; i < v->n; i++) { rc = jq_arith(rt, '+', acc, v->items[i], &e); if (rc) return rc; acc = e; }
+        return out1(rt, c, acc);
+    }
+    case B_reverse_0: {
+        js_val *r = mk_arr(rt);
+        if (v->kind == JS_NULL) return out1(rt, c, r);
+        if (v->kind == JS_STR) {
+            jq_buf b; long st; b.p = 0; b.n = 0; b.cap = 0;
+            { long *offs = (long *)mm_alloc((v->slen + 1) * (long)sizeof(long)), cnt = 0, p = 0;
+              while (p < v->slen) { offs[cnt++] = p; u8get(v->s, v->slen, &p); }
+              offs[cnt] = v->slen;
+              for (i = cnt - 1; i >= 0; i--) { st = offs[i]; jb_put(&b, v->s + st, offs[i + 1] - st); }
+              mm_free(offs); }
+            rc = out_str(rt, c, b.p ? b.p : "", b.n); jq_buf_free(&b); return rc;
+        }
+        if (v->kind != JS_ARR) { char m[120], d[16]; trunc_dump(v, 15, d); tx_snprintf(m, sizeof m, "Cannot index %s with number", tname(v)); return err_msg(rt, m); }
+        for (i = v->n - 1; i >= 0; i--) arr_add(r, v->items[i]);
+        return out1(rt, c, r);
+    }
+    case B_sort_0: case B_unique_0: {
+        js_val *r = mk_arr(rt); const js_val **ps;
+        if (v->kind != JS_ARR) return err_one(rt, v, "cannot be sorted, as it is not an array");
+        ps = (const js_val **)mm_alloc((v->n ? v->n : 1) * (long)sizeof(js_val *));
+        for (i = 0; i < v->n; i++) ps[i] = v->items[i];
+        jq_sort_ptrs(ps, v->n);
+        for (i = 0; i < v->n; i++) if (c->n->sub == B_sort_0 || i == 0 || jq_cmp(ps[i], ps[i - 1]) != 0) arr_add(r, ps[i]);
+        mm_free(ps);
+        return out1(rt, c, r);
+    }
+    case B_min_0: case B_max_0: {
+        const js_val *best = rt->vnull;
+        if (v->kind != JS_ARR) return err_one(rt, v, "cannot be iterated over");
+        for (i = 0; i < v->n; i++) {
+            if (i == 0) best = v->items[0];
+            else { int cm = jq_cmp(v->items[i], best); if (c->n->sub == B_min_0 ? cm < 0 : cm >= 0) best = v->items[i]; }
+        }
+        return out1(rt, c, best);
+    }
+    case B_first_0: case B_last_0: {
+        const js_val *r;
+        js_val *ix = mk_num(rt, c->n->sub == B_first_0 ? 0.0 : -1.0);
+        rc = jq_index(rt, v, ix, &r);
+        if (rc) return rc;
+        return out1(rt, c, r);
+    }
+    case B_nth_1: {
+        const js_val *r;
+        rc = jq_index(rt, v, a0, &r);
+        if (rc) return rc;
+        return out1(rt, c, r);
+    }
+    case B_flatten_0: case B_flatten_1: {
+        js_val *r = mk_arr(rt); double depth = c->n->sub == B_flatten_0 ? 1e9 : (a0->kind == JS_NUM ? a0->num : -1);
+        js_val *stack; long sp;
+        if (depth < 0) return err_msg(rt, "flatten depth must not be negative");
+        if (v->kind == JS_OBJ) { js_val *vals = mk_arr(rt); for (i = 0; i < v->n; i++) arr_add(vals, v->items[i]); v = vals; }
+        if (v->kind != JS_ARR) { jq_k ik; ik.fn = cb_pathnode; return iter_value(rt, v, 0, &ik); }
+        /* iterative flatten with explicit (array, index, depth) frames */
+        {
+            const js_val *arrs[130]; long idx[130]; int top = 0;
+            arrs[0] = v; idx[0] = 0; (void)stack; (void)sp;
+            while (top >= 0) {
+                if (idx[top] >= arrs[top]->n) { top--; continue; }
+                {
+                    const js_val *e = arrs[top]->items[idx[top]++];
+                    if (e->kind == JS_ARR && (double)top < depth && top < 128) { top++; arrs[top] = e; idx[top] = 0; }
+                    else arr_add(r, e);
+                }
+            }
+        }
+        return out1(rt, c, r);
+    }
+    case B_to_entries_0: { const js_val *r; rc = to_entries_val(rt, v, &r); if (rc) return rc; return out1(rt, c, r); }
+    case B_from_entries_0: { const js_val *r; rc = from_entries_val(rt, v, &r); if (rc) return rc; return out1(rt, c, r); }
+    case B_tostring_0: return out1(rt, c, tostring_val(rt, v));
+    case B_tojson_0: return out1(rt, c, tojson_val(rt, v));
+    case B_tonumber_0: {
+        char *end; double d; char tmp[64]; long k;
+        if (v->kind == JS_NUM) return out1(rt, c, v);
+        if (v->kind != JS_STR) return err_one(rt, v, "cannot be parsed as a number");
+        k = v->slen;
+        if (k <= 0 || k > 60) { char m[200]; tx_snprintf(m, sizeof m, "Invalid numeric literal at EOF at line 1, column %ld (while parsing '%.60s')", k, v->s); return err_msg(rt, m); }
+        mm_copy(tmp, sizeof tmp, v->s, k); tmp[k] = 0;
+        d = tx_strtod(tmp, &end);
+        if (end == tmp || *end || is_ws((unsigned char)tmp[0])) { char m[200]; tx_snprintf(m, sizeof m, "Invalid numeric literal at EOF at line 1, column %ld (while parsing '%.60s')", k, tmp); return err_msg(rt, m); }
+        {   /* keep the literal text when it is a plain decimal (like a parsed number) */
+            js_val *nv = js_mk_numtext(tmp, k);
+            return out1(rt, c, nv ? A(rt, nv) : mk_num(rt, d));
+        }
+    }
+    case B_fromjson_0: {
+        char e[160], m[300]; js_val *r;
+        if (v->kind != JS_STR) return err_one(rt, v, "only strings can be parsed");
+        r = js_parse_ex(v->s, v->slen, JS_NUMTEXT, 0, 0, e, sizeof e);
+        if (!r) { tx_snprintf(m, sizeof m, "%s (while parsing '%.100s')", e, v->s); return err_msg(rt, m); }
+        return out1(rt, c, A(rt, r));
+    }
+    case B_type_0: return out_str(rt, c, tname(v), -1);
+    case B_floor_0: case B_ceil_0: case B_round_0: case B_sqrt_0: case B_fabs_0: case B_abs_0: case B_trunc_0:
+    case B_log_0: case B_log2_0: case B_log10_0: case B_exp_0: case B_exp2_0: case B_sin_0: case B_cos_0: case B_tan_0: {
+        double x, r;
+        if (v->kind != JS_NUM) return err_one(rt, v, "number required");
+        x = v->num;
+        switch (c->n->sub) {
+        case B_floor_0: r = floor(x); break;
+        case B_ceil_0: r = ceil(x); break;
+        case B_round_0: r = x < 0 ? -floor(-x + 0.5) : floor(x + 0.5); break;
+        case B_sqrt_0: r = sqrt(x); break;
+        case B_fabs_0: case B_abs_0: r = x < 0 ? -x : x; break;
+        case B_trunc_0: r = x < 0 ? ceil(x) : floor(x); break;
+        case B_log_0: r = log(x); break;
+        case B_log2_0: r = log(x) / 0.6931471805599453; break;
+        case B_log10_0: { double k; r = log(x) / 2.302585092994046; k = floor(r + 0.5); if (k >= -300 && k <= 300 && pow(10.0, k) == x) r = k; break; }
+        case B_exp_0: r = exp(x); break;
+        case B_exp2_0: r = pow(2.0, x); break;
+        case B_sin_0: r = sin(x); break;
+        case B_cos_0: r = cos(x); break;
+        default: r = tan(x); break;
+        }
+        return out_num(rt, c, r);
+    }
+    case B_pow_2:
+        if (a0->kind != JS_NUM || a1->kind != JS_NUM) return err_binop(rt, a0, a1, "number required");
+        return out_num(rt, c, pow(a0->num, a1->num));
+    case B_infinite_0: return out_num(rt, c, 1.7976931348623157e308 * 10.0);
+    case B_nan_0: return out_num(rt, c, 0.0 / 0.0 * 1.0);
+    case B_isinfinite_0: if (v->kind != JS_NUM) return err_one(rt, v, "number required"); return out1(rt, c, mk_bool(rt, v->num - v->num != 0 && v->num == v->num));
+    case B_isnan_0: if (v->kind != JS_NUM) return err_one(rt, v, "number required"); return out1(rt, c, mk_bool(rt, v->num != v->num));
+    case B_isnormal_0: if (v->kind != JS_NUM) return err_one(rt, v, "number required"); return out1(rt, c, mk_bool(rt, v->num == v->num && v->num - v->num == 0 && v->num != 0 && (v->num > 2.2250738585072014e-308 || v->num < -2.2250738585072014e-308)));
+    case B_ascii_downcase_0: case B_ascii_upcase_0: {
+        jq_buf b; int up = c->n->sub == B_ascii_upcase_0;
+        if (v->kind != JS_STR) return err_msg(rt, "explode input must be a string");
+        b.p = 0; b.n = 0; b.cap = 0;
+        for (i = 0; i < v->slen; i++) { char ch = v->s[i]; if (up && ch >= 'a' && ch <= 'z') ch -= 32; else if (!up && ch >= 'A' && ch <= 'Z') ch += 32; jb_ch(&b, ch); }
+        rc = out_str(rt, c, b.p ? b.p : "", b.n); jq_buf_free(&b); return rc;
+    }
+    case B_explode_0: {
+        js_val *r = mk_arr(rt); long p = 0;
+        if (v->kind != JS_STR) return err_one(rt, v, "cannot be exploded");
+        while (p < v->slen) arr_add_new(r, js_mk_num((double)u8get(v->s, v->slen, &p)));
+        return out1(rt, c, r);
+    }
+    case B_implode_0: {
+        jq_buf b; b.p = 0; b.n = 0; b.cap = 0;
+        if (v->kind != JS_ARR) return err_msg(rt, "implode input must be an array");
+        for (i = 0; i < v->n; i++) {
+            if (v->items[i]->kind != JS_NUM) { jq_buf_free(&b); return err_one(rt, v->items[i], "can't be imploded, unicode codepoint needs to be numeric"); }
+            u8put(&b, (long)v->items[i]->num);
+        }
+        rc = out_str(rt, c, b.p ? b.p : "", b.n); jq_buf_free(&b); return rc;
+    }
+    case B_trim_0: case B_ltrim_0: case B_rtrim_0: {
+        long s = 0, e;
+        if (v->kind != JS_STR) return err_one(rt, v, "cannot be trimmed");
+        e = v->slen;
+        if (c->n->sub != B_rtrim_0) while (s < e && is_ws((unsigned char)v->s[s])) s++;
+        if (c->n->sub != B_ltrim_0) while (e > s && is_ws((unsigned char)v->s[e - 1])) e--;
+        return out_str(rt, c, v->s + s, e - s);
+    }
+    case B_transpose_0: {
+        js_val *r = mk_arr(rt); long maxn = 0;
+        if (v->kind != JS_ARR) return err_one(rt, v, "cannot be transposed");
+        for (i = 0; i < v->n; i++) { if (v->items[i]->kind != JS_ARR) return err_one(rt, v->items[i], "cannot be transposed"); if (v->items[i]->n > maxn) maxn = v->items[i]->n; }
+        for (j = 0; j < maxn; j++) {
+            js_val *row = js_mk_arr();
+            for (i = 0; i < v->n; i++) { if (j < v->items[i]->n) arr_add(row, v->items[i]->items[j]); else arr_add_new(row, js_mk_null()); }
+            arr_add_new(r, row);
+        }
+        return out1(rt, c, r);
+    }
+    case B_env_0: {
+        jq_env *g = env_find(rt->prog->globals, "ENV");
+        return out1(rt, c, g ? g->val : rt->vnull);
+    }
+    case B_halt_0: rt->halted = 1; rt->halt_code = 0; rt->stopid = -1; return R_STOP;
+    case B_halt_error_0: rt->halted = 1; rt->halt_code = 5; rt->halt_msg = A(rt, own(v)); rt->stopid = -1; return R_STOP;
+    case B_halt_error_1: {
+        if (a0->kind != JS_NUM) return err_msg(rt, "halt_error/1: number required");
+        rt->halted = 1; rt->halt_code = (long)a0->num; rt->halt_msg = A(rt, own(v)); rt->stopid = -1;
+        return R_STOP;
+    }
+    case B_toarray_0: { if (v->kind == JS_ARR) return out1(rt, c, v); { js_val *r = mk_arr(rt); arr_add(r, v); return out1(rt, c, r); } }
+    case B_error_1: return err_val(rt, a0);
+    case B_has_1:
+        if (v->kind == JS_OBJ && a0->kind == JS_STR) { int h; getkey(v, "", &h); for (i = 0; i < v->n; i++) if (v->klens[i] == a0->slen && mm_same(v->keys[i], a0->s, a0->slen)) return out1(rt, c, rt->vtrue); return out1(rt, c, rt->vfalse); }
+        if (v->kind == JS_ARR && a0->kind == JS_NUM) return out1(rt, c, mk_bool(rt, a0->num >= 0 && a0->num < (double)v->n));
+        { char m[140]; tx_snprintf(m, sizeof m, "Cannot check whether %s has a %s key", tname(v), tname(a0)); return err_msg(rt, m); }
+    case B_in_1: {
+        jq_call c2 = *c;
+        c2.v = a0; c2.a[0] = v;
+        c2.n = c->n;
+        if (a0->kind == JS_OBJ && v->kind == JS_STR) { for (i = 0; i < a0->n; i++) if (a0->klens[i] == v->slen && mm_same(a0->keys[i], v->s, v->slen)) return out1(rt, c, rt->vtrue); return out1(rt, c, rt->vfalse); }
+        if (a0->kind == JS_ARR && v->kind == JS_NUM) return out1(rt, c, mk_bool(rt, v->num >= 0 && v->num < (double)a0->n));
+        { char m[140]; tx_snprintf(m, sizeof m, "Cannot check whether %s has a %s key", tname(a0), tname(v)); return err_msg(rt, m); }
+    }
+    case B_contains_1: case B_inside_1: {
+        const js_val *x = c->n->sub == B_contains_1 ? v : a0, *y = c->n->sub == B_contains_1 ? a0 : v;
+        if (jq_rank(x) != jq_rank(y) && !((x->kind == JS_BOOL) && (y->kind == JS_BOOL))) return err_binop(rt, x, y, "cannot have their containment checked");
+        return out1(rt, c, mk_bool(rt, contains_val(x, y)));
+    }
+    case B_startswith_1: case B_endswith_1: {
+        int sw = c->n->sub == B_startswith_1;
+        if (v->kind != JS_STR || a0->kind != JS_STR) return err_msg(rt, sw ? "startswith() requires string inputs" : "endswith() requires string inputs");
+        if (a0->slen > v->slen) return out1(rt, c, rt->vfalse);
+        return out1(rt, c, mk_bool(rt, mm_same(sw ? v->s : v->s + (v->slen - a0->slen), a0->s, a0->slen)));
+    }
+    case B_ltrimstr_1: case B_rtrimstr_1: {
+        int l = c->n->sub == B_ltrimstr_1;
+        if (v->kind != JS_STR || a0->kind != JS_STR || a0->slen > v->slen) return out1(rt, c, v);
+        if (!mm_same(l ? v->s : v->s + (v->slen - a0->slen), a0->s, a0->slen)) return out1(rt, c, v);
+        return out_str(rt, c, l ? v->s + a0->slen : v->s, v->slen - a0->slen);
+    }
+    case B_split_1:
+        if (v->kind != JS_STR || a0->kind != JS_STR) return err_msg(rt, "split input and separator must be strings");
+        return out1(rt, c, str_split(rt, v->s, v->slen, a0->s, a0->slen));
+    case B_join_1: {
+        jq_buf b; b.p = 0; b.n = 0; b.cap = 0;
+        if (v->kind != JS_ARR && v->kind != JS_OBJ) { jq_k ik; ik.fn = cb_pathnode; return iter_value(rt, v, 0, &ik); }
+        if (v->n && a0->kind != JS_STR) return err_binop(rt, v->items[0]->kind == JS_NULL ? a0 : a0, a0, "cannot be added");
+        for (i = 0; i < v->n; i++) {
+            const js_val *e = v->items[i];
+            if (i && a0->kind == JS_STR) jb_put(&b, a0->s, a0->slen);
+            if (e->kind == JS_NULL) continue;
+            if (e->kind == JS_STR) jb_put(&b, e->s, e->slen);
+            else if (e->kind == JS_NUM || e->kind == JS_BOOL) jq_put_val(&b, e, 0, 0, 0);
+            else { jq_buf_free(&b); return err_binop(rt, e->kind == JS_NULL ? e : mk_str(rt, b.p ? b.p : "", b.n), e, "cannot be added"); }
+        }
+        rc = out_str(rt, c, b.p ? b.p : "", b.n); jq_buf_free(&b); return rc;
+    }
+    case B_index_1: case B_rindex_1: case B_indices_1: {
+        js_val *r = mk_arr(rt);
+        if (v->kind == JS_NULL) return out1(rt, c, rt->vnull);
+        if (v->kind == JS_STR && a0->kind == JS_STR) {
+            long p = a0->slen ? 0 : -1;
+            if (a0->slen == 0) return out1(rt, c, c->n->sub == B_indices_1 ? (const js_val *)r : rt->vnull);
+            while ((p = str_find(v->s, v->slen, a0->s, a0->slen, p)) >= 0) { arr_add_new(r, js_mk_num((double)u8count(v->s, p))); p++; }
+        } else if (v->kind == JS_ARR && a0->kind == JS_ARR) {
+            if (a0->n == 0) return out1(rt, c, rt->vnull);
+            for (i = 0; i + a0->n <= v->n; i++) { int ok = 1; for (j = 0; j < a0->n && ok; j++) ok = jq_cmp(v->items[i + j], a0->items[j]) == 0; if (ok) arr_add_new(r, js_mk_num((double)i)); }
+        } else if (v->kind == JS_ARR) {
+            for (i = 0; i < v->n; i++) if (jq_cmp(v->items[i], a0) == 0) arr_add_new(r, js_mk_num((double)i));
+        } else return err_msg(rt, "Cannot determine the indices");
+        if (c->n->sub == B_indices_1) return out1(rt, c, r);
+        if (r->n == 0) return out1(rt, c, rt->vnull);
+        return out1(rt, c, c->n->sub == B_index_1 ? r->items[0] : r->items[r->n - 1]);
+    }
+    case B_test_1: case B_test_2: {
+        void *prog, *work; long wsz;
+        if (v->kind != JS_STR) return err_one(rt, v, "cannot be matched, as it is not a string");
+        if (a0->kind != JS_STR) { char m[60]; tx_snprintf(m, sizeof m, "%s not a string or array", tname(a0)); return err_msg(rt, m); }
+        rc = rx_load(rt, a0, c->n->sub == B_test_2 && has_flag(a1, 'i'), &prog, &work, &wsz);
+        if (rc) return rc;
+        rc = rx_search(prog, v->s, v->slen, 0, 0, 0, work, wsz);
+        return out1(rt, c, mk_bool(rt, rc > 0));
+    }
+    case B_sub_2: case B_gsub_2: case B_sub_3: case B_gsub_3: {
+        void *prog, *work; long wsz, pos = 0, from = 0, caps[2]; jq_buf b;
+        int glob = c->n->sub == B_gsub_2 || c->n->sub == B_gsub_3 || ((c->n->sub == B_sub_3) && has_flag(c->a[2], 'g'));
+        int icase = (c->n->sub == B_sub_3 || c->n->sub == B_gsub_3) && has_flag(c->a[2], 'i');
+        if (v->kind != JS_STR) return err_one(rt, v, "cannot be matched, as it is not a string");
+        if (a0->kind != JS_STR || a1->kind != JS_STR) return err_msg(rt, "sub/gsub: regex and replacement must be strings");
+        rc = rx_load(rt, a0, icase, &prog, &work, &wsz);
+        if (rc) return rc;
+        b.p = 0; b.n = 0; b.cap = 0;
+        while (pos <= v->slen) {
+            long ms, me;
+            rc = rx_search(prog, v->s, v->slen, pos, caps, 1, work, wsz);
+            if (rc <= 0) break;
+            ms = caps[0]; me = caps[1];
+            jb_put(&b, v->s + from, ms - from);
+            jb_put(&b, a1->s, a1->slen);
+            from = me;
+            if (me == ms) { if (ms < v->slen) jb_put(&b, v->s + ms, 1); from = ms + 1; pos = ms + 1; } else pos = me;
+            if (!glob) break;
+        }
+        if (from < v->slen) jb_put(&b, v->s + from, v->slen - from);
+        rc = out_str(rt, c, b.p ? b.p : "", b.n); jq_buf_free(&b); return rc;
+    }
+    case B_range_1:
+        if (a0->kind != JS_NUM) return err_msg(rt, "Range bounds must be numeric");
+        return range_emit(rt, c, 0, a0->num, 1);
+    case B_range_2:
+        if (a0->kind != JS_NUM || a1->kind != JS_NUM) return err_msg(rt, "Range bounds must be numeric");
+        return range_emit(rt, c, a0->num, a1->num, 1);
+    case B_range_3:
+        if (a0->kind != JS_NUM || a1->kind != JS_NUM || c->a[2]->kind != JS_NUM) return err_msg(rt, "Range bounds must be numeric");
+        return range_emit(rt, c, a0->num, a1->num, c->a[2]->num);
+    case B_setpath_2: {
+        js_val *root; int rc2 = R_OK;
+        if (a0->kind != JS_ARR) return err_msg(rt, "Path must be specified as an array");
+        root = own(v);
+        if (a0->n == 0) { js_free(root); return out1(rt, c, a1); }
+        root = jq_setp(rt, root, a0, 0, own(a1), &rc2);
+        if (rc2) { js_free(root); return rc2; }
+        return out1(rt, c, A(rt, root));
+    }
+    case B_delpaths_1: {
+        js_val *root; int rc2 = R_OK;
+        if (a0->kind != JS_ARR) return err_msg(rt, "Paths must be specified as an array");
+        root = delpaths_clone(rt, v, a0, &rc2);
+        if (rc2) { js_free(root); return rc2; }
+        return out1(rt, c, A(rt, root));
+    }
+    }
+    return err_msg(rt, "internal error: builtin not implemented");
+}
+
+/* ---- public API ---- */
+typedef struct jq_status { int halted; long code; jq_buf msg; } jq_status;
+typedef int (*jq_out_fn)(void *ctx, const js_val *out);
+void jq_free(jq_prog *prog);
+jq_prog *jq_compile(const char *src, long len, char *err, long errcap) {
+    jq_ps ps; jq_prog *prog; jn *root;
+    ps.s = src; ps.n = len; ps.i = 0; ps.err = err; ps.errcap = errcap; ps.failed = 0; ps.nodes = 0;
+    if (err && errcap > 0) err[0] = 0;
+    prog = (jq_prog *)mm_zalloc((long)sizeof(jq_prog));
+    ws(&ps);
+    if (ps.i >= ps.n) root = nn(&ps, Q_ID);
+    else {
+        root = p_pipe(&ps);
+        if (!ps.failed && root) { ws(&ps); if (ps.i < ps.n) { perr_at(&ps, "program"); root = 0; } }
+    }
+    prog->nodes = ps.nodes;
+    if (ps.failed || !root) { jq_free(prog); if (err && errcap > 0 && !err[0]) tx_snprintf(err, (size_t)errcap, "syntax error"); return 0; }
+    prog->root = root;
+    return prog;
+}
+void jq_free(jq_prog *prog) {
+    jn *n, *nx; jq_env *e, *en;
+    if (!prog) return;
+    for (n = prog->nodes; n; n = nx) {
+        nx = n->chain;
+        if (n->op == Q_CALL || n->op == Q_VAR || n->op == Q_FIELD || n->op == Q_AS || n->op == Q_REDUCE || n->op == Q_FOREACH) { if (n->s) mm_free(n->s); }
+        if (n->lit) js_free(n->lit);
+        if (n->list) mm_free(n->list);
+        mm_free(n);
+    }
+    for (e = prog->globals; e; e = en) { en = e->next; mm_free((void *)e->name); js_free(e->val); mm_free(e); }
+    mm_free(prog);
+}
+int jq_bind(jq_prog *prog, const char *name, const js_val *val) {
+    jq_env *e = (jq_env *)mm_zalloc((long)sizeof(jq_env)); long l = (long)strlen(name);
+    char *nm = (char *)mm_alloc(l + 1);
+    mm_copy(nm, l + 1, name, l + 1);
+    e->name = nm; e->val = js_clone(val); e->next = prog->globals;
+    prog->globals = e;
+    return 0;
+}
+typedef struct { jq_out_fn fn; void *ctx; } jq_final;
+static int cb_final(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
+    jq_final *f = (jq_final *)k->p;
+    if (f->fn(f->ctx, v)) { rt->stopid = -2; return R_STOP; }
+    return R_OK;
+}
+int jq_run(jq_prog *prog, const js_val *input, jq_out_fn fn, void *ctx, char *err, long errcap, jq_status *st) {
+    jq_rt rt; jq_k kk; jq_final f; int rc; long i;
+    mm_fill(&rt, (long)sizeof rt, 0, (long)sizeof rt);
+    rt.prog = prog;
+    rt.vnull = A(&rt, js_mk_null()); rt.vtrue = A(&rt, js_mk_bool(1)); rt.vfalse = A(&rt, js_mk_bool(0));
+    f.fn = fn; f.ctx = ctx;
+    kk.fn = cb_final; kk.p = &f;
+    if (st) { st->halted = 0; st->code = 0; }
+    rc = ev(&rt, prog->root, 0, input, 0, &kk);
+    if (err && errcap > 0) err[0] = 0;
+    if (rt.halted && st) {
+        st->halted = 1; st->code = rt.halt_code;
+        if (rt.halt_msg) {
+            if (rt.halt_msg->kind == JS_STR) jb_put(&st->msg, rt.halt_msg->s, rt.halt_msg->slen);
+            else { jq_put_val(&st->msg, rt.halt_msg, 0, 0, 0); jb_ch(&st->msg, '\n'); }
+        }
+        rc = R_OK;
+    }
+    if (rc == R_STOP) rc = R_OK;
+    if (rc == R_ERR) {
+        const js_val *e = rt.errv;
+        if (err && errcap > 0) {
+            if (e && e->kind == JS_STR) tx_snprintf(err, (size_t)errcap, "%s", e->s);
+            else if (e) { jq_buf b; b.p = 0; b.n = 0; b.cap = 0; jq_put_val(&b, e, 0, 0, 0); tx_snprintf(err, (size_t)errcap, "(not a string): %s", b.p ? b.p : ""); jq_buf_free(&b); }
+            else tx_snprintf(err, (size_t)errcap, "error");
+        }
+        rc = JQ_E_RUNTIME;
+    }
+    for (i = 0; i < rt.an; i++) js_free(rt.arena[i]);
+    if (rt.arena) mm_free(rt.arena);
+    if (rt.rx_prog) { mm_free(rt.rx_prog); mm_free(rt.rx_work); mm_free(rt.rx_pat); }
+    return rc;
+}
+/* Input streams: the end of the next JSON text in P[0..n) at or after I (its first byte in *START);
+ * -1 when only white space is left, -2 when the text cannot start a value. Scalars end at white space or
+ * at a structural character; the text itself is checked by js_parse_ex. */
+long jq_scan_value(const char *p, long n, long i, long *start) {
+    long depth = 0;
+    while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r' || (unsigned char)p[i] == 0x1e)) i++;
+    if (i >= n) return -1;
+    *start = i;
+    if (p[i] == ']' || p[i] == '}' || p[i] == ',' || p[i] == ':') return -2;
+    if (p[i] == '"') {
+        for (i++; i < n; i++) { if (p[i] == '\\') i++; else if (p[i] == '"') return i + 1; }
+        return n;
+    }
+    if (p[i] != '[' && p[i] != '{') {
+        while (i < n && !(p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r' || p[i] == '[' || p[i] == ']' || p[i] == '{' || p[i] == '}' || p[i] == ',' || p[i] == ':' || p[i] == '"')) i++;
+        return i;
+    }
+    for (; i < n; i++) {
+        char ch = p[i];
+        if (ch == '"') { for (i++; i < n; i++) { if (p[i] == '\\') i++; else if (p[i] == '"') break; } }
+        else if (ch == '[' || ch == '{') depth++;
+        else if (ch == ']' || ch == '}') { depth--; if (depth == 0) return i + 1; }
+    }
+    return n;
+}

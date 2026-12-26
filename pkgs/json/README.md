@@ -27,3 +27,31 @@ but not the terminator. Both return `NULL` on a miss or non-object; neither inde
 with `#pragma cx use json.json`.
 
 Tests: `pkgs/json/check-json.cx`.
+
+## `json.jq`: the jq filter language
+
+`#pragma cx use json.jq` (with `json.json`) runs jq filters over `js_val` trees; the `jq` applet of
+`apps/cxbox` is a thin command line over it.
+
+- `jq_compile(src, len, err, errcap)` returns a program or 0 with a message ("syntax error ...", or
+  `not supported: NAME` for a feature outside the subset, never a silent wrong answer);
+  `jq_bind(prog, "name", value)` binds `$name` (a copy); `jq_run(prog, input, fn, ctx, err, errcap, &status)`
+  calls `fn(ctx, output)` for each output (return nonzero to stop) and returns 0 or `JQ_E_RUNTIME` with jq's
+  message in `err` (`"(not a string): JSON"` for a non-string error value); outputs are valid only during the call;
+  `jq_free`, `jq_dump(buf, value, indent, sort_keys)` (jq's output format: numbers keep a parsed decimal literal,
+  computed numbers print with 17 significant digits as jq does), `jq_scan_value` (splits a stream of JSON texts).
+- Language: paths, slices, `..`, `?`, pipes, comma, `//`, `and or not`, comparisons and arithmetic with jq's
+  typing rules, string interpolation and `@text @json @csv @tsv @html @uri @sh @base64 @base64d`, object and
+  array construction, `if/elif/else`, `try/catch`, `as $x` bindings, `reduce`, `foreach`, path expressions and
+  the assignment operators (`= |= += -= *= /= %= //=`), `del`, `path`, `paths`, `getpath/setpath/delpaths`, and
+  about 120 builtins (`map select sort_by group_by unique_by min_by max_by with_entries to_entries from_entries
+  walk limit first last nth range any all flatten join split test sub gsub ...`).
+- Not supported, reported by name at compile time: `def`, `label/break`, `import/include`, destructuring
+  patterns, `?//`, `input/inputs`, `$__loc__`, date functions, `match/capture/scan/splits`, `tostream` and the
+  streaming family, `limit`-style loops `while/until/repeat`, SQL-style builtins.
+- Differences from jq 1.7 that a script could notice: a number literal with an exponent prints as the number
+  (`1e3` gives `1000`, jq keeps `1E+3`); regular expressions are POSIX EREs with `\d \w \s` and named groups
+  accepted but not captured; `index`/`indices` count characters, not bytes; `from_entries` accepts `k`/`v`
+  names too; `trim ltrim rtrim`, `abs`, `toarray` are available.
+
+Tests: `pkgs/json/check-jq.cx` (filters recorded from jq 1.7) and the `jq-cli-*` cases of `apps/cxbox/tests/check-cxbox.cx`.

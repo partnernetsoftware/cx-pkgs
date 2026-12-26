@@ -11,7 +11,7 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | App | What it is |
 | --- | --- |
 | [cxsh](cxsh/README.md) | POSIX shell; runs on Linux, macOS and Windows |
-| [cxbox](cxbox/README.md) | `basename` `dirname` `seq` `wc` `head` `tail` `tee` `tr` `cut` `uniq` `cp` `mv` `env` `sleep` `echo` `xargs` `date` `od` `diff` `cmp` `stat` `which` `mktemp` `tac` `rev` `uname` `true` `false` `yes` `nl` `paste` `comm` `fold` `sha256sum` `base64` `expr` `timeout` `id` `whoami` `realpath` `sha1sum` `sha512sum` `printenv` `sync` `nice` `nohup` `dd` `install` `split` `gzip` `gunzip` `zcat` `join` `more` `less`, and more as they are added (multi-call) |
+| [cxbox](cxbox/README.md) | `basename` `dirname` `seq` `wc` `head` `tail` `tee` `tr` `cut` `uniq` `cp` `mv` `env` `sleep` `echo` `xargs` `date` `od` `diff` `cmp` `stat` `which` `mktemp` `tac` `rev` `uname` `true` `false` `yes` `nl` `paste` `comm` `fold` `sha256sum` `base64` `expr` `timeout` `id` `whoami` `realpath` `sha1sum` `sha512sum` `printenv` `sync` `nice` `nohup` `dd` `install` `split` `gzip` `gunzip` `zcat` `join` `jq` `more` `less`, and more as they are added (multi-call) |
 | [cxbuild](cxbuild/README.md) | `make`, with a GNU make compatibility layer |
 | [cxawk](cxawk/README.md) | `awk` |
 | [cxsed](cxsed/README.md) | `sed` |
