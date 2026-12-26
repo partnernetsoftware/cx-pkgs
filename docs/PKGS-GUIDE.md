@@ -211,7 +211,15 @@ int main(void) {
   `sq_errmsg(db)` until the next call on the connection.
 - A `COMMIT` that returns `SQ_E_BUSY` leaves the transaction open: run it again or roll back.
   Set `sq_busy_timeout` when several processes write one file.
-- No WAL mode.
+- No WAL mode: `PRAGMA journal_mode=WAL` is refused (`sq_errmsg` starts with
+  `CXM-sqlite-wal-unsupported`). `PRAGMA journal_mode` returns the mode really in use; a program
+  that calls the C API of `sqlite-cx.c` directly should read that row, because there the request
+  is not refused and the mode stays `delete`.
+- A `COMMIT` that has returned survives a power cut: this build's default is `synchronous=EXTRA`.
+  SQLite's own default, FULL, may lose the last transaction with a rollback journal (it does not
+  sync the directory after the journal is removed). `PRAGMA synchronous=FULL` on a connection
+  gives that back for one sync less per commit. With `sqlite.db` the system's library decides:
+  run `PRAGMA synchronous=EXTRA` after `sq_open` when a commit must not be lost.
 - `sqlite.db` has the same API over the system's libsqlite3 and returns `SQ_E_NOLIB` where there
   is none. Use one of the two in a program, not both.
 
