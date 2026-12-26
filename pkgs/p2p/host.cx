@@ -33,6 +33,7 @@ enum { LPH_SYN = 1, LPH_ACK = 2, LPH_FIN = 4, LPH_RST = 8 };
 
 typedef struct {
     unsigned id;
+    int busy;                                        /* inside lph_dispatch for this stream: no re-entry */
     int used, proto, remote_fin, local_fin, reset;   /* proto: 0 negotiating inbound, 1 ping, 2 identify, 3 unknown, -1 application-owned */
     unsigned send_win, consumed;
     unsigned char *rx;
@@ -308,8 +309,20 @@ static int lph_ack_window(lph_conn_t *c, lph_stream_t *s, long n) {
     return 0;
 }
 
-/* inbound stream protocol handling */
+/* inbound stream protocol handling: one dispatch per stream at a time */
+static int lph_dispatch_body(lph_conn_t *c, lph_stream_t *s);
 static int lph_dispatch(lph_conn_t *c, lph_stream_t *s) {
+    int rc;
+    unsigned id = s->id;
+    lph_stream_t *t;
+    if (s->busy) return 0;
+    s->busy = 1;
+    rc = lph_dispatch_body(c, s);
+    t = lph_find(c, id);                                  /* the handler may have released the stream itself */
+    if (t) t->busy = 0;
+    return rc;
+}
+static int lph_dispatch_body(lph_conn_t *c, lph_stream_t *s) {
     char line[160];
     unsigned char out[200];
     for (;;) {
@@ -330,8 +343,13 @@ static int lph_dispatch(lph_conn_t *c, lph_stream_t *s) {
                 else { w = lph_mss_put("na", out); lph_reply(c, s, out, w); }
             }
         } else if (s->proto >= 10) {
-            int g = 0;
-            while (g < 64 && c->hfn[s->proto - 10](c, (int)s->id, c->hctx[s->proto - 10]) > 0) g++;
+            int stall = 0;                                           /* keep going while the handler makes progress; stop after a few rounds that consume nothing */
+            for (;;) {
+                long before = s->rxn; int rc;
+                rc = c->hfn[s->proto - 10](c, (int)s->id, c->hctx[s->proto - 10]);
+                if (rc <= 0 || !s->used || s->reset) break;
+                if (s->rxn >= before) { if (++stall >= 64) break; } else stall = 0;
+            }
             return 0;
         } else if (s->proto == 4) {                      /* identify push: one length-prefixed Identify message */
             unsigned long long l; int kk = mf_uv_get(s->rx, s->rxn, &l);
@@ -433,7 +451,10 @@ static int lph_pump(lph_conn_t *c, sy_deadline_t d) {
             c->ptoff += len;
         }
     } else if (type == LPH_WUP) {
-        if (s) s->send_win += len;
+        if (s) {
+            if ((unsigned long long)s->send_win + len > 0xFFFFFFFFULL) { lph_ymhdr(c, LPH_WUP, LPH_RST, sid, 0, 0, 0); s->reset = 1; }     /* the window would wrap */
+            else s->send_win += len;
+        }
     }
     if (s) {
         if (flags & LPH_FIN) s->remote_fin = 1;
@@ -441,8 +462,8 @@ static int lph_pump(lph_conn_t *c, sy_deadline_t d) {
         if (s->proto >= 0 && s->proto != 3) lph_dispatch(c, s);
         /* a handler stream whose peer has closed and whose data is all consumed: close our side too, or the slot is never freed and a peer that
          * opens a stream per message (boxo's bitswap server) runs the connection out of streams after LPH_MAXS messages */
-        if (s->proto >= 10 && s->remote_fin && s->rxn == 0 && !s->local_fin && !s->reset) { lph_ymhdr(c, LPH_DATA, LPH_FIN, s->id, 0, 0, 0); s->local_fin = 1; }
-        if (s->reset || (s->remote_fin && s->local_fin)) { if (s->proto >= 0) lph_free_stream(s); }
+        if (s->proto >= 10 && s->remote_fin && s->rxn == 0 && !s->local_fin && !s->reset && !s->busy) { lph_ymhdr(c, LPH_DATA, LPH_FIN, s->id, 0, 0, 0); s->local_fin = 1; }
+        if (s->reset || (s->remote_fin && s->local_fin)) { if (s->proto >= 0 && !s->busy) lph_free_stream(s); }       /* a stream whose handler is running is released by the pump that started it */
     }
     return 0;
 }
@@ -784,12 +805,16 @@ int lph_open(lph_conn_t *c, const char *proto) {
     s = lph_new(c, id, -1);
     if (!s) return -ENOMEM;
     c->next_id += 2;
-    if ((rc = lph_ymhdr(c, LPH_WUP, LPH_SYN, id, 0, 0, 0)) < 0) return rc;
+    if ((rc = lph_ymhdr(c, LPH_WUP, LPH_SYN, id, 0, 0, 0)) < 0) { lph_free_stream(s); return rc; }
     w = lph_mss_put("/multistream/1.0.0", m); w += lph_mss_put(proto, m + w);
-    if ((rc = lph_reply(c, s, m, w)) < 0) return rc;
-    if ((rc = lph_wait_line(c, s, "/multistream/1.0.0", d)) < 0) return rc;
-    if ((rc = lph_wait_line(c, s, proto, d)) < 0) return rc;
+    if ((rc = lph_reply(c, s, m, w)) < 0) goto fail;
+    if ((rc = lph_wait_line(c, s, "/multistream/1.0.0", d)) < 0) goto fail;
+    if ((rc = lph_wait_line(c, s, proto, d)) < 0) goto fail;
     return (int)id;
+fail:                                                     /* a failed open gives its slot back, and tells the peer the stream is gone */
+    lph_ymhdr(c, LPH_WUP, LPH_RST, id, 0, 0, 0);
+    lph_free_stream(s);
+    return rc;
 }
 
 int lph_write(lph_conn_t *c, int sid, const void *p, long n) {
@@ -829,7 +854,7 @@ int lph_fin(lph_conn_t *c, int sid) {
     return lph_ymhdr(c, LPH_DATA, LPH_FIN, s->id, 0, 0, 0);
 }
 
-void lph_release(lph_conn_t *c, int sid) { lph_stream_t *s = lph_find(c, (unsigned)sid); if (s) lph_free_stream(s); }
+void lph_release(lph_conn_t *c, int sid) { lph_stream_t *s = lph_find(c, (unsigned)sid); if (s) { if (s->busy) s->reset = 1; else lph_free_stream(s); } }     /* a running handler's stream is freed by the pump that started it */
 
 int lph_ping(lph_conn_t *c, long *rtt_us) {
     unsigned char a[32], b[32];
