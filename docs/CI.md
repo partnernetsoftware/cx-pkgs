@@ -186,3 +186,22 @@ for same-repository pull requests too (it is set). Unset or `hosted` keeps GitHu
 variable back is the way to fall back if the pool is down (no automatic fallback: a workflow cannot see the
 pool's state). An older pool of the same label ran fresh KVM machines and is not registered now; if it ever
 returns it needs a label of its own, because a job cannot tell the two apart by `cxq-lnx-x64`.
+
+## Changed checks run on the Macs
+
+A pull request whose plan skips the macOS cells still runs every check it adds or changes
+(`check-*.cx` outside `tools/`) natively on osx/arm64 and osx/x86_64, three times each. A changed
+helper or fixture under `tests/` or `fixtures/` runs the checks that name it. A change under
+`std/sys/`, or more than 20 checks, runs the whole osx/arm64 cell once instead. Only a check with a
+`run` row in a manifest for that target runs (the others are logged "not run here", which is not a
+pass), with the 90 s limit of a full cell. A failure or a time-out fails the cell; a Mac that cannot
+be had is an infrastructure problem, never a pass.
+Known limit: a helper that a check reaches only through a module is not found by name.
+
+## When main turns red
+
+A red check on main is first run again on the same commit. If it passes it was a flake: nothing is
+reverted, and the check or the product gets an owner who fixes it within a day. If it fails again,
+run that one check over each merge since the last green run to find the cause; 30 minutes after
+that merge is known and no fix is green, revert only that merge, by a pull request whose commit
+message has the line `CI: native-macos`. Its author repairs it in a new pull request.
