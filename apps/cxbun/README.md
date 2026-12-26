@@ -1418,6 +1418,129 @@ string, and nothing more.
 `tests/vectors/css-namespace-compare.txt` keeps 3,000 sheets with Bun's answers (1,251
 written the same, 957 refused by both, 792 not ported).
 
+Part 50 ports `@keyframes` and adds the word `keyframes`: such rules, plain and under a
+prefix, their names words and strings, the selectors of their keyframes good and bad,
+declarations with what is not one between them, rules that repeat, and the rule
+inside other rules:
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 keyframes > cases.txt
+
+260,000 such sheets (seeds 3 to 15) gave 186,016 written the same, 54,607 refused by
+both, none different and 19,377 not ported. A `@keyframes` rule (`rules/keyframes.rs`)
+is a name and a list of keyframes, each a list of selectors and a block of
+declarations.
+
+- The name is a word that is not `none` or one of the words every property takes
+  (`initial`, `inherit`, `unset`, `default`, `revert`, `revert-layer`, `revert-rule`),
+  or a string. A string is written as a word (`"k"` is `k`, `"a b"` is `a\ b`) unless
+  it is one of those words; then it stays a string.
+- A selector is a percentage, `from`, `to`, or the name of a timeline range (`cover`,
+  `contain`, `entry`, `exit`, `entry-crossing`, `exit-crossing`, `scroll`) and a
+  percentage. A percentage may be `calc()`. Minified, `from` is `0%` and `100%` is
+  `to`; not minified, both stay as written.
+- Nothing in a keyframe is merged or reordered: `margin-top` and its three fellows
+  stay four declarations and `color` twice stays twice. Each value is still written
+  as its property writes it (`#ff0000` is `red`), and `!important` declarations come
+  last.
+- Upstream reads the list and the blocks with error recovery, and so does the port. A
+  keyframe whose selectors do not read is left out with its block; everything before
+  a `{` counts as its selectors, a `;` too, so `opacity:0;to{opacity:1}` is one bad
+  keyframe. An at-rule in the list is left out. In a block, what is not a declaration
+  is left out up to the next `;` (a rule inside takes the declaration after it along)
+  and an at-rule up to its `;` or with its block.
+- When minifying, a keyframe without declarations is left out, unless `revert-rule`
+  is written anywhere in the sheet. A rule that a later top-level rule repeats byte
+  for byte is cut like any other rule, so `@keyframes k` and `@keyframes "k"` with the
+  same keyframes are one.
+- The prefixes are `-webkit-`, `-moz-`, `-ms-` and `-o-`; any other is an at-rule
+  upstream does not know.
+- Not ported: a backslash in the name (Bun 1.5.0 refuses `\6b`, writes `k\62` as
+  `k62`, and refuses `k\ b`), a prefix upstream does not know, the rule inside a style
+  rule, and a keyframe that holds a property not ported yet.
+
+`tests/vectors/css-keyframes-compare.txt` keeps 3,000 sheets with Bun's answers (2,139
+written the same, 616 refused by both, 245 not ported).
+
+Part 51 ports `animation` and `animation-name` and adds the word `animation`: rules
+whose declarations are mostly those two, the nine parts of an animation in any order,
+names that are keywords of another part, strings as names, timelines, lists with
+empty items, the names under vendor prefixes, and the same declaration twice:
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 animation > cases.txt
+
+260,000 such sheets (seeds 3 to 15) gave 250,061 written the same, 3,683 refused by
+both, none different and 6,256 not ported. These two are the animation properties
+upstream types (`properties/animation.rs`); `animation-duration` and the other
+longhands are properties it does not know and stay as written.
+
+- An animation is up to nine parts in any order: a duration, an easing, a delay, an
+  iteration count (a number, `calc()` too, or `infinite`), a direction, a fill mode,
+  a play state, a name and a timeline (`auto`, `none` or a dashed name). Upstream
+  tries them in that order for every word, so the first time is the duration, `none`
+  is the fill mode before it is the name, and `auto` alone is a name.
+- It is written in upstream's order with every default left out: `spin 1s` is
+  `1s spin`, `1s ease 0s 1 normal none running spin auto` is `1s spin`, and an
+  animation of defaults only is `none`. A zero duration stays when a delay follows.
+- A name that could be read as another part keeps that part in front of it, default
+  or not: the string `"infinite"` is written `1 infinite`, `"reverse"` is
+  `normal reverse`, and `ease ease` stays `ease ease`.
+- A name is a word that is not one every property takes, or a string. A string is
+  written as a word unless it is `none` or one of those words. `animation-name` takes
+  a list of names and nothing else.
+- An empty item of the `animation` list is an animation of defaults: `a,` is
+  `a,none`. In `animation-name` it is not a name, and the value stays as written.
+- Upstream has no handler for the two: two `animation` declarations in a rule both
+  stay, the same one twice too, and `animation-name` is not folded into `animation`.
+  Rules with equal declarations are still joined, and `1s a` equals `a 1s`.
+- A value that does not read stays as written (`var()`, a third time, a second
+  timeline). The prefixes are `-webkit-`, `-moz-`, `-ms-` and `-o-`.
+- Not ported: a backslash in a name, and a string name with white space at an end
+  (upstream reads a string name again as a value to see whether it is a keyword).
+
+`tests/vectors/css-animation-compare.txt` keeps 3,000 sheets with Bun's answers (2,888
+written the same, 51 refused by both, 61 not ported).
+
+Part 52 ports the vendor forms of selectors and adds the word `vendor`: style rules
+whose selectors hold `:-webkit-any()` and `:-moz-any()`, the pseudo-classes and
+pseudo-elements upstream knows under a prefix (`:-moz-full-screen`,
+`::-webkit-input-placeholder`), names it does not know, and few different blocks, so
+that rules meet that are the same but for a prefix:
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 vendor > cases.txt
+
+260,000 such sheets (seeds 3 to 15) gave 195,874 written the same, 62,786 refused by
+both, none different and 1,340 not ported.
+
+- A style rule has a set of prefixes (`rules/style.rs`, `get_prefix` of
+  `selectors/selector.rs`). A list of several selectors with a vendor form in it has
+  none and is written as it stands. One selector gives the prefixes of the forms at
+  its top: `:fullscreen` none, `:-moz-full-screen` `-moz-`, `:-webkit-any()`
+  `-webkit-`; `:is()`, `:not()`, `:where()`, `:has()`, `:lang()` and `:dir()` count as
+  unprefixed. Two different prefixes in one selector give none.
+- Upstream walks the selector in matching order, the last compound first and a
+  pseudo-element ahead of the compound it stands on, and a prefix met after the
+  unprefixed mark is added to it. So `a:-moz-any(b)::selection` is written twice,
+  `a:-moz-any(b)::selection{...}a:is(b)::selection{...}`, and `a:-moz-any(b)` once.
+- A rule is written once for each prefix of its set, in the order `-webkit-`, `-moz-`,
+  `-ms-`, `-o-`, none. In each writing a known pseudo keeps its own spelling when that
+  is the prefix being written and loses it otherwise, `:-webkit-any()` and
+  `:-moz-any()` take the prefix being written or become `:is()`, and `:is()` becomes
+  `:-webkit-any()` or `:-moz-any()` when its list has no combinator and weighs a class
+  or more.
+- Neighbours with equal declarations whose selectors are the same but for a prefix
+  become the earlier rule with both sets: `::-moz-selection{...}::selection{...}` stays
+  two rules, and `::selection{...}::-moz-selection{...}` is written `::selection` twice,
+  because the kept rule has no `-moz-` spelling of its own.
+- `:any()` without a prefix, `:-ms-any()` and other names upstream does not know stay
+  as written, with their arguments.
+- Not ported: an attribute with a namespace, `::picker()`, the `::view-transition-*()`
+  functions, and a rule written for `-webkit-` or `-moz-` that holds an `:is()` whose
+  weight this port does not work out (anything but names, classes, ids and
+  attributes in it).
+
+`tests/vectors/css-vendor-compare.txt` keeps 3,000 sheets with Bun's answers (2,302
+written the same, 681 refused by both, 17 not ported).
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,

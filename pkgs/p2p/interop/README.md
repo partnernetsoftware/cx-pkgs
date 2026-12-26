@@ -130,6 +130,98 @@ func main() {
 }
 ```
 
+## Private network (PSK v1, go-libp2p v0.55)
+`p2pping dial` and `p2pping serve` run inside a private network when `P2PPING_PSK_HEX` holds the 64-hex-character key. `refpnet` below is `refnode` with
+`libp2p.PrivateNetwork(psk)` (key from `PSK_HEX`), TCP only, no relay and no AutoNAT. Seed bytes as above.
+
+```sh
+K=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
+PSK_HEX=$K ./refpnet server 1 /ip4/127.0.0.1/tcp/4811 &                  # prints ADDR /ip4/127.0.0.1/tcp/4811 <peer id>
+P2PPING_PSK_HEX=$K p2pping dial 127.0.0.1 4811 9 <peer id>               # identify + 3 pings: rc=0
+P2PPING_PSK_HEX=$K p2pping serve 4812 5 30 &                             # prints LISTEN 4812 <peer id>
+PSK_HEX=$K ./refpnet client 9 0 /ip4/127.0.0.1/tcp/4812/p2p/<peer id>    # 3 PING OK, DONE
+```
+Both directions pass. A cx dial with another key, or with none, fails (`DIAL FAIL -74`, the Noise handshake sees garbage); a go client with another key
+times out in "failed to negotiate security protocol".
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ma "github.com/multiformats/go-multiaddr"
+)
+
+// refpnet server SEEDBYTE LISTEN | refpnet client SEEDBYTE 0 ADDR ; PSK_HEX in the environment
+func main() {
+	seed := make([]byte, 32)
+	b, _ := strconv.Atoi(os.Args[2])
+	for i := range seed {
+		seed[i] = byte(b + i)
+	}
+	priv, _ := crypto.UnmarshalEd25519PrivateKey(ed25519.NewKeyFromSeed(seed))
+	psk, err := hex.DecodeString(os.Getenv("PSK_HEX"))
+	if err != nil || len(psk) != 32 {
+		panic("PSK_HEX")
+	}
+	opts := []libp2p.Option{libp2p.Identity(priv), libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport),
+		libp2p.Transport(tcp.NewTCPTransport), libp2p.DisableRelay(), libp2p.PrivateNetwork(psk)}
+	if os.Args[1] == "server" {
+		opts = append(opts, libp2p.ListenAddrStrings(os.Args[3]))
+	} else {
+		opts = append(opts, libp2p.NoListenAddrs)
+	}
+	h, err := libp2p.New(opts...)
+	if err != nil {
+		panic(err)
+	}
+	if os.Args[1] == "server" {
+		for _, a := range h.Addrs() {
+			fmt.Println("ADDR", a, h.ID())
+		}
+		time.Sleep(40 * time.Second)
+		return
+	}
+	addr, _ := ma.NewMultiaddr(os.Args[4])
+	info, err := peer.AddrInfoFromP2pAddr(addr)
+	if err != nil {
+		panic(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := h.Connect(ctx, *info); err != nil {
+		fmt.Println("CONNECT FAIL", err)
+		os.Exit(1)
+	}
+	n := 0
+	for r := range ping.Ping(ctx, h, info.ID) {
+		if r.Error != nil {
+			fmt.Println("PING FAIL", r.Error)
+			os.Exit(1)
+		}
+		fmt.Println("PING OK", r.RTT)
+		if n++; n == 3 {
+			break
+		}
+	}
+	fmt.Println("DONE")
+}
+```
+
 ## Circuit relay v2
 `p2pping relayserve PORT SEED [SECS]` is a cx relay, `p2pping relayb IP PORT SEED` reserves on a relay and accepts one circuit,
 `p2pping relaya IP PORT SEED TARGET_PEERID` connects to B through the relay and runs identify + 3 pings end to end.
