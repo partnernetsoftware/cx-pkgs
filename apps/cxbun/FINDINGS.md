@@ -48,7 +48,7 @@ between two runs.
 | F29 | On the default backend (x86_64) every `float` operation converts both operands from double and the result back: `a * 0.5f + 1.0f` is two operations and nine conversions, and runs 4 times slower than the same line in `double`. Tape does it as unoptimized C does. The values are right | slow |
 | F30 | The default backend for x86_64 refuses a program with more than 256 struct types ("type-capacity", no file, no name); arm64 and Tape take them. cxbun reached it at part 33 | refused |
 | F31 | Two modules may not use each other, and a module may not declare a function that another defines: code that calls both ways needs a function pointer handed over at run time, or one module | language |
-| F32 | Tape refuses a source file of about a megabyte: cxbun's own check (10,500 lines, 2,300 cases) builds on the default backend and is refused by `--via-tape` with "unresolved branch target" or ".str: invalid data record or data limit" | open: cx 0.5.150, 0.5.152 and 0.5.154, x86_64 and arm64 |
+| F32 | Tape takes at most about 8,192 data records in a program: with 8,171 different string literals `--via-tape` refuses what the default backend builds (".str: invalid data record or data limit"). cxbun's own check, 8,319 literals, met it | open: cx 0.5.150 to 0.5.155, x86_64 and arm64 |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -2649,28 +2649,39 @@ because the lower module cannot name the type of a declaration. A rule that modu
 form a tree is a fair rule; a way to declare "this function is defined in a module
 that uses me" would keep it and remove the pointer.
 
-## F32. Tape refuses a very large source file
+## F32. Tape takes about 8,192 data records, and no more
 
 `apps/cxbun/tests/check-cxbun.cx` is one file of 10,500 lines and about a megabyte, most
 of it string literals: the 2,300 cases with the text Bun wrote for each. The default
-backend builds and runs it. Through Tape it is refused:
+backend builds and runs it. Through Tape, with the cases of parts 54 and 55, it is
+refused:
 
     $ cx build --via-tape apps/cxbun/tests/check-cxbun.cx -o check
-    REFUSE x64-lower: unresolved branch target L13889
-    cx: CXM-tape-unsupported lowerer rejected tape for target=lnx/x86_64
-
-That is the file as it stood after part 53 (917 KB). With the cases of parts 54 and 55
-added (997 KB) the message changes:
-
     REFUSE x64-lower: line 450203: .str: invalid data record or data limit
+    cx: CXM-tape-unsupported lowerer rejected tape for target=lnx/x86_64
     REFUSE a64-lower: line 449198: .str: invalid data record or data limit     (-b lnx/arm64)
 
-Seen with cx 0.5.150, 0.5.152 and 0.5.154. The smaller check of the CSS parts
-(`check-cxbun-css.cx`) and cxbun itself (2 MB of binary) build through Tape, so it is the
-size of this one file, in labels and in string data, and not a construct in it. Which
-size is the limit has not been measured, and there is no small case yet: the file is the
-case. The first message names no source line and neither says which limit was met, so
-the only way to find it is to cut the file in halves.
+Seen with cx 0.5.150, 0.5.152, 0.5.154 and 0.5.155. A generated program shows what the
+limit counts: N different string literals of 8 bytes, 200 a function, each passed to
+`strlen`.
+
+| N | `--via-tape` (cx 0.5.155) | default backend |
+| --- | --- | --- |
+| 8,170 | builds and runs | builds |
+| 8,171 | refused, the record that does not fit is a `.bss` of the runtime | builds |
+| 8,175 to 60,000 | refused at a `.str` | builds |
+
+- It is the number of data records and not their size: 2,500 literals of 400 bytes, a
+  megabyte of string data, build. 8,170 of the program's own and what the runtime
+  brings come to about 8,192, which looks like a fixed table. The check has 8,319
+  different literals.
+- Branches are not it: 40,000 `if (a && b)` build through Tape, in one function or 200.
+- The message names a line of the Tape text, which the user never sees, and neither
+  the limit nor the count. F30 was the same kind of wall on the other backend (256
+  struct types): a fixed table, met by a large program, reported without a number.
+- Not explained: the check one part earlier, with 7,472 different literals, is refused
+  too, with "REFUSE x64-lower: unresolved branch target L13889". No generated case
+  shows that message yet.
 
 It went unseen at least since part 53, because the pre-push script looked for lines with
 "FAIL" and a refused build prints none. So this check runs on the default backend only
