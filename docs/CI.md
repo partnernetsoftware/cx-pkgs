@@ -67,9 +67,29 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    reason by itself: when the cells are left to main, darwin-fast runs the checks the pull request
    adds as macOS programs, and a check that fails there turns it red until a commit carries the
    `CI: native-macos` line.
-   A red `osx/arm64` cell on main prints the commits since the last green one. Releases and
-   main always run native. If an escape is found (portable code that fails only on macOS), add
-   its path or token to `facts/ci-darwin-paths.tsv` in the fix.
+   A red `osx/arm64` cell on main prints the commits since the last green one. Releases always run
+   native, and main runs `osx/arm64` natively on every merge. If an escape is found (portable code that
+   fails only on macOS), add its path or token to `facts/ci-darwin-paths.tsv` in the fix.
+
+   **osx/x86_64 on main (since 12-26; cc, company-dev-hub #9 comment 8090150579).** The native
+   `osx/x86_64` cell is the longest of a main run (about 22 minutes on the M4 under Rosetta, 28 with a runner
+   wait). A push to main now runs it at merge time only when the push can reach macOS: the same rules as for a
+   pull request (`tools/check-ci-mac-plan.cx --plan-main BEFORE`, change set BEFORE..HEAD of the push, HEAD~1 when
+   BEFORE is unusable; the paths and tokens of `facts/ci-darwin-paths.tsv`: the emulator and Darwin code (`xnu`,
+   `darwin`, `osx`, `hvf`, `cqmac`), `dyld` and frameworks, `codesign` and notarization, terminal code, the
+   floor pin `compat.tsv`, the CI files (`ci.yml`, the planner, its rules, `.github/actions/ci-cell/`), and a
+   commit line `CI: native-macos`; anything unknown runs it). Otherwise `ci-ok` prints
+   `LEFT TO THE NIGHTLY` and the `darwin-fast` job runs the osx/x86_64 checks as macOS programs on Linux
+   (the same job, binary and target as on a pull request; its osx/arm64 leg does nothing on main).
+   The nightly (`schedule`, 18:23 UTC, in `ci.yml`) runs the whole native `osx/x86_64` cell, exactly as main
+   ran it before (no skip list, the M4 runner when `CX_PKGS_MAC_X64_RUNNER=m4pro`). It is a gate: while the
+   newest finished native `osx/x86_64` cell of a nightly or of a manual run on main is red, a pull request that
+   left macOS to main or the nightly is red in `ci-ok`, and `ci-ok` prints the merges since the last green
+   one; with no finished cell, or none newer than 48 hours (a nightly that never ran or was cancelled is not
+   green), it is red too. Ways through: a pull request with the line `CI: native-macos` runs its own native macOS
+   cells (the fix or the revert), and a manual run of CI on main with `targets=osx/x86_64` (and
+   `mac_x64_runner=m4pro`) gives a fresh verdict. Releases still need all six native cells green on the exact
+   freeze commit.
 6. A test that fails now and then is fixed, or registered for at most 7 days as a `flaky` row
    in `facts/apps-case-known-break.tsv` with its exact fail form and CI run ids. Timing checks
    use deadlines that only a hang can meet, except where the deadline itself is what is
