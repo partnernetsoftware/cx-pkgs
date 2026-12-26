@@ -1692,6 +1692,32 @@ The fifty-fifth part, style rules inside style rules (`NestedRuleParser` of
   x86_64 build passes.
 - No compiler problem met this part.
 
+The fifty-sixth part, `@custom-media` and at-rules upstream does not know
+(`rules/custom_media.rs`, `rules/unknown.rs`; 210 lines in `bun/cssrule.cx`). 30,000
+random sheets with such rules (1.8 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.42 s | 0.43 s | 0.28 s | 0.17 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 unknown > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.5 times unoptimized C and 2.5 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. In instructions
+  on the first 3,000 sheets: 654 million for cx, 676 million through Tape, 244 million
+  for `gcc -O2`, 2.7 times.
+- Bun's own tests passing rise from 1,059 to 1,061 of 1,065. Of 134 sheets written by
+  hand before the port, 117 gave Bun's bytes after one correction (the two dashes of
+  the name) and 17 are not ported; the first 6,000 random sheets found one more thing the reading had missed, a
+  block of white space alone, which Bun writes as `{ }` when minifying and as an empty
+  block when not. After that none of 260,000 differed.
+- The part is small because it reuses what earlier parts built: the token list of
+  custom properties, the media query list of `@media`, and the rule list's "any other
+  rule ends a run of style rules".
+- One member more in the sheet, two rule kinds, no new struct type. The Windows x86_64
+  build passes.
+- No compiler problem met this part.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
