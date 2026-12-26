@@ -114,6 +114,11 @@ directory and then `PATH`, with `PATHEXT`. `ping` answers for the environment's 
 (`127.0.0.0/8`, `::1`, `localhost`) once a second, with `-n` and `-w`, and ends with
 `STATUS_CONTROL_C_EXIT` on Ctrl+C; nothing here sends ICMP, so any other target ends the run by name.
 
+`sort.exe` is built in too, for what a script pipes through it: lines from standard input come out in
+order, letters without regard to case, each ended CRLF. Windows orders by the user's locale, so a line
+with anything but letters, digits and blanks, two lines that differ only in case, a switch or a file
+name is refused by name and never ordered by guess.
+
 `sc.exe` is built in too, with a small service control manager behind it. A service is a file under
 `C:\Windows\System32\config\cx-services` that holds its command line: `create NAME binPath= "command"`
 (`start=`, `type=` and `DisplayName=` are read and dropped), `delete`, `start`, `stop`, `query` and
