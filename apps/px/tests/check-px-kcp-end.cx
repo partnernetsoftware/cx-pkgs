@@ -165,6 +165,19 @@ static int send_pause_n(int fd, unsigned long long *sum_out) {
     return bad ? -1 : 0;
 }
 
+/* sy_tcp_send_until commits a short count when the socket takes only a part: a nonblocking
+   socket on a busy macOS took 7672 of 8192 bytes, and a helper that counted that as a failure
+   ended its stream early with a clean end.  Every send of this file goes on to the deadline. */
+static long send_rest_until(int fd, const void *buf, long n, sy_deadline_t d) {
+    long off = 0;
+    while (off < n) {
+        long k = sy_tcp_send_until(fd, (const unsigned char *)buf + off, n - off, d);
+        if (k <= 0) return off > 0 ? off : k;
+        off += k;
+    }
+    return off;
+}
+#define sy_tcp_send_until send_rest_until
 static int send_all(int fd, const void *buf, long n, long timeout_ms) {
     return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
 }
@@ -392,6 +405,32 @@ typedef struct {
     int small;          /* 16 KB socket buffers (child_small_buffers) */
 } px_child_args;
 
+/* An SSH session on KCP that has had no channel for 2 s says what it still holds: a reply that
+   its client never got was last seen in a session whose channel had closed with every byte
+   written (osx/x86_64 under load: "acks-to-the-server-lost" 7 of 8).  At most 6 in a process. */
+static unsigned g_car_conv[PX_SRV_MAX_CONNS];
+static long g_car_ms[PX_SRV_MAX_CONNS];
+static int g_car_said;
+static void child_say_carriers(px_srv_t *srv, const char *who, long now) {
+    int i, j;
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        px_conn_t *c = &srv->conns[i];
+        int kids = 0;
+        if (c->state != PX_ST_SSH_CARRIER || !c->srv_kcp || !c->srv_ssh) { g_car_conv[i] = 0; continue; }
+        for (j = 0; j < PX_SRV_MAX_CONNS; j++) if (j != i && srv->conns[j].state != PX_ST_FREE && srv->conns[j].parent_cid == i) kids++;
+        if (g_car_conv[i] != c->srv_kcp->conv || kids > 0) { g_car_conv[i] = c->srv_kcp->conv; g_car_ms[i] = now; continue; }
+        if (now - g_car_ms[i] < 2000 || g_car_said >= 6) continue;
+        g_car_ms[i] = now + 600000;
+        g_car_said++;
+        sy_eprintf("KCPEND_CARRIER %s cid=%d no-channel-for-2s: cli_eof=%d u2c=%ld ssh-tx=%ld kcp-wait-snd=%d peer-quiet-ms=%ld "
+                   "ssh-rx=%ld ssh-closed=%d closes-owed=%d moved=%ld/%ld\n",
+                   who, i, c->cli_eof, c->u2c.len, (long)c->srv_ssh->tx_len, px_kcp_wait_snd(c->srv_kcp),
+                   px_kcp_peer_quiet_ms(c->srv_kcp, now), (long)c->srv_ssh->rx_len, c->srv_ssh->closed,
+                   px_ssh_peer_closes_owed(c->srv_ssh), c->rx_bytes, c->tx_bytes);
+        say_kcp(who, i, "listener", c->srv_kcp);
+    }
+}
+
 static int px_srv_child(void *arg) {
     px_child_args *a = (px_child_args *)arg;
     px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
@@ -422,6 +461,7 @@ static int px_srv_child(void *arg) {
         rc = px_srv_step(srv, 50);
         if (rc < 0) break;
         if (a->small) child_small_buffers(srv);
+        if (sy_now_ms() >= say_ms) child_say_carriers(srv, a->who, sy_now_ms());
         if (sy_now_ms() >= say_ms) { say_ms = sy_now_ms() + 1000; child_say_quiet(srv, a->who, sy_now_ms()); }
     }
     px_srv_free(srv);
@@ -825,6 +865,25 @@ static int test_strays_open_no_session(int srv_udp_port, int cli_port, int back_
    acknowledgements.  ARG:
    {listen fd, server port, which way's acknowledgements are lost: 0 to the client, 1 to the server}.
    Only for KCP without its own encryption: it reads the segments. */
+/* A relay sends the server's datagrams to the client of their own conversation.  It used to
+   send them to the last client it had heard: a client of an ended session that was still
+   acknowledging took the next session's replies, and that session's client, with nothing left
+   to send, never got its reply (osx/x86_64 under load: 7 of 8 replies). */
+static unsigned g_rl_conv[32];
+static sy_addr_t g_rl_addr[32];
+static int g_rl_next;
+static void relay_note(unsigned conv, const sy_addr_t *from) {
+    int i;
+    for (i = 0; i < 32; i++) if (g_rl_conv[i] == conv && conv != 0U) { g_rl_addr[i] = *from; return; }
+    g_rl_conv[g_rl_next] = conv;
+    g_rl_addr[g_rl_next] = *from;
+    g_rl_next = (g_rl_next + 1) % 32;
+}
+static int relay_find(unsigned conv, sy_addr_t *out) {
+    int i;
+    for (i = 0; i < 32; i++) if (g_rl_conv[i] == conv && conv != 0U) { *out = g_rl_addr[i]; return 1; }
+    return 0;
+}
 typedef struct { int fd; int srv_port; int lose_to_server; } relay_args;
 static int dg_kind(const unsigned char *d, long n, int *has_mark) {
     long o = 0;
@@ -858,6 +917,8 @@ static int relay_child(void *arg) {
         only_acks = dg_kind(d, n, &mark);
         /* the mark of the way whose acknowledgements are to be lost */
         conv = n >= 4 ? (unsigned)d[0] | ((unsigned)d[1] << 8) | ((unsigned)d[2] << 16) | ((unsigned)d[3] << 24) : 0U;
+        if (!from_srv) relay_note(conv, &from);
+        else if (relay_find(conv, &cli)) have_cli = 1;
         if (mark && from_srv == (a->lose_to_server != 0)) { lose_until = sy_now_ms() + 1500; lose_conv = conv; }
         if (only_acks && conv == lose_conv && sy_now_ms() < lose_until && (a->lose_to_server ? !from_srv : from_srv)) { lost++; continue; }
         if (from_srv) { if (have_cli) sy_udp_send_to(a->fd, d, n, &cli); }
