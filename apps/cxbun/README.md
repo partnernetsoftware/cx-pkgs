@@ -98,7 +98,8 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
 3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md` (done: Markdown to HTML), `css` (done: colours, `Bun.color`, with `calc()` and the math functions, the selectors of a style rule, values kept as tokens, custom and unknown properties, and the merging of rules; next: vendor prefixes, at-rules, the properties by group): larger parsers with their own test suites.
-4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
+4. `archive` (zip, tar) on top of the compression packages already in `pkgs/` (done: reading tar;
+   next: writing tar, then zip).
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
 6. `resolver`, `bundler`, and last `install`, which needs the HTTP client and, to be fast, the
@@ -1900,6 +1901,30 @@ Things upstream does that the port keeps, because the aim is the same answers:
   the walk goes on with the handle it opened for the link and does not open `link/..`.
 - A scan with an absolute pattern that has no wildcard at all (`/a/b/file.md`) returns nothing,
   also when the file is there.
+
+## The tar reader (part 61)
+
+`bun/tar.cx` is the reader of upstream's `src/tar`: header blocks in the v7, ustar, pax and
+GNU forms, the old and pax sparse formats, the gzip layers around an archive, the rules of
+`bun publish` archives, and the composing of names that Windows does (`bun/tartab.cx` holds
+the Unicode 6.0 tables). It is a program of its own, `cxtar.cx`:
+
+```sh
+cx build apps/cxbun/cxtar.cx -o cxtar
+./cxtar list package.tgz --npm     # entry by entry, in the form of Bun's readTar log
+./cxtar vectors apps/cxbun/tests/vectors/tar.vectors.tsv
+cx run apps/cxbun/tests/check-cxbun-tar.cx   # CHECK_CXBUN_TAR failed=0
+```
+
+It is not a subcommand of `cxbun.cx` because the default backend for x86_64 takes 256 struct
+types in a program and the Windows build of cxbun has room for one more (`FINDINGS.md`, F30).
+
+The answers to compare with are upstream's own: `test/js/bun/archive-golden` records what Bun
+makes of 2,482 archives, each read in 48 ways (three systems, npm or not, in one piece or in
+pieces, four patterns of skipping data). The port gives all 119,136 of them. The stored file
+keeps the 953 archives of 2,048 bytes or less, 45,744 answers, to stay near 1.3 MB; it is
+written by `tools/extract-tar-vectors.cx`, whose header says how the archives are dumped from
+upstream's tests. Not ported: writing archives, `extract`, zip.
 
 ## Open on Windows
 
