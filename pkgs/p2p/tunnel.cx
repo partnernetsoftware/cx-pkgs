@@ -1,0 +1,471 @@
+#pragma cx module tunnel
+#pragma cx use mem.bytes
+#pragma cx use sys.syscall
+#pragma cx use sys.net
+#pragma cx use sys.time
+#pragma cx use crypto.sha256
+#pragma cx use crypto.blake2s
+#pragma cx use crypto.ed25519sign
+#pragma cx use crypto.x25519
+#pragma cx use crypto.ct
+#pragma cx use noise.noise
+#pragma cx use p2p.dgram
+#pragma cx use p2p.member
+/* p2p.tunnel -- the packet layer of a private network: sealed IP packets between members, over one UDP socket, with no ordering and no
+ * retransmission (a lost packet is the inner protocol's business). This module does no I/O: the caller owns the UDP socket and the TUN
+ * interface, hands every received datagram to tnl_in and every outgoing inner packet to tnl_out, and sends what they return.
+ *
+ * Who talks: every member has an Ed25519 key (its identity, certified by the network's admin key, see p2p.member) and an X25519 key
+ * (its static key for the handshake). A peer is configured as the pair (identity key, static key); the pair is learned from the peer's
+ * signed announcement over whatever channel the product has (libp2p control stream, a file). The inner address of a member is derived
+ * from its identity key, so no address service is needed; a second key with the same address is refused.
+ *
+ * Handshake = Noise IK (pkgs/noise) over UDP, so it works without any relay once the endpoints are known:
+ *   init  0x62 | sender index u32 | noise message 1 | mac1 16        (330 bytes)   payload: certificate 141 | timestamp u64 | Ed25519 signature 64
+ *   resp  0x63 | initiator index u32 | sender index u32 | noise message 2 | mac1 16   (278 bytes)   payload: certificate 141 | signature 64
+ * The signatures are by the identity key over the static keys (and, for the answer, both ephemeral keys), so a certificate cannot be
+ * moved to another key or another exchange. mac1 is a keyed hash under a key derived from the receiver's public static key: it drops
+ * blind garbage for the price of one hash. Nothing in a node changes until a message has passed every check: a tag, the certificate (not
+ * expired, not revoked, the right subject), the signature and the timestamp (per peer and certificate serial it must rise).
+ *   data  0x61 | receiver index u32 | counter u64 | ciphertext | tag 16          (29 bytes over the payload; p2p.dgram frames)
+ * Sessions: the initiator uses its new session at once; the responder holds it as pending and uses it only after a frame has opened
+ * under it. The old session is dropped 5 seconds after the new one is confirmed. A session is renewed after 120 s or 2^32 packets and
+ * stops for good at 180 s (dgram). When both sides start at once, the node with the lower static key stays initiator.
+ * Roaming: an authenticated frame from a new address makes it a candidate; it becomes the endpoint when a second frame comes from it.
+ * Inner packets are checked on every packet: out, the source must be our address and the destination a peer's; in, IPv4 only, the
+ * length field must match, the source must be that peer's address and the destination ours. Nothing is forwarded.
+ *
+ *   tnl_init(t, ed_seed, xs_priv, mem, cert, net4, bits)    mem: the admission state (admin key, revocation list); cert: our certificate
+ *   tnl_peer_add(t, ed_pub, xs_pub) -> peer index, TNL_E_ADDR (same inner address as another member), -EEXIST, -ENOSPC
+ *   tnl_peer_set_ep(t, i, addr)     where to send to (the caller learns it: STUN, a relay, the config)
+ *   tnl_peer_tick(t, i, now_ms, out, cap) -> length to send to the peer's endpoint, or 0: a handshake when there is no session or it is old,
+ *                                            a keepalive when quiet
+ *   tnl_in(t, pkt, n, src, now_ms, out, cap, &r)   r.kind: TNL_REPLY (send out[0..r.len] to src), TNL_DATA (write inner[..] to the TUN), TNL_NONE
+ *   tnl_out(t, inner, n, now_ms, out, cap, &peer) -> frame length (send to that peer's endpoint) or -errno
+ *   tnl_recheck(t, now_ms)          after a revocation list arrived or a certificate expired: cuts the sessions of peers that are not admitted
+ */
+
+enum { TNL_MAX = 16, TNL_INIT = 0x62, TNL_RESP = 0x63, TNL_DATA_T = 0x61, TNL_LEN_INIT = 330, TNL_LEN_RESP = 278, TNL_FRAME = 29,
+       TNL_MTU = 1280, TNL_HOLD_MS = 5000, TNL_IDLE_MS = 10000, TNL_E_ADDR = -2001, TNL_E_NET = -2002 };
+enum { TNL_NONE = 0, TNL_REPLY = 1, TNL_DATA = 2 };
+
+typedef struct { dg_t d; unsigned lidx, ridx; int on; long born_ms; } tnl_sess_t;
+typedef struct {
+    int used;
+    unsigned char ed[32], xs[32], ip[4];
+    unsigned char cert[MEM_CERT]; int have_cert;
+    tnl_sess_t cur, prev, pend;
+    long prev_until;
+    nz_t hs; int hs_on; unsigned hs_idx; long hs_ms; int hs_fail;
+    sy_addr_t ep, ep_try; int has_ep, has_try;
+    unsigned long long last_serial, last_ts;
+    int tokens; long tok_ms;
+    long last_send, last_recv;
+    unsigned long long dropped;
+} tnl_peer_t;
+typedef struct {
+    unsigned char ed_seed[32], ed_pub[32], xs_priv[32], xs_pub[32], cert[MEM_CERT], net[4], ip[4];
+    int bits;
+    mem_t *mem;
+    tnl_peer_t peer[TNL_MAX];
+    unsigned long long ts_last;
+    int gtokens; long gtok_ms;
+    unsigned long long dropped;
+} tnl_t;
+typedef struct { int kind, peer; long len; unsigned long long dropped; } tnl_res_t;
+
+static int (*tnl_rnd)(void *, long);
+void tnl_set_random(int (*f)(void *, long)) { tnl_rnd = f; }
+static int tnl_random(void *p, long n) { return tnl_rnd ? tnl_rnd(p, n) : sy_random(p, n); }
+
+static unsigned tnl_rd32(const unsigned char *p) { return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3]; }
+static void tnl_wr32(unsigned char *p, unsigned v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+static unsigned long long tnl_rd64(const unsigned char *p) { unsigned long long v = 0; int i; for (i = 0; i < 8; i++) v = (v << 8) | p[i]; return v; }
+static void tnl_wr64(unsigned char *p, unsigned long long v) { int i; for (i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (56 - 8 * i)); }
+
+static long tnl_wall_s(const tnl_t *t) { return t->mem && t->mem->now ? t->mem->now() : sy_wall_s(); }
+
+/* inner address of a key: the network's prefix, then the low bits of SHA-256("cx-addr-v1" | key); never the all-zero or all-one host part */
+static void tnl_addr(const tnl_t *t, const unsigned char ed[32], unsigned char ip[4]) {
+    unsigned char buf[42], h[32];
+    unsigned long long mask, hv, v;
+    memcpy(buf, "cx-addr-v1", 10); memcpy(buf + 10, ed, 32);
+    cs_sha256(buf, 42, h);
+    mask = (1ULL << (32 - t->bits)) - 1;
+    hv = tnl_rd32(h) & mask;
+    if (hv == 0) hv = 1;
+    if (hv == mask) hv = mask - 1;
+    v = ((unsigned long long)tnl_rd32(t->net) & ~mask & 0xffffffffULL) | hv;
+    tnl_wr32(ip, (unsigned)v);
+}
+
+int tnl_init(tnl_t *t, const unsigned char ed_seed[32], const unsigned char xs_priv[32], mem_t *mem, const unsigned char cert[MEM_CERT],
+             const unsigned char net[4], int bits) {
+    unsigned char sc[32];
+    if (!t || !ed_seed || !xs_priv || !mem || !cert || !net || bits < 8 || bits > 24) return -EINVAL;
+    memset(t, 0, sizeof *t);
+    memcpy(t->ed_seed, ed_seed, 32); memcpy(t->xs_priv, xs_priv, 32);
+    if (cs_ed25519_pubkey(ed_seed, t->ed_pub) != 0) return -EINVAL;
+    memcpy(sc, xs_priv, 32); cs_x25519_clamp(sc);
+    if (cs_x25519_base(sc, t->xs_pub) != 0) return -EINVAL;
+    cs_ct_wipe(sc, 32);
+    memcpy(t->cert, cert, MEM_CERT); memcpy(t->net, net, 4); t->bits = bits; t->mem = mem;
+    tnl_addr(t, t->ed_pub, t->ip);
+    t->gtokens = 20;
+    return 0;
+}
+void tnl_my_ip(const tnl_t *t, unsigned char ip[4]) { memcpy(ip, t->ip, 4); }
+const unsigned char *tnl_peer_ip(const tnl_t *t, int i) { return i >= 0 && i < TNL_MAX && t->peer[i].used ? t->peer[i].ip : 0; }
+unsigned long long tnl_ts_get(const tnl_t *t) { return t->ts_last; }
+void tnl_ts_set(tnl_t *t, unsigned long long v) { if (v > t->ts_last) t->ts_last = v; }
+
+int tnl_peer_add(tnl_t *t, const unsigned char ed[32], const unsigned char xs[32]) {
+    int i, free_i = -1;
+    unsigned char ip[4];
+    if (!t || !ed || !xs) return -EINVAL;
+    tnl_addr(t, ed, ip);
+    if (memcmp(ed, t->ed_pub, 32) == 0) return -EEXIST;
+    for (i = 0; i < TNL_MAX; i++) {
+        if (!t->peer[i].used) { if (free_i < 0) free_i = i; continue; }
+        if (memcmp(t->peer[i].ed, ed, 32) == 0) return -EEXIST;
+        if (memcmp(t->peer[i].ip, ip, 4) == 0) return TNL_E_ADDR;
+    }
+    if (memcmp(ip, t->ip, 4) == 0) return TNL_E_ADDR;
+    if (free_i < 0) return -ENOSPC;
+    memset(&t->peer[free_i], 0, sizeof t->peer[free_i]);
+    t->peer[free_i].used = 1;
+    memcpy(t->peer[free_i].ed, ed, 32); memcpy(t->peer[free_i].xs, xs, 32); memcpy(t->peer[free_i].ip, ip, 4);
+    t->peer[free_i].tokens = 3;
+    return free_i;
+}
+void tnl_peer_set_ep(tnl_t *t, int i, const sy_addr_t *a) {
+    if (i < 0 || i >= TNL_MAX || !t->peer[i].used || !a) return;
+    t->peer[i].ep = *a; t->peer[i].has_ep = 1;
+}
+int tnl_peer_ep(const tnl_t *t, int i, sy_addr_t *a) {
+    if (i < 0 || i >= TNL_MAX || !t->peer[i].used || !t->peer[i].has_ep) return 0;
+    *a = t->peer[i].ep; return 1;
+}
+int tnl_peer_ready(const tnl_t *t, int i) { return i >= 0 && i < TNL_MAX && t->peer[i].used && t->peer[i].cur.on; }
+unsigned long long tnl_dropped(const tnl_t *t) { return t->dropped; }
+/* when the current session of a peer ends (ms on the caller's clock), or 0 */
+long tnl_peer_session_end(const tnl_t *t, int i) { return tnl_peer_ready(t, i) ? t->peer[i].cur.born_ms + 180000 : 0; }
+
+static int tnl_same_addr(const sy_addr_t *a, const sy_addr_t *b) { return a->family == b->family && a->port == b->port && memcmp(a->ip, b->ip, 16) == 0; }
+
+static void tnl_sess_wipe(tnl_sess_t *s) { dg_wipe(&s->d); memset(s, 0, sizeof *s); }
+static void tnl_peer_cut(tnl_peer_t *p) {
+    tnl_sess_wipe(&p->cur); tnl_sess_wipe(&p->prev); tnl_sess_wipe(&p->pend);
+    if (p->hs_on) { memset(&p->hs, 0, sizeof p->hs); p->hs_on = 0; }
+    p->has_try = 0;
+}
+
+static void tnl_mac1(const unsigned char xs_to[32], const unsigned char *msg, long n, unsigned char out[16]) {
+    unsigned char buf[43], key[32], mac[32];
+    memcpy(buf, "cx-tun-mac1", 11); memcpy(buf + 11, xs_to, 32);
+    cs_blake2s(buf, 43, key);
+    cs_hmac_blake2s(key, 32, msg, n, mac);
+    memcpy(out, mac, 16);
+}
+
+static unsigned tnl_new_index(const tnl_t *t) {
+    unsigned v; int i, ok;
+    do {
+        if (tnl_random(&v, 4) != 0) return 0;
+        ok = v != 0;
+        for (i = 0; i < TNL_MAX && ok; i++) {
+            const tnl_peer_t *p = &t->peer[i];
+            if (p->used && ((p->cur.on && p->cur.lidx == v) || (p->prev.on && p->prev.lidx == v) || (p->pend.on && p->pend.lidx == v) || (p->hs_on && p->hs_idx == v))) ok = 0;
+        }
+    } while (!ok);
+    return v;
+}
+
+static int tnl_take(int *tokens, long *tok_ms, int max, long per_ms, long now) {
+    long el = now - *tok_ms;
+    if (*tok_ms == 0 || el < 0) { *tok_ms = now; el = 0; }
+    if (el >= per_ms) { long add = el / per_ms; *tokens = (*tokens + add > max) ? max : (int)(*tokens + add); *tok_ms += add * per_ms; }
+    if (*tokens <= 0) return 0;
+    (*tokens)--; return 1;
+}
+
+static const char TNL_PROLOGUE[] = "cx-tun-v1";
+static unsigned char *tnl_sig1_msg(unsigned char *m, const unsigned char xs_i[32], const unsigned char xs_r[32], unsigned long long ts) {
+    memcpy(m, "cx-tun-hs1", 10); memcpy(m + 10, xs_i, 32); memcpy(m + 42, xs_r, 32); tnl_wr64(m + 74, ts); return m;
+}
+static void tnl_sig2_msg(unsigned char *m, const unsigned char xs_r[32], const unsigned char xs_i[32], const unsigned char e_i[32], const unsigned char e_r[32]) {
+    memcpy(m, "cx-tun-hs2", 10); memcpy(m + 10, xs_r, 32); memcpy(m + 42, xs_i, 32); memcpy(m + 74, e_i, 32); memcpy(m + 106, e_r, 32);
+}
+
+static int tnl_cert_ok(tnl_t *t, const unsigned char *cert, const unsigned char subject[32]) { return mem_cert_check(t->mem, cert, subject, tnl_wall_s(t)) == 0; }
+
+/* a handshake message 1 for peer i (initiator side); out gets 330 bytes. 0 or -errno */
+static long tnl_build_init(tnl_t *t, int i, long now_ms, unsigned char *out, long cap) {
+    tnl_peer_t *p = &t->peer[i];
+    unsigned char pay[141 + 8 + 64], mac[16];
+    unsigned long long ts = (unsigned long long)tnl_wall_s(t);
+    long n, r;
+    if (cap < TNL_LEN_INIT) return -ERANGE;
+    if (ts <= t->ts_last) ts = t->ts_last + 1;                         /* never at or below one we used, even after the clock was set back */
+    if (!tnl_cert_ok(t, t->cert, t->ed_pub)) return -EACCES;           /* our own certificate has run out: nobody would take it */
+    memcpy(pay, t->cert, 141); tnl_wr64(pay + 141, ts);
+    { unsigned char sm[10 + 32 + 32 + 8]; tnl_sig1_msg(sm, t->xs_pub, p->xs, ts); if (cs_ed25519_sign(t->ed_seed, sm, (long)sizeof sm, pay + 149) != 0) return -EIO; }
+    if (nz_init(&p->hs, 1, t->xs_priv, p->xs, TNL_PROLOGUE, 9) != 0) return -EINVAL;
+    p->hs_idx = tnl_new_index(t);
+    if (p->hs_idx == 0) return -EIO;
+    out[0] = TNL_INIT; tnl_wr32(out + 1, p->hs_idx);
+    r = nz_write(&p->hs, pay, (long)sizeof pay, out + 5, cap - 5 - 16);
+    if (r < 0) { memset(&p->hs, 0, sizeof p->hs); p->hs_on = 0; return r == -EBADMSG ? -EBADMSG : r; }
+    n = 5 + r;
+    if (n + 16 != TNL_LEN_INIT) { memset(&p->hs, 0, sizeof p->hs); return -EPROTO; }
+    tnl_mac1(p->xs, out, n, mac); memcpy(out + n, mac, 16);
+    p->hs_on = 1; p->hs_ms = now_ms; t->ts_last = ts;
+    return TNL_LEN_INIT;
+}
+
+/* a sealed frame for peer p under session s: 0x61 | remote index | dgram frame without its type byte */
+static long tnl_seal_frame(tnl_sess_t *s, const void *in, long n, unsigned char *out, long cap) {
+    unsigned char f[DG_MAXPAY + DG_OVER];
+    long m;
+    if (cap < n + TNL_FRAME) return -ERANGE;
+    m = dg_seal(&s->d, in, n, f, (long)sizeof f);
+    if (m < 0) return m;
+    out[0] = TNL_DATA_T; tnl_wr32(out + 1, s->ridx);
+    memcpy(out + 5, f + 1, (size_t)(m - 1));
+    return m + 4;
+}
+
+long tnl_hello(tnl_t *t, int i, long now_ms, unsigned char *out, long cap) {
+    if (!t || i < 0 || i >= TNL_MAX || !t->peer[i].used) return -EINVAL;
+    return tnl_build_init(t, i, now_ms, out, cap);
+}
+
+long tnl_peer_tick(tnl_t *t, int i, long now_ms, unsigned char *out, long cap) {
+    tnl_peer_t *p;
+    long r;
+    if (!t || i < 0 || i >= TNL_MAX || !t->peer[i].used) return -EINVAL;
+    p = &t->peer[i];
+    if (p->prev.on && now_ms >= p->prev_until) tnl_sess_wipe(&p->prev);
+    if (p->cur.on && now_ms - p->cur.born_ms >= 180000) tnl_sess_wipe(&p->cur);               /* dgram refuses it from here on */
+    if (!p->has_ep) return 0;
+    if (!p->cur.on || dg_needs_rekey(&p->cur.d, now_ms)) {
+        long wait = 5000L << (p->hs_fail > 4 ? 4 : p->hs_fail);                           /* 5 s, doubling to 80 s */
+        if (p->hs_on && now_ms - p->hs_ms < wait) return 0;
+        if (p->hs_on) { p->hs_fail++; }
+        if (p->pend.on && !p->cur.on) return 0;                                           /* their answer is on its way */
+        r = tnl_build_init(t, i, now_ms, out, cap);
+        return r < 0 ? 0 : r;
+    }
+    if (now_ms - p->last_send >= TNL_IDLE_MS) {
+        r = tnl_seal_frame(&p->cur, 0, 0, out, cap);
+        if (r > 0) { p->last_send = now_ms; return r; }
+    }
+    return 0;
+}
+
+static int tnl_inner_ok(const unsigned char *pk, long n, const unsigned char src[4], const unsigned char dst[4]) {
+    if (n < 20 || n > TNL_MTU) return 0;
+    if ((pk[0] >> 4) != 4 || (pk[0] & 15) != 5) return 0;
+    if ((((long)pk[2] << 8) | pk[3]) != n) return 0;
+    return memcmp(pk + 12, src, 4) == 0 && memcmp(pk + 16, dst, 4) == 0;
+}
+
+long tnl_out(tnl_t *t, const unsigned char *inner, long n, long now_ms, unsigned char *out, long cap, int *peer) {
+    int i;
+    long r;
+    if (!t || !inner || n < 20) return -EINVAL;
+    if (memcmp(inner + 12, t->ip, 4) != 0) return -EACCES;           /* a packet that does not come from our own address is not ours to send */
+    for (i = 0; i < TNL_MAX; i++) {
+        tnl_peer_t *p = &t->peer[i];
+        if (!p->used || memcmp(inner + 16, p->ip, 4) != 0) continue;
+        if (!tnl_inner_ok(inner, n, t->ip, p->ip)) return -EINVAL;
+        if (!p->cur.on) return -ENOTCONN;
+        r = tnl_seal_frame(&p->cur, inner, n, out, cap);
+        if (r < 0) return r;
+        p->last_send = now_ms;
+        if (peer) *peer = i;
+        return r;
+    }
+    return -EHOSTUNREACH;
+}
+
+static int tnl_find_by_xs(const tnl_t *t, const unsigned char xs[32]) {
+    int i;
+    for (i = 0; i < TNL_MAX; i++) if (t->peer[i].used && memcmp(t->peer[i].xs, xs, 32) == 0) return i;
+    return -1;
+}
+
+static void tnl_res(tnl_res_t *r, int kind, int peer, long len) { r->kind = kind; r->peer = peer; r->len = len; }
+
+static void tnl_confirm(tnl_peer_t *p, long now_ms) {
+    if (p->cur.on) { p->prev = p->cur; p->prev_until = now_ms + TNL_HOLD_MS; }
+    p->cur = p->pend; memset(&p->pend, 0, sizeof p->pend);
+    p->hs_fail = 0;
+}
+
+static int tnl_handle_init(tnl_t *t, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned char *out, long cap, tnl_res_t *res) {
+    unsigned char mac[16], pay[141 + 8 + 64], rp[141 + 64];
+    nz_t h; nz_cs_t snd, rcv;
+    long r;
+    int i, k;
+    tnl_peer_t *p;
+    unsigned long long ts, serial;
+    if (n != TNL_LEN_INIT || cap < TNL_LEN_RESP) return 0;
+    tnl_mac1(t->xs_pub, pk, n - 16, mac);
+    if (cs_ct_eq(mac, pk + n - 16, 16) != 1) return 0;                                     /* blind garbage */
+    /* rate: the peer that sends from this address has its own share; any other source shares one small one */
+    for (k = -1, i = 0; i < TNL_MAX; i++) if (t->peer[i].used && t->peer[i].has_ep && tnl_same_addr(&t->peer[i].ep, src)) { k = i; break; }
+    if (k >= 0) { if (!tnl_take(&t->peer[k].tokens, &t->peer[k].tok_ms, 3, 1000, now_ms)) return 0; }
+    else if (!tnl_take(&t->gtokens, &t->gtok_ms, 20, 50, now_ms)) return 0;
+    if (nz_init(&h, 0, t->xs_priv, 0, TNL_PROLOGUE, 9) != 0) return 0;
+    r = nz_read(&h, pk + 5, n - 5 - 16, pay, (long)sizeof pay);
+    if (r != (long)sizeof pay) { memset(&h, 0, sizeof h); return 0; }
+    i = tnl_find_by_xs(t, nz_remote_static(&h));
+    if (i < 0) { memset(&h, 0, sizeof h); return 0; }                                      /* not a configured peer */
+    p = &t->peer[i];
+    if (!tnl_cert_ok(t, pay, p->ed)) goto bad;
+    {   unsigned char m[10 + 32 + 32 + 8];
+        tnl_sig1_msg(m, p->xs, t->xs_pub, tnl_rd64(pay + 141));
+        if (cs_ed25519_verify(p->ed, m, (long)sizeof m, pay + 149) != 0) goto bad; }
+    ts = tnl_rd64(pay + 141); serial = tnl_rd64(pay + 49);
+    if (!(serial > p->last_serial || (serial == p->last_serial && ts > p->last_ts))) goto bad;   /* an old or replayed first message */
+    if (p->hs_on && memcmp(t->xs_pub, p->xs, 32) < 0) goto bad;                           /* both started: the lower static key stays initiator */
+    if (p->hs_on) { memset(&p->hs, 0, sizeof p->hs); p->hs_on = 0; }
+    /* accepted: answer */
+    {   unsigned char m[10 + 32 * 4]; unsigned lr = tnl_new_index(t), li = tnl_rd32(pk + 1);
+        if (lr == 0) goto bad;
+        out[0] = TNL_RESP; tnl_wr32(out + 1, li); tnl_wr32(out + 5, lr);
+        /* the signature covers our ephemeral key, so it is chosen first and handed to the handshake */
+        memcpy(rp, t->cert, 141);
+        {   unsigned char e[32], ePub[32], sc[32];
+            if (tnl_random(e, 32) != 0) goto bad;
+            if (nz_set_ephemeral(&h, e) != 0) goto bad;
+            memcpy(sc, e, 32); cs_x25519_clamp(sc); cs_x25519_base(sc, ePub); cs_ct_wipe(sc, 32);
+            tnl_sig2_msg(m, t->xs_pub, p->xs, pk + 5, ePub);
+            cs_ct_wipe(e, 32);
+            if (cs_ed25519_sign(t->ed_seed, m, (long)sizeof m, rp + 141) != 0) goto bad;
+        }
+        r = nz_write(&h, rp, (long)sizeof rp, out + 9, cap - 9 - 16);
+        if (r < 0 || 9 + r + 16 != TNL_LEN_RESP) goto bad;
+        tnl_mac1(p->xs, out, 9 + r, mac); memcpy(out + 9 + r, mac, 16);
+        if (nz_split(&h, &snd, &rcv) != 0) goto bad;
+        tnl_sess_wipe(&p->pend);
+        if (dg_install(&p->pend.d, snd.k, rcv.k) != 0) goto bad;
+        p->pend.lidx = lr; p->pend.ridx = li; p->pend.on = 1; p->pend.born_ms = now_ms;
+        memcpy(p->cert, pay, 141); p->have_cert = 1; p->last_serial = serial; p->last_ts = ts;
+        cs_ct_wipe(&snd, (long)sizeof snd); cs_ct_wipe(&rcv, (long)sizeof rcv); memset(&h, 0, sizeof h);
+        tnl_res(res, TNL_REPLY, i, TNL_LEN_RESP);
+        return 1;
+    }
+bad:
+    memset(&h, 0, sizeof h);
+    p->dropped++;
+    return 0;
+}
+
+static int tnl_handle_resp(tnl_t *t, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned char *out, long cap, tnl_res_t *res) {
+    unsigned char mac[16], pay[141 + 64];
+    unsigned li, lr;
+    nz_cs_t snd, rcv;
+    long r, m;
+    int i;
+    tnl_peer_t *p = 0;
+    if (n != TNL_LEN_RESP) return 0;
+    tnl_mac1(t->xs_pub, pk, n - 16, mac);
+    if (cs_ct_eq(mac, pk + n - 16, 16) != 1) return 0;
+    li = tnl_rd32(pk + 1); lr = tnl_rd32(pk + 5);
+    for (i = 0; i < TNL_MAX; i++) if (t->peer[i].used && t->peer[i].hs_on && t->peer[i].hs_idx == li) { p = &t->peer[i]; break; }
+    if (!p || lr == 0) return 0;
+    r = nz_read(&p->hs, pk + 9, n - 9 - 16, pay, (long)sizeof pay);
+    if (r != (long)sizeof pay) { memset(&p->hs, 0, sizeof p->hs); p->hs_on = 0; return 0; }   /* the handshake is dead after a bad answer; the next tick starts again */
+    if (!tnl_cert_ok(t, pay, p->ed)) goto bad;
+    {   unsigned char sm[10 + 32 * 4];
+        tnl_sig2_msg(sm, p->xs, t->xs_pub, p->hs.e_pub, pk + 9);
+        if (cs_ed25519_verify(p->ed, sm, (long)sizeof sm, pay + 141) != 0) goto bad; }
+    if (nz_split(&p->hs, &snd, &rcv) != 0) goto bad;
+    tnl_sess_wipe(&p->pend);
+    {   tnl_sess_t ns; memset(&ns, 0, sizeof ns);
+        if (dg_install(&ns.d, snd.k, rcv.k) != 0) goto bad;
+        ns.lidx = li; ns.ridx = lr; ns.on = 1; ns.born_ms = now_ms;
+        p->pend = ns; }
+    memcpy(p->cert, pay, 141); p->have_cert = 1;
+    cs_ct_wipe(&snd, (long)sizeof snd); cs_ct_wipe(&rcv, (long)sizeof rcv);
+    memset(&p->hs, 0, sizeof p->hs); p->hs_on = 0;
+    /* the initiator knows the responder holds the keys (it just answered with them): use the session now, with a first frame as the confirmation */
+    tnl_confirm(p, now_ms);
+    p->ep = *src; p->has_ep = 1; p->has_try = 0;
+    m = tnl_seal_frame(&p->cur, 0, 0, out, cap);
+    if (m <= 0) return 0;
+    p->last_send = now_ms; p->last_recv = now_ms;
+    tnl_res(res, TNL_REPLY, i, m);
+    return 1;
+bad:
+    memset(&p->hs, 0, sizeof p->hs); p->hs_on = 0; p->dropped++;
+    return 0;
+}
+
+static tnl_sess_t *tnl_find_sess(tnl_t *t, unsigned idx, int *peer, int *which) {
+    int i;
+    for (i = 0; i < TNL_MAX; i++) {
+        tnl_peer_t *p = &t->peer[i];
+        if (!p->used) continue;
+        if (p->cur.on && p->cur.lidx == idx) { *peer = i; *which = 0; return &p->cur; }
+        if (p->pend.on && p->pend.lidx == idx) { *peer = i; *which = 1; return &p->pend; }
+        if (p->prev.on && p->prev.lidx == idx) { *peer = i; *which = 2; return &p->prev; }
+    }
+    return 0;
+}
+
+/* `inner` receives the payload of a data frame (cap >= TNL_MTU); a reply (handshake answer or confirmation) goes to `out` */
+int tnl_in(tnl_t *t, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned char *out, long cap, tnl_res_t *res, unsigned char *inner, long icap) {
+    tnl_res(res, TNL_NONE, -1, 0);
+    if (!t || !pk || n < 1 || !src) return 0;
+    if (pk[0] == TNL_INIT) { tnl_handle_init(t, pk, n, src, now_ms, out, cap, res); return res->kind; }
+    if (pk[0] == TNL_RESP) { tnl_handle_resp(t, pk, n, src, now_ms, out, cap, res); return res->kind; }
+    if (pk[0] == TNL_DATA_T && n >= TNL_FRAME) {
+        unsigned char f[DG_MAXPAY + DG_OVER];
+        int peer = -1, which = 0;
+        long pl;
+        tnl_sess_t *s;
+        tnl_peer_t *p;
+        if (n - 4 > (long)sizeof f) return 0;
+        s = tnl_find_sess(t, tnl_rd32(pk + 1), &peer, &which);
+        if (!s) return 0;
+        p = &t->peer[peer];
+        f[0] = DG_TYPE; memcpy(f + 1, pk + 5, (size_t)(n - 5));
+        pl = dg_open(&s->d, f, n - 4, inner, icap);
+        if (pl < 0) return 0;                                                              /* no state changed: the tag did not verify, or a replay */
+        if (which == 1) tnl_confirm(p, now_ms);                                            /* first frame under the pending session */
+        p->last_recv = now_ms;
+        if (!tnl_same_addr(&p->ep, src) || !p->has_ep) {
+            if (!p->has_ep) { p->ep = *src; p->has_ep = 1; }
+            else if (p->has_try && tnl_same_addr(&p->ep_try, src)) { p->ep = *src; p->has_try = 0; }   /* a second frame from the new address */
+            else { p->ep_try = *src; p->has_try = 1; }                                                   /* a candidate; the endpoint stays */
+        } else p->has_try = 0;
+        if (pl == 0) {                                                                    /* keepalive */
+            if (p->has_try) { long m = tnl_seal_frame(&p->cur, 0, 0, out, cap); if (m > 0) { tnl_res(res, TNL_REPLY, peer, m); res->kind = TNL_REPLY; } }
+            return res->kind;
+        }
+        if (!tnl_inner_ok(inner, pl, p->ip, t->ip)) { p->dropped++; t->dropped++; return 0; }   /* not from that peer's address, or not for ours */
+        tnl_res(res, TNL_DATA, peer, pl);
+        return TNL_DATA;
+    }
+    return 0;
+}
+
+/* sessions of peers whose certificate no longer passes (revoked, expired) are wiped: returns how many peers were cut */
+int tnl_recheck(tnl_t *t, long now_ms) {
+    int i, cut = 0;
+    (void)now_ms;
+    for (i = 0; i < TNL_MAX; i++) {
+        tnl_peer_t *p = &t->peer[i];
+        if (!p->used || !p->have_cert) continue;
+        if (!tnl_cert_ok(t, p->cert, p->ed)) { tnl_peer_cut(p); p->have_cert = 0; cut++; }
+    }
+    return cut;
+}
+
+/* the current session's data, for tests and status: 1 when peer i has a live session; cert not-after of that peer (unix seconds) or 0 */
+unsigned long long tnl_peer_not_after(const tnl_t *t, int i) { return i >= 0 && i < TNL_MAX && t->peer[i].used && t->peer[i].have_cert ? tnl_rd64(t->peer[i].cert + 65) : 0; }
+unsigned long long tnl_my_not_after(const tnl_t *t) { return tnl_rd64(t->cert + 65); }
+void tnl_set_cert(tnl_t *t, const unsigned char cert[MEM_CERT]) { memcpy(t->cert, cert, MEM_CERT); }
