@@ -50,6 +50,9 @@ through the guest network instead of the serial line: the host offers the bytes 
 writes) to fetch or upload them, 2 to 3.6 MB/s against about 23 KB/s on the serial line to the Windows agent. Nothing else on the
 host is reachable from the guest by this (no `hostloop`). Whatever fails (no network in the guest, no curl, a short
 transfer) falls back to the serial line; the reply says "(through the guest network, N ms)" when the network was used.
+A Windows guest refuses more than 1 MiB over the serial line, with the reason the network was not used. A fork has a
+network card only when it was started with `--net user`, whatever the snapshot was taken with; the guest sees the card
+plugged in or pulled out and needs a few seconds for DHCP.
 | `record_start` / `record_stop` | `dir` (host), `fps` (5), `frames` (true) | where, and counts |
 | `displays` | | the screen size, then `display N: WxH at X,Y; host offers WxH` per monitor |
 | `set_display` | `display`, `width`, `height`, `enabled` (true) | the guest's new layout (xrandr lines) |
