@@ -14,7 +14,7 @@ still open. Code: `pkgs/p2p`; module map and evidence in `docs/P2P.md`.
 | Finding peers without a server | Kademlia, bootstrap lists, `p2p.disco` (advertise and look up a name through DHT providers) | done |
 | Reaching peers behind NATs | circuit relay v2, DCUtR, `lph_punch`, AutoNAT v1/v2 | done; namespace lab only, real consumer NAT untested |
 | Data path for IP packets | see "Decisions" | not started |
-| Virtual network interface | see "TUN" | not started |
+| Virtual network interface | `net.tun` (Linux: open, address, MTU, packet read and write; checked in a network namespace), see "TUN" | Linux done; macOS, Windows, BSD not started |
 | Names, subnet routers, exit nodes | | later |
 
 ## Decisions
@@ -44,6 +44,11 @@ still open. Code: `pkgs/p2p`; module map and evidence in `docs/P2P.md`.
    A key admitted over a connection is given back when the last connection that admitted it closes (the host runs the hook in
    `lph_close`, which every end of a connection goes through), so the 64-key set cannot fill up with peers that have left, and a
    product has nothing to call.
+   What the lifetime means: it is how long a revoked key may still get in at a node where the revocation list has not arrived. A
+   product that raises it with `mem_set_max_life` must push the list itself and keep connections short. `MEM_SKEW` (300 s, both ends)
+   assumes clocks that are roughly right (NTP); with worse clocks raise `MEM_SKEW`, never the lifetime. What a product must do: save the
+   revocation list across restarts and push it to peers (`mem_crl_save`/`mem_crl_load`, `mem_push_crl`); keep 24 hours unless it accepts
+   the longer exposure; raise `MEM_ADM` if one node admits more than 64 keys at a time.
 4. **Addresses.** Each node derives its private-network address from its public key (fixed prefix, hash of the key), so no address
    allocation service is needed. Names (MagicDNS-like) come later from signed records in the DHT.
 5. **No-admin mode.** Without a virtual interface a node can still forward chosen TCP ports through the network (what cxlink does
@@ -51,8 +56,8 @@ still open. Code: `pkgs/p2p`; module map and evidence in `docs/P2P.md`.
 
 ## TUN: calls per system, and what needs rights
 
-These are the OS interfaces the interface layer must call. They are listed from the systems' documentation; none of this has been
-run from cx yet.
+These are the OS interfaces the interface layer must call. The Linux row is `net.tun` and has run (in a network namespace, as root);
+the other rows are listed from the systems' documentation and have not been run from cx.
 
 | System | Calls | Rights |
 |---|---|---|
