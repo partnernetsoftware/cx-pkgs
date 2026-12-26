@@ -1,32 +1,158 @@
 #pragma cx module urelay
 #pragma cx use sys.net
+#pragma cx use sys.syscall
+#pragma cx use mem.bytes
+#pragma cx use crypto.blake2s
+#pragma cx use crypto.ct
 #pragma cx use p2p.member
-/* p2p.urelay -- a UDP relay for members of a private network who have no direct path. No I/O. INTERFACE ONLY so far: every call does nothing and
- * check-urelay.cx fails; the code follows.
+/* p2p.urelay -- a UDP relay for members of a private network who have no direct path. No I/O: the caller owns the socket, and hands each member
+ * its id and two keys over a channel that is already encrypted and tied to the member's certificate. Payloads are not looked at.
  *   up    0x70 | id u32 | counter u64 | destination id u32 | payload | tag 16        member to relay, tag under the member's key "up"
  *   down  0x71 | source id u32 | counter u64 | payload | tag 16                      relay to member, tag under the receiver's key "down"
  *   ask   0x72 | id u32 | nonce 8 | tag 16                                           relay to a new address (29 bytes, never more than what caused it)
  *   ans   0x73 | id u32 | counter u64 | nonce 8 | tag 16                             member, from that address
- * tag = first 16 bytes of HMAC-BLAKE2s(key, everything before it). Order in ur_in: length, known id, tag, replay window, then state. */
+ * tag = first 16 bytes of HMAC-BLAKE2s(key, everything before it). Order in ur_in: length, known id, tag, replay window, then state.
+ * Data goes only to an address that has answered an ask; until a new one has, the old one stays. After UR_BAD_PER_S failed tags in a second for one
+ * id, packets from other than its proven address are not even hashed. Each member may send and receive UR_PPS packets and UR_BPS bytes a second and
+ * all together UR_TOTAL bytes; nothing is queued. A revocation needs ur_recheck (or ur_drop); an expired certificate ends the session by itself. */
 enum { UR_UP = 0x70, UR_DOWN = 0x71, UR_ASK = 0x72, UR_ANS = 0x73, UR_MAX = 16, UR_HEAD_UP = 17, UR_HEAD_DOWN = 13, UR_TAG = 16, UR_ASK_LEN = 29,
-       UR_PAY = 1400, UR_GRACE_MS = 60000, UR_PPS = 1000, UR_BPS = 625000, UR_BAD_PER_S = 100 };
+       UR_PAY = 1400, UR_GRACE_MS = 60000, UR_PPS = 1000, UR_BPS = 625000, UR_TOTAL = 2500000, UR_BAD_PER_S = 100, UR_ANS_LEN = 37 };
 typedef struct {
-    int used; unsigned id; unsigned char pub[32], up[32], down[32];
+    int used; unsigned id; unsigned char pub[32], up[32], down[32], cert[MEM_CERT];
     unsigned long long not_after, rx_top, rx_map, tx;
     long gone_ms; int tcp_down;
     sy_addr_t at; int has_at; sy_addr_t ask_at; unsigned char nonce[8]; int asking;
     int bad, in_pkts, out_pkts; long bad_ms, in_ms, out_ms, in_bytes, out_bytes;
 } ur_mem_t;
-typedef struct { const mem_t *mem; ur_mem_t m[UR_MAX]; unsigned long long forwarded, dropped, unproven; } ur_t;
+typedef struct { const mem_t *mem; ur_mem_t m[UR_MAX]; unsigned long long forwarded, dropped, unproven; long all_ms, all_bytes; } ur_t;
+
+static void ur_put32(unsigned char *p, unsigned v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+static unsigned ur_get32(const unsigned char *p) { return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3]; }
+static void ur_put64(unsigned char *p, unsigned long long v) { ur_put32(p, (unsigned)(v >> 32)); ur_put32(p + 4, (unsigned)v); }
+static unsigned long long ur_get64(const unsigned char *p) { return ((unsigned long long)ur_get32(p) << 32) | ur_get32(p + 4); }
+static void ur_tag(const unsigned char key[32], unsigned char *pk, long n) { unsigned char mac[32]; cs_hmac_blake2s(key, 32, pk, n, mac); memcpy(pk + n, mac, UR_TAG); }
+static int ur_tag_ok(const unsigned char key[32], const unsigned char *pk, long n) {      /* n includes the tag */
+    unsigned char mac[32];
+    cs_hmac_blake2s(key, 32, pk, n - UR_TAG, mac);
+    return cs_ct_eq(mac, pk + n - UR_TAG, UR_TAG) == 1;
+}
+static int ur_same(const sy_addr_t *a, const sy_addr_t *b) { return a->family == b->family && a->port == b->port && memcmp(a->ip, b->ip, 16) == 0; }
 
 void ur_init(ur_t *u, const mem_t *mem) { memset(u, 0, sizeof *u); u->mem = mem; }
+static ur_mem_t *ur_find(ur_t *u, unsigned id) {
+    int i;
+    for (i = 0; i < UR_MAX; i++) if (u->m[i].used && u->m[i].id == id) return &u->m[i];
+    return 0;
+}
+/* 1 while the session may carry traffic */
+static int ur_live(const ur_mem_t *m, long now_ms, unsigned long long wall_s) {
+    return m && m->used && wall_s <= m->not_after && (!m->tcp_down || now_ms - m->gone_ms < UR_GRACE_MS);
+}
+void ur_drop(ur_t *u, const unsigned char pub[32]) {
+    int i;
+    for (i = 0; i < UR_MAX; i++) if (u->m[i].used && memcmp(u->m[i].pub, pub, 32) == 0) memset(&u->m[i], 0, sizeof u->m[i]);
+}
+void ur_recheck(ur_t *u, unsigned long long wall_s) {
+    int i;
+    for (i = 0; i < UR_MAX; i++) if (u->m[i].used && mem_cert_check(u->mem, u->m[i].cert, u->m[i].pub, (long)wall_s) != 0) memset(&u->m[i], 0, sizeof u->m[i]);
+}
 /* a member registered over TCP: its certificate is checked; returns its id and fills two fresh keys, or a negative code */
-long ur_add(ur_t *u, const unsigned char *cert, const unsigned char pub[32], unsigned long long wall_s, unsigned char up[32], unsigned char down[32]) { return -1; }
-void ur_tcp_down(ur_t *u, unsigned id, long now_ms) { }                 /* the session lives UR_GRACE_MS longer */
-void ur_drop(ur_t *u, const unsigned char pub[32]) { }                   /* revoked or expired: at once, as sender and as destination */
+long ur_add(ur_t *u, const unsigned char *cert, const unsigned char pub[32], unsigned long long wall_s, unsigned char up[32], unsigned char down[32]) {
+    unsigned char r[68];
+    ur_mem_t *m = 0;
+    unsigned id;
+    int i, rc = mem_cert_check(u->mem, cert, pub, (long)wall_s);
+    if (rc != 0) return rc;
+    if (sy_random(r, (long)sizeof r) != 0) return -EIO;
+    id = ur_get32(r + 64);
+    if (!id || ur_find(u, id)) return -EAGAIN;
+    ur_drop(u, pub);                                                      /* one session per key */
+    for (i = 0; i < UR_MAX && !m; i++) if (!u->m[i].used || (u->m[i].tcp_down && wall_s > u->m[i].not_after)) m = &u->m[i];
+    if (!m) return -ENOSPC;
+    memset(m, 0, sizeof *m);
+    m->used = 1; m->id = id;
+    memcpy(m->pub, pub, 32); memcpy(m->cert, cert, MEM_CERT); memcpy(m->up, r, 32); memcpy(m->down, r + 32, 32);
+    memcpy(up, r, 32); memcpy(down, r + 32, 32);
+    m->not_after = ur_get64(cert + 65);
+    return (long)id;
+}
+void ur_tcp_down(ur_t *u, unsigned id, long now_ms) { ur_mem_t *m = ur_find(u, id); if (m && !m->tcp_down) { m->tcp_down = 1; m->gone_ms = now_ms; } }
+
+static int ur_replayed(ur_mem_t *m, unsigned long long c) {
+    unsigned long long d;
+    if (!c) return 1;
+    if (c > m->rx_top) { d = c - m->rx_top; m->rx_map = d >= 64 ? 0 : m->rx_map << d; m->rx_map |= 1; m->rx_top = c; return 0; }
+    d = m->rx_top - c;
+    if (d >= 64 || (m->rx_map >> d & 1)) return 1;
+    m->rx_map |= 1ULL << d;
+    return 0;
+}
+/* counts one packet of `len` bytes against a one-second window; 0 when it is over */
+static int ur_room(long *start, int *pkts, long *bytes, long len, long now_ms) {
+    if (now_ms - *start >= 1000 || now_ms < *start) { *start = now_ms; *pkts = 0; *bytes = 0; }
+    if (*pkts >= UR_PPS || *bytes + len > UR_BPS) return 0;
+    (*pkts)++; *bytes += len;
+    return 1;
+}
 /* one datagram from `src`; returns the length to send from `out` to `*to`, or 0 */
-long ur_in(ur_t *u, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned long long wall_s, unsigned char *out, long cap, sy_addr_t *to) { return 0; }
+long ur_in(ur_t *u, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned long long wall_s, unsigned char *out, long cap, sy_addr_t *to) {
+    ur_mem_t *m, *d;
+    long pay, len;
+    int ans;
+    if (!u || !pk || !src || n < UR_HEAD_UP + 1 + UR_TAG || n > UR_HEAD_UP + UR_PAY + UR_TAG || (pk[0] != UR_UP && pk[0] != UR_ANS)) goto drop;
+    ans = pk[0] == UR_ANS;
+    if (ans && n != UR_ANS_LEN) goto drop;
+    m = ur_find(u, ur_get32(pk + 1));
+    if (!ur_live(m, now_ms, wall_s)) goto drop;
+    if (now_ms - m->bad_ms >= 1000 || now_ms < m->bad_ms) { m->bad_ms = now_ms; m->bad = 0; }
+    if (m->bad >= UR_BAD_PER_S && !(m->has_at && ur_same(&m->at, src))) goto drop;
+    if (!ur_tag_ok(m->up, pk, n)) { m->bad++; goto drop; }
+    if (ur_replayed(m, ur_get64(pk + 5))) goto drop;
+    if (ans) {
+        if (m->asking && ur_same(&m->ask_at, src) && cs_ct_eq(m->nonce, pk + 13, 8) == 1) { m->at = *src; m->has_at = 1; m->asking = 0; }
+        return 0;
+    }
+    if (!m->has_at || !ur_same(&m->at, src)) {                            /* a new address: ask, send nothing there yet */
+        if (cap < UR_ASK_LEN) goto drop;
+        if (!m->asking || !ur_same(&m->ask_at, src)) { if (sy_random(m->nonce, 8) != 0) goto drop; m->ask_at = *src; m->asking = 1; }
+        out[0] = UR_ASK; ur_put32(out + 1, m->id); memcpy(out + 5, m->nonce, 8); ur_tag(m->down, out, 13);
+        *to = *src; u->unproven++;
+        return UR_ASK_LEN;
+    }
+    d = ur_find(u, ur_get32(pk + 13));
+    if (!ur_live(d, now_ms, wall_s) || !d->has_at) goto drop;
+    pay = n - UR_HEAD_UP - UR_TAG; len = UR_HEAD_DOWN + pay + UR_TAG;
+    if (cap < len) goto drop;
+    if (!ur_room(&m->in_ms, &m->in_pkts, &m->in_bytes, n, now_ms)) goto drop;
+    if (now_ms - u->all_ms >= 1000 || now_ms < u->all_ms) { u->all_ms = now_ms; u->all_bytes = 0; }
+    if (u->all_bytes + len > UR_TOTAL || !ur_room(&d->out_ms, &d->out_pkts, &d->out_bytes, len, now_ms)) goto drop;
+    u->all_bytes += len;
+    out[0] = UR_DOWN; ur_put32(out + 1, m->id); ur_put64(out + 5, ++d->tx);
+    memcpy(out + UR_HEAD_DOWN, pk + UR_HEAD_UP, (size_t)pay);
+    ur_tag(d->down, out, UR_HEAD_DOWN + pay);
+    *to = d->at; u->forwarded++;
+    return len;
+drop:
+    if (u) u->dropped++;
+    return 0;
+}
 /* the member's side */
-long ur_seal(const unsigned char up[32], unsigned id, unsigned long long counter, unsigned dst, const void *p, long n, unsigned char *out, long cap) { return -1; }
-long ur_open(const unsigned char down[32], const unsigned char *pk, long n, unsigned *src, unsigned long long *counter, const unsigned char **p) { return -1; }
-long ur_answer(const unsigned char up[32], unsigned id, unsigned long long counter, const unsigned char *ask, long n, const unsigned char down[32], unsigned char *out, long cap) { return -1; }
+long ur_seal(const unsigned char up[32], unsigned id, unsigned long long counter, unsigned dst, const void *p, long n, unsigned char *out, long cap) {
+    if (n < 1 || n > UR_PAY || cap < UR_HEAD_UP + n + UR_TAG) return -EINVAL;
+    out[0] = UR_UP; ur_put32(out + 1, id); ur_put64(out + 5, counter); ur_put32(out + 13, dst);
+    memcpy(out + UR_HEAD_UP, p, (size_t)n);
+    ur_tag(up, out, UR_HEAD_UP + n);
+    return UR_HEAD_UP + n + UR_TAG;
+}
+/* a relayed packet: its payload length, sender and counter (the caller keeps its own replay window, or lets the tunnel inside do it) */
+long ur_open(const unsigned char down[32], const unsigned char *pk, long n, unsigned *src, unsigned long long *counter, const unsigned char **p) {
+    if (n < UR_HEAD_DOWN + 1 + UR_TAG || pk[0] != UR_DOWN || !ur_tag_ok(down, pk, n)) return -EINVAL;
+    *src = ur_get32(pk + 1); *counter = ur_get64(pk + 5); *p = pk + UR_HEAD_DOWN;
+    return n - UR_HEAD_DOWN - UR_TAG;
+}
+long ur_answer(const unsigned char up[32], unsigned id, unsigned long long counter, const unsigned char *ask, long n, const unsigned char down[32], unsigned char *out, long cap) {
+    if (n != UR_ASK_LEN || cap < UR_ANS_LEN || ask[0] != UR_ASK || ur_get32(ask + 1) != id || !ur_tag_ok(down, ask, n)) return -EINVAL;
+    out[0] = UR_ANS; ur_put32(out + 1, id); ur_put64(out + 5, counter); memcpy(out + 13, ask + 5, 8);
+    ur_tag(up, out, 21);
+    return UR_ANS_LEN;
+}
