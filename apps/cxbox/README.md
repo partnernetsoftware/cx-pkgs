@@ -53,6 +53,14 @@ Started under an applet's name (a copy or link called `seq`, `seq.exe`), the pro
 | `gzip` `gunzip` `zcat` | `-c -d -f -k -t -1..-9`, `--stdout --decompress --keep --force --test`; several members and gzip made by other programs are read; the output is a gzip member with a fixed header (no stored name or time) |
 | `join` | `-1 -2 -j`, `-t C`, `-a N`, `-v N`, `-e STR`, `-o LIST`, `-i`; reports unsorted input as GNU does |
 | `jq` | the filter language of jq 1.7 for the usual scripts (see `pkgs/json/jq.cx`): `-r -j -c -s -n -e -S -a -R -f`, `--tab --indent N --arg --argjson --slurpfile --rawfile --args --jsonargs`, `$ENV`, `$ARGS`; exits 3 on a syntax error or a feature outside the subset (`def`, `label`, `input`, destructuring, date and regex-capture functions are named in the message), 5 on a runtime error, 2 on bad input |
+| `expand` `unexpand` | `-t LIST` (`N`, `N1,N2,...`, `/N`, `+N`), `-N`, `-i` (expand: leading tabs only), `-a` / `--first-only` (unexpand; `-t` implies `-a`) |
+| `cksum` | the POSIX CRC and size (`CRC SIZE NAME`) |
+| `truncate` | `-s [+-<>/%]SIZE[K M G T P, KB MB...]`, `-c`, `-r REF`; creates the file unless `-c` |
+| `du` | `-a -s -h -k -m -b -c -d N`, `--max-depth`, `--apparent-size`, `-0`; sizes are file sizes in 4 KiB units (`-b`: bytes), a file with several links counts once |
+| `shuf` | `-e ARG...`, `-i LO-HI`, `-n N`, `-r`, `-z`, `-o FILE`; the OS random source |
+| `factor` | operands or standard input, numbers up to 2^64-1, `-h` / `--exponents` |
+| `strings` | `-n N` / `-N`, `-t d|o|x`, `-f`, `-a`; runs of printable characters and tabs |
+| `xxd` | the dump, `-p`, `-r` (also `-r -p`), `-c COLS`, `-g BYTES`, `-l LEN`, `-s OFFSET`, `-u`, `-i` |
 | `more` `less` | no terminal to page on: the files (or standard input) as they are |
 | `base64` | `-d`, `-i`, `-w COLS` (0: no wrapping) |
 | `expr` | `+ - * / %`, comparisons, `|` `&`, `( )`, `length substr index match`, `STRING : REGEX` (anchored, a `\(...\)` group gives its text) |
