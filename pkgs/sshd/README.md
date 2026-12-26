@@ -1,0 +1,42 @@
+# sshd: an SSH server for logins
+
+`sshd.sshd` serves exec, shell and pty sessions over `proxy.ssh` in session mode
+(`px_ssh_cfg_t.allow_session`, off by default, so px stays a tunnel-only server). The app that
+wraps it is `cxsshd` (mgttt/moltbaby `products/cxsshd`).
+
+- Login: Ed25519 public keys from an authorized_keys file, re-read for each connection. No
+  password, no keyboard-interactive. One login name (`sshd_cfg_t.user`, empty = any); the server
+  never changes identity, so it is a per-user server: run it as the account the logins should be.
+- Sessions: `exec` and `shell` under the configured shell (`/bin/sh -c`, `cmd /c`, `cxsh -c`),
+  with pipes (stdout and stderr stay apart, extended data type 1) or, after `pty-req`, in a
+  pseudo terminal (POSIX pty, Windows ConPTY) with `window-change`; `signal`; exit status or
+  exit signal at the end. A dropped connection kills its commands.
+- Served: the `sftp` subsystem (SFTP v3, so `scp` and `sftp` work). Refused with a failure reply:
+  `env`, `x11-req`, `auth-agent-req`, any other subsystem, direct-tcpip, tcpip-forward.
+- One thread: `sshd_step(d, ms)` polls the sockets and pumps every session once; children's pipes
+  are polled on a 5 ms tick while a session runs.
+
+Check: `pkgs/sshd/check-sshd.cx` (in-process client over loopback TCP). With the system's OpenSSH
+client: 30 MB through `ssh host cat` round trip equal, `ssh -tt` gets a pty with the right size,
+exit codes and stderr pass.
+
+## Limits and what to know before installing
+
+- **sftp has no jail.** A login has all the file rights of the account the server runs as. Run
+  it under an account of its own, never as an administrator or root. (`scp` in OpenSSH 9 is sftp.)
+- Commands get a short environment (PATH, HOME, USER, LOGNAME, SHELL, TERM, a few Windows
+  names), not the server's. Descriptors of the server are not passed on (close-on-exec).
+- `authorized_keys` that others can write, and a host key that others can read, are refused on
+  POSIX. Windows rights are not checked: keep the directory private to the account. Only the
+  first 64 keys are read (logged). Lines with options or other key types are skipped.
+- Before login at most 6 connections are kept; a new one drops the oldest. Silent idle clients
+  therefore do not lock out logins, but a client that reconnects all the time still can crowd
+  real logins out until per-address limits exist (open). At most `max_conns` (8) logged-in connections.
+- Windows: pipes cannot be made non-blocking, so output is read only when poll says there is
+  some. A command's stdin is a named pipe made for it: the server's end is overlapped (a write
+  takes what fits and never blocks), the command's end a plain synchronous read-only handle
+  (`sy_pipe_connect_sync`). A command that never reads cannot stall the server.
+  A command containing a double quote is refused when the shell is `cmd /c` (the argument
+  quoting of a process start cannot be read by cmd); use cxsh (`-c`) as the shell for those.
+- No key re-exchange yet: the client's rekey request closes the connection (OpenSSH starts one
+  after about 1 GiB).
