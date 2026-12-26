@@ -10,7 +10,7 @@ cx apps/cxgrep/cxgrep.cx -o cxgrep
 ./cxgrep [-E|-F] [-c|-l|-q] [-insvx] pattern_list [file...]
 ```
 
-`ports/grep` is a different program: a GNU-style port with `-r`, `-o`, `-w` and context lines.
+`ports/grep` is a different program: a GNU-style port with `-o`, `-w` and context lines.
 `cxgrep` follows the standard's text only, as the other `apps/` utilities do (cxawk, cxsed).
 
 ## Options
@@ -27,6 +27,8 @@ cx apps/cxgrep/cxgrep.cx -o cxgrep
 | `-n` | Precede each line with its line number in its file |
 | `-q` | Write nothing; exit 0 at the first selected line |
 | `-s` | No messages for files that do not exist or cannot be read |
+| `-r`, `-R` | Search the files under each directory operand, in name order, without following links (`.` when there is no operand; file names then come without `./`). A GNU extension |
+| `-H`, `-h` | Always / never write the file name in front of a line. A GNU extension |
 | `-v` | Select the lines that match no pattern |
 | `-x` | A pattern must match the whole line |
 
