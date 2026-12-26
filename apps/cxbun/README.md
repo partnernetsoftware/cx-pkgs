@@ -1541,6 +1541,39 @@ both, none different and 1,340 not ported.
 `tests/vectors/css-vendor-compare.txt` keeps 3,000 sheets with Bun's answers (2,302
 written the same, 681 refused by both, 17 not ported).
 
+Part 53 ports three more forms of selectors and adds the word `picker`: attributes
+with a namespace, `::picker()` and the `::view-transition-*()` functions, each with
+what may follow it and with the mistakes Bun refuses:
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o gen && ./gen 3 20000 picker > cases.txt
+
+260,000 such sheets (seeds 3 to 15) gave 154,792 written the same, 104,492 refused by
+both, none different and 716 not ported.
+
+- An attribute may name a namespace: `[*|lang]` for any, `[svg|lang]` for a prefix,
+  which need not be declared and keeps its case. Nothing may stand between the
+  prefix, the bar and the name. `[|lang]` is the plain attribute `[lang]`. With a
+  namespace the value is always written as a string, `[*|lang="en"]`, where the plain
+  attribute writes the shorter of word and string.
+- `::picker(name)` takes one identifier. It is element-backed like
+  `::details-content`: pseudo-classes of state and known pseudo-elements may follow
+  it, `::picker(select)::after`, and tree-structural classes, unknown names and
+  combinators may not. The name is matched as written: `::PICKER()` is an unknown
+  function and stays as it stands.
+- `::view-transition-old()`, `-new()`, `-group()`, `-image-pair()` and
+  `-group-children()` take `*` or a name, then classes with nothing between:
+  `::view-transition-group(*.slide)`, `(.a.b)`. A reserved word (`inherit`) is no name
+  and no class; `none` is both. `:only-child` may follow, with the classes of user
+  action.
+- The random sheets found a miss older than this part: after an element-backed
+  pseudo-element an unknown function (`::details-content::foo(1)`) is an error
+  unless its name starts with `-webkit-`. The port only knew that of names without
+  an argument.
+- Not ported: these forms inside a style rule in a style rule, as all nesting.
+
+`tests/vectors/css-picker-compare.txt` keeps 3,000 sheets with Bun's answers (1,783
+written the same, 1,211 refused by both, 6 not ported).
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
