@@ -194,6 +194,31 @@ translator can read it:
 the tests of scrypt and the aio core pass unchanged. The theorem for `cs_scr_total` is about the model's
 values; the `ok` term of the function lists the same conditions as the code's live operations.
 
+## Loops over arrays: `pxh_find_hdr_end`
+
+The function: `pxh_find_hdr_end` in `pkgs/proxy/httpproxy.cx` searches client-sent bytes for the end of the HTTP
+header (CR LF CR LF). It was chosen because a wrong bound would read network data past the buffer.
+
+What is proved (`corpus/loop.pf`, `corpus/hdr.pf`, theorem `hdr_safe`, checked by `check-proof-cfront.cx`):
+for every `MAX`, `PX_HTTP_MAX_HDR`, buffer and `n` with `PX_HTTP_MAX_HDR + 3 <= MAX` and `n <= MAX`, every read
+`buf[i]`..`buf[i + 3]` that the loop can make has an index below `n`, and no index sum passes `MAX`.
+
+How: the translator reads a `for` loop with one early `return` as a recursion on a fuel of `MAX` steps;
+`loop_ok` is a generic induction over that fuel with an invariant (`i <= lim`), and `hdr.pf` shows that the
+invariant holds at the start and after each step. `hdr.pf` was written by a script from the translation; the
+kernel checks it and trusts nothing of the script.
+
+What it assumes and does not cover:
+- Numbers are naturals with `MAX` the largest value; `-1` is modelled as `MAX + 1`. Signed values are not modelled.
+- The array is any function from index to number; byte values are not limited to 0..255.
+- Only safety of reads and index arithmetic is proved. That the result is correct (a found end really is
+  CR LF CR LF, the result is at most `n`) is not.
+- The two preconditions are assumptions about the callers (`PX_HTTP_MAX_HDR` is 16384, `n` is a length); the
+  calls were read by a person, not checked.
+- The proof is tied to the shape of the translation: a source change that alters it fails closed (six
+  mutants of the bound are refused by `check-proof-cfront.cx`).
+- Translator, kernel and compiler are trusted as before.
+
 ## What a next stage would need
 
 The subset now covers a pure function of integers. Most guards in std and pkgs read fields and buffers
@@ -205,7 +230,7 @@ rough size for the first stage that reaches them (estimates, not measurements):
   more in cfront. No kernel change. Contracts then state an invariant of the record (for `mg_buf`:
   `0 <= len <= cap`, and `data` has `cap` bytes) and that each function keeps it. Cost: about 1 week for
   `mg_buf` (`mg_append`, `mg_push`, `mg_reserve`) once the translator reads fields.
-- **Loops:** a loop is a recursive definition with an invariant and a measure written by a person; the
+- **Loops (first case done, see above; general loops with a written measure and more than one exit remain):** a loop is a recursive definition with an invariant and a measure written by a person; the
   translator makes the verification conditions. About 600 lines more, plus the invariants per loop. Needed for
   UTF-8 and base64 lengths, `mm_find`, the HPACK and yamux frame loops.
 - **Pointers and memory:** a heap as a map from address to byte, a block as base and size, non-overlap of
