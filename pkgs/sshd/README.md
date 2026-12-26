@@ -12,7 +12,7 @@ wraps it is `cxsshd` (mgttt/moltbaby `products/cxsshd`).
   pseudo terminal (POSIX pty, Windows ConPTY) with `window-change`; `signal`; exit status or
   exit signal at the end. A dropped connection kills its commands.
 - Served: the `sftp` subsystem (SFTP v3, so `scp` and `sftp` work). Refused with a failure reply:
-  `env`, `x11-req`, `auth-agent-req`, any other subsystem, direct-tcpip, tcpip-forward.
+  `env`, `x11-req`, `auth-agent-req`, any other subsystem, tcpip-forward, and direct-tcpip unless `cfg.fwd_rules` lists the target (below).
 - One thread: `sshd_step(d, ms)` polls the sockets and pumps every session once; children's pipes
   are polled on a 5 ms tick while a session runs.
 
@@ -43,3 +43,16 @@ exit codes and stderr pass.
 - Keys are re-exchanged (RFC 4253 sec. 9) when the client asks (OpenSSH does after 1 GiB, or its
   RekeyLimit) and by the server after 1 GiB or 2^30 packets (`rekey_bytes` in the config). Checked
   with OpenSSH at RekeyLimit 32K. The tunnel server proxy.ssh keeps refusing a rekey (opt-in).
+
+## Port forwarding (`ssh -L`)
+Off by default. `cfg.fwd_rules` is a list of `ADDR:PORT` or `ADDR:LOW-HIGH` entries separated by commas or spaces; ADDR is an
+address literal (IPv6 bare or in brackets), `localhost` (= 127.0.0.1) or `*`. Rules and the client's target are compared as
+binary addresses, never as text: the host the client sends must parse as an address literal (no names, no `127.1`, no
+`2130706433`, no zone id), `::ffff:a.b.c.d` is the IPv4 address a.b.c.d, and it must equal an entry. `*` matches every address
+except the special ones: this host `0.0.0.0/8`, loopback, link-local (`169.254.0.0/16`, which holds the cloud metadata
+address, and `fe80::/10`), multicast and reserved `224.0.0.0+`, `::`, `::1`, `ff00::/8` and `fd00:ec2::254`; those are allowed
+only by an entry that names them. A target that is not allowed is refused when the channel opens ("administratively
+prohibited") and never dialled. Names are not looked up: give IP addresses in the rules and in `-L`. At most 8 forwarded
+connections per login; one that is not connected within `cfg.fwd_connect_ms` (10 s) is closed. Remote forwarding (`-R`,
+`tcpip-forward`) stays refused. In px, `cfg.fwd_check` carries the decision; without it session mode refuses direct-tcpip
+and tunnel mode (no session) is unchanged.
