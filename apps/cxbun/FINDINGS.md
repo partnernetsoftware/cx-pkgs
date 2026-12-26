@@ -1743,6 +1743,64 @@ The fifty-seventh part, `@counter-style` (`rules/counter_style.rs`; 39 lines add
 - No new struct type. The Windows x86_64 build passes.
 - No compiler problem met this part.
 
+The fifty-eighth part, `image-set()` (`ImageSet` and `ImageSetOption` of
+`values/image.rs`; about 200 lines added to `bun/cssbg.cx`). 30,000 random sheets with
+such images (11.1 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.45 s | 2.45 s | 1.36 s | 0.65 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 imageset > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.8 times unoptimized C and 3.8 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. In instructions
+  on the first 3,000 sheets: 3,220 million for cx, 3,651 million through Tape, 833
+  million for `gcc -O2`, 3.9 times.
+- Bun's own tests passing rise from 1,063 to 1,064 of 1,065. Of 80 sheets written by
+  hand before the port, 75 gave Bun's bytes at the first build and 5 are not ported.
+  The first 6,000 random sheets showed 89 differences, all of one cause: a prefixed
+  set has to count as a prefixed image where the background properties write their
+  fallbacks. With that, none of 260,000 differed.
+- The set is one more kind in the struct that already holds every gradient and a
+  `url()`, with its options in six parallel arrays, and the option's image is held
+  as `void *` because a typedef of an unnamed struct cannot point to itself. A type
+  of its own would have been the natural form; the count of struct types the default
+  backend takes is the reason again (F30).
+- No compiler problem met this part. The Windows x86_64 build passes.
+
+The fifty-ninth part, the mask properties (`properties/masking.rs`; about 230 lines
+added to `bun/cssbg.cx` and about 150 to `bun/cssrule.cx`). 30,000 random sheets with
+them (3.8 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.40 s | 1.48 s | 0.85 s | 0.41 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 mask > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.7 times unoptimized C and 3.4 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. In instructions
+  on the first 3,000 sheets: 1,908 million for cx, 2,191 million through Tape, 587
+  million for `gcc -O2`, 3.3 times.
+- Bun's own tests passing rise from 1,064 to 1,065 of 1,065: every row passes, none
+  fails and none is counted as not ported. Of 297 sheets written by hand before the
+  port, 294 gave Bun's bytes at the first build and 3 are not ported (a file to load);
+  none of 260,000 random sheets differed, from the first run on.
+- What the full count does not say: the rows are the cases upstream's tests happen to
+  hold. `display`, `overflow`, `outline`, `visibility`, `direction`,
+  `view-transition-name`, `composes` and `text-overflow` under `-o-` are in Bun's
+  property table, have no row, and are still answered "not ported" here. So the
+  count of passing rows has stopped being a measure of how much is left; the list of
+  refused properties is the measure from here on.
+- It went in without a new struct type (F30): a mask layer is the background's layer
+  with one more member, and the border-image members of the declaration serve
+  `mask-border` and `mask-box-image` with one more member for the mode.
+- Six older check cases used a mask property as their example of something not
+  ported. Each got an added line that puts another property in the file; no line was
+  taken out.
+- No compiler problem met this part. The Windows x86_64 build passes.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -2782,6 +2840,15 @@ A generated program shows the limit: one function with one such array of N strin
   (`gs_pkn`, `gs_pk`). The generator writes the same bytes as before for every mode and
   seed tried, so the stored case files stand. Lists of new modes should be written
   this way until the limit is gone.
+- Part 58 met it a second time, and the count turned out wider than pointers: a
+  `static const char z[] = "text";` is one item of the same table. A generated
+  program with one array of 4,000 string pointers and 95 such char arrays builds for
+  lnx/arm64, with 96 it is refused (cx 0.5.152 and 0.5.156). So a packed list costs
+  one item where the array it replaces cost one for each string, and the generator
+  stood 14 char arrays below the limit: the 14 lists of the new mode, all packed, were
+  refused, and plain string literals passed to functions were not the cause (300 more
+  of them build). The lists of one older mode (152 strings in 14 arrays) are packed
+  now too, which gives room again; every mode writes the same bytes as before.
 - With F30 (256 struct types, x86_64 default) and F32 (8,192 data records and 65 `&&`
   terms, Tape) this is the third fixed table a growing cxbun has run into, each on one
   backend only and each reported without its number. A program that fits one backend
