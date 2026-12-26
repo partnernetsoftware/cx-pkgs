@@ -255,18 +255,33 @@ What it assumes and does not cover:
 - Not yet reached: a field of a struct (`in->p`, `in->n` in `crypto/der.cx`), pointer increments, bit
   operations, stores into an array.
 
-### Calls to `pxh_find_hdr_end`
+### The caller of `pxh_find_hdr_end`
 
-The two callers pass their own `buf` and `n`, so `n <= MAX` is a condition on a parameter of type `long`, which
-the translation of every function already requires of every number parameter; `PX_HTTP_MAX_HDR + 3 <= MAX` is a
-number against the largest `long`, which a proof over a symbol `MAX` carries as a hypothesis. Neither is a
-property that this stage can make a machine check on the real call sites: `px_http_parse_req` and
-`px_http_parse_connect_resp` read through a struct (`out->`), a pointer alias (`const char *s = (const char *)buf`),
-string literals and `mm_same`. One fact the second caller does depend on is not proved: its reads `s[8] .. s[11]`
-rest on `pxh_find_hdr_end` returning at most `n` (`hend >= 12` then gives `n >= 12`). That bound is now proved: `hdr_result` (corpus/hdrv.pf, built on corpus/loopval.pf) says that for every
-`MAX`, buffer and `n`, the result `r` of `pxh_find_hdr_end` satisfies `r <= n` or `r = MAX + 1` (the failure value),
-with no hypotheses. So `hend >= 12` after the failure test gives `n >= 12` and the reads `s[8] .. s[11]` stay
-inside the buffer. What remains by hand is the caller's own code, which the translator cannot read yet.
+`px_http_parse_connect_resp` (pkgs/proxy/httpproxy.cx) hands the result of `pxh_find_hdr_end` to the code that reads
+`s[8] .. s[11]`. The whole function is now translated and `connect_safe` (corpus/connectp.pf, generated from the
+translation, checked by the kernel) says that every read of `buf` in it is inside the buffer, every subtraction
+has room and nothing overflows, given:
+
+- every number parameter and named constant is at most `MAX` (the translation's usual hypotheses);
+- `PX_HTTP_MAX_HDR + 3 <= MAX` (the hypothesis of `hdr_safe`, a number against the largest `long`) and `1000 <= MAX`
+  (for the three digits of the status).
+
+What it rests on: `hdr_safe` and `hdr_result` (the result is at most `n`, or the failure value above `MAX`),
+and the contract of `mm_same` (corpus/mm0.pf, an axiom, the one the theorem depends on): it reads `n` bytes of each
+range, so `n` must be at most both readable lengths; its answer is any number.
+
+New in the translator for this: string literals as arguments (`S`, the length is the number of bytes, the bytes
+are not modelled; an escape is refused), pure calls (shape `~...`: the call is the term itself and its conditions
+sit where the call stands, so a call after `||` is only required when it is reached), a callee's own named
+constants (`{NAME}`), a pointer local that is another name of an array parameter (`const char *s = (const char *)buf;`,
+never set again), `{ if (c) return a; return b; }`, a local declared without a value and set later, and the
+test of a pointer parameter for null. A negative number is written above `MAX`: `x < 0` is `MAX < x` and
+`x >= 0` is `x <= MAX`; this is what lets `hend < 0` catch the failure value, and it holds for the values that
+reach such a test (parameters, results of a callee that returns `-1`).
+
+Not covered: byte values (chars are not signed here, so `s[9] < '0'` is read on 0..255), what the function
+returns or stores (only that it stays in range), the real value of the error constants, and the callers of
+`px_http_parse_connect_resp` itself. `px_http_parse_req` still reads through a struct (`out->`) and is not translated.
 
 ## What a next stage would need
 
