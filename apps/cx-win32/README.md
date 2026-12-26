@@ -485,6 +485,8 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - A job that holds the calling process limits that process only (`RLIMIT_AS`, `RLIMIT_CPU`, soft limits).
 - An overlapped write to a full named pipe stays pending; a second one while it is pending is refused by name.
 - A child gets the descriptors of `STARTUPINFO`'s `lpReserved2` table under their numbers.
+- A fault in the guard page under a thread's stack is `0xC00000FD` to the handlers, which run on their
+  own stack whatever `SetThreadStackGuarantee` asked for.
 - Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
   that keys files by process id can meet a stale one. `wincheck` gives every check its own
   temp directory for this reason.
