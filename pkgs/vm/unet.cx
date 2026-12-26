@@ -307,6 +307,261 @@ static void unt_unreach(unt_nat *u, const unsigned char *ip, long ihl) {
     unt_commit(u, 34 + 8 + body);
 }
 
+
+/* ---- one-time file transfers between the host program and the guest ----
+   The guest reaches them as HTTP on the gateway address, port UNT_FILE_PORT: GET /TOKEN downloads the bytes the host
+   offered (mode 1), PUT /TOKEN uploads into a buffer the host provided (mode 2). Each token works once. The service
+   is a loopback listener of this process that only the NAT routes to (UNT_F_HOSTLOOP is not needed, and the guest
+   gets no other host service). Used by the MCP server's write_file and read_file for files too big for the serial
+   line to the guest agent. */
+static void unt_addr(sy_addr_t *a, uint32_t ip, int port);
+enum { UNT_FILE_PORT = 8765, UNT_FSLOT = 2, UNT_FCONN = 4, UNT_FREQ = 1024 };
+static int unt_fl_fd = -1, unt_fl_port, unt_nat_up, unt_fc_init;
+static uint32_t unt_gw_ip;
+static char unt_fs_tok[UNT_FSLOT][48];
+static int unt_fs_mode[UNT_FSLOT], unt_fs_state[UNT_FSLOT]; /* mode 0 free, 1 serve, 2 receive; state 0 waiting, 1 active, 2 done, 3 failed */
+static unsigned char *unt_fs_buf[UNT_FSLOT];
+static long unt_fs_len[UNT_FSLOT], unt_fs_cap[UNT_FSLOT], unt_fs_got[UNT_FSLOT];
+static int unt_fc_fd[UNT_FCONN], unt_fc_slot[UNT_FCONN];
+static long unt_fc_n[UNT_FCONN], unt_fc_clen[UNT_FCONN], unt_fc_pos[UNT_FCONN], unt_fc_hn[UNT_FCONN], unt_fc_hsent[UNT_FCONN];
+static unsigned char unt_fc_req[UNT_FCONN][UNT_FREQ];
+static char unt_fc_hdr[UNT_FCONN][192];
+
+static void unt_fc_close(int c, int ok) {
+    int sl = unt_fc_slot[c];
+    if (unt_fc_fd[c] >= 0) {
+        sy_shutdown(unt_fc_fd[c], SY_SHUT_WR);
+        sy_close(unt_fc_fd[c]);
+    }
+    unt_fc_fd[c] = -1;
+    if (sl >= 0 && unt_fs_state[sl] == 1) unt_fs_state[sl] = ok ? 2 : 3;
+    unt_fc_slot[c] = -1;
+}
+
+static long unt_fc_find(const unsigned char *p, long n, const char *what) {
+    long i, w = (long)strlen(what);
+    for (i = 0; i + w <= n; i++) {
+        long k = 0;
+        while (k < w && (p[i + k] | 0x20) == (what[k] | 0x20)) k++;
+        if (k == w) return i;
+    }
+    return -1;
+}
+
+/* the request of connection C is complete up to the blank line (H bytes): bind it to a slot */
+static void unt_fc_request(int c, long h) {
+    unsigned char *q = unt_fc_req[c];
+    int put = (h >= 4 && !memcmp(q, "PUT ", 4)) || (h >= 5 && !memcmp(q, "POST ", 5)), get = h >= 4 && !memcmp(q, "GET ", 4), i, sl = -1;
+    char tok[48];
+    long k = 0, at, clen = 0;
+    if (put || get) {
+        at = q[0] == 'P' && q[1] == 'O' ? 5 : 4;
+        if (at < h && q[at] == '/') at++;
+        while (at < h && q[at] != ' ' && q[at] != '?' && k < (long)sizeof tok - 1) tok[k++] = (char)q[at++];
+        tok[k] = 0;
+        for (i = 0; i < UNT_FSLOT; i++)
+            if (unt_fs_mode[i] == (put ? 2 : 1) && unt_fs_state[i] == 0 && !strcmp(unt_fs_tok[i], tok)) sl = i;
+    }
+    if (sl < 0) {
+        snprintf(unt_fc_hdr[c], sizeof unt_fc_hdr[c], "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        unt_fc_hn[c] = (long)strlen(unt_fc_hdr[c]);
+        unt_fc_hsent[c] = 0;
+        unt_fc_pos[c] = 0;
+        unt_fc_clen[c] = 0;
+        unt_fc_slot[c] = -2; /* answer and close */
+        return;
+    }
+    unt_fs_state[sl] = 1;
+    unt_fs_got[sl] = 0;
+    unt_fc_slot[c] = sl;
+    unt_fc_pos[c] = 0;
+    unt_fc_hsent[c] = 0;
+    if (get) {
+        snprintf(unt_fc_hdr[c], sizeof unt_fc_hdr[c],
+                 "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n",
+                 unt_fs_len[sl]);
+        unt_fc_hn[c] = (long)strlen(unt_fc_hdr[c]);
+        unt_fc_clen[c] = unt_fs_len[sl];
+        return;
+    }
+    at = unt_fc_find(q, h, "\r\ncontent-length:");
+    if (at >= 0) {
+        at += 17;
+        while (at < h && q[at] == ' ') at++;
+        while (at < h && q[at] >= '0' && q[at] <= '9') clen = clen * 10 + (q[at++] - '0');
+    }
+    unt_fc_clen[c] = clen;
+    unt_fc_hn[c] = 0;
+    if (clen > unt_fs_cap[sl]) {
+        snprintf(unt_fc_hdr[c], sizeof unt_fc_hdr[c], "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        unt_fc_hn[c] = (long)strlen(unt_fc_hdr[c]);
+        unt_fs_state[sl] = 3;
+        unt_fc_slot[c] = -2;
+        return;
+    }
+    if (unt_fc_find(q, h, "expect: 100-continue") >= 0) {
+        snprintf(unt_fc_hdr[c], sizeof unt_fc_hdr[c], "HTTP/1.1 100 Continue\r\n\r\n");
+        unt_fc_hn[c] = (long)strlen(unt_fc_hdr[c]);
+    }
+    /* body bytes that came with the header */
+    if (unt_fc_n[c] > h) {
+        long b = unt_fc_n[c] - h;
+        if (b > clen) b = clen;
+        memcpy(unt_fs_buf[sl], q + h, (size_t)b);
+        unt_fs_got[sl] = b;
+    }
+}
+
+static void unt_file_poll(void) {
+    int c;
+    if (unt_fl_fd < 0) return;
+    for (;;) { /* new connections */
+        int fd = sy_tcp_accept(unt_fl_fd, 0);
+        if (fd < 0) break;
+        for (c = 0; c < UNT_FCONN && unt_fc_fd[c] >= 0; c++) {}
+        if (c == UNT_FCONN) {
+            sy_close(fd);
+            continue;
+        }
+        sy_fd_nonblock(fd, 1);
+        unt_fc_fd[c] = fd;
+        unt_fc_slot[c] = -1;
+        unt_fc_n[c] = 0;
+        unt_fc_hn[c] = unt_fc_hsent[c] = 0;
+    }
+    for (c = 0; c < UNT_FCONN; c++) {
+        int sl;
+        if (unt_fc_fd[c] < 0) continue;
+        sl = unt_fc_slot[c];
+        if (sl == -1) { /* reading the request header */
+            long k = sy_recv(unt_fc_fd[c], unt_fc_req[c] + unt_fc_n[c], UNT_FREQ - unt_fc_n[c]), h;
+            if (k == -EAGAIN || k == -EWOULDBLOCK) continue;
+            if (k <= 0) {
+                unt_fc_close(c, 0);
+                continue;
+            }
+            unt_fc_n[c] += k;
+            h = unt_fc_find(unt_fc_req[c], unt_fc_n[c], "\r\n\r\n");
+            if (h >= 0) unt_fc_request(c, h + 4);
+            else if (unt_fc_n[c] >= UNT_FREQ) unt_fc_close(c, 0);
+            sl = unt_fc_slot[c];
+            if (sl == -1) continue;
+        }
+        /* header (or 100 Continue / error answer) still to send */
+        while (unt_fc_hsent[c] < unt_fc_hn[c]) {
+            long k = sy_send(unt_fc_fd[c], unt_fc_hdr[c] + unt_fc_hsent[c], unt_fc_hn[c] - unt_fc_hsent[c]);
+            if (k <= 0) break;
+            unt_fc_hsent[c] += k;
+        }
+        if (unt_fc_hsent[c] < unt_fc_hn[c]) {
+            if (!unt_fc_hn[c]) continue;
+            continue;
+        }
+        if (sl == -2) {
+            unt_fc_close(c, 0);
+            continue;
+        }
+        if (unt_fs_mode[sl] == 1) { /* serving */
+            while (unt_fc_pos[c] < unt_fs_len[sl]) {
+                long k = sy_send(unt_fc_fd[c], unt_fs_buf[sl] + unt_fc_pos[c], unt_fs_len[sl] - unt_fc_pos[c]);
+                if (k == -EAGAIN || k == -EWOULDBLOCK || k == -ENOBUFS) break;
+                if (k < 0) {
+                    unt_fc_close(c, 0);
+                    break;
+                }
+                unt_fc_pos[c] += k;
+                unt_fs_got[sl] = unt_fc_pos[c];
+            }
+            if (unt_fc_fd[c] >= 0 && unt_fc_pos[c] >= unt_fs_len[sl]) unt_fc_close(c, 1);
+        } else { /* receiving */
+            while (unt_fs_got[sl] < unt_fc_clen[c]) {
+                long k = sy_recv(unt_fc_fd[c], unt_fs_buf[sl] + unt_fs_got[sl], unt_fc_clen[c] - unt_fs_got[sl]);
+                if (k == -EAGAIN || k == -EWOULDBLOCK) break;
+                if (k <= 0) {
+                    unt_fc_close(c, 0);
+                    break;
+                }
+                unt_fs_got[sl] += k;
+            }
+            if (unt_fc_fd[c] >= 0 && unt_fs_got[sl] >= unt_fc_clen[c]) {
+                static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                sy_send(unt_fc_fd[c], ok, (long)sizeof ok - 1);
+                unt_fc_close(c, 1);
+            }
+        }
+    }
+}
+
+/* 1 when a NAT is up that the guest can reach the file service through. */
+int unt_file_ready(void) { return unt_nat_up; }
+
+/* Offer a transfer. MODE 1: the guest downloads BUF[0..LEN); MODE 2: the guest uploads into BUF (CAP bytes). TOKEN
+   (at most 47 characters of [0-9a-zA-Z_.-]) names it in the URL and works once. Slot 0..UNT_FSLOT-1, or -errno. */
+int unt_file_offer(const char *token, int mode, unsigned char *buf, long len, long cap) {
+    int i, c;
+    if (!unt_nat_up) return -ENODEV;
+    if (!token || strlen(token) > 47 || (mode != 1 && mode != 2) || !buf) return -EINVAL;
+    if (!unt_fc_init) {
+        for (c = 0; c < UNT_FCONN; c++) {
+            unt_fc_fd[c] = -1;
+            unt_fc_slot[c] = -1;
+        }
+        unt_fc_init = 1;
+    }
+    if (unt_fl_fd < 0) {
+        sy_addr_t a, b;
+        unt_addr(&a, 0x7f000001u, 0);
+        unt_fl_fd = sy_tcp_listen_at(&a, 4, SY_LISTEN_REUSEADDR);
+        if (unt_fl_fd < 0) return unt_fl_fd < 0 ? unt_fl_fd : -EIO;
+        memset(&b, 0, sizeof b);
+        if (sy_sock_local(unt_fl_fd, &b) < 0) {
+            sy_close(unt_fl_fd);
+            unt_fl_fd = -1;
+            return -EIO;
+        }
+        unt_fl_port = b.port;
+        sy_fd_nonblock(unt_fl_fd, 1);
+    }
+    for (i = 0; i < UNT_FSLOT; i++)
+        if (unt_fs_mode[i] == 0) {
+            snprintf(unt_fs_tok[i], sizeof unt_fs_tok[i], "%s", token);
+            unt_fs_mode[i] = mode;
+            unt_fs_state[i] = 0;
+            unt_fs_buf[i] = buf;
+            unt_fs_len[i] = len;
+            unt_fs_cap[i] = cap;
+            unt_fs_got[i] = 0;
+            return i;
+        }
+    return -EBUSY;
+}
+
+/* 0 waiting for the guest, 1 transfer under way, 2 done, 3 failed (or -EINVAL for a bad slot); *GOT bytes moved. */
+int unt_file_state(int slot, long *got) {
+    if (slot < 0 || slot >= UNT_FSLOT || !unt_fs_mode[slot]) return -EINVAL;
+    if (got) *got = unt_fs_got[slot];
+    return unt_fs_state[slot];
+}
+
+/* Free the slot (connections that still use it are closed). The buffer stays the caller's. */
+void unt_file_drop(int slot) {
+    int c;
+    if (slot < 0 || slot >= UNT_FSLOT) return;
+    for (c = 0; c < UNT_FCONN; c++)
+        if (unt_fc_fd[c] >= 0 && unt_fc_slot[c] == slot) {
+            unt_fs_state[slot] = 3;
+            unt_fc_close(c, 0);
+        }
+    unt_fs_mode[slot] = 0;
+}
+
+/* The URL the guest uses for TOKEN, e.g. http://10.0.2.2:8765/TOKEN; the length, or -ENODEV. */
+int unt_file_url(char *out, long cap, const char *token) {
+    if (!unt_nat_up) return -ENODEV;
+    return snprintf(out, (size_t)cap, "http://%u.%u.%u.%u:%d/%s", (unsigned)(unt_gw_ip >> 24), (unsigned)((unt_gw_ip >> 16) & 255),
+                    (unsigned)((unt_gw_ip >> 8) & 255), (unsigned)(unt_gw_ip & 255), (int)UNT_FILE_PORT, token);
+}
+
 /* ---- policy ---- */
 
 /* Where guest traffic to DIP:DPORT goes on the host: 1 to *HIP:*HPORT, 2 the same for the DNS
@@ -319,6 +574,11 @@ static int unt_route(unt_nat *u, uint32_t dip, int dport, uint32_t *hip, int *hp
         *hip = u->c.dns_up;
         *hport = u->c.dns_port;
         return 2;
+    }
+    if (dip == u->c.gw && dport == UNT_FILE_PORT && unt_fl_fd >= 0) {
+        *hip = 0x7f000001u;
+        *hport = unt_fl_port;
+        return 1;
     }
     if (dip == u->c.gw) {
         if (!(u->c.flags & UNT_F_HOSTLOOP)) return 0;
@@ -477,7 +737,7 @@ static void unt_tcp_synack(unt_nat *u, unt_tcp *t) {
     sy_addr_t la, pa;
     memset(&la, 0, sizeof la);
     memset(&pa, 0, sizeof pa);
-    if (!(u->c.flags & UNT_F_HOSTLOOP) && sy_sock_local(t->fd, &la) == 0 && sy_sock_peer(t->fd, &pa) == 0 &&
+    if (!(u->c.flags & UNT_F_HOSTLOOP) && !(t->dip == u->c.gw && t->dport == UNT_FILE_PORT) && sy_sock_local(t->fd, &la) == 0 && sy_sock_peer(t->fd, &pa) == 0 &&
         la.family == pa.family && memcmp(la.ip, pa.ip, 16) == 0) {
         u->tcp_refused++;
         unt_tcp_abort(u, t);
@@ -1029,6 +1289,7 @@ int unt_poll(unt_nat *u) {
     before = u->rn;
     u->now = unt_ms();
     u->dirty = 0;
+    unt_file_poll();
     for (i = 0; i < UNT_TCP_MAX; i++) {
         unt_tcp *t = &u->tcp[i];
         short ev = 0;
@@ -1145,6 +1406,13 @@ void unt_close(unt_nat *u) {
             u->lfd[i] = -1;
         }
     u->rn = 0;
+    {
+        int sl;
+        for (sl = 0; sl < UNT_FSLOT; sl++) unt_file_drop(sl);
+        if (unt_fl_fd >= 0) sy_close(unt_fl_fd);
+        unt_fl_fd = -1;
+        unt_nat_up = 0;
+    }
 }
 
 /* ---- configuration ---- */
@@ -1295,5 +1563,7 @@ int unt_init(unt_nat *u, const unt_cfg *c) {
     u->isn = (uint32_t)sy_mono_ns() * 2654435761u;
     u->ipid = (unsigned)(u->isn >> 16);
     u->now = unt_ms();
+    unt_nat_up = 1;
+    unt_gw_ip = u->c.gw;
     return 0;
 }

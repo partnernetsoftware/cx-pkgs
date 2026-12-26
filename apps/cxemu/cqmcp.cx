@@ -50,6 +50,8 @@
 #pragma cx use vm.vinput
 #pragma cx use vm.vgpu
 #pragma cx use vm.vcon
+#pragma cx use vm.unet
+#pragma cx use sys.syscall
 #pragma cx use sys.fs
 #pragma cx use sys.io
 #pragma cx use sys.time
@@ -162,7 +164,9 @@ static void cqm_sb_free(cqm_sb *b) {
 typedef struct cqm_pend {
     int used;
     int kind;            /* 1 exec, 2 read, 3 write, 4 wait_for, 5 a11y, 6 spawn, 7 input script,
-                            8 agent value (clipboard_get), 9 agent done (clipboard_set, type_text) */
+                            8 agent value (clipboard_get), 9 agent done (clipboard_set, type_text),
+                            10 write_file through the guest network (the fetch command),
+                            11 read_file through the guest network (the upload command) */
     int a11y_find;       /* a11y_find: render matches flat */
     long agent_id;       /* exec/read/write: the agent request id */
     char rid[96];        /* the JSON-RPC id, as JSON text */
@@ -184,6 +188,7 @@ typedef struct cqm_state {
     int stopped;         /* the guest stopped (vmp_run result >= 1) */
     int stop_code;
     int agent_ready;
+    int agent_win;       /* the agent that said ready is the Windows one */
     long next_agent_id;
     cqm_sb in;           /* standard input, partial line */
     cqm_sb agent;        /* COM2, partial line */
@@ -795,6 +800,202 @@ static void cqm_tool_exec(const char *rid, js_val *args, int spawn) {
     cqm_sb_free(&b);
 }
 
+/* ---- files over the guest network ----
+   write_file of 64 KiB or more goes through the guest's network when the machine has the user-mode NAT (`--net user`):
+   the host offers the bytes under a one-time name on the gateway address (vm.unet file service), and the agent runs the
+   guest's curl (Windows) or curl / wget (Linux) to fetch them: 2 to 3.6 MB/s against 23 KB/s on the serial line to the
+   Windows agent (its PL011 driver takes one interrupt per byte). Anything that goes wrong (no network in the guest, no
+   curl, short transfer) falls back to the serial write_file, so the tool keeps working without a network. */
+enum { CQM_BULK_MIN = 65536 };
+static unsigned char *cqm_bk_blob;
+static long cqm_bk_n, cqm_bk_mode;
+static int cqm_bk_slot = -1;
+static int64_t cqm_bk_t0;
+static char cqm_bk_path[1024];
+
+static void cqm_bulk_free(void) {
+    if (cqm_bk_slot >= 0) unt_file_drop(cqm_bk_slot);
+    cqm_bk_slot = -1;
+    free(cqm_bk_blob);
+    cqm_bk_blob = 0;
+    cqm_bk_n = 0;
+}
+
+/* The serial write_file for the blob in memory; consumes it. */
+static void cqm_bulk_serial(const char *rid) {
+    cqm_sb b;
+    char head[64];
+    memset(&b, 0, sizeof b);
+    snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"write\",\"mode\":%ld,\"path\":", cqm_s.next_agent_id + 1, cqm_bk_mode);
+    cqm_puts(&b, head);
+    cqm_jstr(&b, cqm_bk_path, (long)strlen(cqm_bk_path));
+    cqm_puts(&b, ",\"data\":\"");
+    cqm_b64(&b, cqm_bk_blob, cqm_bk_n);
+    cqm_puts(&b, "\"}");
+    cqm_bulk_free();
+    cqm_agent_call(rid, 3, &b, 30000 + 0);
+    cqm_sb_free(&b);
+}
+
+/* The agent answered the fetch command (M), or the wait for it ended (M == 0). */
+static void cqm_bulk_done(const char *rid_in, js_val *m) {
+    char rid[96], t[160];
+    long got = 0;
+    int ok = m && js_bool(js_get(m, "ok")) && (long)js_num(js_get(m, "code")) == 0;
+    int st = cqm_bk_slot >= 0 ? unt_file_state(cqm_bk_slot, &got) : -1;
+    snprintf(rid, sizeof rid, "%s", rid_in);
+    if (ok && st == 2 && got == cqm_bk_n) {
+        long ms = (long)((sy_mono_ns() - cqm_bk_t0) / 1000000);
+        int tl = snprintf(t, sizeof t, "wrote %ld bytes (through the guest network, %ld ms)", cqm_bk_n, ms);
+        cqm_bulk_free();
+        cqm_reply_text(rid, t, tl, 0);
+        return;
+    }
+    fprintf(stderr, "cxemu: network file transfer did not work (agent %s, transfer state %d, %ld of %ld bytes): using the serial line\n",
+            ok ? "ok" : "failed", st, got, cqm_bk_n);
+    cqm_bulk_serial(rid);
+}
+
+/* Try the network path for write_file of DATA (N bytes) to PATH; 1 when the fetch command is on its way (the reply comes
+   later), 0 when the caller should use the serial line. */
+static int cqm_bulk_write(const char *rid, const char *path, long mode, const unsigned char *data, long n) {
+    unsigned char rnd[8];
+    char tok[40], url[128];
+    cqm_sb b;
+    char head[64];
+    long i;
+    cqm_pend *p;
+    if (n < CQM_BULK_MIN || !unt_file_ready() || cqm_bk_slot >= 0 || cqm_bk_blob || !cqm_s.agent_ready || cqm_s.stopped) return 0;
+    if (sy_random(rnd, sizeof rnd) < 0) return 0;
+    snprintf(tok, sizeof tok, "w");
+    for (i = 0; i < 8; i++) snprintf(tok + 1 + 2 * i, 3, "%02x", rnd[i]);
+    cqm_bk_blob = (unsigned char *)malloc((size_t)n);
+    if (!cqm_bk_blob) return 0;
+    memcpy(cqm_bk_blob, data, (size_t)n);
+    cqm_bk_n = n;
+    cqm_bk_mode = mode;
+    snprintf(cqm_bk_path, sizeof cqm_bk_path, "%s", path);
+    cqm_bk_slot = unt_file_offer(tok, 1, cqm_bk_blob, n, 0);
+    if (cqm_bk_slot < 0 || unt_file_url(url, sizeof url, tok) < 0) {
+        cqm_bulk_free();
+        return 0;
+    }
+    cqm_bk_t0 = sy_mono_ns();
+    memset(&b, 0, sizeof b);
+    snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"exec\",\"timeout_ms\":300000,\"argv\":[", cqm_s.next_agent_id + 1);
+    cqm_puts(&b, head);
+    if (cqm_s.agent_win) {
+        cqm_puts(&b, "\"curl.exe\",\"-sS\",\"-f\",\"--max-time\",\"300\",\"-o\",");
+        cqm_jstr(&b, path, (long)strlen(path));
+        cqm_puts(&b, ",");
+        cqm_jstr(&b, url, (long)strlen(url));
+    } else {
+        cqm_puts(&b, "\"sh\",\"-c\",\"curl -sSf --max-time 300 -o \\\"$1\\\" \\\"$2\\\" || wget -q -O \\\"$1\\\" \\\"$2\\\"\",\"sh\",");
+        cqm_jstr(&b, path, (long)strlen(path));
+        cqm_puts(&b, ",");
+        cqm_jstr(&b, url, (long)strlen(url));
+    }
+    cqm_puts(&b, "]}");
+    p = cqm_agent_call(rid, 10, &b, 300000);
+    cqm_sb_free(&b);
+    if (!p) { /* cqm_agent_call has answered the request itself */
+        cqm_bulk_free();
+        return 1;
+    }
+    return 1;
+}
+
+
+/* read_file: for a file of 64 KiB or more the agent uploads it to the host through the guest network (one command
+   that checks the size itself, so a small file costs one extra round trip and then goes over the serial line). */
+enum { CQM_BULK_RDMAX = 64 << 20 };
+
+static void cqm_bulk_read_done(const char *rid_in, js_val *m) {
+    char rid[96];
+    long got = 0, j, k;
+    int ok = m && js_bool(js_get(m, "ok")) && (long)js_num(js_get(m, "code")) == 0;
+    int st = cqm_bk_slot >= 0 ? unt_file_state(cqm_bk_slot, &got) : -1, text = 1;
+    cqm_sb b;
+    snprintf(rid, sizeof rid, "%s", rid_in);
+    if (ok && st == 2) {
+        for (j = 0; j < got; j++) {
+            unsigned char c = cqm_bk_blob[j];
+            if (c == 0 || (c < 32 && c != '\n' && c != '\r' && c != '\t')) {
+                text = 0;
+                break;
+            }
+        }
+        memset(&b, 0, sizeof b);
+        if (text) cqm_put(&b, (const char *)cqm_bk_blob, got);
+        else {
+            cqm_printf(&b, "(binary, %ld bytes, base64)\n", got, 0);
+            cqm_b64(&b, cqm_bk_blob, got);
+        }
+        cqm_bulk_free();
+        cqm_reply_text(rid, b.p ? b.p : "", b.n, b.oom);
+        cqm_sb_free(&b);
+        return;
+    }
+    if (st != 0 && st != -1) fprintf(stderr, "cxemu: network file read did not work (agent %s, transfer state %d): using the serial line\n", ok ? "ok" : "failed", st);
+    k = 0;
+    (void)k;
+    {
+        char path[1024];
+        char head[64];
+        snprintf(path, sizeof path, "%s", cqm_bk_path);
+        cqm_bulk_free();
+        memset(&b, 0, sizeof b);
+        snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"read\",\"path\":", cqm_s.next_agent_id + 1);
+        cqm_puts(&b, head);
+        cqm_jstr(&b, path, (long)strlen(path));
+        cqm_puts(&b, "}");
+        cqm_agent_call(rid, 2, &b, 30000);
+        cqm_sb_free(&b);
+    }
+}
+
+/* 1 when the size-checking upload command is on its way */
+static int cqm_bulk_read(const char *rid, const char *path) {
+    unsigned char rnd[8];
+    char tok[40], url[128], cmd[1400];
+    cqm_sb b;
+    char head[64];
+    long i;
+    cqm_pend *p;
+    if (!unt_file_ready() || cqm_bk_slot >= 0 || cqm_bk_blob || !cqm_s.agent_ready || cqm_s.stopped) return 0;
+    if (strlen(path) > 500 || strchr(path, '"') || strchr(path, '%')) return 0;
+    if (sy_random(rnd, sizeof rnd) < 0) return 0;
+    snprintf(tok, sizeof tok, "r");
+    for (i = 0; i < 8; i++) snprintf(tok + 1 + 2 * i, 3, "%02x", rnd[i]);
+    cqm_bk_blob = (unsigned char *)malloc((size_t)CQM_BULK_RDMAX);
+    if (!cqm_bk_blob) return 0;
+    cqm_bk_n = 0;
+    snprintf(cqm_bk_path, sizeof cqm_bk_path, "%s", path);
+    cqm_bk_slot = unt_file_offer(tok, 2, cqm_bk_blob, 0, CQM_BULK_RDMAX);
+    if (cqm_bk_slot < 0 || unt_file_url(url, sizeof url, tok) < 0) {
+        cqm_bulk_free();
+        return 0;
+    }
+    memset(&b, 0, sizeof b);
+    snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"exec\",\"timeout_ms\":300000,\"argv\":[", cqm_s.next_agent_id + 1);
+    cqm_puts(&b, head);
+    if (cqm_s.agent_win) {
+        snprintf(cmd, sizeof cmd, "for %%I in (\"%s\") do @if %%~zI GEQ %d curl.exe -sS -f --max-time 300 -T \"%s\" \"%s\"", path, (int)CQM_BULK_MIN, path, url);
+        cqm_puts(&b, "\"cmd\",\"/c\",");
+        cqm_jstr(&b, cmd, (long)strlen(cmd));
+    } else {
+        cqm_puts(&b, "\"sh\",\"-c\",\"if [ \\\"$(wc -c < \\\"$1\\\")\\\" -ge 65536 ] && command -v curl >/dev/null; then curl -sSf --max-time 300 -T \\\"$1\\\" \\\"$2\\\"; fi\",\"sh\",");
+        cqm_jstr(&b, path, (long)strlen(path));
+        cqm_puts(&b, ",");
+        cqm_jstr(&b, url, (long)strlen(url));
+    }
+    cqm_puts(&b, "]}");
+    p = cqm_agent_call(rid, 11, &b, 300000);
+    cqm_sb_free(&b);
+    if (!p) cqm_bulk_free();
+    return 1;
+}
+
 static void cqm_tool_read(const char *rid, js_val *args) {
     const char *path = js_str(js_get(args, "path"));
     cqm_sb b;
@@ -803,6 +1004,7 @@ static void cqm_tool_read(const char *rid, js_val *args) {
         cqm_reply_text(rid, "path is required", 16, 1);
         return;
     }
+    if (cqm_bulk_read(rid, path)) return;
     memset(&b, 0, sizeof b);
     snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"read\",\"path\":", cqm_s.next_agent_id + 1);
     cqm_puts(&b, head);
@@ -820,6 +1022,25 @@ static void cqm_tool_write(const char *rid, js_val *args) {
     if (!js_str(pv) || (!js_str(tv) && !js_str(bv))) {
         cqm_reply_text(rid, "path and text or base64 are required", 36, 1);
         return;
+    }
+    {
+        long n = js_str(bv) ? js_str_len(bv) / 4 * 3 + 4 : js_str_len(tv);
+        if (n >= CQM_BULK_MIN) { /* big: try the guest network first */
+            unsigned char *raw = (unsigned char *)malloc((size_t)n);
+            long k = -1;
+            if (raw) {
+                if (js_str(bv)) k = cs_b64_decode(js_str(bv), js_str_len(bv), raw, n);
+                else {
+                    memcpy(raw, js_str(tv), (size_t)js_str_len(tv));
+                    k = js_str_len(tv);
+                }
+            }
+            if (k >= CQM_BULK_MIN && cqm_bulk_write(rid, js_str(pv), mode, raw, k)) {
+                free(raw);
+                return;
+            }
+            free(raw);
+        }
     }
     memset(&b, 0, sizeof b);
     snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"write\",\"mode\":%ld,\"path\":", cqm_s.next_agent_id + 1, mode);
@@ -1737,7 +1958,9 @@ static void cqm_agent_line(char *line, long n) {
     m = js_parse(line, n, err, sizeof err);
     if (!m) return;
     if (js_str(js_get(m, "event")) && !strcmp(js_str(js_get(m, "event")), "ready")) {
+        const char *an = js_str(js_get(m, "agent"));
         cqm_s.agent_ready = 1;
+        cqm_s.agent_win = an && strstr(an, "win") ? 1 : 0;
         js_free(m);
         return;
     }
@@ -1746,6 +1969,11 @@ static void cqm_agent_line(char *line, long n) {
         cqm_pend *p = &cqm_s.pend[i];
         if (!p->used || p->kind == 4 || p->kind == 7 || p->agent_id != id) continue;
         p->used = 0;
+        if (p->kind == 10 || p->kind == 11) {
+            if (p->kind == 10) cqm_bulk_done(p->rid, m);
+            else cqm_bulk_read_done(p->rid, m);
+            break;
+        }
         if (p->kind == 5 && js_bool(js_get(m, "ok"))) {
             cqm_a11y_reply(p, m);
             break;
@@ -1865,6 +2093,10 @@ static void cqm_timeouts(void) {
         } else if (p->kind == 7 && now >= p->deadline) {
             p->used = 0;
             cqm_reply_text(p->rid, "timeout: the guest did not take the input events (is its input driver loaded?)", 79, 1);
+        } else if (now >= p->deadline && (p->kind == 10 || p->kind == 11)) {
+            p->used = 0;
+            if (p->kind == 10) cqm_bulk_done(p->rid, 0);
+            else cqm_bulk_read_done(p->rid, 0);
         } else if (now >= p->deadline) {
             p->used = 0;
             cqm_reply_text(p->rid, p->kind == 4 ? "timeout: condition not met" : "timeout: no answer from the guest agent",
