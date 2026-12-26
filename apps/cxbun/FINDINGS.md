@@ -48,7 +48,7 @@ between two runs.
 | F29 | On the default backend (x86_64) every `float` operation converts both operands from double and the result back: `a * 0.5f + 1.0f` is two operations and nine conversions, and runs 4 times slower than the same line in `double`. Tape does it as unoptimized C does. The values are right | slow |
 | F30 | The default backend for x86_64 refuses a program with more than 256 struct types ("type-capacity", no file, no name); arm64 and Tape take them. cxbun reached it at part 33 | refused |
 | F31 | Two modules may not use each other, and a module may not declare a function that another defines: code that calls both ways needs a function pointer handed over at run time, or one module | language |
-| F32 | Tape takes at most about 8,192 data records in a program: with 8,171 different string literals `--via-tape` refuses what the default backend builds (".str: invalid data record or data limit"). cxbun's own check, 8,319 literals, met it | open: cx 0.5.150 to 0.5.155, x86_64 and arm64 |
+| F32 | Tape takes at most about 8,192 data records in a program (8,171 different string literals are refused, ".str: invalid data record or data limit") and refuses one `&&` chain of 66 terms ("unresolved branch target"); the default backend builds both. cxbun's own check met both | open: cx 0.5.150 to 0.5.155, x86_64 and arm64; cc plans v0.5.157 |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -2649,7 +2649,7 @@ because the lower module cannot name the type of a declaration. A rule that modu
 form a tree is a fair rule; a way to declare "this function is defined in a module
 that uses me" would keep it and remove the pointer.
 
-## F32. Tape takes about 8,192 data records, and no more
+## F32. Tape takes about 8,192 data records and 65 terms in an `&&` chain
 
 `apps/cxbun/tests/check-cxbun.cx` is one file of 10,500 lines and about a megabyte, most
 of it string literals: the 2,300 cases with the text Bun wrote for each. The default
@@ -2679,9 +2679,16 @@ limit counts: N different string literals of 8 bytes, 200 a function, each passe
 - The message names a line of the Tape text, which the user never sees, and neither
   the limit nor the count. F30 was the same kind of wall on the other backend (256
   struct types): a fixed table, met by a large program, reported without a number.
-- Not explained: the check one part earlier, with 7,472 different literals, is refused
-  too, with "REFUSE x64-lower: unresolved branch target L13889". No generated case
-  shows that message yet.
+- The check one part earlier, with 7,472 different literals, is refused for another
+  reason, "REFUSE x64-lower: unresolved branch target L13889": a chain of `&&` that is
+  too long. `if (a1 && a2 && ... && a66) ...` is refused through Tape with cx 0.5.155
+  and 65 terms build; cc counts the edge one term later and finds `||` chains fine up
+  to 600. The check writes its files in chains of `ccb_text_file(...) && ...`, some of
+  them longer than that. Splitting a chain, or nesting it to the right as
+  `a && (b && (c && ...))`, goes around it.
+- cc confirmed both (company-dev-hub #9, comment 8086186901) and plans the fixes for
+  v0.5.157. Until then the ways around are fewer different literals or the default
+  backend.
 
 It went unseen at least since part 53, because the pre-push script looked for lines with
 "FAIL" and a refused build prints none. So this check runs on the default backend only
