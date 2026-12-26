@@ -199,7 +199,7 @@ their end before any other connection is served; each is bounded by the `timeout
 
 Give a hop that might hang a short `timeout_ms`, and a service that names its targets a `[resolver.*]`.
 With one, a datagram that names its target is kept while the name is looked up (at most 4 for one
-client and 8 in all; more are dropped) and everything else goes on.
+client and 16 in all; more are dropped) and everything else goes on.
 
 ## Known issues in earlier versions
 
