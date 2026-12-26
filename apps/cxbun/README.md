@@ -98,7 +98,8 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
 3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md` (done: Markdown to HTML), `css` (done: colours, `Bun.color`, with `calc()` and the math functions, the selectors of a style rule, values kept as tokens, custom and unknown properties, and the merging of rules; next: vendor prefixes, at-rules, the properties by group): larger parsers with their own test suites.
-4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
+4. `archive` (zip, tar) on top of the compression packages already in `pkgs/` (done: reading and writing tar;
+   next: zip).
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
 6. `resolver`, `bundler`, and last `install`, which needs the HTTP client and, to be fast, the
@@ -1900,6 +1901,95 @@ Things upstream does that the port keeps, because the aim is the same answers:
   the walk goes on with the handle it opened for the link and does not open `link/..`.
 - A scan with an absolute pattern that has no wildcard at all (`/a/b/file.md`) returns nothing,
   also when the file is there.
+
+## The tar reader (part 61)
+
+`bun/tar.cx` is the reader of upstream's `src/tar`: header blocks in the v7, ustar, pax and
+GNU forms, the old and pax sparse formats, the gzip layers around an archive, the rules of
+`bun publish` archives, and the composing of names that Windows does (`bun/tartab.cx` holds
+the Unicode 6.0 tables). It is a program of its own, `cxtar.cx`:
+
+```sh
+cx build apps/cxbun/cxtar.cx -o cxtar
+./cxtar list package.tgz --npm     # entry by entry, in the form of Bun's readTar log
+./cxtar vectors apps/cxbun/tests/vectors/tar.vectors.tsv
+cx run apps/cxbun/tests/check-cxbun-tar.cx   # CHECK_CXBUN_TAR failed=0
+```
+
+It is not a subcommand of `cxbun.cx` because the default backend for x86_64 takes 256 struct
+types in a program and the Windows build of cxbun has room for one more (`FINDINGS.md`, F30).
+
+The answers to compare with are upstream's own: `test/js/bun/archive-golden` records what Bun
+makes of 2,482 archives, each read in 48 ways (three systems, npm or not, in one piece or in
+pieces, four patterns of skipping data). The port gives all 119,136 of them. The stored file
+keeps the 953 archives of 2,048 bytes or less, 45,744 answers, to stay near 1.3 MB; it is
+written by `tools/extract-tar-vectors.cx`, whose header says how the archives are dumped from
+upstream's tests. Not ported: writing archives, `extract`, zip.
+
+## The tar writer (part 62)
+
+The writer of `src/tar/writer.rs` is in `bun/tar.cx` too: ustar, with a pax header where ustar
+falls short and a GNU long name where npm would not find the pax one. `cxtar vectors
+tests/vectors/tar-write.vectors.tsv` replays 413 cases taken from upstream's recorded writer
+tests (`tools/extract-tar-writer-vectors.cx` writes the file). Of upstream's 656 cases the 231
+gzip ones recorded only as a hash are left out: matching the hash needs upstream's compressor
+byte for byte, and writing gzip is not ported. The other cases not stored are large.
+
+## The zip reader (part 64)
+
+`bun/zipread.cx` with `bun/zipend.cx` is the reader of `src/zip`: the end records, the central
+directory, the local headers and the rules that refuse a zip file two readers could take two
+ways, names (UTF-8, code page 437, the Unicode path field), times and contents. `cxzip.cx` shows
+what `zlib.ZipBuffer` of Bun shows:
+
+    cx build apps/cxbun/cxzip.cx -o cxzip
+    ./cxzip list file.zip
+    ./cxzip vectors apps/cxbun/tests/vectors/zip.vectors.tsv
+
+Of 939 zip files that Bun's tests make, 915 are listed byte for byte as Bun 1.5.0 lists them. The
+other 24 hold entries in Deflate64 or zstd, which are not ported, or a damaged deflate stream,
+where zlib says what is wrong with it and the inflate package of cx only that something is. About
+48,000 damaged copies of these files gave the same answers but for those two things. The vector
+file keeps the 915 and 689 damaged ones. Not ported: reading from a file in
+pieces, passwords, and the rules `Bun.Archive` adds about paths.
+
+The writer of `src/zip/writer.rs` is in `bun/zipread.cx` too, as far as writing an archive that was
+read: `cxzip rewrite` gives the bytes of `ZipBuffer.toBufferSync`. They are Bun's for 936 of the 939
+files and about 36,000 damaged ones; the rest are not ported: a file whose comment or last entries
+hold what looks like a second end record (upstream reads its own result again), and an entry whose
+size field wrapped at 4 GiB. The check replays the length and CRC-32 of Bun's answer for each
+stored vector. Not ported: adding or changing entries, which needs compression.
+
+`cxzip files` gives what `Bun.Archive(bytes).files()` gives for a zip file (`src/archive/zip/read.rs`
+and the destination rules of `src/archive/extract`): where each entry would go, which entries
+may share a path, and what is refused. It is the same as Bun 1.5.0 for all 939 recorded files
+and about 40,000 damaged ones, apart from what is marked not ported: input Bun reads as a tar file,
+other compression methods and zlib's error wording. Without a glob, a password or a name
+encoding; paths as on Linux (the Windows and macOS name rules are not ported).
+
+## Terminal strings (part 63)
+
+`bun/ansi.cx` holds what Bun does with text that is shown in a terminal: `Bun.stripANSI`,
+`Bun.stringWidth`, `Bun.wrapAnsi` and `Bun.sliceAnsi` (`src/jsc/bindings`), with the width and
+grapheme classes of `bun/widthtab.cx`, generated from upstream's tables. Strings are UTF-16
+code units, as in JavaScript. It is a program of its own, `cxansi.cx`, with one call a line
+(the form is at the head of the file):
+
+```sh
+cx build apps/cxbun/cxansi.cx -o cxansi
+./cxansi vectors apps/cxbun/tests/vectors/ansi.vectors.tsv
+```
+
+The vectors are not written by hand: Bun 1.5.0 ran its own six test files of these functions
+with each of them wrapped so that every call and its answer were recorded. 25,828 distinct
+calls were recorded and all are answered the same; the 21,096 whose line is up to 500 bytes are
+stored and checked by `tests/check-cxbun-ansi.cx`. 200,000 or more random calls of each
+function gave the same answers as Bun. Not ported: the `perCodePoint` option of `stringWidth`,
+which needs the tables of ICU.
+
+On one Linux x86_64 machine, the stored vectors twenty times over took 0.77 s of CPU with
+cx.com 0.5.150, 0.97 s with `--via-tape`, 0.52 s with `gcc -O0` and 0.26 s with `gcc -O2`
+(1.5 and 3.0 times; 454, 508, 181 and 97 million instructions for one copy).
 
 ## Open on Windows
 

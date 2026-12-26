@@ -11,6 +11,23 @@ and `tests/vectors/` holds test inputs and expected results taken from upstream'
 `tests/vectors/semver*` is derived from `test/cli/install/semver.test.ts`, `semver-fixture.js` and
 `__snapshots__/semver.test.ts.snap`, and from the unit tables in `src/semver`.
 
+`bun/zipread.cx` and `bun/zipend.cx` are derived from `src/zip` and from the zip layer of Bun's
+`node:zlib`; `tests/vectors/zip.vectors.tsv` holds zip files that Bun's tests make, damaged copies of
+them and what Bun 1.5.0 shows of each.
+
+`bun/tar.cx` is derived from `src/tar` (`header.rs`, `num.rs`, `reader.rs`, `decoder.rs`,
+`gzip.rs`, `npm.rs`, `writer.rs`) and `bun/tartab.cx` from the tables of `compose.rs`. Upstream says that
+parts of `src/tar` derive from [libarchive](https://github.com/libarchive/libarchive)
+(New BSD License, Copyright (c) 2003-2018 Tim Kientzle and others).
+`tests/vectors/tar.vectors.tsv` holds archives and recorded answers from
+`test/js/bun/archive-golden`.
+
+`bun/ansi.cx` is derived from `src/jsc/bindings` (`stripANSI.cpp`, `stringWidth.cpp`,
+`wrapAnsi.cpp`, `sliceAnsi.cpp`, `ANSIHelpers.h`), and `bun/widthtab.cx` is generated from
+`stringWidthTables.h`, which upstream generates from the Unicode Character Database.
+`tests/vectors/ansi.vectors.tsv` holds the calls made by the tests of those functions in
+`test/js/bun/util`, with the answers of Bun 1.5.0.
+
 `bun/glob.cx` is derived from `src/glob/matcher.rs` and `src/glob/lib.rs`.
 `tests/vectors/glob.vectors.tsv` is derived from `test/js/bun/glob/match.test.ts`;
 `tests/vectors/glob-compare*.txt` holds generated inputs and the answers of upstream's matcher.
