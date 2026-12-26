@@ -45,6 +45,16 @@ exit codes and stderr pass.
   RekeyLimit) and by the server after 1 GiB or 2^30 packets (`rekey_bytes` in the config). Checked
   with OpenSSH at RekeyLimit 32K. The tunnel server proxy.ssh keeps refusing a rekey (opt-in).
 
+## Long-running use
+
+- `cfg.keepalive_ms` / `keepalive_count` (off / 3): a client that has sent nothing for that long is asked for an answer;
+  after that many unanswered asks the connection and its commands are dropped (a lost route or a powered-off machine
+  never closes a connection by itself).
+- `cfg.max_sessions` (8, at most 64): commands, shells and sftp at once on one connection.
+- A command still running when its connection ends is killed with its children; on Windows what it left in the
+  background (`start /b`) ends with it too. For a build that must outlive the connection set `cfg.detach_word`, say
+  `cxsshd-detach`: `ssh host "cxsshd-detach make > build.log 2>&1"` starts the command and returns at once.
+
 ## Port forwarding (`ssh -L`)
 Off by default. `cfg.fwd_rules` is a list of `ADDR:PORT` or `ADDR:LOW-HIGH` entries separated by commas or spaces; ADDR is an
 address literal (IPv6 bare or in brackets), `localhost` (= 127.0.0.1) or `*`. Rules and the client's target are compared as
