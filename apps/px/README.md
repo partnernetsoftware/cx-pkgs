@@ -72,6 +72,21 @@
 - `cert=<pem-path>` & `key=<pem-path>` (TOML: `cert`, `key`): required for TLS/WSS server listeners (`-L *+tls://`, `-L *+wss://`). Supports PEM certificate chains (`CERTIFICATE`), unencrypted PKCS#8 (`PRIVATE KEY`) for Ed25519 / P-256, and unencrypted SEC1 (`EC PRIVATE KEY`) for P-256. Encrypted private keys, unsupported key types, and cert/key mismatches are refused at startup (`rc=2`).
 - `fallback=<host:port>` (TOML: `fallback`): optional probe-resistance fallback target for TLS/WSS listeners. Non-TLS probes and TLS 1.2-only ClientHellos are forwarded transparently (with unconsumed initial bytes preserved) to the fallback backend.
 
+### KCP
+
+Use KCP with encryption (`?crypt=aes-256-gcm&psk=...`).  Plain KCP has no check of its own: only
+the UDP checksum protects the data, so a damaged datagram can arrive as a wrong byte or stall the
+stream.  px warns when a listener or a first hop runs KCP without it.
+
+### Listener limits and target rules
+
+- `public_targets_only = true` (TOML or `?public_targets_only=true`): a listener whose clients pick
+  the target refuses every destination that is not a public address, for TCP and for UDP.  Off by
+  default.  With a hop chain the last hop resolves and connects, so this px does not judge those targets.
+- `max_conns_per_ip`: connections one source may hold on a listener; IPv6 sources count by /64.
+  Off by default; for a public listener 64 is a reasonable start.  Users behind one NAT or a
+  PROXY-protocol balancer share a source address.  KCP sessions are not counted.
+
 ## Build & Run
 
 Requires `cx` >= `0.5.124` (earlier `0.5.116` had a `sizeof *ptr` bug on carried-header structs).
