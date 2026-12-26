@@ -1801,6 +1801,46 @@ them (3.8 MB), cx 0.5.150:
   taken out.
 - No compiler problem met this part. The Windows x86_64 build passes.
 
+The sixtieth part, the last 21 properties of upstream's table (`display`, `overflow`,
+`outline`, `position` and the others; `properties/display.rs`, `overflow.rs`,
+`position.rs`, `outline.rs`; about 220 lines added to `bun/cssmisc.cx` and about 60
+to `bun/cssborder.cx`). 30,000 random sheets with them (3.0 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.97 s | 1.17 s | 0.61 s | 0.32 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 display > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.0 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. In instructions
+  on the first 3,000 sheets: 1,453 million for cx, 1,725 million through Tape, 501
+  million for `gcc -O2`, 2.9 times.
+- Tape is a fifth slower than the default backend on this file, in time (1.17 s
+  against 0.97 s, the same in all three rounds) and in instructions (19% more). In
+  parts 57 to 59 the two were within 6% in time. Where the difference comes from was
+  not looked into; the file and the command above repeat it.
+- Of 363 sheets written by hand before the port, all 363 gave Bun's bytes at the first
+  build, and none of 260,000 random sheets differed, from the first run on. Because
+  older random sheets held these properties as "not ported", the 37 older modes of
+  the generator were compared with Bun again (148,000 sheets): none different.
+- With this part no name of the 251 in upstream's table is refused for being that
+  name: each was given 42 values of all kinds (10,542 sheets), 10,541 came out as Bun
+  writes them, one is not ported (`-webkit-background-clip`) and none differs. What
+  `cxbun css` still answers "not ported" is a file the bundler would load, the
+  lowering for browser targets, and the at-rules named in the README.
+- One thing learned about upstream on the way, not about cx: Bun 1.5.0's property
+  table gives `transform-origin` and `perspective-origin` the value type of the
+  `position` property. So `transform-origin:STATIC` comes out as `static`, and a real
+  origin such as `left top` is never read and stays as written. The port follows it,
+  since the measure here is Bun's bytes; the weekly check of upstream will show when
+  that changes.
+- No new struct type (F30): the words live in the value struct the flex properties
+  use, the outline in the border's side struct.
+- Eight older check cases used one of these properties as their example of something
+  not ported. Each got an added line that puts a file to load in its place.
+- No compiler problem met this part. The Windows x86_64 build passes.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
