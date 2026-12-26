@@ -151,11 +151,18 @@ events to `[self-hosted, cxq-runner, cxq-lnx-x64]`; fork pull requests stay host
 value keeps the hosted runners, so setting the variable back is the whole way out if the pool is down. The
 host has 4 cores: keep the pool at two jobs at a time.
 
-## lnx/x86_64 on the cxq KVM host
+## lnx/x86_64 on the cxq runners (TH host containers)
+
+What the label `[self-hosted, cxq-runner, cxq-lnx-x64]` means today: one-job runners in systemd-nspawn
+containers on the TH host (`cxq-sbx-1` to `3`, pool `cxq-runner@cx-pkgs`). They share the host's kernel; they
+are not VMs and have no KVM of their own. The host has 4 cores for CI: at most two jobs run at a time. By the
+host's firewall rules a job reaches the public internet but not the host's services, private networks or other
+jobs (read from the rules, not yet tested from inside a job). Never a pull request from a fork: the `runs-on`
+expressions, the job-started hook and the fork-approval setting all refuse it.
 
 Repository variable `CX_PKGS_LNX_X64_RUNNER=cxq` (or the `lnx_x64_runner` dispatch input `cxq`) sends the
-`lnx/x86_64` cell of `push` and `workflow_dispatch` runs to `[self-hosted, cxq-runner, cxq-lnx-x64]`:
-one-job JIT runners in fresh KVM VMs on the x86 host (pool `cxq-runner@cx-pkgs`). Pull requests never use
-it (the `runs-on` expression, the in-VM fork guard and the fork-approval setting). Unset or `hosted`
-keeps GitHub's runners; setting the variable back is the way to fall back if the pool is down (no
-automatic fallback: a workflow cannot see the pool's state).
+`lnx/x86_64` cell of `push` and `workflow_dispatch` runs there; `CX_PKGS_LNX_X64_PR_RUNNER=cxq` sends it
+for same-repository pull requests too (it is set). Unset or `hosted` keeps GitHub's runners; setting the
+variable back is the way to fall back if the pool is down (no automatic fallback: a workflow cannot see the
+pool's state). An older pool of the same label ran fresh KVM machines and is not registered now; if it ever
+returns it needs a label of its own, because a job cannot tell the two apart by `cxq-lnx-x64`.
