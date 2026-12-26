@@ -1,0 +1,1187 @@
+/* Chains with SSH on KCP and a second hop inside the channel, through a px pair with 16 KB
+   socket buffers (the harness is that of check-px-kcp-end.cx; a suite of its own for the gate's
+   time limit per suite).
+   - an upload whose last sealed record straddles the end of SSH's window when the client ends,
+     to a target that ended first: every byte and the end arrive
+   - more quick connections in a row than the server has slots, each left by the client as soon
+     as its reply is there: none is refused; the same with uploads of the size of SSH's window,
+     after which the server's last segments stay unacknowledged
+   - 1 MB in each direction at once: every byte and both ends arrive
+   - no px process held bytes before a sleep or woke without moving any */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
+#pragma cx use proxy.tlsclient
+#pragma cx use proxy.kcp
+#pragma cx use proxy.ssh
+#pragma cx use proxy.chain
+#pragma cx use proxy.h2
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+enum {
+    DUP_N = 1000001,       /* the both-ways case: this many bytes each way at the same time */
+    DRAIN_N = 65537,       /* 32768 * 2 + 1: strictly > 2x PX_SRV_BUF_CAP with odd tail byte */
+    DRAIN_READ_STEP = 512, /* small-chunk reader to force multi-round backpressure & drain */
+    DRAIN_STALL_MS = 800,  /* fast stall detection (normal loopback chunk < 2 ms) */
+    PAUSE_N = 700001,      /* the paused-reader cases: more than their path holds */
+    BIG_N = 3000001,       /* a download that is far larger than every buffer on the way */
+    UP_N = 12000001,       /* an upload to the slow target: more than the whole path holds (about 9 MB) */
+    KCP_UP_N = 6000001     /* the same over KCP, which is slow by itself */
+};
+
+static px_srv_t *g_child_srv;
+static void child_stop(int sig) { (void)sig; if (g_child_srv) px_srv_stop(g_child_srv); }
+
+/* A connection over KCP on which nothing has moved for 12 s (no byte, no segment, no end) is
+ * reported by the px that holds it, at most three times in a process: when an end does not come,
+ * this says which side did not send its mark, or did not act on the peer's.  The longest wait of
+ * a passing case is 7 s. */
+static void say_kcp(const char *who, int cid, const char *side, const px_kcp_t *k) {
+    sy_eprintf("SSHCHAIN_STATE %s cid=%d %s-kcp: end-queued=%d peer-end=%d snd-queue=%d snd-buf=%d rcv-queue=%d rcv-buf=%d "
+               "snd-una=%u snd-nxt=%u rcv-nxt=%u rmt-wnd=%d cwnd=%d probe=%u closed=%d\n",
+               who, cid, side, k->end_queued, k->peer_end, k->nsnd_que, k->nsnd_buf, k->nrcv_que, k->nrcv_buf,
+               k->snd_una, k->snd_nxt, k->rcv_nxt, k->rmt_wnd, k->cwnd, k->probe, k->closed);
+}
+/* The px pair of the paused-reader cases (px_child_args.small) keeps 16 KB buffers on every TCP
+ * socket, so that what a path holds does not depend on how far the host lets a socket buffer
+ * grow (megabytes on Linux): a full path, and a known amount in it, then mean the same on every
+ * host.  Only that pair: such sockets are slow, a sender that holds less than one loopback
+ * segment waits for a delayed acknowledgement after each piece. */
+static int g_small_fd[PX_SRV_MAX_CONNS][2];
+static void child_small_buffers(px_srv_t *srv) {
+    int i;
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        px_conn_t *c = &srv->conns[i];
+        int cf = (c->state != PX_ST_FREE && !c->srv_kcp && !c->is_virtual) ? c->cli_fd : -1;
+        int uf = (c->state != PX_ST_FREE && !(c->up_stream && c->up_stream->is_udp)) ? c->up_fd : -1;
+        if (cf >= 0 && g_small_fd[i][0] != cf + 1) { sy_sockopt_set(cf, SY_SO_SNDBUF, 16384); sy_sockopt_set(cf, SY_SO_RCVBUF, 16384); }
+        if (uf >= 0 && g_small_fd[i][1] != uf + 1) { sy_sockopt_set(uf, SY_SO_SNDBUF, 16384); sy_sockopt_set(uf, SY_SO_RCVBUF, 16384); }
+        g_small_fd[i][0] = cf + 1; g_small_fd[i][1] = uf + 1;
+    }
+}
+static int g_child_said;
+static unsigned long long g_quiet_sig[PX_SRV_MAX_CONNS];
+static long g_quiet_ms[PX_SRV_MAX_CONNS];
+static int g_quiet_said[PX_SRV_MAX_CONNS];
+static void child_say_quiet(px_srv_t *srv, const char *who, long now) {
+    int i;
+    for (i = 0; i < PX_SRV_MAX_CONNS && g_child_said < 8; i++) {
+        px_conn_t *c = &srv->conns[i];
+        const px_kcp_t *k = c->srv_kcp;
+        unsigned long long sig;
+        if (!k && c->up_stream && c->up_stream->is_udp && c->up_stream->nlayers > 0) k = c->up_stream->layers[0].kcp;
+        if (c->state != PX_ST_RELAY || !k) { g_quiet_sig[i] = 0; g_quiet_ms[i] = now; g_quiet_said[i] = 0; continue; }
+        sig = 1469598103934665603ULL;
+        sig = (sig ^ (unsigned long long)c->c2u.len) * 1099511628211ULL;
+        sig = (sig ^ (unsigned long long)c->u2c.len) * 1099511628211ULL;
+        sig = (sig ^ (unsigned long long)k->snd_una) * 1099511628211ULL;
+        sig = (sig ^ (unsigned long long)k->snd_nxt) * 1099511628211ULL;
+        sig = (sig ^ (unsigned long long)k->rcv_nxt) * 1099511628211ULL;
+        sig = (sig ^ (unsigned long long)k->conv) * 1099511628211ULL;
+        sig = (sig ^ (unsigned long long)(c->cli_eof | (c->up_eof << 1) | (c->cli_shut_wr << 2) | (c->up_shut_wr << 3))) * 1099511628211ULL;
+        if (sig != g_quiet_sig[i]) { g_quiet_sig[i] = sig; g_quiet_ms[i] = now; g_quiet_said[i] = 0; continue; }
+        if (now - g_quiet_ms[i] < 5000 || g_quiet_said[i]) continue;
+        g_quiet_said[i] = 1;
+        g_child_said++;
+        sy_eprintf("SSHCHAIN_STATE %s cid=%d state=%d cli_fd=%d up_fd=%d c2u=%ld u2c=%ld eof=%d/%d shut=%d/%d up-stream-peer-eof=%d\n",
+                   who, i, (int)c->state, c->cli_fd, c->up_fd, c->c2u.len, c->u2c.len, c->cli_eof, c->up_eof,
+                   c->cli_shut_wr, c->up_shut_wr, c->up_stream ? c->up_stream->peer_eof : -1);
+        if (c->srv_kcp) say_kcp(who, i, "listener", c->srv_kcp);
+        if (c->up_stream && c->up_stream->is_udp && c->up_stream->nlayers > 0 && c->up_stream->layers[0].kcp)
+            say_kcp(who, i, "hop", c->up_stream->layers[0].kcp);
+        if (c->up_stream) {
+            px_up_stream_t *st = c->up_stream;
+            int q;
+            sy_eprintf("SSHCHAIN_STATE %s cid=%d hop-stream: wire-tx=%ld wire-rx=%ld tx-pend-all=%ld layers=%d\n",
+                       who, i, st->wire_tx_len, st->wire_rx_len, (long)px_stream_tx_pend_len(st), st->nlayers);
+            for (q = 0; q < st->nlayers; q++) {
+                px_layer_t *ly = &st->layers[q];
+                sy_eprintf("SSHCHAIN_STATE %s cid=%d hop-layer %d type=%d tx-pend=%ld rx=%ld", who, i, q, (int)ly->type, ly->tx_pend_len, ly->rx_len);
+                if (ly->type == PX_LAYER_SSH && ly->ssh) {
+                    px_ssh_chan_t *sch = px_ssh_get_channel(ly->ssh, ly->stream_sid);
+                    sy_eprintf(" ssh-state=%d authed=%d ssh-tx=%ld ssh-rx=%ld closed=%d chan=%d chan-state=%d send-win=%ld local-eof=%d",
+                               ly->ssh->state, ly->ssh->authed, (long)ly->ssh->tx_len, (long)ly->ssh->rx_len, ly->ssh->closed,
+                               (int)ly->stream_sid, sch ? (int)sch->state : -1, sch ? (long)sch->send_win : -1, sch ? (int)sch->local_eof : -1);
+                }
+                sy_eprintf("\n");
+            }
+        }
+    }
+}
+/* An SSH carrier on KCP that has had no channel for 6 s says why it is still there: every
+   term of the rule that gives its place back (server.cx, the periodic step). */
+static unsigned g_car_conv[PX_SRV_MAX_CONNS];
+static long g_car_ms[PX_SRV_MAX_CONNS];
+static int g_car_said;
+static void child_say_carriers(px_srv_t *srv, const char *who, long now) {
+    int i, j;
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        px_conn_t *c = &srv->conns[i];
+        int kids = 0;
+        if (c->state != PX_ST_SSH_CARRIER || !c->srv_kcp || !c->srv_ssh) { g_car_conv[i] = 0; continue; }
+        for (j = 0; j < PX_SRV_MAX_CONNS; j++) if (j != i && srv->conns[j].state != PX_ST_FREE && srv->conns[j].parent_cid == i) kids++;
+        if (g_car_conv[i] != c->srv_kcp->conv || kids > 0) { g_car_conv[i] = c->srv_kcp->conv; g_car_ms[i] = now; continue; }
+        if (now - g_car_ms[i] < 6000 || g_car_said >= 14) continue;
+        g_car_ms[i] = now + 600000;
+        g_car_said++;
+        sy_eprintf("SSHCHAIN_CARRIER %s cid=%d no-channel-for-6s: cli_eof=%d car_peer_gone=%d u2c=%ld ssh-tx=%ld kcp-wait-snd=%d peer-quiet-ms=%ld "
+                   "ssh-state=%d authed=%d ssh-rx=%ld ssh-closed=%d\n",
+                   who, i, c->cli_eof, c->car_peer_gone, c->u2c.len, (long)c->srv_ssh->tx_len, px_kcp_wait_snd(c->srv_kcp),
+                   px_kcp_peer_quiet_ms(c->srv_kcp, now), c->srv_ssh->state, c->srv_ssh->authed, (long)c->srv_ssh->rx_len, c->srv_ssh->closed);
+        say_kcp(who, i, "listener", c->srv_kcp);
+    }
+}
+/* A connection whose hop runs on KCP and that has not become a relay within 5 s says where
+   its hop stands: each layer's waiting bytes, the SSH session and the KCP session. */
+static long g_dial_ms[PX_SRV_MAX_CONNS];
+static int g_dial_said;
+static void child_say_dials(px_srv_t *srv, const char *who, long now) {
+    int i, k;
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        px_conn_t *c = &srv->conns[i];
+        px_up_stream_t *st = c->up_stream;
+        if (c->state == PX_ST_FREE || c->state == PX_ST_RELAY || !st || !st->is_udp) { g_dial_ms[i] = 0; continue; }
+        if (g_dial_ms[i] == 0) { g_dial_ms[i] = now; continue; }
+        if (now - g_dial_ms[i] < 5000 || g_dial_said >= 4) continue;
+        g_dial_ms[i] = now + 600000;
+        g_dial_said++;
+        sy_eprintf("SSHCHAIN_DIAL %s cid=%d state=%d not-a-relay-for-5s: c2u=%ld u2c=%ld wire-tx=%ld wire-rx=%ld layers=%d\n",
+                   who, i, (int)c->state, c->c2u.len, c->u2c.len, st->wire_tx_len, st->wire_rx_len, st->nlayers);
+        for (k = 0; k < st->nlayers; k++) {
+            px_layer_t *ly = &st->layers[k];
+            sy_eprintf("SSHCHAIN_DIAL %s cid=%d layer %d type=%d tx-pend=%ld rx=%ld", who, i, k, (int)ly->type, ly->tx_pend_len, ly->rx_len);
+            if (ly->type == PX_LAYER_SSH && ly->ssh)
+                sy_eprintf(" ssh-state=%d authed=%d ssh-tx=%ld ssh-rx=%ld closed=%d", ly->ssh->state, ly->ssh->authed, (long)ly->ssh->tx_len, (long)ly->ssh->rx_len, ly->ssh->closed);
+            sy_eprintf("\n");
+            if (ly->type == PX_LAYER_KCP && ly->kcp) say_kcp(who, i, "hop", ly->kcp);
+        }
+    }
+}
+/* A px that refuses a connection or a stream for want of a place says so, with what holds
+   its places at that moment: a refused connection otherwise only shows as an upload that
+   never arrives. */
+static long g_rej_seen;
+static int g_rej_said;
+static void child_say_rejects(px_srv_t *srv, const char *who) {
+    int i, carriers = 0, kids = 0, other = 0;
+    if (srv->total_rejected == g_rej_seen) return;
+    g_rej_seen = srv->total_rejected;
+    if (g_rej_said >= 6) return;
+    g_rej_said++;
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        px_conn_t *c = &srv->conns[i];
+        if (c->state == PX_ST_FREE) continue;
+        if (c->state == PX_ST_SSH_CARRIER) carriers++;
+        else if (c->is_virtual) kids++;
+        else other++;
+    }
+    sy_eprintf("SSHCHAIN_REJECT %s refused for want of a place (total %ld): nconns=%d of max_conns=%d: ssh-carriers=%d channels=%d other=%d\n",
+               who, (long)srv->total_rejected, srv->nconns, srv->max_conns, carriers, kids, other);
+}
+static void noop_sink(const char *d, long n, void *ctx) { (void)d; (void)n; (void)ctx; }
+/* what a px itself logs at warning level and above (a failed hop dial, a closed carrier), a few
+   lines of it: a connection that px gave up is otherwise only seen as bytes that never arrive */
+static int g_warn_said;
+static void warn_sink(const char *d, long n, void *ctx) {
+    char b[400];
+    long i, m = n < 380 ? n : 380;
+    if (g_warn_said >= 12 || !d || n <= 0) return;
+    g_warn_said++;
+    for (i = 0; i < m; i++) b[i] = (d[i] == '\n' || d[i] == '\r') ? ' ' : d[i];
+    b[m] = 0;
+    sy_eprintf("SSHCHAIN_LOG %s %s\n", ctx ? (const char *)ctx : "px", b);
+}
+
+static void fill_pattern(unsigned char *buf, long n) {
+    long i;
+    for (i = 0; i < n; i++) buf[i] = (unsigned char)((i * 131L + 17L) & 0xffL);
+}
+
+/* The reader of the paused-reader cases.  PAUSE_N bytes come, more than the path holds, and the
+ * sender ends behind them; this side has ended before, so both ends of the session are known.
+ * The px pair of these cases keeps 16 KB socket buffers (child_small_buffers), so what waits
+ * between the sender's px and this reader is the same on every host: measured, about 220000
+ * bytes for an upload (sockets, the server px, its KCP queue) and somewhat more for a download
+ * (the client px has a buffer more).  More waits in the sender's KCP queues, and once nothing
+ * else is left the sender's px has queued its end mark behind it.  The reader stops for 3.5 s
+ * when STOP1 bytes are still to come and again at STOP2 (if not 0): at one of them the mark is queued,
+ * segments before it wait for acknowledgements that cannot come, and waiting is all the px may
+ * do.  Then the rest, to the end.  CNT, SUM (FNV-1a, 64 bits) and EOF are what arrived; 0, or
+ * the read error. */
+static int staged_read_to_end(int fd, long stop1, long stop2, unsigned long long *cnt_out, unsigned long long *sum_out, int *eof_out) {
+    unsigned char *rb = (unsigned char *)mm_alloc(4096);
+    unsigned long long cnt = 0, sum = 1469598103934665603ULL;
+    long end_ms = sy_now_ms() + 40000;
+    int stops = 0;
+    int eof = 0, rerr = 0, k;
+    while (rb && !eof && sy_now_ms() < end_ms) {
+        sy_pollfd_t sp;
+        long sr;
+        if (stops < 2 && (stops ? stop2 : stop1) > 0 && (long)PAUSE_N - (long)cnt <= (stops ? stop2 : stop1)) { stops++; sy_sleep_ms(3500); }
+        sp.fd = fd; sp.events = SY_POLLIN; sp.revents = 0;
+        if (sy_poll(&sp, 1, 100) <= 0) continue;
+        sr = sy_recv(fd, rb, 4096);
+        if (sr == 0) { eof = 1; break; }
+        if (sr < 0) { if (sr == -EAGAIN || sr == -EWOULDBLOCK) continue; rerr = (int)sr; break; }
+        for (k = 0; k < sr; k++) { sum ^= rb[k]; sum *= 1099511628211ULL; }
+        cnt += (unsigned long long)sr;
+    }
+    if (rb) mm_free(rb);
+    *cnt_out = cnt; *sum_out = sum; *eof_out = eof;
+    return rerr;
+}
+static int send_all_slow(int fd, const unsigned char *buf, long n, long timeout_ms);
+/* The sender of those cases: PAUSE_N pattern bytes, as the path takes them.  0 and their sum. */
+static int send_pause_n(int fd, unsigned long long *sum_out) {
+    unsigned char blk[4096];
+    unsigned long long sum = 1469598103934665603ULL;
+    long off = 0, k;
+    int bad = 0;
+    while (!bad && off < PAUSE_N) {
+        long part = PAUSE_N - off > 4096 ? 4096 : PAUSE_N - off;
+        for (k = 0; k < part; k++) { blk[k] = (unsigned char)(((off + k) * 131L + 17L) & 0xffL); sum ^= blk[k]; sum *= 1099511628211ULL; }
+        if (send_all_slow(fd, blk, part, 30000) != 0) bad = 1;
+        off += part;
+    }
+    *sum_out = sum;
+    return bad ? -1 : 0;
+}
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact_fast(int fd, void *buf, long n, long stall_ms, long *got_out) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0;
+    if (got_out) *got_out = 0;
+    while (got < n) {
+        sy_pollfd_t pf;
+        int pr;
+        pf.fd = fd;
+        pf.events = SY_POLLIN;
+        pf.revents = 0;
+        pr = sy_poll(&pf, 1, stall_ms);
+        if (pr <= 0) { if (got_out) *got_out = got; return -ETIMEDOUT; }
+        {
+            long r = sy_recv(fd, p + got, n - got);
+            if (r > 0) got += r;
+            else if (r == 0) { if (got_out) *got_out = got; return -ECONNRESET; }
+            else if (r != -EAGAIN && r != -EWOULDBLOCK) { if (got_out) *got_out = got; return (int)r; }
+        }
+    }
+    if (got_out) *got_out = got;
+    return 0;
+}
+
+/* Backend child: supports two deterministic commands per connection:
+ *   "SINK" -> sleep 40ms (force peer/px buffer backlog), read DRAIN_N bytes, reply "OK" + SHA256(32B),
+ *             then echo 8-byte sentinel.
+ *   "PUSH" -> immediately burst DRAIN_N pattern bytes, then echo 8-byte sentinel. */
+
+
+/* Both directions at once on FD: N pattern bytes out while everything that comes is read, then
+ * this side's end, then the rest to the peer's end (within MS).  CNT bytes arrived, BAD is the
+ * first byte that is not the pattern (-1: none), EOF the peer's end; 0, or the error. */
+static int duplex_run(int fd, long n, long ms, long *cnt_out, long *bad_out, int *eof_out) {
+    unsigned char *ob = (unsigned char *)mm_alloc(16384), *ib = (unsigned char *)mm_alloc(16384);
+    long sent = 0, got = 0, bad = -1, end_ms = sy_now_ms() + ms, k;
+    int eof = 0, shut = 0, err = 0;
+    while (ob && ib && !err && !(eof && shut) && sy_now_ms() < end_ms) {
+        sy_pollfd_t pf;
+        pf.fd = fd; pf.events = (short)((eof ? 0 : SY_POLLIN) | (sent < n ? SY_POLLOUT : 0)); pf.revents = 0;
+        if (sy_poll(&pf, 1, 100) <= 0) continue;
+        if (!eof && (pf.revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR))) {
+            long r = sy_recv(fd, ib, 16384);
+            if (r == 0) eof = 1;
+            else if (r < 0) { if (r != -EAGAIN && r != -EWOULDBLOCK && r != -EINTR) err = (int)r; }
+            else {
+                for (k = 0; k < r && bad < 0; k++) if (ib[k] != (unsigned char)(((got + k) * 131L + 17L) & 0xffL)) bad = got + k;
+                got += r;
+            }
+        }
+        if (sent < n && (pf.revents & SY_POLLOUT)) {
+            long part = n - sent > 16384 ? 16384 : n - sent, w;
+            for (k = 0; k < part; k++) ob[k] = (unsigned char)(((sent + k) * 131L + 17L) & 0xffL);
+            w = sy_send(fd, ob, part);
+            if (w > 0) sent += w;
+            else if (w != -EAGAIN && w != -EWOULDBLOCK && w != -EINTR) err = (int)w;
+        }
+        if (sent >= n && !shut) { sy_shutdown(fd, SY_SHUT_WR); shut = 1; }
+    }
+    if (ob) mm_free(ob);
+    if (ib) mm_free(ib);
+    *cnt_out = got; *bad_out = bad; *eof_out = eof;
+    return err;
+}
+
+static int backend_child(void *arg) {
+    sy_addr_t ba, la;
+    int lfd, port, ln;
+    char line[64];
+    unsigned char *pat = (unsigned char *)mm_alloc(DRAIN_N);
+    unsigned char *rx = (unsigned char *)mm_alloc(DRAIN_N);
+    long end_ms = sy_now_ms() + 120000;
+    (void)arg;
+    if (!pat || !rx) return 1;
+    fill_pattern(pat, DRAIN_N);
+    sy_sig_ignore(SIGPIPE);
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    lfd = sy_tcp_listen_at(&ba, 32, SY_LISTEN_REUSEADDR);
+    if (lfd < 0) return 1;
+    sy_sock_local(lfd, &la);
+    port = la.port;
+    ln = tx_fmt(line, (unsigned long)sizeof line, "BACK %d\n", port);
+    sy_write_all(1, line, ln);
+    px_set_nonblock(lfd);
+    /* a small receive buffer (accepted sockets take it over), so that a slow reader here is felt
+       by the proxy after a few hundred kilobytes and not after megabytes */
+    sy_sockopt_set(lfd, SY_SO_RCVBUF, 16384);
+
+    while (sy_now_ms() < end_ms) {
+        sy_pollfd_t pf;
+        int cfd;
+        sy_addr_t peer;
+        pf.fd = lfd; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 100) <= 0) continue;
+        cfd = px_tcp_accept_nb(lfd, &peer);
+        if (cfd < 0) continue;
+        {
+            unsigned char cmd[4], sent8[8];
+            long got = 0;
+            if (recv_exact_fast(cfd, cmd, 4, 2000, &got) == 0) {
+                if (mm_same(cmd, "SINK", 4)) {
+                    unsigned char h[32], resp[34];
+                    /* Delay 40ms so client bursts all 65537 B into px before backend drains */
+                    sy_sleep_ms(40);
+                    if (recv_exact_fast(cfd, rx, DRAIN_N, 2000, &got) == 0) {
+                        cs_sha256(rx, DRAIN_N, h);
+                        resp[0] = 'O'; resp[1] = 'K';
+                        mm_copy(resp + 2, 32, h, 32);
+                        send_all(cfd, resp, 34, 2000);
+                        if (recv_exact_fast(cfd, sent8, 8, 2000, &got) == 0) {
+                            send_all(cfd, sent8, 8, 2000);
+                        }
+                    }
+                } else if (mm_same(cmd, "PUSH", 4)) {
+                    if (send_all(cfd, pat, DRAIN_N, 5000) == 0) {
+                        if (recv_exact_fast(cfd, sent8, 8, 2000, &got) == 0) {
+                            send_all(cfd, sent8, 8, 2000);
+                        }
+                    }
+                }
+                if (mm_same(cmd, "SLOW", 4) || mm_same(cmd, "SLWK", 4) || mm_same(cmd, "CUTR", 4) || mm_same(cmd, "SLOE", 4) || mm_same(cmd, "SLOF", 4)) {
+                    /* a reader that stays the slowest part of the path to the very end: nothing
+                       for 2 s, so that the sender fills every buffer on the way, then 4096 bytes
+                       a millisecond.  The sender's end of stream so reaches the proxy while
+                       everything ahead of it is still full.
+                       The reply is "OK", the byte count and a checksum of all of it. */
+                    unsigned char *rb = (unsigned char *)mm_alloc(65536);
+                    unsigned char resp[18];
+                    unsigned long long cnt = 0, sum = 1469598103934665603ULL;
+                    long sl_end = sy_now_ms() + 20000;
+                    /* SLWK: a path with no end of stream (KCP); it stops at the agreed count */
+                    unsigned long long want = cmd[2] == 'W' ? (unsigned long long)KCP_UP_N : 0;
+                    int k, eof = 0, rerr = 0;
+                    /* SLOE: this side ends first, so the client px already knows the download's
+                       end when the upload's end comes */
+                    if (cmd[3] == 'E' || cmd[3] == 'F') sy_shutdown(cfd, SY_SHUT_WR);
+                    /* SLOF: the same without the wait */
+                    if (cmd[3] != 'F') sy_sleep_ms(2000);
+                    if (cmd[0] == 'C') sy_write_all(1, "BEGIN\n", 6);   /* CUTR: says when it starts to read */
+                    while (rb && !eof && sy_now_ms() < sl_end && (want == 0 || cnt < want)) {
+                        sy_pollfd_t sp;
+                        long sr;
+                        sp.fd = cfd; sp.events = SY_POLLIN; sp.revents = 0;
+                        if (sy_poll(&sp, 1, 100) <= 0) continue;
+                        sr = sy_recv(cfd, rb, 4096);
+                        if (sr == 0) { eof = 1; break; }
+                        if (sr < 0) { if (sr == -EAGAIN || sr == -EWOULDBLOCK) continue; rerr = (int)sr; break; }
+                        for (k = 0; k < sr; k++) { sum ^= rb[k]; sum *= 1099511628211ULL; }
+                        cnt += (unsigned long long)sr;
+                        sy_sleep_ms(1);
+                    }
+                    if (rb) mm_free(rb);
+                    resp[0] = eof ? 'O' : 'T'; resp[1] = 'K';
+                    for (k = 0; k < 8; k++) { resp[2 + k] = (unsigned char)(cnt >> (8 * k)); resp[10 + k] = (unsigned char)(sum >> (8 * k)); }
+                    send_all(cfd, resp, 18, 2000);
+                    {
+                        /* and on this process's own pipe, for a path that cannot carry the reply
+                           once the client has ended its stream */
+                        char sl[96];
+                        long sn = tx_fmt(sl, (unsigned long)sizeof sl, "SLOW %ld %ld %d %d\n", (long)cnt,
+                                         (long)(sum & 0x7fffffffULL), eof, -rerr);
+                        sy_write_all(1, sl, sn);
+                    }
+                } else if (mm_same(cmd, "BIGP", 4)) {
+                    /* sends BIG_N bytes of a pattern as fast as the path takes them, then ends */
+                    unsigned char *bb = (unsigned char *)mm_alloc(4096);
+                    long boff = 0;
+                    int k, bad = 0;
+                    while (bb && !bad && boff < BIG_N) {
+                        long part = BIG_N - boff > 4096 ? 4096 : BIG_N - boff;
+                        for (k = 0; k < part; k++) bb[k] = (unsigned char)(((boff + k) * 131L + 17L) & 0xffL);
+                        /* the socket is non-blocking and the path fills up: wait for room */
+                        if (send_all_slow(cfd, bb, part, 20000) != 0) bad = 1;
+                        boff += part;
+                    }
+                    if (bb) mm_free(bb);
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                    sy_sleep_ms(200);
+                } else if (cmd[0] == 'R' && cmd[1] == 'P') {
+                    /* "RP" and a 16-bit length: that many pattern bytes as the answer, then the end */
+                    long rn = ((long)(unsigned char)cmd[2] << 8) | (long)(unsigned char)cmd[3];
+                    unsigned char *rp = (unsigned char *)mm_alloc(rn + 1);
+                    long k;
+                    for (k = 0; rp && k < rn; k++) rp[k] = (unsigned char)((k * 131L + 17L) & 0xffL);
+                    if (rp) { (void)send_all_slow(cfd, rp, rn, 5000); mm_free(rp); }
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                    sy_sleep_ms(50);
+                } else if (mm_same(cmd, "PAUU", 4) || mm_same(cmd, "PAUD", 4)) {
+                    /* the paused-reader cases.  PAUU: this side ends at once and is the reader
+                       (after 2 s, when the upload has filled the path).  PAUD: this side sends
+                       and ends; the client, which had ended before, is the reader.  Count, sum
+                       and end go on this process's pipe. */
+                    unsigned long long fc = 0, fs = 0;
+                    char fl[96];
+                    long fn;
+                    int feof = 0, frc = 0;
+                    if (cmd[3] == 'U') {
+                        sy_shutdown(cfd, SY_SHUT_WR);
+                        sy_sleep_ms(1500);
+                        frc = staged_read_to_end(cfd, 300000, 250000, &fc, &fs, &feof);
+                    } else {
+                        frc = send_pause_n(cfd, &fs);
+                        fc = PAUSE_N;
+                        sy_shutdown(cfd, SY_SHUT_WR);
+                        sy_sleep_ms(300);
+                    }
+                    fn = tx_fmt(fl, (unsigned long)sizeof fl, "PAUS %ld %ld %d %d\n", (long)fc, (long)(fs & 0x7fffffffULL), feof, -frc);
+                    sy_write_all(1, fl, fn);
+                } else if (cmd[0] == 'R' && cmd[1] == 'L') {
+                    /* "RL" and one length byte: that many pattern bytes, and the end 1.5 s later,
+                       when the other side has long read all of them: the end travels alone */
+                    unsigned char rl[256];
+                    long rn = (long)(unsigned char)cmd[2], k;
+                    for (k = 0; k < rn; k++) rl[k] = (unsigned char)((k * 131L + 17L) & 0xffL);
+                    (void)send_all_slow(cfd, rl, rn, 5000);
+                    sy_sleep_ms(1500);
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                    sy_sleep_ms(200);
+                } else if (cmd[0] == 'R' && cmd[1] == 'Q') {
+                    /* "RQ" and one length byte: that many pattern bytes, the end, and on to the
+                       next connection at once (RP stays 200 ms) */
+                    unsigned char rq[256];
+                    long rn = (long)(unsigned char)cmd[2], k;
+                    for (k = 0; k < rn; k++) rq[k] = (unsigned char)((k * 131L + 17L) & 0xffL);
+                    (void)send_all_slow(cfd, rq, rn, 5000);
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                } else if (mm_same(cmd, "BOTH", 4)) {
+                    /* both directions at once: DUP_N bytes out while the client's DUP_N come */
+                    char dl[96];
+                    long dc = 0, dbad = -1;
+                    int deof = 0, derr, dn;
+                    px_set_nonblock(cfd);
+                    derr = duplex_run(cfd, DUP_N, 40000, &dc, &dbad, &deof);
+                    dn = tx_fmt(dl, (unsigned long)sizeof dl, "BOTH %ld %ld %d %d\n", dc, dbad + 1, deof, derr);   /* 0: no wrong byte, else its place + 1 */
+                    sy_write_all(1, dl, dn);
+                } else if (mm_same(cmd, "HOLD", 4)) {
+                    /* reads to the peer's end, says so, and then keeps its own side open for
+                       7 s more: longer than the idle time after which the proxy must give up */
+                    unsigned char hb[512];
+                    long h_end = sy_now_ms() + 5000;
+                    int h_eof = 0;
+                    while (sy_now_ms() < h_end) {
+                        sy_pollfd_t hp;
+                        long hr;
+                        if (h_eof) { sy_sleep_ms(50); continue; }
+                        hp.fd = cfd; hp.events = SY_POLLIN; hp.revents = 0;
+                        if (sy_poll(&hp, 1, 100) <= 0) continue;
+                        hr = sy_recv(cfd, hb, (long)sizeof hb);
+                        if (hr == 0) { h_eof = 1; h_end = sy_now_ms() + 7000; sy_write_all(1, "HOLD end\n", 9); }
+                        else if (hr < 0 && hr != -EAGAIN && hr != -EWOULDBLOCK) break;
+                    }
+                }
+            }
+            sy_close(cfd);
+        }
+    }
+    sy_close(lfd);
+    mm_free(pat);
+    mm_free(rx);
+    return 0;
+}
+
+typedef struct {
+    const char *toml;
+    long toml_len;
+    long now_s;
+    const char *who;    /* "server-px" or "client-px", for the report of a quiet connection */
+    int small;          /* 16 KB socket buffers (child_small_buffers) */
+} px_child_args;
+
+static int px_srv_child(void *arg) {
+    px_child_args *a = (px_child_args *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int i, rc;
+    char line[256];
+    long pos = 0, end_ms, say_ms = 0;
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    if (px_cfg_load_toml(a->toml, a->toml_len, cfg) != 0) return 2;
+    log_init_sink(lg, LOG_WARN, LOG_FMT_TEXT, warn_sink, (void *)a->who);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) return 3;
+    if (a->now_s > 0) px_srv_set_clock_offset(srv, a->now_s - sy_wall_s());
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    if (px_srv_start(srv) != 0) { px_srv_free(srv); return 4; }
+    pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - pos), "PORTS");
+    for (i = 0; i < cfg->nservices; i++) {
+        pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - pos), " %d", px_srv_bound_port(srv, i));
+    }
+    line[pos++] = '\n';
+    sy_write_all(1, line, pos);
+    end_ms = sy_now_ms() + 120000;
+    while (srv->running && sy_now_ms() < end_ms) {
+        rc = px_srv_step(srv, 50);
+        child_say_rejects(srv, a->who);
+        if (rc < 0) break;
+        if (a->small) child_small_buffers(srv);
+        if (sy_now_ms() >= say_ms) { say_ms = sy_now_ms() + 1000; child_say_quiet(srv, a->who, sy_now_ms()); child_say_carriers(srv, a->who, sy_now_ms()); child_say_dials(srv, a->who, sy_now_ms()); }
+    }
+    px_srv_free(srv);
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return 0;
+}
+
+static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long pos = 0, end = sy_now_ms() + timeout_ms;
+    while (pos < cap - 1 && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 50) <= 0) continue;
+        {
+            long r = sy_read(fd, buf + pos, 1);
+            if (r <= 0) break;
+            if (buf[pos] == '\n') { buf[pos] = 0; return pos; }
+            pos++;
+        }
+    }
+    buf[pos] = 0;
+    return -1;
+}
+
+static int parse_ints(const char *s, int *out, int maxn) {
+    int n = 0;
+    long i = 0;
+    while (s[i] && n < maxn) {
+        while (s[i] && (s[i] < '0' || s[i] > '9')) i++;
+        if (!s[i]) break;
+        {
+            int v = 0;
+            while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+            out[n++] = v;
+        }
+    }
+    return n;
+}
+
+/* What a px child has written about quiet connections (child_say_quiet; its standard error is
+ * the second descriptor of sy_fork_session) goes into the report of a run that failed. */
+static void show_child_reports(int fd) {
+    char *b = (char *)mm_alloc(8192);
+    long n = 0;
+    while (b && fd >= 0 && n < 8191) {
+        sy_pollfd_t pf;
+        long r;
+        pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 50) <= 0) break;
+        r = sy_read(fd, b + n, 8191 - n);
+        if (r <= 0) break;
+        n += r;
+    }
+    if (b && n > 0) sy_write_all(2, b, n);
+    if (b) mm_free(b);
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) { sy_signal(pid, SIGTERM); sy_wait(pid, 0); }
+}
+
+static int s5_connect(int proxy_port, const char *dst_host, int dst_port) {
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    unsigned char greet[3] = {5, 1, 0}, gresp[2], req[280], rep[32];
+    long rlen, got = 0;
+    if (fd < 0) return -1;
+    if (send_all(fd, greet, 3, 2000) != 0 ||
+        recv_exact_fast(fd, gresp, 2, 2000, &got) != 0 ||
+        gresp[0] != 5 || gresp[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    rlen = px_s5_build_connect_req(req, (long)sizeof req, dst_host, dst_port);
+    if (rlen <= 0 || send_all(fd, req, rlen, 2000) != 0) { sy_close(fd); return -1; }
+    if (recv_exact_fast(fd, rep, 4, 3000, &got) != 0 || rep[0] != 5 || rep[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    if (rep[3] == 1) { if (recv_exact_fast(fd, rep + 4, 6, 2000, &got) != 0) { sy_close(fd); return -1; } }
+    else if (rep[3] == 4) { if (recv_exact_fast(fd, rep + 4, 18, 2000, &got) != 0) { sy_close(fd); return -1; } }
+    else { sy_close(fd); return -1; }
+    return fd;
+}
+
+
+static int send_all_slow(int fd, const unsigned char *buf, long n, long timeout_ms) {
+    long off = 0, end = sy_now_ms() + timeout_ms;
+    while (off < n) {
+        long w = sy_send(fd, buf + off, n - off);
+        if (w > 0) { off += w; continue; }
+        if (w != -EAGAIN && w != -EWOULDBLOCK && w != -EINTR) return -1;
+        if (sy_now_ms() >= end) return -ETIMEDOUT;
+        {
+            sy_pollfd_t pf;
+            pf.fd = fd; pf.events = SY_POLLOUT; pf.revents = 0;
+            (void)sy_poll(&pf, 1, 50);
+        }
+    }
+    return 0;
+}
+
+/* An upload to a slow target: N bytes to a target that reads nothing for 2 s and then 4096 bytes
+ * a millisecond, and then the end.  N is more than the whole path holds (UP_N), so every buffer
+ * on the way is full, each layer takes only part of what the layer above has made, and the end
+ * reaches the proxy while everything ahead of it is still full.  The target must get every byte
+ * and then a clean end.
+ * Over KCP (KCP_UP_N, NEED_END 0) most of it is still on its way when the sender is done, so the
+ * server's timer has to move it, not only the packets that arrive, and the client px has to
+ * keep its session until the last segment is acknowledged.  px's KCP carries no end of stream,
+ * so there the target does not see the end (it stops reading after its 20 s): every byte and
+ * the checksum are what is checked. */
+static int test_uplink_fixed_slow_reader(int cli_port, int back_port, int back_pipe, const char *tag, long n, int need_end) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *blk = (unsigned char *)mm_alloc(4096);
+    unsigned long long cnt = 0, sum = 1469598103934665603ULL;
+    char line[128];
+    int rep[4] = {-1, -1, -1, -1};
+    long off = 0, k;
+    int ok = 0, sent_ok = 1;
+    if (fd < 0 || !blk) {
+        if (fd >= 0) sy_close(fd);
+        if (blk) mm_free(blk);
+        sy_eprintf("SSHCHAIN_FAIL %s fixed-slow connect failed\n", tag);
+        return 0;
+    }
+    px_set_nonblock(fd);
+    if (send_all_slow(fd, (const unsigned char *)(need_end == 2 ? "SLOE" : need_end ? "SLOW" : "SLWK"), 4, 2000) != 0) sent_ok = 0;
+    /* SLOE: the target's end has reached the client px before the upload starts */
+    if (need_end == 2) sy_sleep_ms(300);
+    while (sent_ok && off < n) {
+        long part = n - off > 4096 ? 4096 : n - off;
+        for (k = 0; k < part; k++) {
+            blk[k] = (unsigned char)(((off + k) * 131L + 17L) & 0xffL);
+            sum ^= blk[k]; sum *= 1099511628211ULL;
+        }
+        if (send_all_slow(fd, blk, part, 15000) != 0) sent_ok = 0;
+        off += part;
+        cnt += (unsigned long long)part;
+    }
+    if (sent_ok) sy_shutdown(fd, SY_SHUT_WR);
+    line[0] = 0;
+    if (sent_ok && read_line_fd(back_pipe, line, (long)sizeof line, 24000) > 0 && mm_same(line, "SLOW ", 5) &&
+        parse_ints(line + 5, rep, 4) == 4 && (rep[2] == 1 || !need_end) && (unsigned long long)rep[0] == cnt &&
+        (unsigned long long)rep[1] == (sum & 0x7fffffffULL)) ok = 1;
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s fixed-slow sent=%ld (all sent=%d) reader-got=%d end-seen=%d sum-same=%d\n", tag, off,
+                        sent_ok, rep[0], rep[2], (unsigned long long)rep[1] == (sum & 0x7fffffffULL));
+    sy_close(fd);
+    mm_free(blk);
+    return ok;
+}
+
+/* A download to a slow reader: the target sends BIG_N bytes at once; the reader here waits 2 s,
+ * so that every buffer on the way is full, and then takes 4096 bytes a millisecond.  Every byte
+ * must arrive, in order, and then the end (NEED_END 0 for KCP, which carries no end). */
+static int test_download_slow_reader(int cli_port, int back_port, const char *tag, int need_end) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *rb = (unsigned char *)mm_alloc(4096);
+    long got = 0, end_ms, k, bad_at = -1;
+    int eof = 0, ok = 0;
+    if (fd < 0 || !rb) {
+        if (fd >= 0) sy_close(fd);
+        if (rb) mm_free(rb);
+        sy_eprintf("SSHCHAIN_FAIL %s slow-download connect failed\n", tag);
+        return 0;
+    }
+    px_set_nonblock(fd);
+    if (send_all_slow(fd, (const unsigned char *)"BIGP", 4, 2000) == 0) {
+        sy_sleep_ms(2000);
+        end_ms = sy_now_ms() + 40000;
+        while (!eof && bad_at < 0 && sy_now_ms() < end_ms && (need_end || got < BIG_N)) {
+            sy_pollfd_t pf;
+            long r;
+            pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+            if (sy_poll(&pf, 1, 100) <= 0) continue;
+            r = sy_recv(fd, rb, 4096);
+            if (r == 0) { eof = 1; break; }
+            if (r < 0) { if (r == -EAGAIN || r == -EWOULDBLOCK) continue; break; }
+            for (k = 0; k < r; k++) {
+                if (rb[k] != (unsigned char)(((got + k) * 131L + 17L) & 0xffL)) { bad_at = got + k; break; }
+            }
+            got += r;
+            sy_sleep_ms(1);
+        }
+        ok = (eof || !need_end) && bad_at < 0 && got == BIG_N;
+    }
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s slow-download got=%ld of %d end-seen=%d first-wrong-byte=%ld\n", tag, got, BIG_N, eof, bad_at);
+    sy_close(fd);
+    mm_free(rb);
+    return ok;
+}
+
+/* A reply of N bytes to a request of 4: over KCP without its own encryption the server has heard
+   very little when the reply is due, and may emit no more than it heard until the client has
+   acknowledged something.  All N bytes must arrive within 8 s. */
+static int g_reply_quick = 0;      /* the target goes on to the next connection at once (n < 256) */
+static int g_reply_wait_end = 0;   /* the client also waits for the target's end before it closes */
+/* Paused reader, upload: the target has ended and pauses while the client px waits for the
+ * acknowledgement of bytes and of its end mark (staged_read_to_end).  Every byte arrives. */
+static int test_upload_reader_pauses(int cli_port, int back_port, int back_pipe, const char *tag) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned long long sum = 0;
+    char line[128];
+    int rep[4] = {-1, -1, -1, -1}, ok = 0, sent;
+    if (fd < 0) { sy_eprintf("SSHCHAIN_FAIL %s paused-upload connect failed\n", tag); return 0; }
+    px_set_nonblock(fd);
+    (void)send_all_slow(fd, (const unsigned char *)"PAUU", 4, 2000);
+    sent = send_pause_n(fd, &sum);
+    sy_shutdown(fd, SY_SHUT_WR);
+    line[0] = 0;
+    if (read_line_fd(back_pipe, line, (long)sizeof line, 45000) > 0 && mm_same(line, "PAUS ", 5) &&
+        parse_ints(line + 5, rep, 4) == 4 && sent == 0 && rep[0] == PAUSE_N && rep[2] == 1 && rep[3] == 0 &&
+        (unsigned long long)rep[1] == (sum & 0x7fffffffULL)) ok = 1;
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s paused-upload all-sent=%d reader-got=%d of %d end-seen=%d error=%d sum-same=%d\n", tag, sent == 0,
+                        rep[0], PAUSE_N, rep[2], rep[3], (unsigned long long)rep[1] == (sum & 0x7fffffffULL));
+    sy_close(fd);
+    return ok;
+}
+
+/* Paused reader, download: the client has ended and pauses while the server px waits.  (The
+ * upload case is the one that fails every time when data that waits is given up after 3 s; this
+ * one did so in one run of four, its one stop meets the moment less surely.) */
+static int test_download_reader_pauses(int cli_port, int back_port, int back_pipe, const char *tag) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned long long cnt = 0, sum = 0;
+    char line[128];
+    int rep[4] = {-1, -1, -1, -1}, ok = 0, eof = 0, rerr = 0;
+    if (fd < 0) { sy_eprintf("SSHCHAIN_FAIL %s paused-download connect failed\n", tag); return 0; }
+    px_set_nonblock(fd);
+    sy_sockopt_set(fd, SY_SO_RCVBUF, 16384);
+    (void)send_all_slow(fd, (const unsigned char *)"PAUD", 4, 2000);
+    sy_shutdown(fd, SY_SHUT_WR);
+    sy_sleep_ms(1500);
+    rerr = staged_read_to_end(fd, 300000, 0, &cnt, &sum, &eof);
+    sy_close(fd);
+    line[0] = 0;
+    if (read_line_fd(back_pipe, line, (long)sizeof line, 8000) > 0 && mm_same(line, "PAUS ", 5) &&
+        parse_ints(line + 5, rep, 4) == 4 && rep[3] == 0 && eof && rerr == 0 && cnt == (unsigned long long)PAUSE_N &&
+        (unsigned long long)rep[1] == (sum & 0x7fffffffULL)) ok = 1;
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s paused-download target-sent-all=%d reader-got=%ld of %d end-seen=%d error=%d sum-same=%d\n", tag,
+                        rep[3] == 0, (long)cnt, PAUSE_N, eof, -rerr, (unsigned long long)rep[1] == (sum & 0x7fffffffULL));
+    return ok;
+}
+
+/* A request, the client's end at once, and then the reply: the client's end must not cost the
+ * reply (over SSH on KCP it once closed the session with everything in it).  N reply bytes and
+ * then the end. */
+static int test_reply_after_the_clients_end(int cli_port, int back_port, const char *tag, long n) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char rb[256], cmd[4];
+    long got = 0, end_ms, k;
+    int ok = 0, eof = 0, bad = 0;
+    if (fd < 0) { sy_eprintf("SSHCHAIN_FAIL %s reply-after-end connect failed\n", tag); return 0; }
+    px_set_nonblock(fd);
+    cmd[0] = 'R'; cmd[1] = 'P'; cmd[2] = (unsigned char)(n >> 8); cmd[3] = (unsigned char)n;
+    if (send_all_slow(fd, cmd, 4, 2000) == 0) {
+        sy_shutdown(fd, SY_SHUT_WR);
+        end_ms = sy_now_ms() + 8000;
+        while (!eof && sy_now_ms() < end_ms) {
+            sy_pollfd_t pf;
+            long r;
+            pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+            if (sy_poll(&pf, 1, 100) <= 0) continue;
+            r = sy_recv(fd, rb, (long)sizeof rb);
+            if (r == 0) { eof = 1; break; }
+            if (r < 0) { if (r == -EAGAIN || r == -EWOULDBLOCK) continue; break; }
+            for (k = 0; k < r; k++) if (rb[k] != (unsigned char)(((got + k) * 131L + 17L) & 0xffL)) bad = 1;
+            got += r;
+        }
+        ok = eof && !bad && got == n;
+    }
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s reply-after-end got=%ld of %ld end-seen=%d\n", tag, got, n, eof);
+    sy_close(fd);
+    return ok;
+}
+
+/* The end comes long after the last byte: the reply is read at once, the target ends 1.5 s
+ * later.  Nothing but the end mark is on its way then, and it must end the client's connection
+ * (within 6 s; the mark arrives about 1.5 s after the reply). */
+static int test_late_end(int cli_port, int back_port, const char *tag) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char rb[256], cmd[4];
+    long got = 0, end_ms, k, t_last = 0, t_end = 0;
+    int ok = 0, eof = 0, bad = 0;
+    if (fd < 0) {
+        sy_eprintf("SSHCHAIN_FAIL %s late-end connect failed\n", tag);
+        return 0;
+    }
+    px_set_nonblock(fd);
+    cmd[0] = 'R'; cmd[1] = 'L'; cmd[2] = 200; cmd[3] = 0;
+    if (send_all_slow(fd, cmd, 4, 2000) == 0) {
+        end_ms = sy_now_ms() + 8000;
+        while (!eof && sy_now_ms() < end_ms) {
+            sy_pollfd_t pf;
+            long r;
+            pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+            if (sy_poll(&pf, 1, 100) <= 0) continue;
+            r = sy_recv(fd, rb, (long)sizeof rb);
+            if (r == 0) { eof = 1; t_end = sy_now_ms(); break; }
+            if (r < 0) { if (r == -EAGAIN || r == -EWOULDBLOCK) continue; break; }
+            for (k = 0; k < r; k++) if (rb[k] != (unsigned char)(((got + k) * 131L + 17L) & 0xffL)) bad = 1;
+            got += r;
+            t_last = sy_now_ms();
+        }
+        ok = eof && !bad && got == 200;
+    }
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s late-end got=%ld of 200 end-seen=%d ms-from-last-byte-to-end=%ld\n", tag, got, eof,
+                        eof ? t_end - t_last : -1L);
+    sy_close(fd);
+    return ok;
+}
+
+static int test_small_reply(int cli_port, int back_port, const char *tag, long n) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *rb = (unsigned char *)mm_alloc(n + 1);
+    unsigned char cmd[4];
+    long got = 0, end_ms, k;
+    int ok = 0;
+    if (fd < 0 || !rb) {
+        if (fd >= 0) sy_close(fd);
+        if (rb) mm_free(rb);
+        sy_eprintf("SSHCHAIN_FAIL %s reply-%ld connect failed\n", tag, n);
+        return 0;
+    }
+    px_set_nonblock(fd);
+    cmd[0] = 'R'; cmd[1] = 'P'; cmd[2] = (unsigned char)(n >> 8); cmd[3] = (unsigned char)n;
+    if (g_reply_quick) { cmd[1] = 'Q'; cmd[2] = (unsigned char)n; cmd[3] = 0; }
+    if (send_all_slow(fd, cmd, 4, 2000) == 0) {
+        end_ms = sy_now_ms() + 8000;
+        while (got < n && sy_now_ms() < end_ms) {
+            sy_pollfd_t pf;
+            long r;
+            pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+            if (sy_poll(&pf, 1, 100) <= 0) continue;
+            r = sy_recv(fd, rb + got, n - got);
+            if (r == 0) break;
+            if (r < 0) { if (r == -EAGAIN || r == -EWOULDBLOCK) continue; break; }
+            got += r;
+        }
+        ok = got == n;
+        for (k = 0; ok && k < n; k++) if (rb[k] != (unsigned char)((k * 131L + 17L) & 0xffL)) ok = 0;
+        if (ok && g_reply_wait_end) {
+            /* the target has ended its side behind the reply: that end must come through too */
+            unsigned char one[1];
+            int seen = 0;
+            end_ms = sy_now_ms() + 3000;
+            while (!seen && sy_now_ms() < end_ms) {
+                sy_pollfd_t pf;
+                long r;
+                pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+                if (sy_poll(&pf, 1, 100) <= 0) continue;
+                r = sy_recv(fd, one, 1);
+                if (r == 0) seen = 1;
+                else if (r != -EAGAIN && r != -EWOULDBLOCK) break;
+            }
+            if (!seen) { ok = 0; sy_eprintf("SSHCHAIN_FAIL %s reply of %ld bytes: the target's end did not arrive\n", tag, n); }
+        }
+    }
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s reply of %ld bytes to a 4-byte request: got=%ld\n", tag, n, got);
+    sy_close(fd);
+    mm_free(rb);
+    return ok;
+}
+
+/* Datagrams that belong to no session and do not start one: lone ACKs, window questions, data
+   from far into a conversation, empty data segments, each with a conversation number of its
+   own.  A KCP listener must open no session for them and answer none of them; one that does
+   is filled by 24 such datagrams.  Afterwards a real connection through the pair must work. */
+
+/* An upload of N bytes handed to the client px in one send call (as far as the socket takes it;
+ * the rest follows as it drains), to the target's "SLOE" reader: it ends first, takes nothing
+ * for 2 s and then reads to the end.  300 ms pass before the upload, so that the target's end
+ * has reached the client px.  Every byte and then the end must arrive. */
+static int test_upload_in_one_send(int cli_port, int back_port, int back_pipe, const char *tag, long n, int quick) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *all = (unsigned char *)mm_alloc(n);
+    unsigned long long sum = 1469598103934665603ULL;
+    char line[128];
+    int rep[4] = {-1, -1, -1, -1};
+    long k;
+    int ok = 0, sent_ok = 1;
+    if (fd < 0 || !all) {
+        if (fd >= 0) sy_close(fd);
+        if (all) mm_free(all);
+        sy_eprintf("SSHCHAIN_FAIL %s one-send connect failed\n", tag);
+        return 0;
+    }
+    for (k = 0; k < n; k++) {
+        all[k] = (unsigned char)((k * 131L + 17L) & 0xffL);
+        sum ^= all[k]; sum *= 1099511628211ULL;
+    }
+    px_set_nonblock(fd);
+    if (send_all_slow(fd, (const unsigned char *)(quick ? "SLOF" : "SLOE"), 4, 2000) != 0) sent_ok = 0;
+    sy_sleep_ms(quick ? 30 : 300);
+    if (sent_ok && send_all_slow(fd, all, n, 15000) != 0) sent_ok = 0;
+    if (sent_ok) sy_shutdown(fd, SY_SHUT_WR);
+    line[0] = 0;
+    if (sent_ok && read_line_fd(back_pipe, line, (long)sizeof line, 24000) > 0 && mm_same(line, "SLOW ", 5) &&
+        parse_ints(line + 5, rep, 4) == 4 && rep[2] == 1 && (long)rep[0] == n &&
+        (unsigned long long)rep[1] == (sum & 0x7fffffffULL)) ok = 1;
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s one-send all-sent=%d reader-got=%d of %ld end-seen=%d sum-same=%d\n", tag, sent_ok,
+                        rep[0], n, rep[2], (unsigned long long)rep[1] == (sum & 0x7fffffffULL));
+    sy_close(fd);
+    mm_free(all);
+    return ok;
+}
+
+/* DUP_N bytes each way at the same time, both ends reached: every byte, in order, and the end
+ * on both sides. */
+static int test_both_ways(int cli_port, int back_port, int back_pipe, const char *tag) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    char line[128];
+    long cnt = 0, bad = -1;
+    int rep[4] = {-1, -1, -1, -1}, eof = 0, err, ok = 0;
+    if (fd < 0) { sy_eprintf("SSHCHAIN_FAIL %s both-ways connect failed\n", tag); return 0; }
+    px_set_nonblock(fd);
+    (void)send_all_slow(fd, (const unsigned char *)"BOTH", 4, 2000);
+    err = duplex_run(fd, DUP_N, 40000, &cnt, &bad, &eof);
+    line[0] = 0;
+    if (read_line_fd(back_pipe, line, (long)sizeof line, 20000) > 0 && mm_same(line, "BOTH ", 5)) parse_ints(line + 5, rep, 4);
+    ok = err == 0 && eof && bad < 0 && cnt == DUP_N && rep[0] == DUP_N && rep[1] == 0 && rep[2] == 1 && rep[3] == 0;
+    if (!ok) sy_eprintf("SSHCHAIN_FAIL %s both-ways client: got=%ld of %d first-wrong=%ld end=%d error=%d; target: got=%d first-wrong+1=%d end=%d error=%d\n",
+                        tag, cnt, DUP_N, bad, eof, err, rep[0], rep[1], rep[2], rep[3]);
+    sy_close(fd);
+    return ok;
+}
+
+/* A UDP relay in front of the KCP listener that makes the slot case certain: when a client's
+   datagram with its end mark (a PUSH of length 0 with frg 255) has gone through, every later
+   datagram of that conversation from the client is dropped, as if the client had left at that
+   moment.  What the server sends after it is then never acknowledged. */
+typedef struct { int fd; int srv_port; } relay_args;
+static int dg_has_mark(const unsigned char *d, long n) {
+    long o = 0;
+    while (n - o >= 24) {
+        long sl = (long)d[o + 20] | ((long)d[o + 21] << 8) | ((long)d[o + 22] << 16);
+        if (d[o + 4] == 81 && sl == 0 && d[o + 5] == 255) return 1;
+        o += 24 + sl;
+    }
+    return 0;
+}
+static int relay_child(void *arg) {
+    relay_args *a = (relay_args *)arg;
+    sy_addr_t srv, cli, from;
+    unsigned char *d = (unsigned char *)mm_alloc(2048);
+    unsigned gone[64];
+    long end_ms = sy_now_ms() + 120000;
+    int ngone = 0, have_cli = 0, k;
+    if (!d) return 1;
+    sy_addr_loopback(&srv, SY_AF_INET4, a->srv_port);
+    sy_write_all(1, "RELAY\n", 6);
+    while (sy_now_ms() < end_ms) {
+        long n = sy_udp_recv_from(a->fd, d, 2048, &from, 100);
+        unsigned conv;
+        int is_gone = 0;
+        if (n <= 0) continue;
+        if (from.port == srv.port) { if (have_cli) sy_udp_send_to(a->fd, d, n, &cli); continue; }
+        cli = from; have_cli = 1;
+        conv = n >= 4 ? (unsigned)d[0] | ((unsigned)d[1] << 8) | ((unsigned)d[2] << 16) | ((unsigned)d[3] << 24) : 0U;
+        for (k = 0; k < ngone; k++) if (gone[k] == conv) is_gone = 1;
+        if (is_gone) continue;
+        sy_udp_send_to(a->fd, d, n, &srv);
+        if (dg_has_mark(d, n) && ngone < 64) gone[ngone++] = conv;
+    }
+    mm_free(d);
+    return 0;
+}
+
+int main(void) {
+    char line[256];
+    int b_fds[2] = {-1, -1}, s_fds[2] = {-1, -1}, c_fds[2] = {-1, -1};
+    int b_pid = -1, s_pid = -1, c_pid = -1;
+    int back_port = 0, sps[2] = {0, 0}, cp = 0, gen = 0, i, okn = 0;
+    char *srv_toml = (char *)mm_alloc(4096);
+    char *cli_toml = (char *)mm_alloc(4096);
+    px_child_args sa, ca;
+    char p_idle[128], hk_path[128], host_fp[65];
+    unsigned char hp[32], hpub[32];
+    long n;
+
+    tk_begin("px-ssh-chain.");
+    sy_sig_ignore(SIGPIPE);
+    /* the px processes run with their before-sleep check, into a file that is read at the end */
+    tx_fmt(p_idle, (unsigned long)sizeof p_idle, "/tmp/px-ssh-chain-idle-%d.log", sy_pid());
+    sy_unlink(p_idle);
+    sy_setenv("PX_IDLE_CHECK", p_idle, 1);
+    host_fp[0] = 0;
+    tx_fmt(hk_path, (unsigned long)sizeof hk_path, "/tmp/px-sshchain-host-%d.pem", (int)sy_pid());
+    sy_unlink(hk_path);
+
+    b_pid = sy_fork_session(backend_child, 0, b_fds);
+    tk_ok(b_pid > 0 && read_line_fd(b_fds[0], line, (long)sizeof line, 4000) > 0 &&
+          parse_ints(line, &back_port, 1) == 1 && back_port > 0, "start-backend");
+
+    /* the server px: an SSH listener on KCP and a Shadowsocks listener, 24 slots; the client
+       px: ssh+kcp, then Shadowsocks inside the channel */
+    mm_fill(&sa, (long)sizeof sa, 0, (long)sizeof sa);
+    mm_fill(&ca, (long)sizeof ca, 0, (long)sizeof ca);
+    n = tx_fmt(srv_toml, 4096UL, "[px]\nmax_conns = 12\nservices = [\"s0\",\"s1\"]\n"
+               "[service.s0]\nurl = \"sshd+kcp://alice:sshpass123@127.0.0.1:0?key=%s\"\n"
+               "[service.s1]\nurl = \"ss://aes-256-gcm:hop2pw@127.0.0.1:0\"\n", hk_path);
+    sa.toml = srv_toml; sa.toml_len = n; sa.now_s = 1780272000L; sa.who = "server-px"; sa.small = 1;
+    s_pid = sy_fork_session(px_srv_child, &sa, s_fds);
+    if (!(s_pid > 0 && read_line_fd(s_fds[0], line, (long)sizeof line, 4000) > 0 && parse_ints(line, sps, 2) == 2)) sps[0] = 0;
+    if (!(sps[0] > 0 && px_ssh_load_or_gen_hostkey(hk_path, hp, hpub, host_fp, &gen) == 0 && gen == 0)) host_fp[0] = 0;
+    n = tx_fmt(cli_toml, 4096UL, "[px]\nmax_conns = 24\nservices = [\"c0\"]\n"
+               "[hop.h0]\naddr = \"ssh+kcp://alice:sshpass123@127.0.0.1:%d?hostkey=%s\"\n"
+               "[hop.h1]\naddr = \"ss://aes-256-gcm:hop2pw@127.0.0.1:%d\"\n[chain.ch0]\nhops = [\"h0\",\"h1\"]\n"
+               "[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n", sps[0], host_fp, sps[1]);
+    ca.toml = cli_toml; ca.toml_len = n; ca.now_s = 1780272000L; ca.who = "client-px"; ca.small = 1;
+    c_pid = host_fp[0] ? sy_fork_session(px_srv_child, &ca, c_fds) : -1;
+    if (c_pid > 0 && read_line_fd(c_fds[0], line, (long)sizeof line, 4000) > 0) parse_ints(line, &cp, 1);
+    tk_ok(sps[0] > 0 && cp > 0, "start-the-px-pair");
+
+    if (sps[0] > 0 && cp > 0) {
+        /* The slot case, first, while every slot is free: a second client px reaches the
+           listener through a relay that drops everything a client sends after its end mark. */
+        {
+            int r_fds[2] = {-1, -1}, c2_fds[2] = {-1, -1}, r_pid = -1, c2_pid = -1, rport = 0, cp2 = 0, ufd;
+            relay_args ra;
+            px_child_args ca2;
+            sy_addr_t me, bound;
+            sy_addr_loopback(&me, SY_AF_INET4, 0);
+            ufd = sy_udp_bind(&me);
+            if (ufd >= 0 && sy_sock_local(ufd, &bound) == 0) rport = bound.port;
+            ra.fd = ufd; ra.srv_port = sps[0];
+            r_pid = ufd >= 0 ? sy_fork_session(relay_child, &ra, r_fds) : -1;
+            if (!(r_pid > 0 && read_line_fd(r_fds[0], line, (long)sizeof line, 4000) > 0)) rport = 0;
+            if (ufd >= 0) sy_close(ufd);
+            mm_fill(&ca2, (long)sizeof ca2, 0, (long)sizeof ca2);
+            n = tx_fmt(cli_toml, 4096UL, "[px]\nmax_conns = 24\nservices = [\"c0\"]\n"
+                       "[hop.h0]\naddr = \"ssh+kcp://alice:sshpass123@127.0.0.1:%d?hostkey=%s\"\n"
+                       "[hop.h1]\naddr = \"ss://aes-256-gcm:hop2pw@127.0.0.1:%d\"\n[chain.ch0]\nhops = [\"h0\",\"h1\"]\n"
+                       "[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n", rport, host_fp, sps[1]);
+            ca2.toml = cli_toml; ca2.toml_len = n; ca2.now_s = 1780272000L; ca2.who = "client-px-behind-the-relay"; ca2.small = 1;
+            c2_pid = rport > 0 ? sy_fork_session(px_srv_child, &ca2, c2_fds) : -1;
+            if (c2_pid > 0 && read_line_fd(c2_fds[0], line, (long)sizeof line, 4000) > 0) parse_ints(line, &cp2, 1);
+            tk_ok(rport > 0 && cp2 > 0, "start-relay-and-a-client-px-behind-it");
+            /* Clients that leave after their end mark, one after the other without a pause: the
+               relay lets nothing of a client through once its end mark has passed, so the server
+               never gets an acknowledgement of what it sent last.  Each client closed its channel
+               before its end mark, so the server owes it nothing and its place is free at once.
+               While the place was kept until the client had been silent for 3 s, a listener of
+               12 places took only as many clients as fit into 3 s (10 of these), and before that
+               rule it kept every one until the idle time. */
+            if (cp2 > 0) {
+                int row = 0;
+                for (i = 0; i < 30; i++) {
+                    if (!test_upload_in_one_send(cp2, back_port, b_fds[0], "client-gone-row", 4096, 1)) break;
+                    row++;
+                }
+                if (row != 30) sy_eprintf("SSHCHAIN_FAIL clients gone after their end mark, in a row: %d of 30\n", row);
+                tk_ok(row == 30, "30-clients-gone-after-their-end-mark-in-a-row-through-12-slots-none-refused");
+            }
+            stop_child(c2_pid, c2_fds[0]);
+            stop_child(r_pid, r_fds[0]);
+        }
+        /* SSH's window is 256 KiB and is refilled after half of it has been taken: with the
+           target taking nothing, 393216 bytes of the channel can go.  392301 bytes of upload
+           and the second hop's framing end just beyond that, so the last sealed record waits
+           with its front part sent when the client ends.  The channel was closed ahead of it
+           then (the download's end was known), and the target lost the rest and the end. */
+        tk_ok(test_upload_in_one_send(cp, back_port, b_fds[0], "ssh-kcp-then-ss", 392301, 0), "upload-whose-last-record-waits-for-the-ssh-window-every-byte");
+        /* each client leaves as soon as its reply is there, before the server's last SSH
+           packets are acknowledged: the session must not keep its two slots for the idle time */
+        for (i = 0; i < 30; i++) okn += test_upload_in_one_send(cp, back_port, b_fds[0], "quick", 4096, 1);
+        tk_ok(test_both_ways(cp, back_port, b_fds[0], "ssh-kcp-then-ss"), "1-MB-each-way-at-once-every-byte-and-both-ends");
+        if (okn != 30) sy_eprintf("SSHCHAIN_FAIL quick connections in a row: %d of 30\n", okn);
+        tk_ok(okn == 30, "30-quick-connections-in-a-row-none-refused");
+        /* The same with uploads of 262001 bytes, the size of SSH's window: each of these
+           clients leaves with the server's last segments not acknowledged.  The carrier waited
+           for that acknowledgement until the idle time (300 s) and kept its slot: the listener
+           has 12 here, and was full after 10 such connections. */
+        okn = 0;
+        for (i = 0; i < 14; i++) {
+            int r1 = test_upload_in_one_send(cp, back_port, b_fds[0], "window-sized", 262001, 1);
+            okn += r1;
+            if (!r1) break;
+        }
+        if (okn != 14) sy_eprintf("SSHCHAIN_FAIL window-sized uploads in a row: %d of 14\n", okn);
+        tk_ok(okn == 14, "14-window-sized-uploads-in-a-row-through-12-slots-none-refused");
+    }
+    {
+        unsigned char *il = 0;
+        int64_t iln = 0;
+        long k, held = 0, spin = 0;
+        int ran = 0;
+        if (sy_read_file(p_idle, &il, &iln, 1 << 20) == 0 && il) {
+            for (k = 0; k + 13 <= (long)iln; k++) {
+                if (mm_same(il + k, "PX_IDLE_HELD ", 13)) held++;
+                if (mm_same(il + k, "PX_IDLE_SPIN ", 13)) spin++;
+                if (mm_same(il + k, "PX_IDLE_CHECK", 13)) ran = 1;
+            }
+            if (held || spin) {
+                long from = 0;
+                for (k = 0; k + 13 <= (long)iln; k++) {
+                    if (mm_same(il + k, "PX_IDLE_HELD ", 13) || mm_same(il + k, "PX_IDLE_SPIN ", 13)) { from = k; break; }
+                }
+                sy_write_all(2, il + from, (long)iln - from > 6000 ? 6000 : (long)iln - from);
+            }
+            mm_free(il);
+        }
+        if (held || spin || !ran) sy_eprintf("SSHCHAIN_FAIL before-sleep check: ran=%d held=%ld spin=%ld (%s)\n", ran, held, spin, p_idle);
+        else sy_unlink(p_idle);
+        tk_ok(ran && held == 0 && spin == 0, "px-processes-held-nothing-and-did-not-spin");
+    }
+    if (tk_failed()) { show_child_reports(s_fds[1]); show_child_reports(c_fds[1]); }
+    stop_child(c_pid, c_fds[0]);
+    stop_child(s_pid, s_fds[0]);
+    stop_child(b_pid, b_fds[0]);
+    sy_unlink(hk_path);
+    mm_free(srv_toml);
+    mm_free(cli_toml);
+    return tk_end("PX_SSHCHAIN", 0);
+}
