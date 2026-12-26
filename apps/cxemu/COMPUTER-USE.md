@@ -43,6 +43,13 @@ mean, what comes back, and what holds on every guest. The server is `apps/cxemu/
 | `set_clock` | `unix` (optional, default: the host's time) | `done`; sets the guest wall clock through the agent (Linux and Windows agents). Call it first in a fork of a snapshot: the guest clock stopped when the snapshot was taken |
 | `a11y_tree` / `a11y_find` / `a11y_at` / `a11y_act` | see section 4 | element lines |
 | `exec` / `spawn` / `read_file` / `write_file` | `argv`, `path`, `text` or `base64` | output, pid, data |
+
+Files of 64 KiB or more: with `--net user` (the guest has the user-mode network) `write_file` and `read_file` move them
+through the guest network instead of the serial line: the host offers the bytes under a one-time name at
+`http://<gateway>:8765/<token>` and the agent runs the guest's `curl` (Windows: `curl.exe`; Linux: `curl`, or `wget` for
+writes) to fetch or upload them, 2 to 3.6 MB/s against about 23 KB/s on the serial line to the Windows agent. Nothing else on the
+host is reachable from the guest by this (no `hostloop`). Whatever fails (no network in the guest, no curl, a short
+transfer) falls back to the serial line; the reply says "(through the guest network, N ms)" when the network was used.
 | `record_start` / `record_stop` | `dir` (host), `fps` (5), `frames` (true) | where, and counts |
 | `displays` | | the screen size, then `display N: WxH at X,Y; host offers WxH` per monitor |
 | `set_display` | `display`, `width`, `height`, `enabled` (true) | the guest's new layout (xrandr lines) |

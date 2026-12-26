@@ -236,6 +236,7 @@ typedef struct {
     int lim_paused_up;          /* 1 if up_fd PX_EV_READ paused by limiter */
     int cli_eof;
     int car_peer_gone;          /* carrier: its end of transport was passed on to the streams */
+    int car_had_stream;         /* carrier: a stream was opened on it at some time */
     int up_eof;
     int cli_shut_wr;
     int up_shut_wr;
@@ -521,12 +522,57 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
     return s;
 }
 
+/* ---- How each connection ended (PX_END_TRACE=<file>, for tests) ----
+ *
+ * One line per closed connection, appended to the file: its state, which sides had ended and
+ * been shut, the bytes moved each way, and what its buffers and streams still held.  A transfer
+ * that arrives short at a test shows here which px gave it up, at which connection, and whether
+ * that px had seen an end or an error.  Off unless the variable is set. */
+static void pxs_end_trace(px_srv_t *s, int cid) {
+    static int on = -1;
+    px_conn_t *c = &s->conns[cid];
+    char line[1200];
+    long n, m;
+    if (on < 0) {
+        const char *e = getenv("PX_END_TRACE");
+        on = (e && e[0]) ? 1 : 0;
+        if (on) {
+            /* once per process: which px this is, by its first service */
+            n = tx_fmt(line, (unsigned long)sizeof line, "PX_END_TRACE on pid=%d services=%d first=%s\n", (int)getpid(), s->nsvcs,
+                       s->nsvcs > 0 ? s->svcs[0].cfg.name : "-");
+            if (n > 0) (void)sy_append_file(e, line, n, 0600);
+        }
+    }
+    if (!on) return;
+    n = tx_fmt(line, (unsigned long)sizeof line,
+               "PX_END pid=%d t=%ld cid=%d state=%d parent=%d virt=%d sid=%ld cli_fd=%d up_fd=%d c2u=%ld u2c=%ld eof=%d/%d shut=%d/%d moved=%ld/%ld",
+               (int)getpid(), (long)(sy_now_ms() % 1000000), cid, (int)c->state, c->parent_cid, (int)c->is_virtual, (long)c->stream_sid,
+               c->cli_fd, c->up_fd, c->c2u.len, c->u2c.len, c->cli_eof, c->up_eof, c->cli_shut_wr, c->up_shut_wr,
+               c->rx_bytes, c->tx_bytes);
+    if (n <= 0) return;
+    if (c->cli_stream && (unsigned long)n + 300 < sizeof line) {
+        m = tx_fmt(line + n, (unsigned long)sizeof line - (unsigned long)n, " cli{");
+        if (m > 0) n += m;
+        n += px_stream_debug(c->cli_stream, line + n, (unsigned long)sizeof line - (unsigned long)n - 8);
+        line[n++] = '}';
+    }
+    if (c->up_stream && (unsigned long)n + 300 < sizeof line) {
+        m = tx_fmt(line + n, (unsigned long)sizeof line - (unsigned long)n, " up{");
+        if (m > 0) n += m;
+        n += px_stream_debug(c->up_stream, line + n, (unsigned long)sizeof line - (unsigned long)n - 8);
+        line[n++] = '}';
+    }
+    line[n++] = '\n';
+    (void)sy_append_file(getenv("PX_END_TRACE"), line, n, 0600);
+}
+
 static void pxs_sync_events(px_srv_t *s, int cid);
 static void pxs_close_conn(px_srv_t *s, int cid) {
     px_conn_t *c;
     if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
     c = &s->conns[cid];
     if (c->state == PX_ST_FREE) return;
+    pxs_end_trace(s, cid);
     if (c->state == PX_ST_DNS_WAIT) {
         px_dns_mux_cancel_conn(&s->dns_mux, cid);
     }
@@ -2758,6 +2804,7 @@ static int pxs_alloc_virtual_child(px_srv_t *s, int carrier_cid, unsigned sid, i
         ch->parent_cid = carrier_cid;
         ch->is_virtual = 1;
         ch->stream_sid = sid;
+        p->car_had_stream = 1;
         ch->is_grpc_stream = is_grpc ? 1 : 0;
         if (is_grpc) {
             ch->grpc_rx = (unsigned char *)mm_alloc(PXS_GRPC_RX_CAP);
@@ -3108,6 +3155,16 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
             c->car_peer_gone = 1;
             progress = 1;
         }
+        /* SSH over KCP: the client's end mark ends its direction of the whole transport.  A px
+           client has ended every channel before the mark (EOF or CLOSE).  A channel that another
+           client left open gets no further byte and no end of its own: it was cut, like a
+           stream of the carriers above, and is closed when it has taken what SSH held for it.
+           It used to wait for its end until the idle time, and its session with it. */
+        if (c->cli_eof && !c->car_peer_gone && c->srv_ssh && c->srv_kcp && c->srv_ssh->rx_len == 0 &&
+            !pxs_carrier_inbound_left(c)) {
+            c->car_peer_gone = 1;
+            progress = 1;
+        }
 
         /* 3. Pump data between carrier streams and their virtual child connections in a drain loop */
         for (j = 0; j < PX_SRV_MAX_CONNS; j++) {
@@ -3177,6 +3234,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                             if (r > 0) { pxs_carried_in_add(ch, r); ch->last_ms = now; ch_prog = 1; progress = 1; }
                             else if (r == 0) { pxs_carried_in_end(ch); ch_prog = 1; }
                             else if (r != -EAGAIN) { pxs_close_conn(s, j); ch = 0; break; }
+                            else if (c->car_peer_gone) { ch->cut = 1; pxs_close_conn(s, j); ch = 0; break; }
                         }
                     }
                 }
@@ -5994,6 +6052,19 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
                 c->srv_ssh->tx_len == 0 && px_kcp_wait_snd(c->srv_kcp) > 0 &&
                 (px_kcp_peer_quiet_ms(c->srv_kcp, now) >= PX_SRV_KCP_END_MS || pxs_carrier_finished(s, i)) &&
                 pxs_carrier_children(s, i) == 0) {
+                pxs_kcp_linger_put(s, c, now);
+                pxs_close_conn(s, i);
+                continue;
+            }
+            /* An SSH carrier over KCP that never had a channel and whose client says nothing
+               more: the client gave the dial up in the handshake, or its only channel was
+               refused for want of a place, and it left without an end mark (it has none to
+               send before its stream exists).  Such a carrier kept its place until the idle
+               time, so a dozen failed dials shut a listener of 12 for minutes.  A client that
+               is still there is heard: the handshake and the channel's open follow each other
+               without a pause, and KCP repeats what is lost many times within this wait. */
+            if (c->state == PX_ST_SSH_CARRIER && c->srv_kcp && c->srv_ssh && !c->car_had_stream &&
+                pxs_carrier_children(s, i) == 0 && px_kcp_peer_quiet_ms(c->srv_kcp, now) >= PX_SRV_KCP_END_MS) {
                 pxs_kcp_linger_put(s, c, now);
                 pxs_close_conn(s, i);
                 continue;

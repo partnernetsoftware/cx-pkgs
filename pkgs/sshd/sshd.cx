@@ -11,7 +11,7 @@
  *   - stdout and stderr stay separate (extended data type 1) without a terminal; exit codes and
  *     signals are reported as exit-status / exit-signal;
  *   - not served, refused with a failure reply: env, x11-req, auth-agent-req, subsystem (sftp is
- *     in sshd_sftp), port forwarding of any kind (no direct-tcpip / tcpip-forward).
+ *     in sshd_sftp), remote forwarding (tcpip-forward) and direct-tcpip unless cfg.fwd_rules lists the target.
  *
  * The loop is sshd_step(): poll the sockets, move bytes, pump every session once. Children's pipes
  * are polled on a short tick (5 ms while a session runs), the same on every target.
@@ -41,6 +41,8 @@ enum {
     SSHD_MAX_PENDING = 6,        /* connections that have not logged in yet; the oldest is dropped for a new one */
     SSHD_MAX_PENDING_PER_ADDR = 4, /* of them, one address holds at most this many */
     SSHD_MAX_SESS = 8,
+    SSHD_MAX_FWD = 8,            /* forwarded connections of one login */
+    SSHD_FWD_BUF = 8192,
     SSHD_MAX_KEYS = 64,
     SSHD_BUF = 16384,
     SSHD_STDIN_CHUNK = 4096,     /* a write to a child's stdin pipe may block on Windows when the pipe is full: keep it small */
@@ -61,6 +63,8 @@ typedef struct {
     int no_sftp;                 /* 1: refuse the sftp subsystem */
     int max_conns;
     long rekey_bytes;            /* bytes between key exchanges, 0 = 1 GiB (tests use small values) */
+    char fwd_rules[512];         /* port forwarding (direct-tcpip) to these targets only: "ADDR:PORT,ADDR:LOW-HIGH,*:PORT"; "" = none (default) */
+    long fwd_connect_ms;         /* a forwarded connection that is not made in this time is closed (default 10000) */
     int verbose;
 } sshd_cfg_t;
 
@@ -93,11 +97,26 @@ typedef struct {
 
 typedef struct {
     int used;
+    unsigned lid;
+    int fd;                      /* the connection to the target, -1 */
+    int connecting;
+    long born;                   /* when the connect started */
+    int shut;                    /* the peer sent EOF and our side of the socket is shut for writing */
+    int sent_eof;                /* the target closed and we told the peer */
+    unsigned char ib[SSHD_FWD_BUF];   /* channel -> target */
+    long ib_len, ib_off;
+    unsigned char ob[SSHD_FWD_BUF];   /* target -> channel */
+    long ob_len, ob_off;
+} sshd_fwd_t;
+
+typedef struct {
+    int used;
     int fd;
     px_ssh_t ssh;
     int ssh_up;
     long born;
     sshd_sess_t sess[SSHD_MAX_SESS];
+    sshd_fwd_t fwd[SSHD_MAX_FWD];
     unsigned char txb[32768];
     long tx_off, tx_len;
     unsigned char rxb[SSHD_BUF];
@@ -130,6 +149,7 @@ void sshd_cfg_init(sshd_cfg_t *c) {
     mm_fill(c, (long)sizeof *c, 0, (long)sizeof *c);
     tx_fmt(c->host, sizeof c->host, "127.0.0.1");
     c->max_conns = 8;
+    c->fwd_connect_ms = 10000;
 }
 
 /* POSIX: does PATH have any of the mode bits MASK set? (Windows rights are not mode bits: never.) */
@@ -541,6 +561,174 @@ static int readable(int fd) {
     return sy_poll(&p, 1, 0) > 0 && (p.revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) != 0;
 }
 
+/* ---- port forwarding policy ----
+   A target is compared as an address, not as text: the host string the client sends is parsed the way the dial
+   parses it (a dotted quad or an IPv6 literal, or "localhost" = 127.0.0.1; no names, no 127.1 or 2130706433 forms,
+   no zone), an IPv4-mapped IPv6 address becomes the IPv4 one, and rules and request meet as binary addresses.
+   "*" matches any address except the special ones (this host 0/8, loopback, link-local 169.254/16 and fe80::/10, with
+   the cloud metadata addresses, multicast and reserved 224+, ::, ::1, ff00::/8, fd00:ec2::254): those only by an
+   entry that names them. */
+static int fwd_canon(const char *host, sy_addr_t *a) {
+    long n = tx_len(host, 64), k;
+    if (n <= 0 || n > 45) return -1;
+    for (k = 0; k < n; k++) if (host[k] == '%') return -1;
+    if (tx_eqz(host, "localhost")) return sy_addr_loopback(a, SY_AF_INET4, 0) == 0 ? 0 : -1;
+    if (sy_addr_parse(a, host, 0) != 0 || a->scope != 0) return -1;
+    if (a->family == SY_AF_INET6) {
+        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (mm_same(a->ip, mapped, 12)) {
+            unsigned char v4[4];
+            mm_copy(v4, 4, a->ip + 12, 4);
+            mm_fill(a->ip, 16, 0, 16);
+            mm_copy(a->ip, 4, v4, 4);
+            a->family = SY_AF_INET4;
+        }
+    }
+    return 0;
+}
+
+static int fwd_special(const sy_addr_t *a) {
+    static const unsigned char meta6[16] = {0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54};
+    static const unsigned char zero[16] = {0};
+    if (a->family == SY_AF_INET4) return a->ip[0] == 0 || a->ip[0] == 127 || (a->ip[0] == 169 && a->ip[1] == 254) || a->ip[0] >= 224;
+    if (mm_same(a->ip, zero, 16) || mm_same(a->ip, meta6, 16)) return 1;
+    if (mm_same(a->ip, zero, 15) && a->ip[15] == 1) return 1;                       /* ::1 */
+    return (a->ip[0] == 0xfe && (a->ip[1] & 0xc0) == 0x80) || a->ip[0] == 0xff;      /* fe80::/10, multicast */
+}
+
+static int fwd_same(const sy_addr_t *x, const sy_addr_t *y) {
+    return x->family == y->family && mm_same(x->ip, y->ip, x->family == SY_AF_INET4 ? 4 : 16);
+}
+
+/* Does RULES allow HOST:PORT? RULES: entries "ADDR:PORT" or "ADDR:LOW-HIGH" (ADDR an address literal, "localhost" or
+   "*", an IPv6 address in brackets or bare), separated by commas or spaces. */
+int sshd_fwd_allowed(const char *rules, const char *host, int port) {
+    sy_addr_t want;
+    long i = 0;
+    if (!rules || !host || port < 1 || port > 65535 || fwd_canon(host, &want) != 0) return 0;
+    for (;;) {
+        long b, e, c = -1, k, dash = -1;
+        int lo = 0, hi = 0, okp = 1;
+        char at[64];
+        while (rules[i] == ',' || rules[i] == ' ' || rules[i] == '\t') i++;
+        if (!rules[i]) return 0;
+        b = i;
+        while (rules[i] && rules[i] != ',' && rules[i] != ' ' && rules[i] != '\t') i++;
+        e = i;
+        for (k = b; k < e; k++) if (rules[k] == ':') c = k;
+        if (c <= b || c + 1 >= e) continue;
+        for (k = c + 1; k < e; k++) {
+            if (rules[k] == '-' && dash < 0 && k > c + 1 && k + 1 < e) { dash = k; continue; }
+            if (rules[k] < '0' || rules[k] > '9') { okp = 0; break; }
+        }
+        if (!okp) continue;
+        for (k = c + 1; k < e && (dash < 0 || k < dash); k++) { lo = lo * 10 + (rules[k] - '0'); if (lo > 65535) break; }
+        if (dash >= 0) for (k = dash + 1; k < e; k++) { hi = hi * 10 + (rules[k] - '0'); if (hi > 65535) break; }
+        else hi = lo;
+        if (lo < 1 || lo > 65535 || hi > 65535 || port < lo || port > hi) continue;
+        {
+            long rb = b, re = c;
+            sy_addr_t r;
+            if (re - rb >= 2 && rules[rb] == '[' && rules[re - 1] == ']') { rb++; re--; }
+            if (re - rb <= 0 || re - rb >= (long)sizeof at) continue;
+            mm_copy(at, (long)sizeof at, rules + rb, re - rb);
+            at[re - rb] = 0;
+            if (tx_eqz(at, "*")) { if (!fwd_special(&want)) return 1; continue; }
+            if (fwd_canon(at, &r) == 0 && fwd_same(&r, &want)) return 1;
+        }
+    }
+}
+
+static int fwd_hook(const void *ctx, const char *host, int port) {
+    return sshd_fwd_allowed((const char *)ctx, host, port);
+}
+
+/* ---- port forwarding (direct-tcpip), only to the targets the rules list (px checks them when the channel opens) ---- */
+
+static void fwd_free(sshd_conn_t *c, sshd_fwd_t *f) {
+    unsigned lid = f->lid;
+    if (f->fd >= 0) sy_close(f->fd);
+    mm_fill(f, (long)sizeof *f, 0, (long)sizeof *f);
+    f->fd = -1;
+    px_ssh_chan_close(&c->ssh, lid);
+    px_ssh_chan_free(&c->ssh, lid);
+}
+
+static sshd_fwd_t *fwd_find(sshd_conn_t *c, unsigned lid) {
+    int i;
+    for (i = 0; i < SSHD_MAX_FWD; i++) if (c->fwd[i].used && c->fwd[i].lid == lid) return &c->fwd[i];
+    return 0;
+}
+
+/* A new direct-tcpip channel: start connecting to its target. Names are not looked up (the loop would stop): an
+   address literal or "localhost". Returns 0 on a connection under way. */
+static int fwd_open(sshd_t *d, sshd_conn_t *c, px_ssh_chan_t *ch) {
+    sy_addr_t a;
+    int i, fd, inprog = 0;
+    sshd_fwd_t *f = 0;
+    char msg[400];
+    for (i = 0; i < SSHD_MAX_FWD; i++) if (!c->fwd[i].used) { f = &c->fwd[i]; break; }
+    if (!f) return -1;
+    if (fwd_canon(ch->target_host, &a) != 0) {
+        tx_fmt(msg, sizeof msg, "forward to %s:%d refused: not an address (give an IP address in the rules and in -L)", ch->target_host, ch->target_port);
+        sshd_log(d, msg);
+        return -1;
+    }
+    a.port = ch->target_port;
+    fd = sy_tcp_connect_start(&a, &inprog);
+    if (fd < 0) return -1;
+    sy_fd_cloexec(fd, 1);
+    mm_fill(f, (long)sizeof *f, 0, (long)sizeof *f);
+    f->used = 1; f->lid = ch->local_id; f->fd = fd; f->connecting = inprog; f->born = sy_now_ms();
+    tx_fmt(msg, sizeof msg, "forward %s:%d opened", ch->target_host, ch->target_port);
+    sshd_log(d, msg);
+    return 0;
+}
+
+static void fwd_pump(sshd_t *d, sshd_conn_t *c, sshd_fwd_t *f) {
+    px_ssh_chan_t *ch = px_ssh_get_channel(&c->ssh, f->lid);
+    if (!ch || ch->state == PX_SSH_CH_CLOSED || ch->peer_closed) { fwd_free(c, f); return; }
+    if (f->connecting) {
+        sy_pollfd_t p;
+        long err = 0;
+        p.fd = f->fd; p.events = SY_POLLOUT; p.revents = 0;
+        if (sy_poll(&p, 1, 0) <= 0) { if (sy_now_ms() - f->born > (d->cfg.fwd_connect_ms > 0 ? d->cfg.fwd_connect_ms : 10000)) fwd_free(c, f); return; }
+        if ((p.revents & (SY_POLLERR | SY_POLLHUP)) || sy_sockopt_get(f->fd, SY_SO_ERROR, &err) != 0 || err != 0) { fwd_free(c, f); return; }
+        f->connecting = 0;
+    }
+    /* channel -> target */
+    if (f->ib_off >= f->ib_len) {
+        long n;
+        f->ib_off = f->ib_len = 0;
+        n = px_ssh_chan_read(&c->ssh, f->lid, f->ib, SSHD_FWD_BUF);
+        if (n > 0) f->ib_len = n;
+        else if (n == 0 && !f->shut) { sy_shutdown(f->fd, 1); f->shut = 1; }
+        else if (n < 0 && n != -EAGAIN) { fwd_free(c, f); return; }
+    }
+    while (f->ib_off < f->ib_len) {
+        long w = sy_send(f->fd, f->ib + f->ib_off, f->ib_len - f->ib_off);
+        if (w > 0) f->ib_off += w;
+        else if (w == -EAGAIN || w == -EINTR) break;
+        else { fwd_free(c, f); return; }
+    }
+    /* target -> channel */
+    if (f->ob_off >= f->ob_len && !f->sent_eof) {
+        long room = px_ssh_chan_send_room(&c->ssh, f->lid);
+        if (room > 0) {
+            long r = sy_recv(f->fd, f->ob, room < SSHD_FWD_BUF ? room : SSHD_FWD_BUF);
+            f->ob_off = f->ob_len = 0;
+            if (r > 0) f->ob_len = r;
+            else if (r == 0) { px_ssh_chan_eof(&c->ssh, f->lid); f->sent_eof = 1; }
+            else if (r != -EAGAIN && r != -EINTR) { fwd_free(c, f); return; }
+        }
+    }
+    if (f->ob_off < f->ob_len) {
+        long w = px_ssh_chan_write(&c->ssh, f->lid, f->ob + f->ob_off, f->ob_len - f->ob_off);
+        if (w > 0) f->ob_off += w;
+    }
+    if (f->sent_eof && f->shut && f->ob_off >= f->ob_len && f->ib_off >= f->ib_len) fwd_free(c, f);
+}
+
 /* One pass over a session: bytes in both directions, exit. */
 static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
     px_ssh_chan_t *ch = px_ssh_get_channel(&c->ssh, s->lid);
@@ -676,6 +864,7 @@ static void conn_drop(sshd_t *d, sshd_conn_t *c) {
     int i;
     (void)d;
     for (i = 0; i < SSHD_MAX_SESS; i++) if (c->sess[i].used) sess_free(&c->sess[i]);
+    for (i = 0; i < SSHD_MAX_FWD; i++) if (c->fwd[i].used && c->fwd[i].fd >= 0) sy_close(c->fwd[i].fd);
     if (c->ssh_up) px_ssh_free(&c->ssh);
     if (c->fd >= 0) sy_close(c->fd);
     cs_ct_wipe(c, (long)sizeof *c);
@@ -714,12 +903,17 @@ static void conn_service(sshd_t *d, sshd_conn_t *c) {
     for (i = 0; i < SSHD_MAX_SESS; i++) {
         if (c->sess[i].used) pump_session(d, c, &c->sess[i]);
     }
+    for (i = 0; i < SSHD_MAX_FWD; i++) if (c->fwd[i].used) fwd_pump(d, c, &c->fwd[i]);
     /* bytes held back while a channel was full: read them now that the commands took some */
     if (c->ssh.rx_len > 0 && !c->ssh.closed && !c->ssh.rx_paused) px_ssh_feed(&c->ssh, 0, 0);
     /* a session channel closed by the peer before any request */
     if (logged && !c->ssh.closed) {
         px_ssh_chan_t *ch;
         while ((ch = px_ssh_accept_channel(&c->ssh)) != 0) {
+            if (ch->kind == 0) {   /* direct-tcpip, allowed by the rules at open */
+                if (fwd_open(d, c, ch) != 0) { unsigned id = ch->local_id; px_ssh_chan_close(&c->ssh, id); px_ssh_chan_free(&c->ssh, id); }
+                continue;
+            }
             if (!sess_find(c, ch->local_id) && !sess_new(c, ch->local_id)) {
                 unsigned id = ch->local_id;
                 px_ssh_chan_close(&c->ssh, id);
@@ -781,6 +975,7 @@ static void accept_conn(sshd_t *d) {
     sy_fd_nonblock(fd, 1);
     sy_fd_cloexec(fd, 1);
     for (i = 0; i < SSHD_MAX_SESS; i++) c->sess[i].master = c->sess[i].in_fd = c->sess[i].out_fd = c->sess[i].err_fd = -1;
+    for (i = 0; i < SSHD_MAX_FWD; i++) c->fwd[i].fd = -1;
     c->nkeys = sshd_load_authkeys(d->cfg.authkeys_path, c->keys, SSHD_MAX_KEYS);
     if (c->nkeys <= 0) {
         sy_stat_t sb;
@@ -803,6 +998,7 @@ static void accept_conn(sshd_t *d) {
     cfg.max_auth_tries = 6;
     cfg.max_channels = 16;
     tx_fmt(cfg.user, sizeof cfg.user, "%s", d->cfg.user);
+    if (d->cfg.fwd_rules[0]) { cfg.fwd_check = fwd_hook; cfg.fwd_ctx = d->cfg.fwd_rules; }
     mm_copy(cfg.host_priv, 32, d->host_priv, 32);
     mm_copy(cfg.host_pub, 32, d->host_pub, 32);
     cfg.has_hostkey = 1;
@@ -828,6 +1024,7 @@ int sshd_step(sshd_t *d, long ms) {
         if (!c->used) continue;
         live++;
         for (j = 0; j < SSHD_MAX_SESS; j++) if (c->sess[j].used && c->sess[j].started) active = 1;
+        for (j = 0; j < SSHD_MAX_FWD; j++) if (c->fwd[j].used) active = 1;
         pf[n].fd = c->fd;
         pf[n].events = px_ssh_can_read_wire(&c->ssh) ? SY_POLLIN : 0;
         if (c->tx_off < c->tx_len || c->ssh.tx_len > 0) pf[n].events |= SY_POLLOUT;
