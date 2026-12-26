@@ -50,6 +50,9 @@ Started under an applet's name (a copy or link called `seq`, `seq.exe`), the pro
 | `dd` | `if= of= bs= ibs= obs= count= skip= seek=` (sizes with `c w b k M G kB MB GB`), `conv=notrunc,sync,noerror`, `status=none|noxfer`, the records report on standard error |
 | `install` | `-d -D -m MODE -t DIR -v` (octal modes) |
 | `split` | `-l N`, `-b SIZE`, `-a N`, `-d`; prefix `x` |
+| `gzip` `gunzip` `zcat` | `-c -d -f -k -t -1..-9`, `--stdout --decompress --keep --force --test`; several members and gzip made by other programs are read; the output is a gzip member with a fixed header (no stored name or time) |
+| `join` | `-1 -2 -j`, `-t C`, `-a N`, `-v N`, `-e STR`, `-o LIST`, `-i`; reports unsorted input as GNU does |
+| `more` `less` | no terminal to page on: the files (or standard input) as they are |
 | `base64` | `-d`, `-i`, `-w COLS` (0: no wrapping) |
 | `expr` | `+ - * / %`, comparisons, `|` `&`, `( )`, `length substr index match`, `STRING : REGEX` (anchored, a `\(...\)` group gives its text) |
 | `timeout` | `-s SIGNAL`, `-k DURATION`, `--preserve-status`; 124 on a timeout, 137 after a kill |
