@@ -219,13 +219,60 @@ What it assumes and does not cover:
   mutants of the bound are refused by `check-proof-cfront.cx`).
 - Translator, kernel and compiler are trusted as before.
 
+## Cursors: `pxsh_get_u32` and `pxsh_get_str`
+
+The functions (`pkgs/proxy/ssh.cx`): read a 32-bit length from an SSH packet, then a string of that length.
+The length comes from the peer, so a wrong check lets a string run past the packet. They sit under 41 call sites
+of the SSH client and server, which is why these two were chosen.
+
+New in the translator (`cfront.cx`): a pointer to one number (`long *pos`, `unsigned *out`) is read as `*p` and
+written as `*p = e`, `*p += e`; the function then has, besides its value, one definition per such parameter
+(`NAME_c<i>`), the number it holds when the function returns. A pointer that receives an offset into an array
+(`const unsigned char **sp`, assigned `buf + e`) is the number `e`. `buf + e` handed to a callee is the shifted
+array `(lam (k) (buf (e + k)))` with `len - e` bytes left, and the call needs `e <= len`. A call is declared
+with the shape of its parameters (`cf_callee`), may stand once per statement and only where it is always
+evaluated, and its result and the cells it changes are bound before the statement. `(long)x` is `x` with the
+condition `x <= MAX`; `-NAME` is one negative number (`MAX + 1`), so two error codes are not told apart.
+
+What is proved (`corpus/cursor.pf`, `ssh0.pf`, `ssh.pf`), for every `MAX`, buffer, `len`, `pos` with
+`len + 4 <= MAX` and `pos <= len`:
+- `get_u32_safe`, `get_str_safe`: every read is inside the buffer and no sum passes `MAX`.
+- `get_u32_pos`, `get_str_pos`: the cursor afterwards is still at most `len`.
+- `get_str_post`: when `pxsh_get_str` answers 0, the offset and length it returns add up to exactly the new
+  cursor, so the string ends where the cursor is.
+The proof found one precondition the code leaves unwritten: `*pos + 4 > len` itself overflows when `len` is within
+4 of the largest `long`; the theorems carry `len + 4 <= MAX`. The callers bound `len` by the packet size.
+
+What it assumes and does not cover:
+- `pxsh_be32` (shifts and `|`) is not translated. `ssh0.pf` states it as an unknown function that reads
+  `p[0] .. p[3]`; that is an axiom, and the checks list it as the only one these proofs use. Its result is
+  assumed to fit in a `long` (`hfit` in `get_u32_fit`, `get_str_safe`): an unsigned 32-bit number is below
+  the largest `long`.
+- That `pos` advances by exactly 4, and that the length read is the number in the bytes, are not proved.
+- Callers are read by a person: that each passes `pos <= len` (it starts at 0) and a `len` below `MAX - 4`.
+- The same limits as before: naturals, byte values not limited to 0..255, translator, kernel and compiler trusted.
+  The three proofs of the form `X_safe` were written by a script from the translation; the kernel checks them.
+- Not yet reached: a field of a struct (`in->p`, `in->n` in `crypto/der.cx`), pointer increments, bit
+  operations, stores into an array.
+
+### Calls to `pxh_find_hdr_end`
+
+The two callers pass their own `buf` and `n`, so `n <= MAX` is a condition on a parameter of type `long`, which
+the translation of every function already requires of every number parameter; `PX_HTTP_MAX_HDR + 3 <= MAX` is a
+number against the largest `long`, which a proof over a symbol `MAX` carries as a hypothesis. Neither is a
+property that this stage can make a machine check on the real call sites: `px_http_parse_req` and
+`px_http_parse_connect_resp` read through a struct (`out->`), a pointer alias (`const char *s = (const char *)buf`),
+string literals and `mm_same`. One fact the second caller does depend on is not proved: its reads `s[8] .. s[11]`
+rest on `pxh_find_hdr_end` returning at most `n` (`hend >= 12` then gives `n >= 12`). That bound holds by reading
+the loop (`i + 4 <= lim <= n`); proving it needs an induction over the loop's value, not only over its safety.
+
 ## What a next stage would need
 
 The subset now covers a pure function of integers. Most guards in std and pkgs read fields and buffers
 (`m->tx_len + 12 + plen > PX_MUX_TX_CAP`, `wlen - pos < clen + TAG`), have loops, or call other functions. A
 rough size for the first stage that reaches them (estimates, not measurements):
 
-- **Structs and fields:** a state is a record of numbers; a function takes the record and returns the changed one.
+- **Structs and fields (pointers to numbers and calls are done, see above; a field of a struct is not):** a state is a record of numbers; a function takes the record and returns the changed one.
   Translator: field read and write, `s->f += x`, a function call that is itself translated. About 400 lines
   more in cfront. No kernel change. Contracts then state an invariant of the record (for `mg_buf`:
   `0 <= len <= cap`, and `data` has `cap` bytes) and that each function keeps it. Cost: about 1 week for
