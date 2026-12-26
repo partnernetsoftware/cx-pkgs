@@ -50,6 +50,10 @@ Started under an applet's name (a copy or link called `seq`, `seq.exe`), the pro
 | `dd` | `if= of= bs= ibs= obs= count= skip= seek=` (sizes with `c w b k M G kB MB GB`), `conv=notrunc,sync,noerror`, `status=none|noxfer`, the records report on standard error |
 | `install` | `-d -D -m MODE -t DIR -v` (octal modes) |
 | `split` | `-l N`, `-b SIZE`, `-a N`, `-d`; prefix `x` |
+| `gzip` `gunzip` `zcat` | `-c -d -f -k -t -1..-9`, `--stdout --decompress --keep --force --test`; several members and gzip made by other programs are read; the output is a gzip member with a fixed header (no stored name or time) |
+| `join` | `-1 -2 -j`, `-t C`, `-a N`, `-v N`, `-e STR`, `-o LIST`, `-i`; reports unsorted input as GNU does |
+| `jq` | the filter language of jq 1.7 for the usual scripts (see `pkgs/json/jq.cx`): `-r -j -c -s -n -e -S -a -R -f`, `--tab --indent N --arg --argjson --slurpfile --rawfile --args --jsonargs`, `$ENV`, `$ARGS`; exits 3 on a syntax error or a feature outside the subset (`def`, `label`, `input`, destructuring, date and regex-capture functions are named in the message), 5 on a runtime error, 2 on bad input |
+| `more` `less` | no terminal to page on: the files (or standard input) as they are |
 | `base64` | `-d`, `-i`, `-w COLS` (0: no wrapping) |
 | `expr` | `+ - * / %`, comparisons, `|` `&`, `( )`, `length substr index match`, `STRING : REGEX` (anchored, a `\(...\)` group gives its text) |
 | `timeout` | `-s SIGNAL`, `-k DURATION`, `--preserve-status`; 124 on a timeout, 137 after a kill |
