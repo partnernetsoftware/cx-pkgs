@@ -487,6 +487,8 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - A child gets the descriptors of `STARTUPINFO`'s `lpReserved2` table under their numbers.
 - A fault in the guard page under a thread's stack is `0xC00000FD` to the handlers, which run on their
   own stack whatever `SetThreadStackGuarantee` asked for.
+- A job's processes (its id list and `IsProcessInJob`) are the assigned ones and what they started that
+  stayed in their process group.
 - Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
   that keys files by process id can meet a stale one. `wincheck` gives every check its own
   temp directory for this reason.
