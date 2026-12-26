@@ -25,15 +25,24 @@
  *
  *   dg_kx_begin(kx)                                   fresh ephemeral key pair
  *   dg_kx_end(kx, peer_eph32, initiator, my_id32, peer_id32, d)   derive the session; 0 or -errno
- *   dg_kx_stream(c, my_id32, d)                       initiator over a live connection: 0 or -errno
- *   dg_kx_serve                                       lph_fn_t for the responder: dg_resp_init(&r, my_id); lph_handle(c, "/cx/dgram/1.0.0", dg_kx_serve, &r);
+ *   dg_kx_stream(c, my_id32, d)                       initiator over a live connection: 0 or -errno; releases its stream on every path
+ *   dg_kx_stream_gated(c, my_id32, d, gate, ctx)      the same, but asks gate(c) first: -EACCES when the peer is not admitted (use this for rekeys)
+ *   dg_kx_serve                                       lph_fn_t for the responder: dg_resp_init(&r, my_id); dg_resp_gate(&r, gate, gctx) (or dg_resp_allow_any);
+ *                                                     lph_handle(c, "/cx/dgram/1.0.0", dg_kx_serve, &r); without a gate or allow_any every request is refused
  *                                                     then dg_resp_ready(&r) and dg_resp_session(&r) give the session
  *   dg_seal(d, in, n, out, cap)  -> frame length or -errno      dg_open(d, frame, n, out, cap) -> payload length or -errno
  *   dg_keepalive(d, out, cap)    -> frame length                dg_needs_rekey(d, now_ms) -> 1 after 120 s or 2^32 packets
  * Rekey by running the exchange again and swapping in the new session; sealing stops (-ESTALE) at 2^60 packets.
  * Endpoint roaming is the caller's: take a new source address from the first frame that opens. */
 
-enum { DG_OVER = 25, DG_MAXPAY = 1400, DG_WIN = 2048, DG_TYPE = 0x61 };
+enum { DG_OVER = 25, DG_MAXPAY = 1400, DG_WIN = 2048, DG_TYPE = 0x61, DG_MAXAGE_MS = 180000 };
+
+/* test hooks: the random generator and the clock (milliseconds). Without them, sy_random and sy_now_ms. */
+static int (*dg_rnd)(void *, long);
+static long (*dg_clockf)(void);
+void dg_set_random(int (*f)(void *, long)) { dg_rnd = f; }
+void dg_set_clock(long (*f)(void)) { dg_clockf = f; }
+static long dg_now(void) { return dg_clockf ? dg_clockf() : sy_now_ms(); }
 
 typedef struct {
     unsigned char ks[32], kr[32];
@@ -50,7 +59,8 @@ static void dg_be64(unsigned char *p, unsigned long long v) { int i; for (i = 0;
 static unsigned long long dg_rd64(const unsigned char *p) { unsigned long long v = 0; int i; for (i = 0; i < 8; i++) v = (v << 8) | p[i]; return v; }
 
 int dg_kx_begin(dg_kx_t *k) {
-    sy_random(k->priv, 32);
+    memset(k, 0, sizeof *k);
+    if ((dg_rnd ? dg_rnd(k->priv, 32) : sy_random(k->priv, 32)) != 0) { cs_ct_wipe(k, (long)sizeof *k); return -EIO; }   /* never a key from an unfilled buffer */
     cs_x25519_clamp(k->priv);
     return cs_x25519_base(k->priv, k->pub);
 }
@@ -71,7 +81,7 @@ int dg_kx_end(dg_kx_t *k, const unsigned char peer_eph[32], int initiator, const
     memset(d, 0, sizeof *d);
     memcpy(d->ks, keys + (initiator ? 0 : 32), 32);
     memcpy(d->kr, keys + (initiator ? 32 : 0), 32);
-    d->born_ms = sy_now_ms();
+    d->born_ms = dg_now();
     cs_ct_wipe(keys, 64);
     return 0;
 }
@@ -81,6 +91,7 @@ int dg_seal(dg_t *d, const void *in, long n, unsigned char *out, long cap) {
     if (!d || n < 0 || n > DG_MAXPAY || (!in && n > 0)) return -EINVAL;
     if (cap < n + DG_OVER) return -ERANGE;
     if (d->sent >= (1ULL << 60)) return -ESTALE;
+    if (dg_now() - d->born_ms >= DG_MAXAGE_MS) return -ESTALE;     /* a session ends by itself: the caller must run a new exchange (which checks membership again) */
     out[0] = DG_TYPE;
     dg_be64(out + 1, d->sent);
     memset(nonce, 0, 4); memcpy(nonce + 4, out + 1, 8);
@@ -129,6 +140,7 @@ int dg_open(dg_t *d, const unsigned char *f, long n, unsigned char *out, long ca
     long pl;
     if (!d || !f || n < DG_OVER) return -EBADMSG;
     if (f[0] != DG_TYPE) return -EBADMSG;
+    if (dg_now() - d->born_ms >= DG_MAXAGE_MS) return -ESTALE;
     pl = n - DG_OVER;
     if (pl > DG_MAXPAY) return -EBADMSG;
     if (cap < pl) return -ERANGE;
@@ -147,26 +159,44 @@ void dg_wipe(dg_t *d) { cs_ct_wipe(d, (long)sizeof *d); }
 /* ---- key exchange over a libp2p stream ---- */
 static const char DG_PROTO[] = "/cx/dgram/1.0.0";
 
-int dg_kx_stream(lph_conn_t *c, const unsigned char my_id[32], dg_t *d) {
+/* Who may be served is the application's call: the responder asks a gate (dg_resp_gate; p2p.member's mem_gate_fn fits) at EVERY exchange,
+ * and a handler without a gate refuses everyone unless dg_resp_allow_any was called (tests, or a network that admits by other means).
+ * The initiator side is dg_kx_stream_gated, which asks its gate before it sends anything. A rekey is just another exchange, so
+ * membership is checked again each time; a session also ends by itself after DG_MAXAGE_MS (dg_seal and dg_open refuse with -ESTALE).
+ * A dg_t must not be copied and used on both copies: two copies seal with the same nonces. Move it, or wipe the old one (dg_wipe). */
+typedef int (*dg_gate_fn)(const lph_conn_t *c, void *ctx);
+
+/* every path ends the stream and gives its slot back (a connection holds LPH_MAXS = 128 streams) */
+static int dg_kx_stream_do(lph_conn_t *c, const unsigned char my_id[32], dg_t *d, dg_gate_fn gate, void *gctx) {
     dg_kx_t k;
     unsigned char peer[40], pid[32];
     long n;
     int sid, rc;
-    if (dg_kx_begin(&k) != 0) return -EIO;
+    if (gate && !gate(c, gctx)) return -EACCES;
+    if ((rc = dg_kx_begin(&k)) != 0) return rc;
     sid = lph_open(c, DG_PROTO);
-    if (sid <= 0) return -EPROTO;
-    if (lph_write_msg(c, sid, k.pub, 32) < 0) return -EIO;
+    if (sid <= 0) { cs_ct_wipe(&k, (long)sizeof k); return -EPROTO; }
+    if (lph_write_msg(c, sid, k.pub, 32) < 0) { rc = -EIO; goto done; }
     n = lph_read_msg(c, sid, peer, (long)sizeof peer);
-    if (n != 32) return -EBADMSG;
+    if (n != 32) { rc = -EBADMSG; goto done; }
     lph_remote_id(c, pid);
     rc = dg_kx_end(&k, peer, 1, my_id, pid, d);
+done:
     cs_ct_wipe(&k, (long)sizeof k);
+    lph_fin(c, sid); lph_release(c, sid);
     return rc;
 }
+int dg_kx_stream(lph_conn_t *c, const unsigned char my_id[32], dg_t *d) { return dg_kx_stream_do(c, my_id, d, 0, 0); }
+int dg_kx_stream_gated(lph_conn_t *c, const unsigned char my_id[32], dg_t *d, dg_gate_fn gate, void *gctx) {
+    if (!gate) return -EINVAL;
+    return dg_kx_stream_do(c, my_id, d, gate, gctx);
+}
 
-/* responder: ctx = a dg_slot_t whose `my_id` is set through dg_slot_init */
-typedef struct { dg_slot_t s; unsigned char my_id[32]; } dg_resp_t;
+/* responder: ctx = a dg_resp_t */
+typedef struct { dg_slot_t s; unsigned char my_id[32]; dg_gate_fn gate; void *gctx; int any; } dg_resp_t;
 void dg_resp_init(dg_resp_t *r, const unsigned char my_id[32]) { memset(r, 0, sizeof *r); memcpy(r->my_id, my_id, 32); }
+void dg_resp_gate(dg_resp_t *r, dg_gate_fn gate, void *gctx) { r->gate = gate; r->gctx = gctx; }
+void dg_resp_allow_any(dg_resp_t *r) { r->any = 1; }
 int dg_resp_ready(const dg_resp_t *r) { return r->s.ready; }
 dg_t *dg_resp_session(dg_resp_t *r) { return &r->s.d; }
 
@@ -177,18 +207,21 @@ int dg_kx_serve(lph_conn_t *c, int sid, void *ctx) {
     unsigned long long l;
     int k;
     dg_kx_t kx;
-    unsigned char pid[32];
+    unsigned char pid[32], peer_eph[32];
     if (avail <= 0) return 0;
     k = mf_uv_get(p, avail, &l);
-    if (k <= 0 || l != 32) { lph_skip(c, sid, avail); r->s.failed = 1; return 1; }
+    if (k <= 0 || l != 32) { lph_skip(c, sid, avail); r->s.failed = 1; lph_fin(c, sid); return 1; }
     if (avail < k + 32) return 0;
-    if (dg_kx_begin(&kx) != 0) { r->s.failed = 1; lph_skip(c, sid, k + 32); return 1; }
+    memcpy(peer_eph, p + k, 32);
+    lph_skip(c, sid, k + 32);                                       /* consumed whatever the answer is */
+    if (!(r->any || (r->gate && r->gate(c, r->gctx)))) { r->s.failed = 1; lph_fin(c, sid); return 1; }     /* a stranger gets no answer, only the end of the stream */
+    if (dg_kx_begin(&kx) != 0) { r->s.failed = 1; lph_fin(c, sid); return 1; }
     lph_remote_id(c, pid);
-    if (dg_kx_end(&kx, p + k, 0, r->my_id, pid, &r->s.d) == 0) {
-        lph_write_msg(c, sid, kx.pub, 32);
-        r->s.ready = 1;
+    if (dg_kx_end(&kx, peer_eph, 0, r->my_id, pid, &r->s.d) == 0) {
+        if (lph_write_msg(c, sid, kx.pub, 32) == 0) r->s.ready = 1;       /* ready only when the answer left */
+        else { dg_wipe(&r->s.d); r->s.failed = 1; }
     } else r->s.failed = 1;
     cs_ct_wipe(&kx, (long)sizeof kx);
-    lph_skip(c, sid, k + 32);
+    lph_fin(c, sid);
     return 1;
 }

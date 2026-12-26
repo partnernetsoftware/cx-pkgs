@@ -22,16 +22,23 @@ still open. Code: `pkgs/p2p`; module map and evidence in `docs/P2P.md`.
 1. **Data plane.** Reuse cxlink's UDP path (hole punching, KCP, AEAD) and let libp2p supply identity, discovery and signalling. TCP
    under pnet stays for control traffic (admission, DHT, signalling), not for IP packets: carrying TCP inside a reliable stream has
    the same meltdown problem as VPN over TCP.
-2. **Datagram mode.** Next to KCP streams, add an unreliable AEAD datagram mode on the same punched socket, WireGuard style:
-   a type byte, a 64-bit counter, ChaCha20-Poly1305 with the counter as nonce, keys from the Noise handshake between the two peer
-   identities, a sliding replay window (2048 packets), rekey after two minutes or 2^60 packets, a keepalive every 25 s, and the
-   peer's endpoint updated whenever an authenticated packet arrives from a new address (roaming). No retransmission and no ordering:
-   a lost packet is the inner protocol's business. Payload at most 1280 bytes of IP packet, so the outer packet fits a 1400 path.
+2. **Datagram mode** (`p2p.dgram`). Next to KCP streams, an unreliable AEAD datagram mode on the same punched socket, WireGuard style:
+   a type byte, a 64-bit counter, ChaCha20-Poly1305 with the counter as nonce, fresh keys per exchange (an X25519 exchange over an
+   authenticated libp2p stream, bound to both peer ids), a sliding replay window (2048 packets), a keepalive when idle, and the
+   peer's endpoint updated whenever an authenticated packet arrives from a new address (roaming; the caller's part). No
+   retransmission and no ordering: a lost packet is the inner protocol's business. Limits in the code: `dg_needs_rekey` advises a
+   new exchange after 120 s or 2^32 packets; a session refuses to seal or open after 180 s (`DG_MAXAGE_MS`, -ESTALE), so a session
+   cannot outlive the next membership check; sealing stops for good at 2^60 packets. The payload is at most 1400 bytes; the tunnel
+   keeps its inner packets at 1280 so the outer packet fits a 1400 path. The key exchange handler refuses everyone unless it has a
+   gate (`dg_resp_gate`, e.g. `mem_gate_fn`), and a rekey is the same exchange, so membership is asked again at every rekey.
 3. **Membership.** A node is configured with the admin public key and its own certificate; admission needs no server. A peer is
    served application protocols only while `mem_gate` says its key holds a valid certificate and no list revokes it. Revocation lists
    travel with the handshake and can be pushed over live connections; they can also ride a gossipsub topic (not wired yet). PSK
    (`p2p.pnet`) and membership are independent: use the PSK to hide the network from scans, certificates to remove a member.
-   The PSK cannot revoke one member; changing it removes everyone.
+   The PSK cannot revoke one member; changing it removes everyone. A peer is admitted only after the whole exchange succeeded (one
+   that claims a newer list admits itself by sending it). The caller must keep the newest list across restarts (`mem_crl_save`,
+   `mem_crl_load`; a missing or damaged file is an error). Limit: revocation reaches a node only through a peer that has the list, and a
+   peer can withhold it; short certificate lifetimes are the real bound.
 4. **Addresses.** Each node derives its private-network address from its public key (fixed prefix, hash of the key), so no address
    allocation service is needed. Names (MagicDNS-like) come later from signed records in the DHT.
 5. **No-admin mode.** Without a virtual interface a node can still forward chosen TCP ports through the network (what cxlink does
