@@ -112,6 +112,20 @@ directory and then `PATH`, with `PATHEXT`. `ping` answers for the environment's 
 (`127.0.0.0/8`, `::1`, `localhost`) once a second, with `-n` and `-w`, and ends with
 `STATUS_CONTROL_C_EXIT` on Ctrl+C; nothing here sends ICMP, so any other target ends the run by name.
 
+`sc.exe` is built in too, with a small service control manager behind it. A service is a file under
+`C:\Windows\System32\config\cx-services` that holds its command line: `create NAME binPath= "command"`
+(`start=`, `type=` and `DisplayName=` are read and dropped), `delete`, `start`, `stop`, `query` and
+`control NAME paramchange` or `interrogate`. `start` runs the command in its own process group with no
+console; that process calls `StartServiceCtrlDispatcherW`, which runs its `ServiceMain` on a new thread
+and hands the controls `sc` sends to the handler it registered (`RegisterServiceCtrlHandlerW` or
+`...ExW`) until `SetServiceStatus` reports `SERVICE_STOPPED`. `sc query` prints the state the service
+last reported, and the Win32 error is the exit code as on Windows (1060 no such service, 1056 already
+running, 1062 not started, 1073 exists, 1053 no answer in 30 seconds). A process that `sc start` did not
+start gets `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT` (1063) from the dispatcher. An environment has no
+shutdown, so `sc control NAME shutdown` is this runner's own word for sending `SERVICE_CONTROL_SHUTDOWN`.
+Only one service per process, no dependencies, no automatic start, no `OpenSCManager` family (named when
+called).
+
 `schtasks.exe` and `taskkill.exe` are built in as well. `schtasks` keeps a task as a file under
 `C:\Windows\System32\Tasks` that holds its command line: `/Create /SC ONLOGON /TN name /TR command /F`,
 `/Run`, `/End`, `/Delete /F` and `/Query /TN name`. An environment has no logon, so a task runs when
@@ -393,6 +407,11 @@ These are the places where a pass here can still fail on Windows, or the reverse
   (`NtCreateWaitCompletionPacket`, `NtAssociateWaitCompletionPacket`,
   `NtCancelWaitCompletionPacket`) are looked at when a thread asks the completion port for a
   packet. Affinity masks are kept and given back but not passed to the host.
+  A pipe or socket handle that was not opened overlapped is one synchronous file object: while a thread
+  waits in `ReadFile` on it, `PeekNamedPipe`, `GetFileType` and `GetFileInformationByHandle` on that
+  handle or on a duplicate of it wait as well (the other end of a pipe is another object and is not
+  held). Windows was seen to do this for `PeekNamedPipe`; `pkgs/win/check-file-object-serial.cx` measures
+  the other calls. This holds between the threads of one process only.
   Not done: `TerminateThread`, thread priorities, thread pools
   (but see registered waits below), fibers (`FlsAlloc` slots exist, their callbacks run at thread
   end), named mutexes and semaphores. Waitable timers exist (no completion routine). APCs:
