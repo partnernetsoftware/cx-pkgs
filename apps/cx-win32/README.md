@@ -103,7 +103,7 @@ Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use
 host's variables must not leak into what runs inside (an agent's sandbox). `--env host` is the
 default described above. A library user calls `w3_mount`, `w3_env_mode` and `w3_env_put`.
 
-`cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `copy`, `del`, `mkdir`, `dir /b`, `ver`, `cls`, `mklink`, `cd`,
+`cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, `&&`, `||`, `set`, redirections, `echo`, `exit`, `type`, `copy`, `del`, `mkdir`, `dir /b`, `ver`, `cls`, `mklink`, `cd`,
 `ping` as a delay, and starting programs).
 
 `where.exe` and `ping.exe` of `System32` are built in too, as programs a script can start by name
@@ -412,8 +412,8 @@ These are the places where a pass here can still fail on Windows, or the reverse
   duplicate of it wait as well; `GetFileType` answers at once, and the other end of a pipe is another
   object and is not held (measured, `pkgs/win/check-file-object-serial.cx`).
   A process that inherited the handle or got a duplicate shares the file object, so its waiting read holds
-  the callers in other processes as well (a byte-range lock in a file of the environment says so; the
-  native answers for that are still being measured, `pkgs/win/check-file-object-serial-proc.cx`).
+  the callers in other processes as well (a byte-range lock in a file of the environment says so;
+  measured, `pkgs/win/check-file-object-serial-proc.cx`).
   A process started suspended on a pseudo console holds that console before `CreateProcess` returns, so a
   Ctrl+C typed right after the start reaches it.
   Not done: `TerminateThread`, thread priorities, thread pools
