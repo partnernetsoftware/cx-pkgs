@@ -128,6 +128,7 @@ typedef struct {
     unsigned local_id;
     unsigned remote_id;
     int is_forwarded;        /* 0=direct-tcpip, 1=forwarded-tcpip */
+    int kind;                /* 0=tunnel, 1=session (cfg.allow_session) */
     int accepted;
     int local_eof;
     int peer_eof;
@@ -146,6 +147,10 @@ typedef struct {
     unsigned char *rx;
     long rx_off;
     long rx_len;
+    int has_exit;            /* client: 1 exit-status received, 2 exit-signal received */
+    unsigned exit_status;
+    unsigned char *ex;       /* extended data (stderr), read with px_ssh_chan_read_ext */
+    long ex_len;
 } px_ssh_chan_t;
 
 typedef struct {
@@ -166,6 +171,11 @@ typedef struct {
     unsigned char auth_pub[32];      /* server authorized Ed25519 user public key */
     int has_auth_pub;
     int max_channels;
+    /* Session mode (cxsshd). Off by default: the server stays tunnel-only and refuses "session". */
+    int allow_session;               /* server: 1=accept "session" channels and queue their requests */
+    int max_auth_tries;              /* server: failed attempts before disconnect, 0=default (3) */
+    const unsigned char *auth_keys;  /* server: n_auth_keys raw Ed25519 public keys, 32 bytes each (caller-owned) */
+    int n_auth_keys;
 } px_ssh_cfg_t;
 
 typedef struct {
@@ -229,6 +239,10 @@ typedef struct {
     long conn_buf_bytes;
     long max_conn_buf;
     int rx_paused;
+
+    /* Session channel requests waiting for the caller (px_ssh_pop_request) */
+    unsigned char *req_q;
+    long req_len;
 
     /* Wire buffers */
     unsigned char *rx_wire;
@@ -466,6 +480,13 @@ int px_ssh_load_or_gen_hostkey(const char *path, unsigned char priv32[32],
     /* Only a missing file may be generated: any other answer (-EACCES, or -ENOSYS where the
        platform cannot stat) must not overwrite a key or skip the 0600 check. */
     lrc = sy_lstat(path, &st);
+    if (lrc == -ENOSYS) {
+        /* Windows: no lstat; the file's existence decides, and a key is never overwritten */
+        int pfd = sy_open_read(path);
+        if (pfd >= 0) { sy_close(pfd); st.kind = 'f'; lrc = 0; }
+        else if (pfd == -ENOENT) lrc = -ENOENT;
+        else return pfd;
+    }
     if (lrc != 0 && lrc != -ENOENT) return lrc;
     if (lrc == 0) {
         char buf[1024];
@@ -902,6 +923,8 @@ void px_ssh_chan_free(px_ssh_t *s, unsigned local_id) {
         mm_free(ch->rx);
         ch->rx = 0;
     }
+    if (ch->ex) { s->conn_buf_bytes -= ch->ex_len; mm_free(ch->ex); ch->ex = 0; }
+    if (s->conn_buf_bytes < 0) s->conn_buf_bytes = 0;
     if (s->conn_buf_bytes < s->max_conn_buf) s->rx_paused = 0;
     pxsh_zero(ch, (long)sizeof(*ch));
 }
@@ -958,9 +981,11 @@ void px_ssh_free(px_ssh_t *s) {
     if (s->chans) {
         for (i = 0; i < s->chans_cap; i++) {
             if (s->chans[i].rx) mm_free(s->chans[i].rx);
+            if (s->chans[i].ex) mm_free(s->chans[i].ex);
         }
         mm_free(s->chans);
     }
+    if (s->req_q) mm_free(s->req_q);
     if (s->rx_wire) mm_free(s->rx_wire);
     if (s->tx_wire) mm_free(s->tx_wire);
     cs_ct_wipe(&s->cfg, (long)sizeof s->cfg);
@@ -1205,6 +1230,23 @@ static int pxsh_handle_kexdh_reply(px_ssh_t *s, const unsigned char *pl, long pl
     return 0;
 }
 
+/* The authorized key whose RFC 8709 blob is BLOB (51 bytes): its 32 raw bytes, or 0. Every key is compared. */
+static const unsigned char *pxsh_find_authkey(const px_ssh_t *s, const unsigned char *blob, long bl) {
+    const unsigned char *found = 0;
+    unsigned char want[51];
+    int i;
+    if (bl != 51) return 0;
+    if (s->cfg.has_auth_pub) {
+        px_ssh_build_ed25519_pubblob(s->cfg.auth_pub, want, 51);
+        if (cs_ct_eq(blob, want, 51)) found = s->cfg.auth_pub;
+    }
+    for (i = 0; i < s->cfg.n_auth_keys && s->cfg.auth_keys; i++) {
+        px_ssh_build_ed25519_pubblob(s->cfg.auth_keys + (long)i * 32, want, 51);
+        if (cs_ct_eq(blob, want, 51) && !found) found = s->cfg.auth_keys + (long)i * 32;
+    }
+    return found;
+}
+
 static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long plen) {
     long pos = 1;
     const unsigned char *user, *svc, *meth;
@@ -1245,20 +1287,34 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
                 if (user_ok && pwl == want_plen && cs_ct_eq(p_got, p_want, 128)) ok = 1;
                 cs_ct_wipe(p_got, 128); cs_ct_wipe(p_want, 128);
             }
-        } else if (ml == 9 && mm_same(meth, "publickey", 9) && s->cfg.has_auth_pub && pos < plen) {
+        } else if (ml == 9 && mm_same(meth, "publickey", 9) &&
+                   (s->cfg.has_auth_pub || s->cfg.n_auth_keys > 0) && pos < plen) {
             int has_sig = (int)pl[pos++];
             const unsigned char *alg, *pblob, *sblob;
             long algl, pbl, sbl;
-            if (has_sig == 1 &&
+            if (has_sig == 0 && s->cfg.allow_session &&
+                pxsh_get_str(pl, plen, &pos, &alg, &algl) == 0 &&
+                pxsh_get_str(pl, plen, &pos, &pblob, &pbl) == 0 &&
+                algl == 11 && mm_same(alg, "ssh-ed25519", 11) && pbl == 51) {
+                /* RFC 4252 sec.7 key probe: OpenSSH asks whether a key would be accepted before it signs */
+                const unsigned char *kp = pxsh_find_authkey(s, pblob, pbl);
+                if (user_ok && kp) {
+                    unsigned char okp[96];
+                    long opos = 0;
+                    okp[opos++] = 60; /* SSH_MSG_USERAUTH_PK_OK */
+                    pxsh_put_str(okp, (long)sizeof okp, &opos, alg, algl);
+                    pxsh_put_str(okp, (long)sizeof okp, &opos, pblob, pbl);
+                    return pxsh_send_pkt(s, okp, opos);
+                }
+            } else if (has_sig == 1 &&
                 pxsh_get_str(pl, plen, &pos, &alg, &algl) == 0 &&
                 pxsh_get_str(pl, plen, &pos, &pblob, &pbl) == 0 &&
                 pxsh_get_str(pl, plen, &pos, &sblob, &sbl) == 0 &&
                 algl == 11 && mm_same(alg, "ssh-ed25519", 11) && pbl == 51) {
-                unsigned char expect_blob[51];
                 const unsigned char *salg, *sraw;
                 long salgl, srawl, spos = 0;
-                px_ssh_build_ed25519_pubblob(s->cfg.auth_pub, expect_blob, 51);
-                if (user_ok && cs_ct_eq(pblob, expect_blob, 51) &&
+                const unsigned char *kp = pxsh_find_authkey(s, pblob, pbl);
+                if (user_ok && kp &&
                     pxsh_get_str(sblob, sbl, &spos, &salg, &salgl) == 0 &&
                     salgl == 11 && mm_same(salg, "ssh-ed25519", 11) &&
                     pxsh_get_str(sblob, sbl, &spos, &sraw, &srawl) == 0 && srawl == 64) {
@@ -1272,7 +1328,7 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
                     tosign[tpos++] = 1;
                     pxsh_put_str(tosign, (long)sizeof tosign, &tpos, alg, algl);
                     pxsh_put_str(tosign, (long)sizeof tosign, &tpos, pblob, pbl);
-                    if (cs_ed25519_verify(s->cfg.auth_pub, tosign, tpos, sraw) == 0) ok = 1;
+                    if (cs_ed25519_verify(kp, tosign, tpos, sraw) == 0) ok = 1;
                 }
             }
         }
@@ -1285,8 +1341,17 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
         return pxsh_send_pkt(s, &b, 1);
     }
 
+    if (s->cfg.allow_session && ml == 4 && mm_same(meth, "none", 4)) {
+        /* the client's method query is no failed attempt */
+        unsigned char rep[64];
+        long rpos = 0;
+        rep[rpos++] = PX_SSH_MSG_USERAUTH_FAILURE;
+        pxsh_put_cstr(rep, (long)sizeof rep, &rpos, "publickey");
+        rep[rpos++] = 0;
+        return pxsh_send_pkt(s, rep, rpos);
+    }
     s->auth_fails++;
-    if (s->auth_fails >= PX_SSH_MAX_AUTH_FAILS) {
+    if (s->auth_fails >= (s->cfg.max_auth_tries > 0 ? s->cfg.max_auth_tries : PX_SSH_MAX_AUTH_FAILS)) {
         pxsh_send_disconnect(s, 14, "too many authentication failures");
         pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh too many auth failures");
         return PX_SSH_ERR_AUTH;
@@ -1296,8 +1361,8 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
         long rpos = 0;
         rep[rpos++] = PX_SSH_MSG_USERAUTH_FAILURE;
         pxsh_put_cstr(rep, (long)sizeof rep, &rpos,
-                      s->cfg.has_auth_pub && s->cfg.has_pass ? "publickey,password" :
-                      (s->cfg.has_auth_pub ? "publickey" : "password"));
+                      (s->cfg.has_auth_pub || s->cfg.n_auth_keys > 0) && s->cfg.has_pass ? "publickey,password" :
+                      ((s->cfg.has_auth_pub || s->cfg.n_auth_keys > 0) ? "publickey" : "password"));
         rep[rpos++] = 0; /* partial_success = FALSE */
         pxsh_send_pkt(s, rep, rpos);
     }
@@ -1331,8 +1396,31 @@ static int pxsh_handle_channel_open(px_ssh_t *s, const unsigned char *pl, long p
 
     /* 2:cc mandatory tunnel-only invariant: server accepts ONLY direct-tcpip; client accepts ONLY forwarded-tcpip.
      * Unconditionally refuse "session" and any non-tunnel channel type. */
+    if (s->is_server && s->cfg.allow_session && ctl == 7 && mm_same(ctype, "session", 7)) {
+        px_ssh_chan_t *ch = pxsh_alloc_chan(s);
+        unsigned char conf[32];
+        long cpos = 0;
+        if (!ch) {
+            pxsh_send_chan_open_fail(s, peer_cid, PX_SSH_OPEN_RESOURCE_SHORTAGE, "channel limit reached");
+            return 0;
+        }
+        ch->state = PX_SSH_CH_OPEN;
+        ch->kind = 1;
+        ch->recv_win = PX_SSH_CHAN_BUF;   /* never more in flight than the channel buffer holds */
+        ch->remote_id = peer_cid;
+        ch->send_win = (long)init_win;
+        if (ch->send_win > PX_SSH_MAX_WIN) ch->send_win = PX_SSH_MAX_WIN;
+        ch->peer_max_pkt = (max_pkt >= 512 && max_pkt <= PX_SSH_MAX_PKT) ? max_pkt : 16384;
+        conf[cpos++] = PX_SSH_MSG_CHANNEL_OPEN_CONF;
+        pxsh_put_be32(conf + cpos, peer_cid); cpos += 4;
+        pxsh_put_be32(conf + cpos, ch->local_id); cpos += 4;
+        pxsh_put_be32(conf + cpos, (unsigned)ch->recv_win); cpos += 4;
+        pxsh_put_be32(conf + cpos, 16384U); cpos += 4;
+        return pxsh_send_pkt(s, conf, cpos);
+    }
     if (s->is_server) {
-        if (ctl != 12 || !mm_same(ctype, "direct-tcpip", 12)) {
+        /* session mode serves logins only: no port forwarding through it */
+        if (s->cfg.allow_session || ctl != 12 || !mm_same(ctype, "direct-tcpip", 12)) {
             s->refused_non_tunnel++;
             pxsh_send_chan_open_fail(s, peer_cid, PX_SSH_OPEN_ADMIN_PROHIBITED,
                                      "tunnel-only: non-tunnel channels prohibited");
@@ -1397,6 +1485,32 @@ static int pxsh_handle_channel_open(px_ssh_t *s, const unsigned char *pl, long p
             pxsh_send_pkt(s, conf, cpos);
         }
     }
+    return 0;
+}
+
+enum { PX_SSH_REQ_Q_CAP = 65536, PX_SSH_REQ_MAX = 16384 };
+
+/* One queued request: u32 total, u32 lcid, then the CHANNEL_REQUEST body after the channel number
+   (string type, boolean want_reply, type-specific data). */
+static int pxsh_queue_request(px_ssh_t *s, unsigned lcid, const unsigned char *body, long blen) {
+    long need = 8 + blen;
+    if (blen < 5 || blen > PX_SSH_REQ_MAX) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh oversized channel request");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (!s->req_q) {
+        s->req_q = (unsigned char *)mm_alloc(PX_SSH_REQ_Q_CAP);
+        if (!s->req_q) return -ENOMEM;
+        s->req_len = 0;
+    }
+    if (s->req_len + need > PX_SSH_REQ_Q_CAP) {
+        pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh channel request flood");
+        return PX_SSH_ERR_FLOW;
+    }
+    pxsh_put_be32(s->req_q + s->req_len, (unsigned)need);
+    pxsh_put_be32(s->req_q + s->req_len + 4, lcid);
+    mm_copy(s->req_q + s->req_len + 8, PX_SSH_REQ_Q_CAP - s->req_len - 8, body, blen);
+    s->req_len += need;
     return 0;
 }
 
@@ -1643,6 +1757,44 @@ static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
         return 0;
     }
 
+    if (mtype == 95 && s->cfg.allow_session) { /* SSH_MSG_CHANNEL_EXTENDED_DATA (session mode only) */
+        long pos = 1;
+        unsigned lcid, code;
+        const unsigned char *data;
+        long dlen;
+        px_ssh_chan_t *ch;
+        if (pxsh_get_u32(pl, plen, &pos, &lcid) != 0 || pxsh_get_u32(pl, plen, &pos, &code) != 0 ||
+            pxsh_get_str(pl, plen, &pos, &data, &dlen) != 0) {
+            pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh malformed CHANNEL_EXTENDED_DATA");
+            return PX_SSH_ERR_PROTO;
+        }
+        ch = pxsh_find_chan(s, lcid);
+        if (!ch || ch->state == PX_SSH_CH_CLOSED) return 0;
+        if (dlen > ch->recv_win) {
+            pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh peer exceeded channel receive window");
+            return PX_SSH_ERR_FLOW;
+        }
+        ch->recv_win -= dlen;
+        /* Only a client reads stderr; a server takes the bytes and gives the window back. */
+        if (!s->is_server && code == 1U && dlen > 0) {
+            if (!ch->ex) {
+                ch->ex = (unsigned char *)mm_alloc(PX_SSH_CHAN_BUF);
+                if (!ch->ex) return -ENOMEM;
+                ch->ex_len = 0;
+            }
+            if (ch->ex_len + dlen > PX_SSH_CHAN_BUF) {
+                pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh channel stderr overflow");
+                return PX_SSH_ERR_FLOW;
+            }
+            mm_copy(ch->ex + ch->ex_len, PX_SSH_CHAN_BUF - ch->ex_len, data, dlen);
+            ch->ex_len += dlen;
+            s->conn_buf_bytes += dlen;
+        } else if (dlen > 0) {
+            ch->rx_consumed += dlen;
+        }
+        return 0;
+    }
+
     if (mtype == PX_SSH_MSG_CHANNEL_EOF) {
         long pos = 1;
         unsigned lcid;
@@ -1682,6 +1834,26 @@ static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
         long rtl;
         int want_rep = 0;
         px_ssh_chan_t *ch;
+        if (!s->is_server && s->cfg.allow_session && pxsh_get_u32(pl, plen, &pos, &lcid) == 0 &&
+            pxsh_get_str(pl, plen, &pos, &rtype, &rtl) == 0 && pos < plen) {
+            ch = pxsh_find_chan(s, lcid);
+            if (ch && rtl == 11 && mm_same(rtype, "exit-status", 11) && plen - pos - 1 >= 4) {
+                ch->exit_status = pxsh_be32(pl + pos + 1);
+                ch->has_exit = 1;
+                return 0;
+            }
+            if (ch && rtl == 11 && mm_same(rtype, "exit-signal", 11)) {
+                ch->has_exit = 2;
+                return 0;
+            }
+        }
+        pos = 1;
+        if (s->is_server && s->cfg.allow_session && pxsh_get_u32(pl, plen, &pos, &lcid) == 0) {
+            ch = pxsh_find_chan(s, lcid);
+            if (ch && ch->kind == 1 && ch->state == PX_SSH_CH_OPEN)
+                return pxsh_queue_request(s, lcid, pl + pos, plen - pos);
+        }
+        pos = 1;
         s->refused_non_tunnel++;
         if (pxsh_get_u32(pl, plen, &pos, &lcid) == 0 &&
             pxsh_get_str(pl, plen, &pos, &rtype, &rtl) == 0 && pos < plen) {
@@ -2041,7 +2213,7 @@ long px_ssh_chan_read(px_ssh_t *s, unsigned local_id, unsigned char *out, long c
         mm_free(ch->rx);
         ch->rx = 0;
     }
-    if (!ch->peer_eof && !ch->peer_closed && ch->rx_consumed >= PX_SSH_INIT_WIN / 2) {
+    if (!ch->peer_eof && !ch->peer_closed && ch->rx_consumed >= (ch->kind == 1 ? PX_SSH_CHAN_BUF / 4 : PX_SSH_INIT_WIN / 2)) {
         unsigned char wu[16];
         wu[0] = PX_SSH_MSG_CHANNEL_WIN_ADJ;
         pxsh_put_be32(wu + 1, ch->remote_id);
@@ -2081,4 +2253,181 @@ int px_ssh_chan_close(px_ssh_t *s, unsigned local_id) {
 /* Helper for negative tests: inject an arbitrary SSHv2 packet directly through the active cipher. */
 int px_ssh_send_raw_msg(px_ssh_t *s, const unsigned char *pl, long plen) {
     return pxsh_send_pkt(s, pl, plen);
+}
+
+/* ---- Session channels (cfg.allow_session) ---- */
+
+/* Take the oldest queued channel request. Returns 1 and fills *lcid, TYPE (NUL-terminated, at most 31
+   chars), *want_reply, DATA (the type-specific bytes after want_reply, *dlen of them); 0 when none is
+   queued; -EMSGSIZE when DATA is too small (the request is dropped; *lcid and *want_reply are set). */
+int px_ssh_pop_request(px_ssh_t *s, unsigned *lcid, char *type, int *want_reply,
+                       unsigned char *data, long cap, long *dlen) {
+    long total, pos, tl;
+    const unsigned char *t;
+    if (!s || !s->req_q || s->req_len < 8) return 0;
+    total = (long)pxsh_be32(s->req_q);
+    pos = 8;
+    if (pxsh_get_str(s->req_q, total, &pos, &t, &tl) != 0 || pos >= total) tl = -1;
+    *lcid = pxsh_be32(s->req_q + 4);
+    if (tl >= 0 && tl < 32 && total - pos - 1 > cap) {
+        /* too big for the caller: dropped, but LCID and the reply flag are set so it can answer failure */
+        type[0] = 0;
+        *want_reply = s->req_q[pos] ? 1 : 0;
+        *dlen = 0;
+        mm_move(s->req_q, PX_SSH_REQ_Q_CAP, s->req_q + total, s->req_len - total);
+        s->req_len -= total;
+        return -EMSGSIZE;
+    }
+    if (tl < 0 || tl >= 32) {
+        type[0] = 0;
+        *want_reply = (pos < total && s->req_q[pos]) ? 1 : 0;
+        *dlen = 0;
+    } else {
+        mm_copy(type, 32, t, tl);
+        type[tl] = 0;
+        *want_reply = s->req_q[pos] ? 1 : 0;
+        pos++;
+        *dlen = total - pos;
+        if (*dlen > 0) mm_copy(data, cap, s->req_q + pos, *dlen);
+    }
+    mm_move(s->req_q, PX_SSH_REQ_Q_CAP, s->req_q + total, s->req_len - total);
+    s->req_len -= total;
+    return 1;
+}
+
+/* Answer a request that had want_reply: CHANNEL_SUCCESS or CHANNEL_FAILURE. */
+int px_ssh_chan_reply(px_ssh_t *s, unsigned local_id, int ok) {
+    px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
+    unsigned char pl[8];
+    if (!s || !ch || ch->state != PX_SSH_CH_OPEN) return -EPIPE;
+    pl[0] = (unsigned char)(ok ? PX_SSH_MSG_CHANNEL_SUCCESS : PX_SSH_MSG_CHANNEL_FAILURE);
+    pxsh_put_be32(pl + 1, ch->remote_id);
+    return pxsh_send_pkt(s, pl, 5);
+}
+
+/* stderr (CHANNEL_EXTENDED_DATA type 1); same flow rules as px_ssh_chan_write. */
+long px_ssh_chan_write_ext(px_ssh_t *s, unsigned local_id, const unsigned char *data, long len) {
+    px_ssh_chan_t *ch;
+    long sent = 0;
+    if (!s || s->closed || (!data && len > 0) || len < 0) return -EINVAL;
+    ch = pxsh_find_chan(s, local_id);
+    if (!ch || ch->local_eof || ch->local_closed || ch->state != PX_SSH_CH_OPEN) return -EPIPE;
+    if (len == 0) return 0;
+    while (sent < len && ch->send_win > 0) {
+        long chunk = len - sent;
+        long maxp = (long)ch->peer_max_pkt;
+        unsigned char pl[16400];
+        if (maxp > 16290) maxp = 16290;
+        if (chunk > maxp) chunk = maxp;
+        if (chunk > ch->send_win) chunk = ch->send_win;
+        pxsh_compact_tx(s);
+        if (PX_SSH_TX_CAP - s->tx_len < 96 + chunk) break;
+        pl[0] = 95;
+        pxsh_put_be32(pl + 1, ch->remote_id);
+        pxsh_put_be32(pl + 5, 1U);
+        pxsh_put_be32(pl + 9, (unsigned)chunk);
+        mm_copy(pl + 13, (long)sizeof(pl) - 13, data + sent, chunk);
+        if (pxsh_send_pkt(s, pl, 13 + chunk) != 0) break;
+        ch->send_win -= chunk;
+        sent += chunk;
+    }
+    return sent > 0 ? sent : -EAGAIN;
+}
+
+/* "exit-status" request (no reply wanted). */
+int px_ssh_chan_exit_status(px_ssh_t *s, unsigned local_id, unsigned code) {
+    px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
+    unsigned char pl[64];
+    long pos = 0;
+    if (!s || !ch || ch->state != PX_SSH_CH_OPEN) return -EPIPE;
+    pl[pos++] = PX_SSH_MSG_CHANNEL_REQUEST;
+    pxsh_put_be32(pl + pos, ch->remote_id); pos += 4;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "exit-status");
+    pl[pos++] = 0;
+    pxsh_put_be32(pl + pos, code); pos += 4;
+    return pxsh_send_pkt(s, pl, pos);
+}
+
+/* "exit-signal" request: NAME is the signal without "SIG" (e.g. "KILL"). */
+int px_ssh_chan_exit_signal(px_ssh_t *s, unsigned local_id, const char *name) {
+    px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
+    unsigned char pl[128];
+    long pos = 0;
+    if (!s || !ch || ch->state != PX_SSH_CH_OPEN) return -EPIPE;
+    pl[pos++] = PX_SSH_MSG_CHANNEL_REQUEST;
+    pxsh_put_be32(pl + pos, ch->remote_id); pos += 4;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "exit-signal");
+    pl[pos++] = 0;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, name);
+    pl[pos++] = 0;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "");
+    return pxsh_send_pkt(s, pl, pos);
+}
+
+/* Bytes the channel can take now (send window), 0 when it is gone; for callers that pump a child's output. */
+long px_ssh_chan_send_room(px_ssh_t *s, unsigned local_id) {
+    px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
+    long room;
+    if (!s || s->closed || !ch || ch->state != PX_SSH_CH_OPEN || ch->local_eof || ch->local_closed) return 0;
+    pxsh_compact_tx(s);
+    room = PX_SSH_TX_CAP - s->tx_len - 128;
+    if (room > ch->send_win) room = ch->send_win;
+    return room > 0 ? room : 0;
+}
+
+/* Client: open a "session" channel. */
+long px_ssh_open_session(px_ssh_t *s) {
+    px_ssh_chan_t *ch;
+    unsigned char pl[64];
+    long pos = 0;
+    if (!s || s->closed || !s->authed || s->is_server) return -EINVAL;
+    ch = pxsh_alloc_chan(s);
+    if (!ch) return PX_SSH_ERR_OVERCAP;
+    ch->state = PX_SSH_CH_OPENING;
+    ch->accepted = 1;
+    ch->kind = 1;
+    pl[pos++] = PX_SSH_MSG_CHANNEL_OPEN;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "session");
+    pxsh_put_be32(pl + pos, ch->local_id); pos += 4;
+    pxsh_put_be32(pl + pos, (unsigned)ch->recv_win); pos += 4;
+    pxsh_put_be32(pl + pos, 16384U); pos += 4;
+    if (pxsh_send_pkt(s, pl, pos) != 0) {
+        px_ssh_chan_free(s, ch->local_id);
+        return -ENOBUFS;
+    }
+    return (long)ch->local_id;
+}
+
+/* Client: send a channel request; DATA is the type-specific part after want_reply. */
+int px_ssh_chan_request(px_ssh_t *s, unsigned local_id, const char *type, int want_reply,
+                        const unsigned char *data, long dlen) {
+    px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
+    unsigned char pl[4096];
+    long pos = 0;
+    if (!s || !ch || dlen < 0 || dlen > 3900 || (dlen > 0 && !data)) return -EINVAL;
+    pl[pos++] = PX_SSH_MSG_CHANNEL_REQUEST;
+    pxsh_put_be32(pl + pos, ch->remote_id); pos += 4;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, type);
+    pl[pos++] = want_reply ? 1 : 0;
+    if (dlen > 0) { mm_copy(pl + pos, (long)sizeof pl - pos, data, dlen); pos += dlen; }
+    return pxsh_send_pkt(s, pl, pos);
+}
+
+/* Read what the peer sent as stderr (extended data type 1); like px_ssh_chan_read. */
+long px_ssh_chan_read_ext(px_ssh_t *s, unsigned local_id, unsigned char *out, long cap) {
+    px_ssh_chan_t *ch;
+    long take;
+    if (!s || !out || cap <= 0) return -EINVAL;
+    ch = pxsh_find_chan(s, local_id);
+    if (!ch) return -ENOENT;
+    if (ch->ex_len == 0) return (ch->peer_eof || ch->peer_closed) ? 0 : -EAGAIN;
+    take = ch->ex_len < cap ? ch->ex_len : cap;
+    mm_copy(out, cap, ch->ex, take);
+    mm_move(ch->ex, PX_SSH_CHAN_BUF, ch->ex + take, ch->ex_len - take);
+    ch->ex_len -= take;
+    s->conn_buf_bytes -= take;
+    if (s->conn_buf_bytes < 0) s->conn_buf_bytes = 0;
+    ch->rx_consumed += take;
+    return take;
 }

@@ -1,0 +1,710 @@
+/* sftp -- SFTP version 3 server over a byte stream (sans-IO, pure cx).
+ *
+ * The protocol OpenSSH's sftp and scp speak (draft-ietf-secsh-filexfer-02, with the OpenSSH
+ * extensions posix-rename@openssh.com, fsync@openssh.com and hardlink@openssh.com). The caller
+ * feeds the bytes of an SSH channel to sftp_feed and sends what sftp_take returns. The server
+ * has the files of the account it runs as: there is no chroot, as with a shell. Paths are
+ * relative to the directory given to sftp_init; on Windows the client's "/C:/dir" form and "C:/dir"
+ * are both taken, and REALPATH answers in the "/C:/dir" form.
+ *
+ * Served: INIT, OPEN, CLOSE, READ, WRITE, LSTAT, FSTAT, SETSTAT, FSETSTAT (size, mode, times),
+ * OPENDIR, READDIR, REMOVE, MKDIR, RMDIR, REALPATH, STAT, RENAME, READLINK, SYMLINK and the three
+ * extensions. Anything else is answered SSH_FX_OP_UNSUPPORTED.
+ */
+#pragma cx module sftp
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sys.env
+
+enum {
+    SFTP_MAX_PKT = 262144,       /* largest packet taken (OpenSSH's own limit) */
+    SFTP_OUT_CAP = 393216,
+    SFTP_HANDLES = 64,
+    SFTP_READ_MAX = 65536,
+
+    SFTP_INIT = 1, SFTP_VERSION = 2, SFTP_OPEN = 3, SFTP_CLOSE = 4, SFTP_READ = 5, SFTP_WRITE = 6,
+    SFTP_LSTAT = 7, SFTP_FSTAT = 8, SFTP_SETSTAT = 9, SFTP_FSETSTAT = 10, SFTP_OPENDIR = 11,
+    SFTP_READDIR = 12, SFTP_REMOVE = 13, SFTP_MKDIR = 14, SFTP_RMDIR = 15, SFTP_REALPATH = 16,
+    SFTP_STAT = 17, SFTP_RENAME = 18, SFTP_READLINK = 19, SFTP_SYMLINK = 20,
+    SFTP_STATUS = 101, SFTP_HANDLE = 102, SFTP_DATA = 103, SFTP_NAME = 104, SFTP_ATTRS = 105,
+    SFTP_EXTENDED = 200,
+
+    SFTP_FX_OK = 0, SFTP_FX_EOF = 1, SFTP_FX_NO_SUCH_FILE = 2, SFTP_FX_PERMISSION_DENIED = 3,
+    SFTP_FX_FAILURE = 4, SFTP_FX_BAD_MESSAGE = 5, SFTP_FX_OP_UNSUPPORTED = 8
+};
+
+typedef struct {
+    int used;
+    int is_dir;
+    int fd;
+    sy_dir_t dir;
+    char path[1024];
+} sftp_handle_t;
+
+typedef struct {
+    unsigned char *in;
+    long in_len;
+    unsigned char *out;
+    long out_len, out_off;
+    sftp_handle_t h[SFTP_HANDLES];
+    char cwd[1024];
+    int got_init;
+    int bad;                      /* protocol violation: the stream is to be closed */
+    long n_requests;
+} sftp_t;
+
+static unsigned sf_be32(const unsigned char *p) {
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | (unsigned)p[3];
+}
+
+typedef struct { const unsigned char *p; long n, pos; int bad; } sf_rd_t;
+
+static unsigned rd_u32(sf_rd_t *r) {
+    unsigned v;
+    if (r->pos + 4 > r->n) { r->bad = 1; return 0; }
+    v = sf_be32(r->p + r->pos);
+    r->pos += 4;
+    return v;
+}
+
+static uint64_t rd_u64(sf_rd_t *r) {
+    uint64_t hi = rd_u32(r);
+    uint64_t lo = rd_u32(r);
+    return (hi << 32) | lo;
+}
+
+static const unsigned char *rd_str(sf_rd_t *r, long *len) {
+    unsigned n = rd_u32(r);
+    const unsigned char *s;
+    if (r->bad || (long)n > r->n - r->pos) { r->bad = 1; *len = 0; return r->p; }
+    s = r->p + r->pos;
+    r->pos += (long)n;
+    *len = (long)n;
+    return s;
+}
+
+/* a path string as a C string; 0 when it does not fit or holds a NUL */
+static int rd_path(sf_rd_t *r, char *dst, long cap) {
+    long n, i;
+    const unsigned char *s = rd_str(r, &n);
+    if (r->bad || n >= cap) return 0;
+    for (i = 0; i < n; i++) { if (s[i] == 0) return 0; dst[i] = (char)s[i]; }
+    dst[n] = 0;
+    return 1;
+}
+
+typedef struct { unsigned flags; uint64_t size; unsigned uid, gid, perm, atime, mtime; } sf_attr_t;
+
+static void rd_attrs(sf_rd_t *r, sf_attr_t *a) {
+    mm_fill(a, (long)sizeof *a, 0, (long)sizeof *a);
+    a->flags = rd_u32(r);
+    if (a->flags & 1U) a->size = rd_u64(r);
+    if (a->flags & 2U) { a->uid = rd_u32(r); a->gid = rd_u32(r); }
+    if (a->flags & 4U) a->perm = rd_u32(r);
+    if (a->flags & 8U) { a->atime = rd_u32(r); a->mtime = rd_u32(r); }
+    if (a->flags & 0x80000000U) {
+        unsigned n = rd_u32(r), i;
+        for (i = 0; i < n && !r->bad; i++) { long l; (void)rd_str(r, &l); (void)rd_str(r, &l); }
+    }
+}
+
+static long out_room(const sftp_t *f) { return SFTP_OUT_CAP - f->out_len; }
+
+typedef struct { sftp_t *f; long start; } sf_wr_t;
+
+static void wr_begin(sf_wr_t *w, sftp_t *f, int type) {
+    w->f = f;
+    w->start = f->out_len;
+    f->out[f->out_len + 4] = (unsigned char)type;
+    f->out_len += 5;
+}
+
+static void wr_u32(sf_wr_t *w, unsigned v) {
+    unsigned char *p = w->f->out + w->f->out_len;
+    p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v;
+    w->f->out_len += 4;
+}
+
+static void wr_u64(sf_wr_t *w, uint64_t v) { wr_u32(w, (unsigned)(v >> 32)); wr_u32(w, (unsigned)v); }
+
+static void wr_str(sf_wr_t *w, const void *s, long n) {
+    wr_u32(w, (unsigned)n);
+    if (n > 0) mm_copy(w->f->out + w->f->out_len, out_room(w->f), s, n);
+    w->f->out_len += n;
+}
+
+static void wr_end(sf_wr_t *w) {
+    unsigned char *p = w->f->out + w->start;
+    unsigned n = (unsigned)(w->f->out_len - w->start - 4);
+    p[0] = (unsigned char)(n >> 24); p[1] = (unsigned char)(n >> 16); p[2] = (unsigned char)(n >> 8); p[3] = (unsigned char)n;
+}
+
+static void reply_status(sftp_t *f, unsigned id, unsigned code, const char *msg) {
+    sf_wr_t w;
+    wr_begin(&w, f, SFTP_STATUS);
+    wr_u32(&w, id);
+    wr_u32(&w, code);
+    wr_str(&w, msg, tx_len(msg, 200));
+    wr_str(&w, "en", 2);
+    wr_end(&w);
+}
+
+static void reply_errno(sftp_t *f, unsigned id, int e) {
+    unsigned code = SFTP_FX_FAILURE;
+    if (e < 0) e = -e;
+    if (e == ENOENT || e == ENOTDIR) code = SFTP_FX_NO_SUCH_FILE;
+    else if (e == EACCES || e == EPERM) code = SFTP_FX_PERMISSION_DENIED;
+    reply_status(f, id, code, code == SFTP_FX_NO_SUCH_FILE ? "No such file" :
+                              code == SFTP_FX_PERMISSION_DENIED ? "Permission denied" : "Failure");
+}
+
+/* Windows: "/C:/x" and "C:\x" both mean C:/x; a path that starts with "/" and not a drive stays */
+static void norm_in(const char *in, char *out, long cap) {
+    long n = tx_len(in, cap - 1), i;
+    const char *s = in;
+#if defined(_WIN32)
+    if (n >= 3 && s[0] == '/' && ((s[1] >= 'A' && s[1] <= 'Z') || (s[1] >= 'a' && s[1] <= 'z')) && s[2] == ':') { s++; n--; }
+#endif
+    for (i = 0; i < n; i++) out[i] = s[i];
+    out[n] = 0;
+}
+
+static int is_abs(const char *p) {
+    if (p[0] == '/') return 1;
+#if defined(_WIN32)
+    if (p[0] == '\\') return 1;
+#endif
+    return ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':';
+}
+
+/* lexical resolution of CLIENT against the working directory: no "." or ".." left, "/" separators */
+static int resolve(const sftp_t *f, const char *client, char *out, long cap) {
+    char in[1100], full[2200];
+    long i, o = 0, n, root_len;
+    norm_in(client, in, (long)sizeof in);
+    if (is_abs(in)) tx_fmt(full, sizeof full, "%s", in);
+    else tx_fmt(full, sizeof full, "%s/%s", f->cwd, in);
+    n = tx_len(full, (long)sizeof full - 1);
+#if defined(_WIN32)
+    for (i = 0; i < n; i++) if (full[i] == '\\') full[i] = '/';   /* on POSIX a backslash is a name character */
+#endif
+    /* keep a drive prefix or a leading slash, then walk the components */
+    i = 0;
+    if (n >= 2 && full[1] == ':') { if (cap < 3) return 0; out[o++] = full[0]; out[o++] = ':'; i = 2; }
+    out[o++] = '/';
+    root_len = o;
+    if (o + 1 >= cap) return 0;
+    while (i < n) {
+        long s, e;
+        while (i < n && full[i] == '/') i++;
+        s = i;
+        while (i < n && full[i] != '/') i++;
+        e = i;
+        if (e == s) break;
+        if (e - s == 1 && full[s] == '.') continue;
+        if (e - s == 2 && full[s] == '.' && full[s + 1] == '.') {
+            /* drop the last component, never the root */
+            if (o > root_len) {
+                long k = o;
+                while (k > root_len && out[k - 1] != '/') k--;
+                o = k > root_len ? k - 1 : root_len;
+            }
+            continue;
+        }
+        if (o + (e - s) + 2 >= cap) return 0;
+        if (out[o - 1] != '/') out[o++] = '/';
+        mm_copy(out + o, cap - o, full + s, e - s);
+        o += e - s;
+    }
+    if (o > root_len && out[o - 1] == '/') o--;
+    out[o] = 0;
+    return 1;
+}
+
+/* the path as the client sees it: "/C:/x" on Windows */
+static void to_client(const char *p, char *out, long cap) {
+#if defined(_WIN32)
+    if (p[0] && p[1] == ':') { tx_fmt(out, (size_t)cap, "/%s", p); return; }
+#endif
+    tx_fmt(out, (size_t)cap, "%s", p);
+}
+
+static int kind_bits(int kind) {
+    if (kind == 'd') return 040000;
+    if (kind == 'l') return 0120000;
+    if (kind == 'p') return 010000;
+    if (kind == 'c') return 020000;
+    if (kind == 'b') return 060000;
+    if (kind == 's') return 0140000;
+    return 0100000;
+}
+
+static void wr_attrs(sf_wr_t *w, const sy_stat_t *st) {
+    wr_u32(w, 1U | 2U | 4U | 8U);
+    wr_u64(w, (uint64_t)(st->size < 0 ? 0 : st->size));
+    wr_u32(w, (unsigned)st->uid);
+    wr_u32(w, (unsigned)st->gid);
+    wr_u32(w, (unsigned)(kind_bits(st->kind) | (st->mode & 07777)));
+    wr_u32(w, (unsigned)st->atime);
+    wr_u32(w, (unsigned)st->mtime);
+}
+
+static void reply_attrs(sftp_t *f, unsigned id, const sy_stat_t *st) {
+    sf_wr_t w;
+    wr_begin(&w, f, SFTP_ATTRS);
+    wr_u32(&w, id);
+    wr_attrs(&w, st);
+    wr_end(&w);
+}
+
+static int new_handle(sftp_t *f) {
+    int i;
+    for (i = 0; i < SFTP_HANDLES; i++) if (!f->h[i].used) { mm_fill(&f->h[i], (long)sizeof f->h[i], 0, (long)sizeof f->h[i]); f->h[i].used = 1; f->h[i].fd = -1; return i; }
+    return -1;
+}
+
+static void free_handle(sftp_t *f, int i) {
+    if (!f->h[i].used) return;
+    if (f->h[i].is_dir) sy_dir_close(&f->h[i].dir);
+    else if (f->h[i].fd >= 0) sy_close(f->h[i].fd);
+    mm_fill(&f->h[i], (long)sizeof f->h[i], 0, (long)sizeof f->h[i]);
+}
+
+static void reply_handle(sftp_t *f, unsigned id, int idx) {
+    sf_wr_t w;
+    unsigned char hb[4];
+    hb[0] = 'h'; hb[1] = 's'; hb[2] = 0; hb[3] = (unsigned char)idx;
+    wr_begin(&w, f, SFTP_HANDLE);
+    wr_u32(&w, id);
+    wr_str(&w, hb, 4);
+    wr_end(&w);
+}
+
+static int get_handle(sftp_t *f, sf_rd_t *r) {
+    long n;
+    const unsigned char *s = rd_str(r, &n);
+    if (r->bad || n != 4 || s[0] != 'h' || s[1] != 's' || s[3] >= SFTP_HANDLES || !f->h[s[3]].used) return -1;
+    return s[3];
+}
+
+static const char *MON[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+
+static void longname(const char *name, const sy_stat_t *st, char *out, long cap) {
+    char perm[11];
+    long days = st->mtime / 86400, z, era, doe, yoe, y, doy, mp, d, m;
+    int i;
+    perm[0] = st->kind == 'd' ? 'd' : st->kind == 'l' ? 'l' : '-';
+    for (i = 0; i < 9; i++) perm[1 + i] = (st->mode & (0400 >> i)) ? "rwxrwxrwx"[i] : '-';
+    perm[10] = 0;
+    z = days + 719468; era = (z >= 0 ? z : z - 146096) / 146097; doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100); mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1; m = mp < 10 ? mp + 3 : mp - 9; if (m <= 2) y++;
+    tx_fmt(out, (size_t)cap, "%s %3d %-8ld %-8ld %8ld %s %2ld %5ld %s", perm, (int)(st->nlink > 0 ? st->nlink : 1),
+           st->uid, st->gid, st->size, MON[m - 1], d, y, name);
+}
+
+static void do_setattrs(sftp_t *f, unsigned id, const char *path, int fd, const sf_attr_t *a) {
+    int rc = 0;
+    if ((a->flags & 1U) && rc == 0) {
+        sy_stat_t cur;
+        int have = (fd >= 0 ? sy_fstat(fd, &cur) : sy_stat(path, &cur)) == 0;
+        if (have && (uint64_t)cur.size == a->size) {
+            /* already that long (scp sets the size it just wrote): nothing to do, and Windows has no truncate */
+        } else if (have && cur.kind != 'f') {
+            rc = -EINVAL;   /* a FIFO or a device is not opened here: it would block the server */
+        } else if (fd >= 0) rc = sy_truncate(fd, (long)a->size);
+        else {
+            int fl = O_WRONLY;
+#if !defined(_WIN32)
+            fl |= O_NONBLOCK;
+#endif
+            {
+                int t = sy_open(path, fl, 0);
+                if (t < 0) rc = t;
+                else {
+                    sy_stat_t ts;
+                    if (sy_fstat(t, &ts) != 0 || ts.kind != 'f') rc = -EINVAL;
+                    else rc = sy_truncate(t, (long)a->size);
+                    sy_close(t);
+                }
+            }
+        }
+    }
+    if ((a->flags & 4U) && rc == 0) {
+        int mrc = fd >= 0 ? sy_fchmod(fd, (int)(a->perm & 07777)) : sy_chmod(path, (int)(a->perm & 07777));
+#if defined(_WIN32)
+        (void)mrc;   /* no POSIX modes on Windows: scp -p and uploads must not fail for it */
+#else
+        rc = mrc;
+#endif
+    }
+    if ((a->flags & 8U) && rc == 0 && fd < 0) rc = sy_utimes(path, (long)a->atime, 0, (long)a->mtime, 0);
+    if (rc == 0) reply_status(f, id, SFTP_FX_OK, "OK"); else reply_errno(f, id, rc);
+}
+
+static void handle_packet(sftp_t *f, const unsigned char *p, long n) {
+    sf_rd_t r;
+    int type;
+    unsigned id = 0;
+    char a[1100], b[1100], path[2200], path2[2200];
+    r.p = p; r.n = n; r.pos = 0; r.bad = 0;
+    if (n < 1) { f->bad = 1; return; }
+    type = p[0];
+    r.pos = 1;
+    f->n_requests++;
+    if (type == SFTP_INIT) {
+        sf_wr_t w;
+        unsigned ver = rd_u32(&r);
+        (void)ver;
+        wr_begin(&w, f, SFTP_VERSION);
+        wr_u32(&w, 3);
+        wr_str(&w, "posix-rename@openssh.com", 24); wr_str(&w, "1", 1);
+        wr_str(&w, "fsync@openssh.com", 17); wr_str(&w, "1", 1);
+        wr_str(&w, "hardlink@openssh.com", 20); wr_str(&w, "1", 1);
+        wr_end(&w);
+        f->got_init = 1;
+        return;
+    }
+    if (!f->got_init) { f->bad = 1; return; }
+    id = rd_u32(&r);
+    if (r.bad) { f->bad = 1; return; }
+
+    switch (type) {
+    case SFTP_OPEN: {
+        sf_attr_t at;
+        unsigned pf;
+        int fl, idx, fd;
+        if (!rd_path(&r, a, sizeof a)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        pf = rd_u32(&r);
+        rd_attrs(&r, &at);
+        if (r.bad || !resolve(f, a, path, sizeof path)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad request"); return; }
+        fl = (pf & 2U) ? ((pf & 1U) ? O_RDWR : O_WRONLY) : O_RDONLY;
+        if (pf & 4U) fl |= O_APPEND;
+        if (pf & 8U) fl |= O_CREAT;
+        if (pf & 0x10U) fl |= O_TRUNC;
+        if (pf & 0x20U) fl |= O_EXCL;
+#if !defined(_WIN32)
+        fl |= O_NONBLOCK;   /* a FIFO must not block the server in open */
+#endif
+        fd = sy_open(path, fl, (at.flags & 4U) ? (int)(at.perm & 0777) : 0644);
+        if (fd < 0) { reply_errno(f, id, fd); return; }
+        sy_fd_cloexec(fd, 1);
+        {
+            sy_stat_t fs;
+            if (sy_fstat(fd, &fs) != 0 || fs.kind != 'f') {
+                sy_close(fd);
+                reply_status(f, id, SFTP_FX_PERMISSION_DENIED, "not a regular file");
+                return;
+            }
+        }
+        idx = new_handle(f);
+        if (idx < 0) { sy_close(fd); reply_status(f, id, SFTP_FX_FAILURE, "too many open files"); return; }
+        f->h[idx].fd = fd;
+        tx_fmt(f->h[idx].path, sizeof f->h[idx].path, "%s", path);
+        reply_handle(f, id, idx);
+        return;
+    }
+    case SFTP_CLOSE: {
+        int idx = get_handle(f, &r);
+        if (idx < 0) { reply_status(f, id, SFTP_FX_FAILURE, "bad handle"); return; }
+        free_handle(f, idx);
+        reply_status(f, id, SFTP_FX_OK, "OK");
+        return;
+    }
+    case SFTP_READ: {
+        int idx = get_handle(f, &r);
+        uint64_t off = rd_u64(&r);
+        unsigned len = rd_u32(&r);
+        long got;
+        sf_wr_t w;
+        if (r.bad || idx < 0 || f->h[idx].is_dir) { reply_status(f, id, SFTP_FX_FAILURE, "bad handle"); return; }
+        if (len > SFTP_READ_MAX) len = SFTP_READ_MAX;
+        wr_begin(&w, f, SFTP_DATA);
+        wr_u32(&w, id);
+        wr_u32(&w, 0);
+        got = sy_pread(f->h[idx].fd, f->out + f->out_len, (long)len, (int64_t)off);
+        if (got < 0) { f->out_len = w.start; reply_errno(f, id, (int)got); return; }
+        if (got == 0) { f->out_len = w.start; reply_status(f, id, SFTP_FX_EOF, "EOF"); return; }
+        f->out_len += got;
+        {
+            unsigned char *lp = f->out + w.start + 9;
+            lp[0] = (unsigned char)(got >> 24); lp[1] = (unsigned char)(got >> 16); lp[2] = (unsigned char)(got >> 8); lp[3] = (unsigned char)got;
+        }
+        wr_end(&w);
+        return;
+    }
+    case SFTP_WRITE: {
+        int idx = get_handle(f, &r);
+        uint64_t off = rd_u64(&r);
+        long dl;
+        const unsigned char *d = rd_str(&r, &dl);
+        long done = 0;
+        if (r.bad || idx < 0 || f->h[idx].is_dir) { reply_status(f, id, SFTP_FX_FAILURE, "bad handle"); return; }
+        while (done < dl) {
+            long w = sy_pwrite(f->h[idx].fd, d + done, dl - done, (int64_t)off + done);
+            if (w <= 0) { reply_errno(f, id, w < 0 ? (int)w : EIO); return; }
+            done += w;
+        }
+        reply_status(f, id, SFTP_FX_OK, "OK");
+        return;
+    }
+    case SFTP_LSTAT: case SFTP_STAT: {
+        sy_stat_t st;
+        int rc;
+        if (!rd_path(&r, a, sizeof a) || !resolve(f, a, path, sizeof path)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        rc = type == SFTP_LSTAT ? sy_lstat(path, &st) : sy_stat(path, &st);
+        if (rc != 0) { reply_errno(f, id, rc); return; }
+        reply_attrs(f, id, &st);
+        return;
+    }
+    case SFTP_FSTAT: {
+        sy_stat_t st;
+        int idx = get_handle(f, &r), rc;
+        if (idx < 0) { reply_status(f, id, SFTP_FX_FAILURE, "bad handle"); return; }
+        rc = f->h[idx].is_dir ? sy_stat(f->h[idx].path, &st) : sy_fstat(f->h[idx].fd, &st);
+        if (rc != 0) { reply_errno(f, id, rc); return; }
+        reply_attrs(f, id, &st);
+        return;
+    }
+    case SFTP_SETSTAT: {
+        sf_attr_t at;
+        if (!rd_path(&r, a, sizeof a)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        rd_attrs(&r, &at);
+        if (r.bad || !resolve(f, a, path, sizeof path)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad request"); return; }
+        do_setattrs(f, id, path, -1, &at);
+        return;
+    }
+    case SFTP_FSETSTAT: {
+        sf_attr_t at;
+        int idx = get_handle(f, &r);
+        if (idx < 0) { reply_status(f, id, SFTP_FX_FAILURE, "bad handle"); return; }
+        rd_attrs(&r, &at);
+        if (r.bad) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad request"); return; }
+        do_setattrs(f, id, f->h[idx].path, f->h[idx].is_dir ? -1 : f->h[idx].fd, &at);
+        return;
+    }
+    case SFTP_OPENDIR: {
+        int idx, rc;
+        if (!rd_path(&r, a, sizeof a) || !resolve(f, a, path, sizeof path)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        idx = new_handle(f);
+        if (idx < 0) { reply_status(f, id, SFTP_FX_FAILURE, "too many open files"); return; }
+        rc = sy_dir_open(&f->h[idx].dir, path);
+        if (rc != 0) { f->h[idx].used = 0; reply_errno(f, id, rc); return; }
+        f->h[idx].is_dir = 1;
+        tx_fmt(f->h[idx].path, sizeof f->h[idx].path, "%s", path);
+        reply_handle(f, id, idx);
+        return;
+    }
+    case SFTP_READDIR: {
+        int idx = get_handle(f, &r);
+        sf_wr_t w;
+        long cnt_at, count = 0;
+        if (idx < 0 || !f->h[idx].is_dir) { reply_status(f, id, SFTP_FX_FAILURE, "bad handle"); return; }
+        wr_begin(&w, f, SFTP_NAME);
+        wr_u32(&w, id);
+        cnt_at = f->out_len;
+        wr_u32(&w, 0);
+        while (count < 100 && out_room(f) > 16384 && f->out_len - w.start < 30000) {
+            sy_stat_t st;
+            char nm[300], full[2400], ln[600];
+            int rc = sy_dir_next_name(&f->h[idx].dir, nm, (long)sizeof nm);
+            if (rc == -ENAMETOOLONG) continue;
+            if (rc <= 0) break;
+            tx_fmt(full, sizeof full, "%s/%s", f->h[idx].path, nm);
+            if (sy_lstat(full, &st) != 0) mm_fill(&st, (long)sizeof st, 0, (long)sizeof st);
+            longname(nm, &st, ln, (long)sizeof ln);
+            wr_str(&w, nm, tx_len(nm, 300));
+            wr_str(&w, ln, tx_len(ln, 600));
+            wr_attrs(&w, &st);
+            count++;
+        }
+        if (count == 0) { f->out_len = w.start; reply_status(f, id, SFTP_FX_EOF, "EOF"); return; }
+        {
+            unsigned char *cp = f->out + cnt_at;
+            cp[0] = (unsigned char)(count >> 24); cp[1] = (unsigned char)(count >> 16); cp[2] = (unsigned char)(count >> 8); cp[3] = (unsigned char)count;
+        }
+        wr_end(&w);
+        return;
+    }
+    case SFTP_REMOVE: case SFTP_RMDIR: {
+        int rc;
+        if (!rd_path(&r, a, sizeof a) || !resolve(f, a, path, sizeof path)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        rc = type == SFTP_REMOVE ? sy_unlink(path) : sy_rmdir(path);
+        if (rc != 0) reply_errno(f, id, rc); else reply_status(f, id, SFTP_FX_OK, "OK");
+        return;
+    }
+    case SFTP_MKDIR: {
+        sf_attr_t at;
+        int rc;
+        if (!rd_path(&r, a, sizeof a)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        rd_attrs(&r, &at);
+        if (r.bad || !resolve(f, a, path, sizeof path)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad request"); return; }
+        rc = sy_mkdir(path, (at.flags & 4U) ? (int)(at.perm & 0777) : 0755);
+        if (rc != 0) reply_errno(f, id, rc); else reply_status(f, id, SFTP_FX_OK, "OK");
+        return;
+    }
+    case SFTP_REALPATH: {
+        sf_wr_t w;
+        char shown[2300];
+        if (!rd_path(&r, a, sizeof a) || !resolve(f, a[0] ? a : ".", path, sizeof path)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        to_client(path, shown, sizeof shown);
+        wr_begin(&w, f, SFTP_NAME);
+        wr_u32(&w, id);
+        wr_u32(&w, 1);
+        wr_str(&w, shown, tx_len(shown, 2300));
+        wr_str(&w, shown, tx_len(shown, 2300));
+        wr_u32(&w, 0);
+        wr_end(&w);
+        return;
+    }
+    case SFTP_RENAME: {
+        int rc;
+        if (!rd_path(&r, a, sizeof a) || !rd_path(&r, b, sizeof b) || !resolve(f, a, path, sizeof path) || !resolve(f, b, path2, sizeof path2)) {
+            reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return;
+        }
+        /* SFTP v3: an existing target is an error */
+        { sy_stat_t ex; if (sy_lstat(path2, &ex) == 0) { reply_status(f, id, SFTP_FX_FAILURE, "target exists"); return; } }
+        rc = sy_rename(path, path2);
+        if (rc != 0) reply_errno(f, id, rc); else reply_status(f, id, SFTP_FX_OK, "OK");
+        return;
+    }
+    case SFTP_READLINK: {
+        sf_wr_t w;
+        char tgt[1100];
+        long k;
+        if (!rd_path(&r, a, sizeof a) || !resolve(f, a, path, sizeof path)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        k = sy_readlink(path, tgt, (long)sizeof tgt - 1);
+        if (k < 0) { reply_errno(f, id, (int)k); return; }
+        wr_begin(&w, f, SFTP_NAME);
+        wr_u32(&w, id);
+        wr_u32(&w, 1);
+        wr_str(&w, tgt, k);
+        wr_str(&w, tgt, k);
+        wr_u32(&w, 0);
+        wr_end(&w);
+        return;
+    }
+    case SFTP_SYMLINK: {
+        int rc;
+        /* OpenSSH order: the target first, then the new link */
+        if (!rd_path(&r, a, sizeof a) || !rd_path(&r, b, sizeof b) || !resolve(f, b, path2, sizeof path2)) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return; }
+        rc = sy_symlink(a, path2);
+        if (rc != 0) reply_errno(f, id, rc); else reply_status(f, id, SFTP_FX_OK, "OK");
+        return;
+    }
+    case SFTP_EXTENDED: {
+        long nl;
+        const unsigned char *nm = rd_str(&r, &nl);
+        int rc;
+        if (r.bad) { reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad request"); return; }
+        if ((nl == 24 && mm_same(nm, "posix-rename@openssh.com", 24)) || (nl == 20 && mm_same(nm, "hardlink@openssh.com", 20))) {
+            if (!rd_path(&r, a, sizeof a) || !rd_path(&r, b, sizeof b) || !resolve(f, a, path, sizeof path) || !resolve(f, b, path2, sizeof path2)) {
+                reply_status(f, id, SFTP_FX_BAD_MESSAGE, "bad path"); return;
+            }
+            rc = nl == 24 ? sy_rename(path, path2) : sy_link(path, path2);
+            if (rc != 0) reply_errno(f, id, rc); else reply_status(f, id, SFTP_FX_OK, "OK");
+            return;
+        }
+        if (nl == 17 && mm_same(nm, "fsync@openssh.com", 17)) {
+            int idx = get_handle(f, &r);
+            if (idx < 0 || f->h[idx].is_dir) { reply_status(f, id, SFTP_FX_FAILURE, "bad handle"); return; }
+            rc = sy_fsync(f->h[idx].fd);
+            if (rc != 0) reply_errno(f, id, rc); else reply_status(f, id, SFTP_FX_OK, "OK");
+            return;
+        }
+        reply_status(f, id, SFTP_FX_OP_UNSUPPORTED, "unsupported extension");
+        return;
+    }
+    default:
+        reply_status(f, id, SFTP_FX_OP_UNSUPPORTED, "unsupported");
+        return;
+    }
+}
+
+/* Start a server whose relative paths mean DIR (an absolute path; "" = the process's directory). */
+sftp_t *sftp_new(const char *dir) {
+    sftp_t *f = (sftp_t *)mm_zalloc((long)sizeof(sftp_t));
+    char tmp[1024];
+    int i;
+    if (!f) return 0;
+    f->in = (unsigned char *)mm_alloc(SFTP_MAX_PKT + 4);
+    f->out = (unsigned char *)mm_alloc(SFTP_OUT_CAP);
+    if (!f->in || !f->out) { if (f->in) mm_free(f->in); if (f->out) mm_free(f->out); mm_free(f); return 0; }
+    for (i = 0; i < SFTP_HANDLES; i++) f->h[i].fd = -1;
+    if (!dir || !dir[0]) { if (sy_cwd(tmp, (long)sizeof tmp) < 0) tx_fmt(tmp, sizeof tmp, "/"); dir = tmp; }
+    if (!resolve(f, dir, f->cwd, (long)sizeof f->cwd)) tx_fmt(f->cwd, sizeof f->cwd, "/");
+    return f;
+}
+
+void sftp_free(sftp_t *f) {
+    int i;
+    if (!f) return;
+    for (i = 0; i < SFTP_HANDLES; i++) free_handle(f, i);
+    mm_free(f->in);
+    mm_free(f->out);
+    mm_free(f);
+}
+
+/* Room for more input: 0 while the answers wait to be taken. */
+long sftp_want(const sftp_t *f) {
+    if (f->bad) return 0;
+    if (out_room(f) < SFTP_READ_MAX + 4096) return 0;
+    return SFTP_MAX_PKT + 4 - f->in_len;
+}
+
+/* run every complete packet in the input buffer; stops when the output is full. 1 when blocked on it. */
+static int run_packets(sftp_t *f) {
+    for (;;) {
+        unsigned len;
+        if (f->in_len < 4) return 0;
+        len = sf_be32(f->in);
+        if (len > (unsigned)SFTP_MAX_PKT || len == 0) { f->bad = 1; return 0; }
+        if (f->in_len < (long)len + 4) return 0;
+        if (out_room(f) < SFTP_READ_MAX + 4096) return 1;
+        handle_packet(f, f->in + 4, (long)len);
+        mm_move(f->in, SFTP_MAX_PKT + 4, f->in + 4 + len, f->in_len - 4 - (long)len);
+        f->in_len -= 4 + (long)len;
+        if (f->bad) return 0;
+    }
+}
+
+/* Take bytes the client sent; returns how many were consumed (fewer than N when the output is
+   full: take the answers with sftp_take, then offer the rest again). A bad stream (sftp_bad)
+   consumes nothing more. */
+long sftp_feed(sftp_t *f, const unsigned char *data, long n) {
+    long take = 0;
+    if (f->bad) return 0;
+    for (;;) {
+        long room = SFTP_MAX_PKT + 4 - f->in_len, c = n - take;
+        int blocked;
+        if (c > room) c = room;
+        if (c > 0) { mm_copy(f->in + f->in_len, room, data + take, c); f->in_len += c; take += c; }
+        blocked = run_packets(f);
+        if (f->bad || take >= n) return take;
+        if (blocked && c <= 0) return take;
+        if (c <= 0 && !blocked) return take;
+    }
+}
+
+/* Run queued packets after the output was drained. */
+void sftp_run(sftp_t *f) { (void)sftp_feed(f, (const unsigned char *)"", 0); }
+
+long sftp_take(sftp_t *f, unsigned char *out, long cap) {
+    long n = f->out_len - f->out_off;
+    if (n > cap) n = cap;
+    if (n <= 0) return 0;
+    mm_copy(out, cap, f->out + f->out_off, n);
+    f->out_off += n;
+    if (f->out_off >= f->out_len) f->out_off = f->out_len = 0;
+    return n;
+}
+
+long sftp_pending(const sftp_t *f) { return f->out_len - f->out_off; }
+int sftp_bad(const sftp_t *f) { return f->bad; }
