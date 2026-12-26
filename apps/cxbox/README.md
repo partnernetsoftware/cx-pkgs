@@ -29,13 +29,25 @@ Started under an applet's name (a copy or link called `seq`, `seq.exe`), the pro
 | `env` | `-i -0 -u NAME`, `NAME=VALUE`, runs a utility (127 not found, 126 not runnable) |
 | `echo` | `-n -e -E`; the command an `xargs` or `env` falls back to when the system has none |
 | `xargs` | `-0 -t -r -n N -L N -I STR -E STR`, quotes and backslashes in the input; 123/124/125/126/127 as POSIX |
+| `date` | `-u -d TEXT -r FILE -I[FMT] -R +FORMAT`; TEXT is `now`, `@SECONDS` or `YYYY-MM-DD[ T]HH:MM[:SS][Z]`; `%s %:z %U %W %V %G %g` on top of strftime; setting the clock is refused |
+| `od` | `-A n o d x`, `-t a c d o u x` with sizes, `-b -c -d -o -x`, `-j -N -v`, repeated lines as `*` |
+| `diff` | normal, `-u`/`-U N`, `-q -s -i -b -w -r`; files, `-` for standard input, directories, a file against a directory |
+| `true` `false` | exit 0 / 1 |
+| `cmp` | `-s -l -n N`, two files or `-` for standard input; the first difference by byte and line |
+| `stat` | `-c FORMAT` (`%n %N %s %b %o %a %A %f %F %u %g %U %G %h %i %d %t %T %x %y %z %w %X %Y %Z %W %%`), `-L`, `-t`, the plain report |
+| `which` | `-a`, searches `PATH` (`PATHEXT` names on Windows) |
+| `mktemp` | `-d -u -p DIR --suffix=S`, a template ending in `XXXXXX` |
+| `tac` `rev` | lines last to first; each line backwards by characters |
+| `uname` | `-a -s -n -r -v -m -o` |
 | `sleep` | `NUMBER[smhd]...`, fractions |
 | `uniq` | `-c -d -u -i -f N -s N`, input operand |
 
-More applets (date, od, diff, ...) follow in small steps.
+More applets follow in small steps.
 
 Verification: `cx apps/cxbox/tests/check-cxbox.cx --` (offline).
 
 ## With cxsh on Windows
 
-When no directory of `PATH` has a command, cxsh (POSIX layer, Windows) looks for `cxbox.exe` beside itself, then on `PATH`, and runs the command as `cxbox NAME ARG...` if `cxbox --has NAME` says it is an applet. `type`, `command -v` and `command -V` answer for such a command. So `seq 3 | wc -l` works with an empty `PATH`, and nothing has to be installed under the applet names.
+When no directory of `PATH` has a command, cxsh looks for `cxbox` beside itself, then on `PATH`, and runs the command as `cxbox NAME ARG...` if `cxbox --has NAME` says it is an applet. If it is not an applet, cxsh looks for the tool of this repository that does the job, beside itself or on `PATH`: `grep` and `egrep` (`cxgrep`, `-E` for `egrep`), `sed` (`cxsed`), `find` (`cxfind`), `sort` (`cxsort`), `awk` (`cxawk`), `tar` and `pax` (`cxpax`), `diff` (`cxdiff`) when `cxbox` has no `diff`. `type`, `command -v` and `command -V` answer for such a command. So `seq 3 | wc -l` and `grep -r todo src` work with an empty `PATH`, and nothing has to be installed under those names. A program found on `PATH` always wins, and an explicit `PATH` that lacks the directory means "not found" only when the shell has no tool of its own for it.
+
+A whole session of an agent that works on a bare Windows machine (list, search, edit and compare files, unpack an archive, copy, move, clean up) runs in `apps/cxsh/tests/check-cxsh-platform.cx` (agent-session-with-the-shell-and-our-tools) with one directory on `PATH`.

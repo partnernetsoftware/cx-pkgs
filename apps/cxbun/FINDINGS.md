@@ -1601,6 +1601,35 @@ in `bun/cssel.cx` and `bun/cssrule.cx`). 30,000 random sheets with such selector
 - No compiler problem met this part. The Windows x86_64 build passes with the count
   of struct types unchanged.
 
+The fifty-third part, three more forms of selectors (`selectors/parser.rs`: attributes
+with a namespace, `::picker()`, the `::view-transition-*()` functions; 120 more lines in
+`bun/cssel.cx`). 30,000 random sheets with such selectors (3.8 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.71 s | 0.78 s | 0.44 s | 0.23 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 picker > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.1 times optimized C on the default backend, best of
+  seven runs each; all four builds give the same bytes. In instructions on the first
+  3,000 sheets: 965 million for cx, 1,008 million through Tape, 379 million for
+  `gcc -O2`, 2.5 times.
+- Bun's own tests passing rise from 1,046 to 1,050 of 1,065. Of 185 sheets written by
+  hand before the port, 183 gave Bun's bytes at the first build that compiled and 2
+  are not ported (nesting); none differed. Of 260,000 random sheets 2 differed, both
+  from a rule the port had missed in an earlier part (an unknown function after an
+  element-backed pseudo-element is an error); none differs now.
+- No new struct type and no new member (F30): the namespace of an attribute is kept
+  in front of its name in one text, with the length of the prefix packed into an
+  integer the attribute did not use, and the parts of a view transition share the
+  members of other components. A struct of its own for each would read better.
+- A function of the token-list module had to lose `static` to be called from the
+  selector module; the compiler's message named the function, the file and the line
+  that defines it, and said why.
+- No compiler problem met this part. The Windows x86_64 build passes with the count
+  of struct types unchanged.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
