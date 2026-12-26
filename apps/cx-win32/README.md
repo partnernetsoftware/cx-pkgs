@@ -54,6 +54,9 @@ The yardstick is the list of checks that pass on the native Windows CI job for t
 Without `--root`, drive C: is the host's root directory: quick, but the program sees Linux files
 (`/bin/sh` exists).
 
+Without it there are no program files under `System32`, so the built-in programs (`cmd`, `where`,
+`ping`, `schtasks`, `taskkill`, `sc`, `sort`) start by their bare name only.
+
 With `--root DIR`, C: is `DIR`, an environment that holds only what a Windows system would:
 `C:\Windows\System32`, `C:\Users\cx` with its temp directory, `C:\cx\bin` for tools. Host
 directories are attached with `--mount 'C:\path=/host/dir'`, once per mount (split at the first
