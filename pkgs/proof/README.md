@@ -21,8 +21,15 @@ inductive types.
   terms are strongly normalising, so the check terminates; a step budget makes it stop (and refuse)
   anyway, so a hostile input cannot hang the checker.
 
-Left out on purpose, to keep the trusted part small: inductive types and recursion (numbers are
-Church numerals, in `Type 1`), universe polymorphism (`Eq` and `Eq1` are two copies), eta.
+Natural numbers are built in, stated in the language itself (the `pk_prelude` text in `kernel.cx`)
+and the only declarations taken without a term: `Nat : Type 0`, `zero`, `succ`, and three
+eliminators with the dependent type of induction: `nat_ind` into `Prop` (proofs by induction),
+`nat_rec0` into `Type 0` and `nat_rec1` into `Type 1` (functions by recursion, such as `add`).
+`(R P z s zero)` reduces to `z` and `(R P z s (succ m))` to `(s m (R P z s m))`. That is the whole
+trusted extension: six prelude lines and one reduction rule (`pk_iota`). Their names are taken.
+
+Left out on purpose, to keep the trusted part small: general inductive types (lists, trees, the
+equality type as an inductive), universe polymorphism (`Eq` and `Eq1` are two copies), eta.
 
 ## Source format
 
@@ -61,16 +68,25 @@ pk_free(k);
 
 `check-proof-kernel.cx` (run from the repository root, both backends):
 
-- `corpus/logic.pf`: 43 declarations that must all be accepted: propositional logic (`And`, `Or`,
+- `corpus/logic.pf`: 44 declarations that must all be accepted: propositional logic (`And`, `Or`,
   `Not`, `False`, contraposition), Leibniz equality (symmetry, transitivity, congruence), Church
   numerals with `2 + 2 = 4` and `2 * 3 = 6` proved by computation, and the existential quantifier.
+- `corpus/nat.pf`: 24 declarations over the built-in numbers: `add` and `mul` by recursion,
+  `0 != S n`, injectivity of `succ`, and by induction `n + 0 = n`, `m + S n = S (m + n)`,
+  commutativity and associativity of `+`, and `0 <= n`.
 - `corpus/classical.pf`: excluded middle as an axiom, and double negation elimination from it; the
   kernel reports `lem` for it and nothing for the theorems that do not use it.
-- A corpus of 19 false proofs, each of which must be refused for the stated reason and must leave
+- A corpus of 30 false proofs, each of which must be refused for the stated reason and must leave
   the accepted count unchanged: `Type : Type`, a `Pi` over `Type 0` claimed to be in `Type 0`,
   a proof of `False` with the wrong body, a self-application, swapped arguments, `2 + 2 = 5` by
   `refl`, an unbound name, a self-referencing definition, a duplicate or reserved name, shadowing
-  that must pick the inner binder, unbalanced input.
+  that must pick the inner binder, unbalanced input, an induction whose step proves its own hypothesis, a wrong base case, `0 = 1`,
+  `m + 1 = m`, induction into data, recursion into a sort that is too high.
+- `check-proof-diff.cx`: a second checker, written separately (named variables, capture-avoiding
+  substitution, full normal forms), takes the same corpus; then 3000 random token edits of its
+  declarations go through both and the verdicts must be equal (about 140 accepted, the rest refused); the second checker restates the six primitives and the
+  reduction rule on its own.
+  Edits of the kernel (shift cutoff, substitution index, sort order, codomain check) make it fail.
 - Budgets: a small step budget and a small node budget each make the kernel refuse the true corpus.
 
 The corpus was also checked against mutants of the kernel (no impredicativity rule, `Type : Type`,
@@ -82,3 +98,127 @@ one case.
 F3 of Track FR: contracts and proof obligations feed this kernel, an agent proposes terms, the
 kernel checks them. Before that the kernel needs inductive types and a way to check `Tape`-level
 statements; this page will say so when they exist.
+
+## First use: the overflow guard of `mg_append`, read from the code
+
+`std/mem/grow.cx` has `static int mg_fits(long len, long n)`: `if (n > 0x7fffffffffffffffL - len) return 0;
+return 1;`, and `mg_append` calls it before `need = b->len + n`. `proof.cfront` (`cfront.cx`) reads that
+function out of the file and writes it as a kernel definition; nobody copies code by hand:
+
+    cx -run pkgs/proof/cfront-run.cx -- std/mem/grow.cx mg_fits
+    (def mg_fits (-> Nat Nat Nat Nat) (lam (MAX Nat) (v_len Nat) (v_n Nat)
+      (ite (ltb (sub MAX v_len) v_n) zero (succ zero))))
+    (def mg_fits_ok ...)   ; one when the arguments are in 0..MAX and no + or - that is evaluated leaves it
+
+`corpus/guard.pf` states the contract and proves it for every width (MAX is a parameter):
+
+- `fits_safe`: if `len <= MAX` and `mg_fits` answers 1, then `len + n <= MAX`, so `need = len + n`
+  cannot overflow;
+- `fits_complete`: if `len + n <= MAX`, it answers 1 (a guard that always refuses is not accepted).
+
+`pkgs/proof/pf-check.cx` runs the kernel over files: `cx -run pkgs/proof/pf-check.cx -- corpus/logic.pf
+corpus/nat.pf corpus/mint.pf <definition> corpus/guard.pf`.
+
+`check-proof-cfront.cx` also changes the source of `mg_fits` twelve ways (`>` to `>=`, the guard removed,
+the wrong operand, `+` for `-`, the answers swapped, another constant, an extra condition, ...); each is
+refused, by the translator or by the kernel. Two rewrites with the same meaning (the comparison the
+other way round, a local variable) are accepted. A rewrite with the same meaning in a different shape
+may be refused too: the proof is tied to the shape of the comparison. That fails closed.
+
+### What the translator adds to the trusted part
+
+About 500 lines (`cfront.cx`): a tokenizer, a parser for the subset, and the meaning it gives to the
+text. The meaning is this: every integer is a natural number; `+ - * /` are `add`, `sub` (cut off at zero), `mul` and `div` (rounded down; the side condition needs a nonzero divisor); comparisons and `! && ||` give 0 or 1; the literal that is the largest value of a type is MAX and
+any other literal must be at most 2000; a body is `T x = e;`, `x = e;`, `if (e) return e;` and a final
+`return e;`. Anything else (pointers, loops, calls, `*`, casts, unary minus) is refused with a reason.
+It reads the text of the file, not Tape: this cx has no way to print the Tape form.
+
+### What is covered and what is not
+
+Covered: for every width, the checked arithmetic argument about the code that is in the file; a change of
+the code that breaks the guard breaks the proof (twelve cases in the check).
+
+Checked against cx, not proved: `check-proof-cfront.cx` runs the expression of the guard on 64-bit
+values, edges and 200,000 random ones, against exact arithmetic (no difference), and the helpers `wadd`,
+`wsub`, `ltb` of `corpus/mint.pf` against `unsigned char` arithmetic on 12 x 12 edge values (the
+numbers are unary, so a width of 8 bits is the practical limit for such a test).
+
+Not covered:
+
+- the precondition `0 <= len <= MAX`: it is a hypothesis of the theorem, and nothing proves that
+  `mg_buf` keeps it; the caller must;
+- the translator is trusted: if it gives a C operation another meaning than cx gives it, the proof is
+  about the wrong thing. The model has no wrap-around and no negative numbers, so the contract holds
+  only where the real arithmetic does not wrap, which is what the theorem says for this function;
+- the function is checked as a separate piece: that `mg_append` calls it with `b->len` and `n`, and uses
+  its answer, is read by a person;
+- the compiler and the target, and the kernel itself (700 lines that the corpora and the second checker
+  attack; it is not proved).
+
+The step after this one is a translator for loops and for pointers and memory, which is much larger.
+
+### Side conditions (`NAME_ok`)
+
+The model has no wrap-around, so cfront also writes `NAME_ok`: a term that is one when the arguments are
+in 0..MAX and every `-` that is really evaluated has `b <= a` and every `+` stays at most MAX, following
+the short-circuit of `&&`, `||` and `if`. The theorems take `NAME_ok = 1` as a hypothesis. Without it the
+truncated subtraction of the model could hide an underflow of the C code. Signed values below zero are not
+represented: a function that tests a negative argument (`cr_fits`: `r >= 0`) is outside what is proved.
+
+### Second guard: `cm_range`
+
+`std/core/memory.cx` `cm_range(length, offset, count)` is `offset <= length && count <= length - offset`,
+the range check of every copy and borrow of the core memory module. `range_safe` and `range_complete` in
+`corpus/guard.pf` prove that it answers 1 exactly when `offset + count <= length`. Nine broken versions are
+refused, one of them `offset + count <= length` (which can wrap). `SURVEY.md` lists what else in std and
+pkgs fits the subset, what does not, and why.
+
+### Division and the size guards
+
+`corpus/divmul.pf` defines `div` (repeated subtraction with fuel) and proves the law that makes a size guard
+readable: for `b >= 1`, `x <= a / b` exactly when `x * b <= a` (`div_le_mul`, `mul_le_div`). `corpus/sizes.pf`
+uses it for three more pieces of real code, each now a small function of integers in its own file so the
+translator can read it:
+
+- `mm_mul_fits` (std/mem/vec.cx, the guard of `mm_alloc_n`): answers 1 exactly when `count * size` fits;
+  safe and complete; seven broken versions refused, among them `count * size > MAX` (the product that wraps)
+  and a division by `count` instead of `size`;
+- `sya_ms_fits` (std/sys/aio.cx, the guard of every timer deadline and re-arm): `base + ms * 1000` fits;
+  safe and complete; five broken versions refused, among them `100` for `1000` (a unit mistake);
+- `cs_scr_total` (pkgs/crypto/scrypt.cx, the memory estimate of scrypt): when it does not answer 0, both
+  `(n + p) * blk` and `2 * blk + (n + p) * blk` stay inside the type; safe only; five broken versions refused.
+  Its preconditions are `blk >= 1`, `2 * blk <= MAX` and `n + p <= MAX`, which hold because `log2n <= 40`,
+  `r <= 2^24` and `r * p < 2^30` are checked first in `cs_scrypt_mem`; that check is read by a person.
+
+`mm_alloc_n`, `sy_aio_timer` and `cs_scrypt_mem` call these functions in place of the inline comparisons;
+the tests of scrypt and the aio core pass unchanged. The theorem for `cs_scr_total` is about the model's
+values; the `ok` term of the function lists the same conditions as the code's live operations.
+
+## What a next stage would need
+
+The subset now covers a pure function of integers. Most guards in std and pkgs read fields and buffers
+(`m->tx_len + 12 + plen > PX_MUX_TX_CAP`, `wlen - pos < clen + TAG`), have loops, or call other functions. A
+rough size for the first stage that reaches them (estimates, not measurements):
+
+- **Structs and fields:** a state is a record of numbers; a function takes the record and returns the changed one.
+  Translator: field read and write, `s->f += x`, a function call that is itself translated. About 400 lines
+  more in cfront. No kernel change. Contracts then state an invariant of the record (for `mg_buf`:
+  `0 <= len <= cap`, and `data` has `cap` bytes) and that each function keeps it. Cost: about 1 week for
+  `mg_buf` (`mg_append`, `mg_push`, `mg_reserve`) once the translator reads fields.
+- **Loops:** a loop is a recursive definition with an invariant and a measure written by a person; the
+  translator makes the verification conditions. About 600 lines more, plus the invariants per loop. Needed for
+  UTF-8 and base64 lengths, `mm_find`, the HPACK and yamux frame loops.
+- **Pointers and memory:** a heap as a map from address to byte, a block as base and size, non-overlap of
+  blocks as a hypothesis, loads and stores as map reads and writes. This is the large piece: a library of
+  map lemmas (about 1,500 to 3,000 lines of `.pf`), and the part of the translator for pointer arithmetic and
+  casts (about 800 lines). It also needs lists or finite maps in the kernel, which today has only `Nat`
+  built in; a general inductive type would add to the trusted part (about 300 lines of kernel).
+- **Bit operations and signed numbers:** `& | ^ << >>`, casts between widths, negative values: numbers become
+  pairs of a width and a residue, about 600 lines of translator and 1,000 lines of lemmas.
+- **Trusted part after all of it:** the translator grows from about 500 to about 2,500 lines, the kernel from
+  about 750 to about 1,000. Each is checked against cx's own arithmetic on edge values, as now.
+
+Order of value for the cost: structs and fields first (it reaches `mg_buf`, the mux and ssh frame state),
+then loops, then bit operations; pointers last, because the memory model is a large new assumption and most
+size bugs are caught by the arithmetic guards that this stage already covers. In the survey (SURVEY.md) five guards are
+proved; the next dozen need fields only.
