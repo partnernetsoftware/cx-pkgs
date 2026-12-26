@@ -62,6 +62,13 @@
 #pragma cx use sys.time
 #pragma cx use sys.io
 #pragma cx use mem.heap
+#pragma cx use sys.netraw
+#pragma cx use sys.dlcall
+#pragma cx use sys.dl
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <netinet/in.h>
+#endif
 
 enum {
     UNT_RING = 512,         /* frames queued for the guest */
@@ -75,7 +82,7 @@ enum {
     UNT_RETRIES = 12,       /* retransmissions without progress before giving up */
     UNT_LINGER_MS = 2000,   /* closed connection kept to re-ACK a retransmitted FIN */
     UNT_CONNECT_MS = 75000, /* host connect limit */
-    UNT_UDP_IDLE_MS = 60000,
+    UNT_UDP_IDLE_MS = 120000,
     UNT_DNS_IDLE_MS = 15000,
     UNT_UDP_BATCH = 32      /* datagrams taken from one socket per poll */
 };
@@ -90,6 +97,7 @@ typedef struct unt_cfg {
     uint32_t dns_up;         /* upstream resolver; 0: unt_host_dns() at unt_init */
     int dns_port;            /* upstream resolver port (53) */
     int flags;               /* UNT_F_* */
+    int ifindex;             /* host interface outgoing TCP/UDP leave through (unt_ifindex); 0: the routing table's */
     unsigned char guest_mac[6]; /* until the guest's first frame names its own */
     int fwd_n;               /* host forwards: host IP:port (host order) to guest port */
     uint32_t fwd_ip[UNT_FWD_MAX];
@@ -160,6 +168,103 @@ static void unt_p32(unsigned char *p, uint32_t v) {
 }
 static int unt_slt(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
 static int unt_sle(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
+
+/* ---- choosing the host interface ----
+   Outgoing TCP and UDP sockets can be tied to one interface (a Mac whose default route goes through a proxy that drops
+   UDP): IP_BOUND_IF on macOS, SO_BINDTOIFINDEX on Linux, IP_UNICAST_IF on Windows. IPv4 only, as the NAT is. The DNS
+   forwarder stays on the routing table's choice, and so do connections to the host's own loopback. */
+
+/* The index of interface NAME (or a decimal index), > 0; -ENODEV when there is none. Windows takes the number only
+   (Get-NetAdapter, ifIndex). */
+static int unt_ifindex_os(const char *name) {
+    long n = 0, i;
+    if (!name || !*name || strlen(name) > 63) return -ENODEV;
+    for (i = 0; name[i] >= '0' && name[i] <= '9' && n < 100000; i++) n = n * 10 + (name[i] - '0');
+    if (!name[i]) return n > 0 ? (int)n : -ENODEV;
+#if defined(__linux__)
+    {
+        char path[128];
+        unsigned char *d = 0;
+        int64_t len = 0;
+        if (strchr(name, '/') || name[0] == '.') return -ENODEV;
+        snprintf(path, sizeof path, "/sys/class/net/%s/ifindex", name);
+        if (sy_read_file(path, &d, &len, 32) != 0 || !d) return -ENODEV;
+        for (i = 0, n = 0; i < len && d[i] >= '0' && d[i] <= '9'; i++) n = n * 10 + (d[i] - '0');
+        free(d);
+        return n > 0 ? (int)n : -ENODEV;
+    }
+#elif defined(__APPLE__)
+    {
+        void *lib = sy_dlopen("/usr/lib/libSystem.B.dylib", sy_rtld_now());
+        unsigned int (*fn)(const char *) = 0;
+        if (lib) fn = (unsigned int (*)(const char *))sy_dlsym(lib, "if_nametoindex");
+        if (!fn) return -ENOSYS;
+        n = (long)fn(name);
+        return n > 0 ? (int)n : -ENODEV;
+    }
+#else
+    return -ENODEV;
+#endif
+}
+
+int unt_ifindex(const char *name) { return unt_ifindex_os(name); }
+
+static int unt_ifbind(int fd, int ifindex) {
+#if defined(__linux__)
+    int v = ifindex;
+    return setsockopt(fd, 1 /* SOL_SOCKET */, 62 /* SO_BINDTOIFINDEX */, &v, sizeof v) ? -errno : 0;
+#elif defined(__APPLE__)
+    int v = ifindex;
+    return setsockopt(fd, 0 /* IPPROTO_IP */, 25 /* IP_BOUND_IF */, &v, sizeof v) ? -errno : 0;
+#else
+    unsigned u = (unsigned)ifindex; /* IP_UNICAST_IF takes the index in network byte order */
+    unsigned v = (u >> 24) | ((u >> 8) & 0xff00u) | ((u << 8) & 0xff0000u) | (u << 24);
+    return sy_sock_setopt(fd, 0 /* IPPROTO_IP */, 31 /* IP_UNICAST_IF */, (int)v);
+#endif
+}
+
+/* sy_tcp_connect_start for an IPv4 address, tied to interface IFINDEX before the SYN leaves. */
+static int unt_connect_if(const sy_addr_t *a, int ifindex, int *inprog) {
+    unsigned char sa[16];
+    int fd, r;
+    *inprog = 0;
+#ifdef _WIN32
+    if (sy_sa_inet4(sa, (int)sizeof sa, a->ip, a->port) < 0) return -EINVAL;
+    fd = sy_sock_open(sy_sock_num(SY_SN_AF_INET4), sy_sock_num(SY_SN_SOCK_STREAM));
+    if (fd < 0) return fd;
+#else
+    memset(sa, 0, sizeof sa);
+#ifdef __APPLE__
+    sa[0] = 16;
+    sa[1] = AF_INET;
+#else
+    sa[0] = AF_INET;
+#endif
+    sa[2] = (unsigned char)(a->port >> 8);
+    sa[3] = (unsigned char)a->port;
+    memcpy(sa + 4, a->ip, 4);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -errno;
+#endif
+    r = sy_fd_nonblock(fd, 1);
+    if (!r) r = unt_ifbind(fd, ifindex);
+    if (!r) {
+#ifdef _WIN32
+        r = sy_sock_connect(fd, sa, 16);
+#else
+        r = connect(fd, (const struct sockaddr *)sa, 16) ? -errno : 0;
+#endif
+        if (r == -EINPROGRESS || r == -EAGAIN || r == -EWOULDBLOCK || r == -EINTR) {
+            *inprog = 1;
+            r = 0;
+        }
+    }
+    if (r) {
+        sy_close(fd);
+        return r;
+    }
+    return fd;
+}
 
 static long unt_ms(void) { return (long)(sy_mono_ns() / 1000000); }
 
@@ -808,7 +913,7 @@ static void unt_tcp_open(unt_nat *u, uint32_t gip, int gport, uint32_t dip, int 
     t->g2h = (unsigned char *)mm_alloc(UNT_BUF);
     if (t->h2g && t->g2h) {
         unt_addr(&a, hip, hport);
-        t->fd = sy_tcp_connect_start(&a, &inprog);
+        t->fd = u->c.ifindex && a.ip[0] != 127 ? unt_connect_if(&a, u->c.ifindex, &inprog) : sy_tcp_connect_start(&a, &inprog);
     }
     if (t->fd < 0) {
         t->fd = -1;
@@ -1106,6 +1211,10 @@ static unt_udp *unt_udp_bind(unt_nat *u, uint32_t gip, int gport, int dns) {
     sy_addr_any(&a, SY_AF_INET4, 0);
     b->fd = sy_udp_bind(&a);
     if (b->fd < 0) return 0;
+    if (u->c.ifindex && !dns && unt_ifbind(b->fd, u->c.ifindex) < 0) { /* the interface went away: send nothing by another one */
+        sy_close(b->fd);
+        return 0;
+    }
     sy_fd_nonblock(b->fd, 1);
     b->used = 1;
     b->gip = gip;

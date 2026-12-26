@@ -198,6 +198,9 @@ cxemu-lab --cxemu ./cxemu --restore SNAPSHOT-DIR --app ./myapp ...       # fork 
 - `--app SRC[:DEST]` copies a host file into the guest (mode 0755, default `/opt/app/<name>`);
   files above 384 KiB are sent in parts and joined. Use `exec` to unpack a release package there.
   Read results with `read_file`, terminal output with `exec` / `serial_log`.
+- `--net user,ifname=IF` sends the guest's TCP and UDP out through host interface IF (`en1` on a Mac, `wlan0` on
+  Linux, the interface index on Windows), for a host whose default route does not carry UDP. One guest UDP port keeps one
+  outside port for every destination, for 120 s after its last datagram. The DNS forwarder follows the routing table.
 - `--host-net` is `--net user,hostloop`: the guest reaches the host's 127.0.0.1 at 10.0.2.2, so a
   test web server or SOCKS5 hop listening on the host loopback works, and the host can stop and
   start it while the guest runs. The guest does not need a GitHub login or the internet.
