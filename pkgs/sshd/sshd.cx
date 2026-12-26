@@ -43,6 +43,7 @@ enum {
     SSHD_MAX_SESS = 8,
     SSHD_MAX_FWD = 8,            /* forwarded connections of one login */
     SSHD_FWD_BUF = 8192,
+    SSHD_FWD_DRAIN_MS = 10000,   /* after the peer closed a forward: time to write what it sent to the target */
     SSHD_MAX_KEYS = 64,
     SSHD_BUF = 16384,
     SSHD_STDIN_CHUNK = 4096,     /* a write to a child's stdin pipe may block on Windows when the pipe is full: keep it small */
@@ -101,6 +102,8 @@ typedef struct {
     int fd;                      /* the connection to the target, -1 */
     int connecting;
     long born;                   /* when the connect started */
+    int draining;                /* the peer closed the channel: what it sent is still written to the target, until drain_by */
+    long drain_by;
     int shut;                    /* the peer sent EOF and our side of the socket is shut for writing */
     int sent_eof;                /* the target closed and we told the peer */
     unsigned char ib[SSHD_FWD_BUF];   /* channel -> target */
@@ -566,8 +569,9 @@ static int readable(int fd) {
    parses it (a dotted quad or an IPv6 literal, or "localhost" = 127.0.0.1; no names, no 127.1 or 2130706433 forms,
    no zone), an IPv4-mapped IPv6 address becomes the IPv4 one, and rules and request meet as binary addresses.
    "*" matches any address except the special ones (this host 0/8, loopback, link-local 169.254/16 and fe80::/10, with
-   the cloud metadata addresses, multicast and reserved 224+, ::, ::1, ff00::/8, fd00:ec2::254): those only by an
-   entry that names them. */
+   multicast and reserved 224+, ::, ::1, ff00::/8, and the host services of clouds: 100.100.100.200, 192.0.0.192,
+   168.63.129.16, fd00:ec2::254, fd00:ec2::23, fd20:ce::254): those only by an entry that names them. Note that "*"
+   does include this host's own non-loopback addresses, so a service bound to 0.0.0.0 can be reached through them. */
 static int fwd_canon(const char *host, sy_addr_t *a) {
     long n = tx_len(host, 64), k;
     if (n <= 0 || n > 45) return -1;
@@ -588,10 +592,17 @@ static int fwd_canon(const char *host, sy_addr_t *a) {
 }
 
 static int fwd_special(const sy_addr_t *a) {
-    static const unsigned char meta6[16] = {0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54};
+    static const unsigned char meta6[16] = {0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54};   /* AWS metadata */
+    static const unsigned char dns6[16] = {0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x23};    /* AWS DNS */
+    static const unsigned char gcp6[16] = {0xfd, 0x20, 0x00, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54};    /* GCP metadata */
     static const unsigned char zero[16] = {0};
-    if (a->family == SY_AF_INET4) return a->ip[0] == 0 || a->ip[0] == 127 || (a->ip[0] == 169 && a->ip[1] == 254) || a->ip[0] >= 224;
-    if (mm_same(a->ip, zero, 16) || mm_same(a->ip, meta6, 16)) return 1;
+    if (a->family == SY_AF_INET4) {
+        if (a->ip[0] == 0 || a->ip[0] == 127 || (a->ip[0] == 169 && a->ip[1] == 254) || a->ip[0] >= 224) return 1;
+        /* host services of clouds: Alibaba metadata, Oracle, Azure wireserver */
+        return (a->ip[0] == 100 && a->ip[1] == 100 && a->ip[2] == 100 && a->ip[3] == 200) || (a->ip[0] == 192 && a->ip[1] == 0 && a->ip[2] == 0 && a->ip[3] == 192)
+            || (a->ip[0] == 168 && a->ip[1] == 63 && a->ip[2] == 129 && a->ip[3] == 16);
+    }
+    if (mm_same(a->ip, zero, 16) || mm_same(a->ip, meta6, 16) || mm_same(a->ip, dns6, 16) || mm_same(a->ip, gcp6, 16)) return 1;
     if (mm_same(a->ip, zero, 15) && a->ip[15] == 1) return 1;                       /* ::1 */
     return (a->ip[0] == 0xfe && (a->ip[1] & 0xc0) == 0x80) || a->ip[0] == 0xff;      /* fe80::/10, multicast */
 }
@@ -687,7 +698,12 @@ static int fwd_open(sshd_t *d, sshd_conn_t *c, px_ssh_chan_t *ch) {
 
 static void fwd_pump(sshd_t *d, sshd_conn_t *c, sshd_fwd_t *f) {
     px_ssh_chan_t *ch = px_ssh_get_channel(&c->ssh, f->lid);
-    if (!ch || ch->state == PX_SSH_CH_CLOSED || ch->peer_closed) { fwd_free(c, f); return; }
+    if (!ch) { fwd_free(c, f); return; }
+    if ((ch->state == PX_SSH_CH_CLOSED || ch->peer_closed) && !f->draining) {   /* a client may write and close at once: write out what is held */
+        f->draining = 1;
+        f->drain_by = sy_now_ms() + SSHD_FWD_DRAIN_MS;
+    }
+    if (f->draining && sy_now_ms() > f->drain_by) { fwd_free(c, f); return; }
     if (f->connecting) {
         sy_pollfd_t p;
         long err = 0;
@@ -711,6 +727,8 @@ static void fwd_pump(sshd_t *d, sshd_conn_t *c, sshd_fwd_t *f) {
         else if (w == -EAGAIN || w == -EINTR) break;
         else { fwd_free(c, f); return; }
     }
+    if (f->draining && f->shut && f->ib_off >= f->ib_len) { fwd_free(c, f); return; }   /* everything the peer sent is written */
+    if (f->draining) return;   /* nothing can go back on a closed channel */
     /* target -> channel */
     if (f->ob_off >= f->ob_len && !f->sent_eof) {
         long room = px_ssh_chan_send_room(&c->ssh, f->lid);

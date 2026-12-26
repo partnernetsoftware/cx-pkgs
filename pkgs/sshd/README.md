@@ -50,9 +50,12 @@ address literal (IPv6 bare or in brackets), `localhost` (= 127.0.0.1) or `*`. Ru
 binary addresses, never as text: the host the client sends must parse as an address literal (no names, no `127.1`, no
 `2130706433`, no zone id), `::ffff:a.b.c.d` is the IPv4 address a.b.c.d, and it must equal an entry. `*` matches every address
 except the special ones: this host `0.0.0.0/8`, loopback, link-local (`169.254.0.0/16`, which holds the cloud metadata
-address, and `fe80::/10`), multicast and reserved `224.0.0.0+`, `::`, `::1`, `ff00::/8` and `fd00:ec2::254`; those are allowed
-only by an entry that names them. A target that is not allowed is refused when the channel opens ("administratively
+address, and `fe80::/10`), multicast and reserved `224.0.0.0+`, `::`, `::1`, `ff00::/8`, and the host services of clouds (`100.100.100.200`,
+`192.0.0.192`, `168.63.129.16`, `fd00:ec2::254`, `fd00:ec2::23`, `fd20:ce::254`); those are allowed only by an entry that
+names them. Note that `*` does include this host's own non-loopback addresses: a service bound to `0.0.0.0` can be reached
+through them. A target that is not allowed is refused when the channel opens ("administratively
 prohibited") and never dialled. Names are not looked up: give IP addresses in the rules and in `-L`. At most 8 forwarded
-connections per login; one that is not connected within `cfg.fwd_connect_ms` (10 s) is closed. Remote forwarding (`-R`,
+connections per login; one that is not connected within `cfg.fwd_connect_ms` (10 s) is closed. A client that writes and closes at once (Go's x/crypto does) still gets everything it sent written to the target (up to 10 s
+for a slow one). Remote forwarding (`-R`,
 `tcpip-forward`) stays refused. In px, `cfg.fwd_check` carries the decision; without it session mode refuses direct-tcpip
 and tunnel mode (no session) is unchanged.
