@@ -17,6 +17,7 @@ cx apps/cxsed/cxsed.cx -o cxsed
 | `-e script` | Add a script piece; consecutive `-e` pieces are joined with a newline |
 | `-f file` | Add the script in `file` (`-` is standard input) |
 | `-E` | EREs instead of BREs (`-r` is accepted as the same option) |
+| `-i[SUFFIX]` | Edit the files in place (a GNU extension): the output of each file goes to a new file that replaces it; line numbers and `$` count per file; with SUFFIX the old file is kept under its name plus SUFFIX (a `*` in SUFFIX stands for the base name) |
 
 Options may be grouped (`-ne p`). File operands are read in order; `-` is standard input,
 and with no operands standard input is read. A file that cannot be read is reported and
@@ -111,7 +112,7 @@ standard (`a i q r =` take one address; `: }` and comments none).
 - Caps (going over them is an error): 256 distinct `w` files, line numbers up to 10^12, and
   `s` number flags up to 10^9.
 - Not implemented: multibyte locales (bytes are characters), and GNU extensions such as
-  `0,/re/`, `addr,+N`, `first~step`, `e`, `F`, `z`, `Q`, `q exit-code`, `-i`, `-s`,
+  `0,/re/`, `addr,+N`, `first~step`, `e`, `F`, `z`, `Q`, `q exit-code`, `-s`,
   `\U`/`\L` in replacements, and comments after a command on the same line.
 
 ## Verification

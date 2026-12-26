@@ -267,6 +267,7 @@ cxsh does not answer "not supported" for Unix features on Windows; it implements
 - Signals: `kill` ends a process with status 128+SIG and the job table reports `Killed (SIGKILL)`; other cxsh processes get catchable signals through a mailbox in the temp directory (`cxsh-sig/`), which runs their traps.
 - `ulimit`: soft and hard limits kept by the shell; `-v` and `-t` are enforced on children through a Job Object.
 - Symbolic links through the native link call.
+- Ordinary commands: when `PATH` has no program of that name, the shell runs the `cxbox` applet of that name (`seq wc head tail tr cut uniq cp mv env xargs date od diff cmp stat which mktemp tac rev uname ...`), or the tool of this repository that does the job (`grep egrep sed find sort awk tar pax` = `cxgrep cxsed cxfind cxsort cxawk cxpax`), found beside the shell or on `PATH`. This holds on every system, so a script gives the same output on a bare Windows machine; a program on `PATH` always wins.
 - FIFOs: the `mkfifo` builtin makes a marker file, and redirects to it meet on a named pipe (reader listens, writer connects). `[ -p ]` and FIFOs shared with other programs are still open.
 
 Known breaks, each with its plan (std or pkgs, base gaps go to the base team):
