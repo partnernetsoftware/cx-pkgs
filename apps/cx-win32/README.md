@@ -26,7 +26,9 @@ A pass here is evidence, not proof. So the layer never answers a call it does no
 - an unimplemented function, flag, information class or option ends the run with
   `cx-win32: unimplemented DLL!Name` (or the argument value) and exit status 125;
 - `W32_UNK=FILE` collects those names, one a line, over a whole test run;
-- `W32_TRACE=1` prints every call with its arguments and result;
+- `W32_TRACE=1` prints every call with its arguments and result; `W32_TRACE=/path` writes them to
+  `/path.<pid>`, one file per process and one whole line per call with a time and the thread, which is
+  what a program of several processes needs;
 - `W32_SURVEY=1` is for finding out what a new program needs: an unimplemented function is
   named, fails with error 120 and the run goes on to the next one. The result of such a run
   means nothing: it ends with status 125 however the program ended, unless it crashes first.
@@ -460,6 +462,11 @@ These are the places where a pass here can still fail on Windows, or the reverse
   started from the same shell job, not every program of the console. A process group made with
   `CREATE_NEW_PROCESS_GROUP` is a host process group and starts with Ctrl+C ignored.
   Line input, echo and processed input of `SetConsoleMode` are the host terminal's settings.
+- A process that ends without closing a connected TCP socket resets the connection, as Windows does
+  (measured, `pkgs/win/check-socket-exit-close.cx`): at its own end, and when another process terminates
+  it (through `pidfd_getfd`, which the host allows for a descendant; elsewhere the connection ends the
+  host's way, cleanly when nothing was unread). A process that crashes on a host signal is not covered.
+  A reset connection stays reset: every later `recv` fails with `WSAECONNRESET`.
 - Sockets: `SO_REUSEADDR` needs the option on both sockets to share a port; a job's process
   memory limit is an address-space limit (stricter than a commit limit).
 - Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
