@@ -48,6 +48,7 @@ between two runs.
 | F29 | On the default backend (x86_64) every `float` operation converts both operands from double and the result back: `a * 0.5f + 1.0f` is two operations and nine conversions, and runs 4 times slower than the same line in `double`. Tape does it as unoptimized C does. The values are right | slow |
 | F30 | The default backend for x86_64 refuses a program with more than 256 struct types ("type-capacity", no file, no name); arm64 and Tape take them. cxbun reached it at part 33 | refused |
 | F31 | Two modules may not use each other, and a module may not declare a function that another defines: code that calls both ways needs a function pointer handed over at run time, or one module | language |
+| F32 | Tape refuses a source file of about a megabyte: cxbun's own check (10,500 lines, 2,300 cases) builds on the default backend and is refused by `--via-tape` with "unresolved branch target" or ".str: invalid data record or data limit" | open: cx 0.5.150, 0.5.152 and 0.5.154, x86_64 and arm64 |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -1630,6 +1631,66 @@ with a namespace, `::picker()`, the `::view-transition-*()` functions; 120 more 
 - No compiler problem met this part. The Windows x86_64 build passes with the count
   of struct types unchanged.
 
+The fifty-fourth part, `rgb()` and `hsl()` whose alpha is not resolved (`UnresolvedColor`
+of `properties/custom.rs`; 70 lines in `bun/color.cx`, 50 in `bun/csstl.cx`). 30,000
+random sheets with such colours (3.1 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.44 s | 1.38 s | 0.77 s | 0.34 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 ucolor > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.9 times unoptimized C and 4.2 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. It is the widest
+  gap of the CSS parts. In instructions on the first 3,000 sheets: 1,813 million for
+  cx, 1,951 million through Tape, 484 million for `gcc -O2`, 3.7 times.
+- Counted apart, the gap grows with the share of `float` work: 3.4 times on the 1,381
+  sheets with plain channels, 3.7 times on the 515 with `calc()` and 4.0 times on the
+  1,104 with a relative colour, which converts its origin between colour spaces. That
+  agrees with F29 (a `float` operation on the default backend goes through `double`)
+  but does not prove it: no single function stands out, and Tape, which F29 does not
+  touch, runs 8% more instructions and still finishes 4% sooner.
+- Bun's own tests passing rise from 1,050 to 1,055 of 1,065. Of 75 sheets written by
+  hand before the port, 74 gave Bun's bytes at the first build and one is not ported
+  (a `url()` beside the colour); of 260,000 random sheets none differed, at the first
+  run.
+- The colour module keeps its readers `static`, so the token-list module could not
+  read three channels and stop at the `/`. The port adds one function to the colour
+  module that does only that. A module cannot hand out a group of its internals to
+  one other module; it is all callers or none.
+- One struct member more (three channels in the token item), no new struct type
+  (F30). The Windows x86_64 build passes.
+- No compiler problem met this part.
+
+The fifty-fifth part, style rules inside style rules (`NestedRuleParser` of
+`css_parser.rs`, `rules/style.rs`, `rules/nesting.rs`; 190 lines in `bun/cssrule.cx`,
+54 in `bun/cssel.cx`). 30,000 random sheets with nesting (2.6 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.68 s | 0.77 s | 0.46 s | 0.28 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 nest > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.5 times unoptimized C and 2.4 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. In instructions
+  on the first 3,000 sheets: 1,418 million for cx, 1,483 million through Tape, 540
+  million for `gcc -O2`, 2.6 times. It is the narrowest gap of the late CSS parts:
+  these sheets are mostly structure and short declarations, with little number work.
+- Bun's own tests passing rise from 1,055 to 1,059 of 1,065. Of 124 sheets written by
+  hand before the port, 112 gave Bun's bytes at the first build and 12 are not ported;
+  of 260,000 random sheets none differed, at the first run. The port follows
+  upstream's three passes (read, minify, write) function by function, and that is
+  what made a first run without a difference possible.
+- The reader of a rule list calls itself for the block of a style rule and swaps the
+  list it fills in and out of the sheet by hand, member by member, before and after. cx has no way to say "this group of members, saved for the length of this
+  call"; a struct member that is itself a struct would do it, but costs a struct type,
+  and none is left on Windows x86_64 until v0.5.155 (F30).
+- Four members more in the sheet, one rule kind, no new struct type. The Windows
+  x86_64 build passes.
+- No compiler problem met this part.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -2587,3 +2648,32 @@ set once when a sheet is opened. The cost is small and real: the sheet travels a
 because the lower module cannot name the type of a declaration. A rule that modules
 form a tree is a fair rule; a way to declare "this function is defined in a module
 that uses me" would keep it and remove the pointer.
+
+## F32. Tape refuses a very large source file
+
+`apps/cxbun/tests/check-cxbun.cx` is one file of 10,500 lines and about a megabyte, most
+of it string literals: the 2,300 cases with the text Bun wrote for each. The default
+backend builds and runs it. Through Tape it is refused:
+
+    $ cx build --via-tape apps/cxbun/tests/check-cxbun.cx -o check
+    REFUSE x64-lower: unresolved branch target L13889
+    cx: CXM-tape-unsupported lowerer rejected tape for target=lnx/x86_64
+
+That is the file as it stood after part 53 (917 KB). With the cases of parts 54 and 55
+added (997 KB) the message changes:
+
+    REFUSE x64-lower: line 450203: .str: invalid data record or data limit
+    REFUSE a64-lower: line 449198: .str: invalid data record or data limit     (-b lnx/arm64)
+
+Seen with cx 0.5.150, 0.5.152 and 0.5.154. The smaller check of the CSS parts
+(`check-cxbun-css.cx`) and cxbun itself (2 MB of binary) build through Tape, so it is the
+size of this one file, in labels and in string data, and not a construct in it. Which
+size is the limit has not been measured, and there is no small case yet: the file is the
+case. The first message names no source line and neither says which limit was met, so
+the only way to find it is to cut the file in halves.
+
+It went unseen at least since part 53, because the pre-push script looked for lines with
+"FAIL" and a refused build prints none. So this check runs on the default backend only
+for now. cxbun itself built with `--via-tape` is still compared by hand each part: for
+part 55 it passes the same 1,059 of Bun's CSS tests and writes the same bytes as the
+default build on 30,000 random sheets.
