@@ -50,7 +50,7 @@ between two runs.
 | F31 | Two modules may not use each other, and a module may not declare a function that another defines: code that calls both ways needs a function pointer handed over at run time, or one module | language |
 | F32 | Tape takes at most about 8,192 data records in a program (8,171 different string literals are refused, ".str: invalid data record or data limit") and refuses one `&&` chain of 66 terms ("unresolved branch target"); the default backend builds both. cxbun's own check met both | open: cx 0.5.150 to 0.5.155, x86_64 and arm64; cc plans v0.5.157 |
 | F33 | The default backend for arm64 takes at most 4,095 pointers to string literals in initialised arrays in a whole program ("arm64 reject at merged:N near ...", no limit named); x86_64 and Tape take more. cxbun's case generator met it at part 54 | open: cx 0.5.152 and 0.5.155, lnx/arm64 and osx/arm64 |
-| F34 | The default backend for arm64 refuses cxbun's check file once it passes about 1 MB of source ("arm64 rt reject i=0 name=strstr ... slen=533244"); which limit is hit is not found. The cases from part 56 on are a check file of their own | open: cx 0.5.152 and 0.5.155, lnx/arm64 |
+| F34 | The default backend for arm64 refuses cxbun's check file once it passes about 1 MB of source ("arm64 rt reject i=0 name=strstr ... slen=533244"); which limit is hit is not found. The cases from part 56 on are a check file of their own | open: cx 0.5.152 to 0.5.156, lnx/arm64; cc plans equal limits for the arm64 targets in v0.5.158 |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -1719,6 +1719,30 @@ random sheets with such rules (1.8 MB), cx 0.5.150:
   build passes.
 - No compiler problem met this part.
 
+The fifty-seventh part, `@counter-style` (`rules/counter_style.rs`; 39 lines added to
+`bun/cssrule.cx`). 30,000 random sheets with such rules (3.3 MB), cx 0.5.150:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 0.45 s | 0.45 s | 0.28 s | 0.15 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 77 30000 counter > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.0 times optimized C on the default backend, best of
+  seven runs, three times over; all four builds give the same bytes. In instructions
+  on the first 3,000 sheets: 628 million for cx, 657 million through Tape, 207 million
+  for `gcc -O2`, 3.0 times.
+- Bun's own tests passing rise from 1,061 to 1,063 of 1,065. Of 60 sheets written by
+  hand before the port, 57 gave Bun's bytes at the first build and 3 are not ported;
+  none of 260,000 random sheets differed, from the first run on.
+- The part is 39 lines because the block reader of `@page` margin rules and the
+  declaration writer were there to use: one flag beside the other at-rules, one rule
+  kind, one writer arm.
+- The generator's lists for this mode are packed strings from the start (F33), and
+  the pre-push script now builds the tools for arm64 as well.
+- No new struct type. The Windows x86_64 build passes.
+- No compiler problem met this part.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -2791,6 +2815,10 @@ lines) stopped building for lnx/arm64 on the default backend:
   it, taken here: the cases from part 56 on are in a second check file,
   `tests/check-cxbun-css2.cx`, with copies of four small helper functions, and new
   groups go there. The first file is left to stay under what it is today.
+- Retested with the public cx 0.5.156: the file of 1,046,787 bytes (part 56's cases
+  in it) is still refused for lnx/arm64 and win/arm64 and builds for osx/arm64; the
+  file after the split, 1,000,192 bytes, builds for lnx/arm64. So on lnx/arm64 the
+  limit lies between those two sizes of this source.
 - For cc: a refusal that names the table and its limit (as planned for F30, F32 and
   F33) would have made this a two-minute matter. This is the fourth fixed limit of one
   backend that cxbun has met.
