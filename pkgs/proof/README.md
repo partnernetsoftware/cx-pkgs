@@ -311,3 +311,5 @@ Order of value for the cost: structs and fields first (it reaches `mg_buf`, the 
 then loops, then bit operations; pointers last, because the memory model is a large new assumption and most
 size bugs are caught by the arithmetic guards that this stage already covers. In the survey (SURVEY.md) five guards are
 proved; the next dozen need fields only.
+
+A term nested more than 2000 calls deep, as text or during reduction, is refused with `term too deep`.
