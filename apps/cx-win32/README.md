@@ -476,6 +476,9 @@ These are the places where a pass here can still fail on Windows, or the reverse
   memory limit is an address-space limit (stricter than a commit limit).
 - `GetComputerNameEx` answers from the host's node name: the part before the first dot is the DNS host
   name, the rest the domain; the NetBIOS name is the host name in upper case, 15 characters at most.
+- Handing a socket to another process (`WSADuplicateSocketW`) needs `pidfd_open` and `pidfd_getfd`.
+  Where the host refuses them (systemd-nspawn's default seccomp filter), the program ends with a message
+  that names the syscall; `systemd-nspawn --system-call-filter=pidfd_getfd` allows it.
 - Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
   that keys files by process id can meet a stale one. `wincheck` gives every check its own
   temp directory for this reason.
