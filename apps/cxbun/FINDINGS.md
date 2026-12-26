@@ -49,6 +49,7 @@ between two runs.
 | F30 | The default backend for x86_64 refuses a program with more than 256 struct types ("type-capacity", no file, no name); arm64 and Tape take them. cxbun reached it at part 33 | refused |
 | F31 | Two modules may not use each other, and a module may not declare a function that another defines: code that calls both ways needs a function pointer handed over at run time, or one module | language |
 | F32 | Tape takes at most about 8,192 data records in a program (8,171 different string literals are refused, ".str: invalid data record or data limit") and refuses one `&&` chain of 66 terms ("unresolved branch target"); the default backend builds both. cxbun's own check met both | open: cx 0.5.150 to 0.5.155, x86_64 and arm64; cc plans v0.5.157 |
+| F33 | The default backend for arm64 takes at most 4,095 pointers to string literals in initialised arrays in a whole program ("arm64 reject at merged:N near ...", no limit named); x86_64 and Tape take more. cxbun's case generator met it at part 54 | open: cx 0.5.152 and 0.5.155, lnx/arm64 and osx/arm64 |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -2695,3 +2696,43 @@ It went unseen at least since part 53, because the pre-push script looked for li
 for now. cxbun itself built with `--via-tape` is still compared by hand each part: for
 part 55 it passes the same 1,059 of Bun's CSS tests and writes the same bytes as the
 default build on 30,000 random sheets.
+
+## F33. 4,095 string pointers in arrays on arm64, and no more
+
+`apps/cxbun/tools/gen-css-cases.cx` makes random style sheets from lists of pieces, each
+list a `static const char *const names[] = { "a", "b", ... }` inside the function that
+uses it. With the lists of parts 54 and 55 the default backend for arm64 refused the
+file, at a list that part 53 had added and that had built until then:
+
+    $ cx build -b lnx/arm64 apps/cxbun/tools/gen-css-cases.cx -o gen
+    cx: arm64 reject at merged:3965 near '"::after", ":-webkit-foo", ":-moz-foo", "::-webk'
+    cx: CXM-legacy-reject target=lnx/arm64
+
+A generated program shows the limit: one function with one such array of N strings.
+
+| N | default, lnx/arm64 and osx/arm64 | default, lnx/x86_64 | `--via-tape`, lnx/arm64 |
+| --- | --- | --- | --- |
+| 4,095 | builds | builds | builds |
+| 4,096 | refused | builds | builds |
+| 2 arrays of 2,048 | refused | builds | builds |
+
+- The count is over the whole program, not one array: 200 arrays of 20 are refused
+  where 100 of 20 build. 5,000 different string literals passed to a function build, so
+  it is the pointers in initialised data that are counted, 4,096 of them, which looks
+  like a fixed table. Seen with cx 0.5.152 and 0.5.155.
+- The message points into the merged source at the place where the table ran over,
+  which is some list that is not at fault, and names neither the limit nor the count.
+  Removing that list would only move the message to the next one.
+- It reached CI and not the desk: the pre-push script cross-built cxbun for the six
+  targets but not its tools, and the generator is built by the check on each target.
+  The script builds the tools for arm64 now.
+- Way around it, taken here: the lists of the newest modes are one string each, the
+  items parted by line ends, with two small functions to count the items and to add one
+  (`gs_pkn`, `gs_pk`). The generator writes the same bytes as before for every mode and
+  seed tried, so the stored case files stand. Lists of new modes should be written
+  this way until the limit is gone.
+- With F30 (256 struct types, x86_64 default) and F32 (8,192 data records and 65 `&&`
+  terms, Tape) this is the third fixed table a growing cxbun has run into, each on one
+  backend only and each reported without its number. A program that fits one backend
+  and not another is the cost; one shared set of limits, with messages that say
+  "limit N, have M", would remove most of it.
