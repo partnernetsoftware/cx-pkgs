@@ -18,8 +18,10 @@
  *   - Hard frame payload cap (PX_MUX_MAX_FRAME = 32768) -> oversized frame terminates session.
  *   - Hard window cap (PX_MUX_MAX_WIN = 262144) & 31-bit overflow guard -> excess credit/data
  *     exceeding peer window terminates stream/session with protocol error.
- *   - Half-open & half-closed streams with no data or window update for PX_MUX_HALF_OPEN_MS
- *     (default 10000) are reaped in px_mux_tick().
+ *   - px_mux_tick() reaps a stream whose open was not answered for PX_MUX_HALF_OPEN_MS
+ *     (default 10000), and a half-closed stream on which nothing moved for
+ *     PX_MUX_HALF_CLOSED_MS (default 300000; the owner sets its own idle time with
+ *     px_mux_set_half_closed).
  *   - Pure cx, zero libc, zero #include, zero platform #if.
  */
 #pragma cx module mux
@@ -42,7 +44,8 @@ enum {
     PX_MUX_STREAM_BUF       = 65536,    /* Per-stream local RX buffer (lazily allocated) */
     PX_MUX_TX_CAP           = 131072,   /* Session wire TX buffer */
     PX_MUX_RX_CAP           = 65536,    /* Session wire RX reassembly buffer */
-    PX_MUX_HALF_OPEN_MS = 10000,    /* Reap streams stuck half-open/half-closed */
+    PX_MUX_HALF_OPEN_MS = 10000,    /* Reap streams whose open was not answered */
+    PX_MUX_HALF_CLOSED_MS = 300000, /* Reap half-closed streams on which nothing moves */
     PX_MUX_KEEPALIVE_MS = 30000,
 
     /* Yamux v0 frame types & flags */
@@ -94,7 +97,8 @@ typedef struct {
     long recv_win;         /* credit granted to peer not yet received */
     long rx_consumed;      /* bytes consumed locally since last WindowUpdate (or total for smux2) */
     long rx_total_read;    /* cumulative bytes read by local consumer (for smux2 UPD) */
-    long state_since_ms;   /* monotonic timestamp when entering SYN_SENT / HALF_* */
+    long state_since_ms;   /* the last movement: the state's start, a data byte in either
+                              direction or a window update of the peer, whichever is latest */
     unsigned char *rx;     /* PX_MUX_STREAM_BUF */
     long rx_off;
     long rx_len;
@@ -117,6 +121,7 @@ typedef struct {
     int rx_paused;         /* 1 when conn_buf_bytes reached max_conn_buf */
     long max_win;          /* default PX_MUX_MAX_WIN */
     long half_open_ms;     /* default PX_MUX_HALF_OPEN_MS */
+    long half_closed_ms;   /* default PX_MUX_HALF_CLOSED_MS */
     long keepalive_ms;     /* default PX_MUX_KEEPALIVE_MS */
     long last_activity_ms;
     long last_ping_ms;
@@ -301,6 +306,7 @@ int px_mux_init(px_mux_t *m, int kind, int is_server, long now_ms) {
     m->max_conn_buf = PX_MUX_DEF_CONN_BUF;
     m->max_win = PX_MUX_MAX_WIN;
     m->half_open_ms = PX_MUX_HALF_OPEN_MS;
+    m->half_closed_ms = PX_MUX_HALF_CLOSED_MS;
     m->keepalive_ms = PX_MUX_KEEPALIVE_MS;
     m->last_activity_ms = now_ms;
     m->last_ping_ms = now_ms;
@@ -349,7 +355,15 @@ void px_mux_set_limits(px_mux_t *m, int max_streams, long max_win, long half_ope
         }
     }
     if (max_win >= 4096 && max_win <= PX_MUX_MAX_WIN) m->max_win = max_win;
-    if (half_open_ms > 0) m->half_open_ms = half_open_ms;
+    if (half_open_ms > 0) { m->half_open_ms = half_open_ms; m->half_closed_ms = half_open_ms; }
+}
+
+/* How long a half-closed stream may stay without any movement.  One direction has ended and
+ * the other is waiting for something: a target that answers late is the common case, so the
+ * owner gives the idle time of its connections here.  The limit of an open that is not
+ * answered (half_open_ms) is another matter and stays short. */
+void px_mux_set_half_closed(px_mux_t *m, long ms) {
+    if (m && ms > 0) m->half_closed_ms = ms;
 }
 
 void px_mux_set_conn_buf(px_mux_t *m, long max_conn_buf) {
@@ -936,11 +950,16 @@ long px_mux_take_tx(px_mux_t *m, unsigned char *out, long cap) {
     return take;
 }
 
-/* Reap half-open (SYN_SENT) and half-closed (HALF_LOC / HALF_REM) streams on which nothing
- * has moved for half_open_ms: the time counts from the last data byte in either direction,
- * the last window update of the peer, or the state's start, whichever is latest, and it does
- * not run while received bytes wait to be read. (It counted from the state's start alone,
- * which cut an upload that went on after the other direction had ended.) Also emit periodic keepalive Ping/NOP frames. Returns count of timed-out streams reaped. */
+/* Reap streams on which nothing has moved for too long: a stream whose open was not answered
+ * after half_open_ms, a half-closed stream (HALF_LOC / HALF_REM) after half_closed_ms.  The
+ * time counts from the last data byte in either direction, the last window update of the
+ * peer, or the state's start, whichever is latest.  It does not run while received bytes wait
+ * to be read here, nor while this side waits for the peer's window: both are a slow reader,
+ * at this end or the other, and not silence.  (It counted from the state's start alone, with
+ * one limit of 10 s for all three states: that cut an upload which went on after the other
+ * direction had ended, a download whose reader paused, and the reply of a target that took
+ * longer than 10 s after the client's end.)  Also emit periodic keepalive Ping/NOP frames.
+ * Returns count of timed-out streams. */
 int px_mux_tick(px_mux_t *m, long now_ms) {
     int i, reaped = 0;
     if (!m || m->closed || !m->streams) return 0;
@@ -948,8 +967,9 @@ int px_mux_tick(px_mux_t *m, long now_ms) {
         px_mux_stream_t *st = &m->streams[i];
         if (st->state == PX_MS_SYN_SENT || st->state == PX_MS_HALF_LOC || st->state == PX_MS_HALF_REM) {
             /* Bytes that wait here for this side's own reader are not the peer's silence. */
-            if (st->rx_len > 0 && st->state != PX_MS_SYN_SENT) st->state_since_ms = now_ms;
-            if (now_ms - st->state_since_ms >= m->half_open_ms) {
+            if (st->state != PX_MS_SYN_SENT &&
+                (st->rx_len > 0 || (m->kind != PX_MUX_SMUX1 && st->send_win <= 0))) st->state_since_ms = now_ms;
+            if (now_ms - st->state_since_ms >= (st->state == PX_MS_SYN_SENT ? m->half_open_ms : m->half_closed_ms)) {
                 unsigned sid = st->sid;
                 if (m->kind == PX_MUX_YAMUX) {
                     pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_RST, sid, 0, 0, 0);

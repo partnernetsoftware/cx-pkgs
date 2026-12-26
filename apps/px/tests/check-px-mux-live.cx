@@ -29,12 +29,18 @@
 #pragma cx use proxy.chain
 #pragma cx use proxy.config
 #pragma cx use proxy.server
+#pragma cx use sys.env
 
 enum {
     LIVE_BLOCK = 4096,
     LIVE_STEP_MS = 250,
     LIVE_STEPS = 50,          /* 12.5 s: past the reaper's 10 s */
     LIVE_CARRIERS = 3
+};
+enum {
+    DOWN_N = 3000000,         /* a download after the client's end: many of a stream's windows */
+    LATE_N = 1000,            /* a reply that comes LATE_MS after the client's end */
+    LATE_MS = 13000           /* past the 10 s after which a half-closed stream used to be reaped */
 };
 
 static px_srv_t *g_child_srv;
@@ -79,6 +85,32 @@ static int target_conn(int cfd) {
     char line[96];
     if (recv_exact_fast(cfd, cmd, 4, 5000, &got) != 0) return 1;
     if (mm_same(cmd, "BOTH", 4)) send_all(cfd, "ok", 2, 2000);
+    if (mm_same(cmd, "FLOW", 4)) {
+        /* pattern bytes for as long as anybody takes them (the hop-dies case): far more than
+           the buffers on the way hold */
+        long off = 0, k;
+        while (off < 400000000L) {
+            for (k = 0; k < (long)sizeof buf; k++) buf[k] = (unsigned char)(((off + k) * 131L + 17L) & 0xffL);
+            if (send_all(cfd, buf, (long)sizeof buf, 20000) != 0) break;
+            off += (long)sizeof buf;
+        }
+        sy_close(cfd);
+        return 0;
+    }
+    if (mm_same(cmd, "DOWN", 4) || mm_same(cmd, "LATE", 4)) {
+        /* the client has ended behind its request; the reply comes now (DOWN: DOWN_N bytes) or
+           after LATE_MS (LATE: LATE_N bytes), then this side's end */
+        long want = cmd[0] == 'D' ? (long)DOWN_N : (long)LATE_N, off = 0, k;
+        if (cmd[0] == 'L') sy_sleep_ms(LATE_MS);
+        while (off < want) {
+            long part = want - off > (long)sizeof buf ? (long)sizeof buf : want - off;
+            for (k = 0; k < part; k++) buf[k] = (unsigned char)(((off + k) * 131L + 17L) & 0xffL);
+            if (send_all(cfd, buf, part, 20000) != 0) break;
+            off += part;
+        }
+        sy_close(cfd);
+        return 0;
+    }
     sy_shutdown(cfd, 1);
     for (;;) {
         sy_pollfd_t pf;
@@ -231,6 +263,30 @@ static int s5_connect(int proxy_port, const char *dst_host, int dst_port) {
 }
 
 
+/* Reads FD to its end, to WANT bytes at most plus one, within MS.  The bytes that came, -1 if
+   one of them is not the pattern; *END_OUT 1 for a clean end, 2 for an error. */
+static long read_reply(int fd, long want, long ms, int *end_out) {
+    unsigned char rb[8192];
+    long got = 0, end_ms = sy_now_ms() + ms, k;
+    int bad = 0;
+    *end_out = 0;
+    while (sy_now_ms() < end_ms) {
+        sy_pollfd_t pf;
+        long r;
+        pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 100) <= 0) continue;
+        r = sy_recv(fd, rb, (long)sizeof rb);
+        if (r == 0) { *end_out = 1; break; }
+        if (r < 0) { if (r == -EAGAIN || r == -EWOULDBLOCK) continue; *end_out = 2; break; }
+        for (k = 0; k < r; k++) if (rb[k] != (unsigned char)(((got + k) * 131L + 17L) & 0xffL)) bad = 1;
+        got += r;
+        if (got > want) break;
+    }
+    return bad ? -1 : got;
+}
+
+static char g_idle_path[128];
+
 int main(void) {
     static const char *const names[LIVE_CARRIERS] = {"smux1", "smux2", "yamux"};
     char line[256];
@@ -240,6 +296,8 @@ int main(void) {
     int sports[LIVE_CARRIERS], cports[LIVE_CARRIERS], fd[LIVE_CARRIERS];
     long sent[LIVE_CARRIERS], sn, cn;
     int cut[LIVE_CARRIERS], i, step;
+    int late_fd[LIVE_CARRIERS];
+    long late_t0 = 0;
     unsigned char blk[LIVE_BLOCK];
     px_child_args sa, ca;
 
@@ -247,6 +305,10 @@ int main(void) {
     for (i = 0; i < LIVE_BLOCK; i++) blk[i] = (unsigned char)(i * 13 + 5);
     b_fds[0] = b_fds[1] = s_fds[0] = s_fds[1] = c_fds[0] = c_fds[1] = -1;
     sy_sig_ignore(SIGPIPE);
+    /* every px of this suite writes what its before-sleep check finds */
+    tx_fmt(g_idle_path, (unsigned long)sizeof g_idle_path, "/tmp/px-mux-live-idle-%d.log", sy_pid());
+    sy_unlink(g_idle_path);
+    sy_setenv("PX_IDLE_CHECK", g_idle_path, 1);
 
     b_pid = sy_fork_session(target_child, 0, b_fds);
     tk_ok(b_pid > 0 && read_line_fd(b_fds[0], line, (long)sizeof line, 3000) > 0 &&
@@ -287,6 +349,27 @@ int main(void) {
         tk_ok(ok, nm);
     }
 
+    /* a download after the client's end: the request, the client's end behind it, then DOWN_N
+       bytes back.  The hop must go on sending the stream's window updates after its own end
+       (a carrier whose socket was shut for writing lost them, and the download with them:
+       98304 of 3000000 bytes on yamux and smux v2, with a clean end) */
+    for (i = 0; i < LIVE_CARRIERS; i++) {
+        int f = s5_connect(cports[i], "127.0.0.1", back_port), e = 0;
+        long g = -2;
+        char nm[96];
+        if (f >= 0 && send_all(f, "DOWN", 4, 2000) == 0 && sy_shutdown(f, 1) == 0) { px_set_nonblock(f); g = read_reply(f, DOWN_N, 20000, &e); }
+        if (f >= 0) sy_close(f);
+        tx_fmt(nm, (unsigned long)sizeof nm, "%s-download-of-3000000-after-the-clients-end-every-byte", names[i]);
+        if (g != DOWN_N || e != 1) sy_printf("INFO %s got=%ld end=%d\n", nm, g, e);
+        tk_ok(g == DOWN_N && e == 1, nm);
+    }
+    /* a reply that comes 13 s after the client's end: asked for here, read after the uploads */
+    for (i = 0; i < LIVE_CARRIERS; i++) {
+        late_fd[i] = s5_connect(cports[i], "127.0.0.1", back_port);
+        if (late_fd[i] >= 0 && !(send_all(late_fd[i], "LATE", 4, 2000) == 0 && sy_shutdown(late_fd[i], 1) == 0)) { sy_close(late_fd[i]); late_fd[i] = -1; }
+    }
+    late_t0 = sy_now_ms();
+
     /* the three long uploads, at the same time */
     for (i = 0; i < LIVE_CARRIERS; i++) {
         unsigned char one;
@@ -326,6 +409,113 @@ int main(void) {
         tk_ok(full == LIVE_CARRIERS, "every-target-has-every-byte-and-a-clean-end");
     }
     for (i = 0; i < LIVE_CARRIERS; i++) if (fd[i] >= 0) sy_close(fd[i]);
+    for (i = 0; i < LIVE_CARRIERS; i++) {
+        int e = 0;
+        long g = -2, left = LATE_MS + 4000 - (sy_now_ms() - late_t0);
+        char nm[96];
+        if (late_fd[i] >= 0) { px_set_nonblock(late_fd[i]); g = read_reply(late_fd[i], LATE_N, left > 500 ? left : 500, &e); sy_close(late_fd[i]); }
+        tx_fmt(nm, (unsigned long)sizeof nm, "%s-reply-13-s-after-the-clients-end-arrives", names[i]);
+        if (g != LATE_N || e != 1) sy_printf("INFO %s got=%ld end=%d\n", nm, g, e);
+        tk_ok(g == LATE_N && e == 1, nm);
+    }
+
+    /* A hop that keeps its socket's write side for the download's window updates must still
+       end the socket once both directions have ended: 60 short connections in a row through
+       24 slots.  (With nobody sending the transport's end any more, each finished connection
+       kept its slot in both px for the hop's linger time, and 24 of 60 were served.) */
+    {
+        int okn = 0, k;
+        for (k = 0; k < 60; k++) {
+            unsigned char two[2], one;
+            long got = 0;
+            int f = s5_connect(cports[2], "127.0.0.1", back_port), ok;
+            ok = f >= 0 && send_all(f, "BOTH", 4, 2000) == 0 && recv_exact_fast(f, two, 2, 3000, &got) == 0 &&
+                 two[0] == 'o' && two[1] == 'k' && sy_shutdown(f, 1) == 0 &&
+                 recv_exact_fast(f, &one, 1, 3000, &got) == -ECONNRESET;
+            if (f >= 0) sy_close(f);
+            if (!ok) break;
+            okn++;
+        }
+        if (okn != 60) sy_printf("INFO yamux short connections in a row: %d of 60\n", okn);
+        tk_ok(okn == 60, "yamux-60-short-connections-in-a-row-through-24-slots");
+    }
+    /* A second pair: yamux inside WebSocket.  The layer under the mux has a close of its own
+       (the WS Close; close_notify with TLS), which must wait for both directions too: sent at
+       the upload's end it shut the way for the window updates, and the download stopped after
+       its first window with no end at all. */
+    {
+        char *s2_toml = (char *)mm_alloc(2048), *c2_toml = (char *)mm_alloc(2048);
+        const char *p_idle = g_idle_path;
+        int s2_fds[2] = {-1, -1}, c2_fds[2] = {-1, -1}, s2_pid = -1, c2_pid = -1, sp2 = 0, cp2 = 0;
+        px_child_args sa2, ca2;
+        long n2;
+        n2 = tx_fmt(s2_toml, 2048, "[px]\nmax_conns = 24\nservices = [\"s0\"]\n"
+                    "[service.s0]\nurl = \"socks5+mws://127.0.0.1:0/m?mux=yamux\"\n");
+        sa2.toml = s2_toml; sa2.toml_len = n2; sa2.now_s = 0;
+        s2_pid = sy_fork_session(px_srv_child, &sa2, s2_fds);
+        tk_ok(s2_pid > 0 && read_line_fd(s2_fds[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ints(line, &sp2, 1) == 1 && sp2 > 0, "start-server-px-with-yamux-in-websocket");
+        n2 = tx_fmt(c2_toml, 2048, "[px]\nmax_conns = 24\nservices = [\"c0\"]\n"
+                    "[hop.h0]\naddr = \"socks5+mws://127.0.0.1:%d/m?mux=yamux\"\n[chain.ch0]\nhops = [\"h0\"]\n"
+                    "[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n", sp2);
+        ca2.toml = c2_toml; ca2.toml_len = n2; ca2.now_s = 0;
+        c2_pid = sy_fork_session(px_srv_child, &ca2, c2_fds);
+        tk_ok(c2_pid > 0 && read_line_fd(c2_fds[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ints(line, &cp2, 1) == 1 && cp2 > 0, "start-client-px-with-yamux-in-websocket");
+        {
+            int f = s5_connect(cp2, "127.0.0.1", back_port), e = 0;
+            long g = -2;
+            if (f >= 0 && send_all(f, "DOWN", 4, 2000) == 0 && sy_shutdown(f, 1) == 0) { px_set_nonblock(f); g = read_reply(f, DOWN_N, 20000, &e); }
+            if (f >= 0) sy_close(f);
+            if (g != DOWN_N || e != 1) sy_printf("INFO yamux-in-websocket download got=%ld end=%d\n", g, e);
+            tk_ok(g == DOWN_N && e == 1, "yamux-in-websocket-download-of-3000000-after-the-clients-end-every-byte");
+        }
+        stop_child(c2_pid, c2_fds[0]);
+        stop_child(s2_pid, s2_fds[0]);
+        /* The hop dies in the middle of such a download (plain yamux, the first pair): the
+           client has ended and reads nothing for a moment, then the far px is killed.  The
+           client must get an end when it reads on (clean or a reset: a download cut by a dead
+           hop still looks like a clean end, a known limit), and the px that is left must not
+           wake without end on a socket that has nothing more to give. */
+        {
+            int f = s5_connect(cports[2], "127.0.0.1", back_port), e = 0;
+            long g = -2;
+            int started = f >= 0 && send_all(f, "FLOW", 4, 2000) == 0 && sy_shutdown(f, 1) == 0;
+            sy_sleep_ms(500);
+            if (s_fds[0] >= 0) sy_close(s_fds[0]);
+            if (s_pid > 0) { sy_signal(s_pid, 9); sy_wait(s_pid, 0); }
+            s_pid = -1; s_fds[0] = -1;
+            sy_sleep_ms(300);
+            if (started) { px_set_nonblock(f); g = read_reply(f, 400000000L, 8000, &e); }
+            if (!(started && e != 0 && g > 0)) sy_printf("INFO hop-dies download got=%ld end=%d\n", g, e);
+            tk_ok(started && e != 0 && g > 0, "yamux-hop-dies-in-a-download-the-client-gets-an-end");
+            sy_sleep_ms(1500);
+            if (f >= 0) sy_close(f);
+            sy_sleep_ms(300);
+        }
+        stop_child(c_pid, c_fds[0]);
+        c_pid = -1; c_fds[0] = -1;
+        {
+            unsigned char *il = 0;
+            int64_t iln = 0;
+            long k, held = 0, spin = 0;
+            int ran = 0;
+            if (sy_read_file(p_idle, &il, &iln, 1 << 20) == 0 && il) {
+                for (k = 0; k + 13 <= (long)iln; k++) {
+                    if (mm_same(il + k, "PX_IDLE_HELD ", 13)) held++;
+                    if (mm_same(il + k, "PX_IDLE_SPIN ", 13)) spin++;
+                    if (mm_same(il + k, "PX_IDLE_CHECK", 13)) ran = 1;
+                }
+                if (held || spin) sy_write_all(1, il, (long)iln);
+                mm_free(il);
+            }
+            if (held || spin || !ran) sy_printf("INFO before-sleep check: ran=%d held=%ld spin=%ld (%s)\n", ran, held, spin, p_idle);
+            else sy_unlink(p_idle);
+            tk_ok(ran && held == 0 && spin == 0, "px-processes-held-nothing-and-did-not-spin");
+        }
+        mm_free(s2_toml);
+        mm_free(c2_toml);
+    }
 
     stop_child(c_pid, c_fds[0]);
     stop_child(s_pid, s_fds[0]);
