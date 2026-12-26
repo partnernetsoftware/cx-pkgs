@@ -263,8 +263,10 @@ number against the largest `long`, which a proof over a symbol `MAX` carries as 
 property that this stage can make a machine check on the real call sites: `px_http_parse_req` and
 `px_http_parse_connect_resp` read through a struct (`out->`), a pointer alias (`const char *s = (const char *)buf`),
 string literals and `mm_same`. One fact the second caller does depend on is not proved: its reads `s[8] .. s[11]`
-rest on `pxh_find_hdr_end` returning at most `n` (`hend >= 12` then gives `n >= 12`). That bound holds by reading
-the loop (`i + 4 <= lim <= n`); proving it needs an induction over the loop's value, not only over its safety.
+rest on `pxh_find_hdr_end` returning at most `n` (`hend >= 12` then gives `n >= 12`). That bound is now proved: `hdr_result` (corpus/hdrv.pf, built on corpus/loopval.pf) says that for every
+`MAX`, buffer and `n`, the result `r` of `pxh_find_hdr_end` satisfies `r <= n` or `r = MAX + 1` (the failure value),
+with no hypotheses. So `hend >= 12` after the failure test gives `n >= 12` and the reads `s[8] .. s[11]` stay
+inside the buffer. What remains by hand is the caller's own code, which the translator cannot read yet.
 
 ## What a next stage would need
 
