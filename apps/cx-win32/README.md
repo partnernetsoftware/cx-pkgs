@@ -408,10 +408,9 @@ These are the places where a pass here can still fail on Windows, or the reverse
   `NtCancelWaitCompletionPacket`) are looked at when a thread asks the completion port for a
   packet. Affinity masks are kept and given back but not passed to the host.
   A pipe or socket handle that was not opened overlapped is one synchronous file object: while a thread
-  waits in `ReadFile` on it, `PeekNamedPipe`, `GetFileType` and `GetFileInformationByHandle` on that
-  handle or on a duplicate of it wait as well (the other end of a pipe is another object and is not
-  held). Windows was seen to do this for `PeekNamedPipe`; `pkgs/win/check-file-object-serial.cx` measures
-  the other calls. This holds between the threads of one process only.
+  waits in `ReadFile` on it, `PeekNamedPipe` and `GetFileInformationByHandle` on that handle or on a
+  duplicate of it wait as well; `GetFileType` answers at once, and the other end of a pipe is another
+  object and is not held (measured, `pkgs/win/check-file-object-serial.cx`). This holds between the threads of one process only.
   Not done: `TerminateThread`, thread priorities, thread pools
   (but see registered waits below), fibers (`FlsAlloc` slots exist, their callbacks run at thread
   end), named mutexes and semaphores. Waitable timers exist (no completion routine). APCs:
