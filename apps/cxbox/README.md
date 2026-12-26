@@ -44,6 +44,12 @@ Started under an applet's name (a copy or link called `seq`, `seq.exe`), the pro
 | `comm` | `-1 -2 -3`; reports `file N is not in sorted order` and exits 1 |
 | `fold` | `-w N`, `-s`, `-b`; columns count tabs and backspaces |
 | `sha256sum` | `-b -t`, `-c` with `--quiet` and `--status`, standard input as `-` |
+| `sha1sum` `sha512sum` | as `sha256sum` |
+| `printenv` | `-0`, names (status 1 when one is missing) |
+| `sync` `nice` `nohup` | `sync` does nothing; `nice [-n N] CMD` runs the command (the adjustment is not applied; no command prints `0`); `nohup CMD` runs it with SIGHUP ignored |
+| `dd` | `if= of= bs= ibs= obs= count= skip= seek=` (sizes with `c w b k M G kB MB GB`), `conv=notrunc,sync,noerror`, `status=none|noxfer`, the records report on standard error |
+| `install` | `-d -D -m MODE -t DIR -v` (octal modes) |
+| `split` | `-l N`, `-b SIZE`, `-a N`, `-d`; prefix `x` |
 | `base64` | `-d`, `-i`, `-w COLS` (0: no wrapping) |
 | `expr` | `+ - * / %`, comparisons, `|` `&`, `( )`, `length substr index match`, `STRING : REGEX` (anchored, a `\(...\)` group gives its text) |
 | `timeout` | `-s SIGNAL`, `-k DURATION`, `--preserve-status`; 124 on a timeout, 137 after a kill |
