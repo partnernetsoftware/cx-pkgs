@@ -410,7 +410,12 @@ These are the places where a pass here can still fail on Windows, or the reverse
   A pipe or socket handle that was not opened overlapped is one synchronous file object: while a thread
   waits in `ReadFile` on it, `PeekNamedPipe` and `GetFileInformationByHandle` on that handle or on a
   duplicate of it wait as well; `GetFileType` answers at once, and the other end of a pipe is another
-  object and is not held (measured, `pkgs/win/check-file-object-serial.cx`). This holds between the threads of one process only.
+  object and is not held (measured, `pkgs/win/check-file-object-serial.cx`).
+  A process that inherited the handle or got a duplicate shares the file object, so its waiting read holds
+  the callers in other processes as well (a byte-range lock in a file of the environment says so; the
+  native answers for that are still being measured, `pkgs/win/check-file-object-serial-proc.cx`).
+  A process started suspended on a pseudo console holds that console before `CreateProcess` returns, so a
+  Ctrl+C typed right after the start reaches it.
   Not done: `TerminateThread`, thread priorities, thread pools
   (but see registered waits below), fibers (`FlsAlloc` slots exist, their callbacks run at thread
   end), named mutexes and semaphores. Waitable timers exist (no completion routine). APCs:
