@@ -44,6 +44,11 @@ still open. Code: `pkgs/p2p`; module map and evidence in `docs/P2P.md`.
    A key admitted over a connection is given back when the last connection that admitted it closes (the host runs the hook in
    `lph_close`, which every end of a connection goes through), so the 64-key set cannot fill up with peers that have left, and a
    product has nothing to call.
+   What the lifetime means: it is how long a revoked key may still get in at a node where the revocation list has not arrived. A
+   product that raises it with `mem_set_max_life` must push the list itself and keep connections short. `MEM_SKEW` (300 s, both ends)
+   assumes clocks that are roughly right (NTP); with worse clocks raise `MEM_SKEW`, never the lifetime. What a product must do: save the
+   revocation list across restarts and push it to peers (`mem_crl_save`/`mem_crl_load`, `mem_push_crl`); keep 24 hours unless it accepts
+   the longer exposure; raise `MEM_ADM` if one node admits more than 64 keys at a time.
 4. **Addresses.** Each node derives its private-network address from its public key (fixed prefix, hash of the key), so no address
    allocation service is needed. Names (MagicDNS-like) come later from signed records in the DHT.
 5. **No-admin mode.** Without a virtual interface a node can still forward chosen TCP ports through the network (what cxlink does
