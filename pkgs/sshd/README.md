@@ -33,7 +33,8 @@ exit codes and stderr pass.
   own oldest goes when it asks for another; when the room is full the oldest connection of the
   address with the most places goes). A client that reconnects in a loop churns its own places, and
   a login from another address still finds room (behind one NAT address, all share its 4). At most
-  `max_conns` (8) logged-in connections.
+  `max_conns` (8) logged-in connections. A client that starts many logins at once from one address needs
+  more places (`max_pending`, `max_pending_addr`; 32 connections in all).
 - Windows: pipes cannot be made non-blocking, so output is read only when poll says there is
   some. A command's stdin is a named pipe made for it: the server's end is overlapped (a write
   takes what fits and never blocks), the command's end a plain synchronous read-only handle
