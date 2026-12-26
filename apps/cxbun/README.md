@@ -75,6 +75,7 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 cx run apps/cxbun/tests/check-cxbun-css.cx   # the CSS cases of that check, apart since part 30: CHECK_CXBUN_CSS failed=0
+cx run apps/cxbun/tests/check-cxbun-css2.cx  # the CSS cases from part 56 on, a file of their own (FINDINGS.md, F34): CHECK_CXBUN_CSS2 failed=0
 ```
 
 `bun/bytes.cx` is the one module with nothing from upstream in it: the growing byte

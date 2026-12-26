@@ -50,6 +50,7 @@ between two runs.
 | F31 | Two modules may not use each other, and a module may not declare a function that another defines: code that calls both ways needs a function pointer handed over at run time, or one module | language |
 | F32 | Tape takes at most about 8,192 data records in a program (8,171 different string literals are refused, ".str: invalid data record or data limit") and refuses one `&&` chain of 66 terms ("unresolved branch target"); the default backend builds both. cxbun's own check met both | open: cx 0.5.150 to 0.5.155, x86_64 and arm64; cc plans v0.5.157 |
 | F33 | The default backend for arm64 takes at most 4,095 pointers to string literals in initialised arrays in a whole program ("arm64 reject at merged:N near ...", no limit named); x86_64 and Tape take more. cxbun's case generator met it at part 54 | open: cx 0.5.152 and 0.5.155, lnx/arm64 and osx/arm64 |
+| F34 | The default backend for arm64 refuses cxbun's check file once it passes about 1 MB of source ("arm64 rt reject i=0 name=strstr ... slen=533244"); which limit is hit is not found. The cases from part 56 on are a check file of their own | open: cx 0.5.152 and 0.5.155, lnx/arm64 |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -2762,3 +2763,40 @@ A generated program shows the limit: one function with one such array of N strin
   backend only and each reported without its number. A program that fits one backend
   and not another is the cost; one shared set of limits, with messages that say
   "limit N, have M", would remove most of it.
+
+## F34. The check file is refused for arm64, and the message does not say why
+
+With the cases of part 56, `apps/cxbun/tests/check-cxbun.cx` (about 1 MB, 11,600
+lines) stopped building for lnx/arm64 on the default backend:
+
+    $ cx build -b lnx/arm64 apps/cxbun/tests/check-cxbun.cx -o check
+    cx: arm64 rt reject i=0 name=strstr head='char *strstr(const char ' near='char *strstr(const char *h, const char *n) {   i' len=290788 nfuncs=724 slen=533244
+    cx: CXM-legacy-reject target=lnx/arm64
+
+- The copy on main with the cases up to part 55 builds; 540 lines of cases more and it
+  does not. x86_64 builds both. The message names the first function of the runtime
+  (`strstr`), so the program itself was taken and there was no room left for what is
+  added after it.
+- Which limit it is I could not find. It is not the bytes of string data (a generated
+  program with 1,000 strings of 1,000 bytes builds) and not the number of string
+  literals (12,000 short ones build; at 16,384 calls with a literal a different refusal
+  appears, "arm64 reject at merged:16387"). `slen=533244` is a little over 512 KiB,
+  which may be the number that counts.
+- Cross-building for win/arm64 from Linux refuses even the copy on main ("arm64
+  Windows runtime rejected near 'static long strtol(..."), while the win/arm64 job of
+  CI, which builds on the machine itself, has built and run it.
+- It reached CI and not the desk for the same reason as F33: the pre-push script did
+  not build the check files for arm64. It does now.
+- Tape refuses the same file (F32), so neither backend builds it for arm64. Way around
+  it, taken here: the cases from part 56 on are in a second check file,
+  `tests/check-cxbun-css2.cx`, with copies of four small helper functions, and new
+  groups go there. The first file is left to stay under what it is today.
+- For cc: a refusal that names the table and its limit (as planned for F30, F32 and
+  F33) would have made this a two-minute matter. This is the fourth fixed limit of one
+  backend that cxbun has met.
+
+The same push changes how the CSS cases of the first file run: on win/arm64 the 1,830
+cases, each a start of cxbun, took more than the 80 s the check gives them (1,617 had
+passed at the deadline in the run on main). The check now runs
+the groups before `@font-face` and the groups from it on as two processes at the same
+time and reads both outputs; no case was dropped and no limit raised.
