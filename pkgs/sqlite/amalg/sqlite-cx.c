@@ -1,11 +1,16 @@
 /* sqlite-cx.c -- the SQLite amalgamation (sqlite3.c, verbatim upstream, public domain) configured
  * for cx, with SQLite's own POSIX and Windows file layers. One translation unit: compile it with the program, e.g.
  *   cx build --via-tape app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c -o app
- * Configuration: no threads, no extension loading, no WAL, no memory-mapped I/O, no compiler intrinsics. */
+ * Configuration: no threads, no extension loading, no WAL, no memory-mapped I/O, no compiler intrinsics,
+ * synchronous=EXTRA by default. */
 #define SQLITE_THREADSAFE 0
 #define SQLITE_OMIT_LOAD_EXTENSION 1
 #define SQLITE_OMIT_WAL 1
 #define SQLITE_MAX_MMAP_SIZE 0
+/* A commit that has returned stays after a power cut: with the rollback journal, FULL (SQLite's own
+ * default) does not sync the directory after the journal is removed, and the last transaction can
+ * roll back at the next start; EXTRA does. A program may go back with "PRAGMA synchronous=FULL". */
+#define SQLITE_DEFAULT_SYNCHRONOUS 3
 #define SQLITE_DISABLE_INTRINSIC 1
 #define HAVE_STDINT_H 1
 /* macOS: cx serves no <malloc/malloc.h>, so SQLite uses its portable allocator, not the zone one. */
