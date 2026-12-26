@@ -38,6 +38,17 @@ Started under an applet's name (a copy or link called `seq`, `seq.exe`), the pro
 | `which` | `-a`, searches `PATH` (`PATHEXT` names on Windows) |
 | `mktemp` | `-d -u -p DIR --suffix=S`, a template ending in `XXXXXX` |
 | `tac` `rev` | lines last to first; each line backwards by characters |
+| `yes` | the arguments joined by spaces (or `y`), repeated until the output closes |
+| `nl` | `-b -h -f` (`a t n`), `-n` (`ln rn rz`), `-w -s -v -i`, the `\:\:\:` `\:\:` `\:` section lines, several files as one text |
+| `paste` | `-d LIST` (with `\n \t \0 \\`), `-s`, `-` operands share standard input |
+| `comm` | `-1 -2 -3`; reports `file N is not in sorted order` and exits 1 |
+| `fold` | `-w N`, `-s`, `-b`; columns count tabs and backspaces |
+| `sha256sum` | `-b -t`, `-c` with `--quiet` and `--status`, standard input as `-` |
+| `base64` | `-d`, `-i`, `-w COLS` (0: no wrapping) |
+| `expr` | `+ - * / %`, comparisons, `|` `&`, `( )`, `length substr index match`, `STRING : REGEX` (anchored, a `\(...\)` group gives its text) |
+| `timeout` | `-s SIGNAL`, `-k DURATION`, `--preserve-status`; 124 on a timeout, 137 after a kill |
+| `id` `whoami` | `id -u -g -G -n -r`; names from `/etc/passwd` and `/etc/group` when there, else the environment |
+| `realpath` | `-e -m -s -q` |
 | `uname` | `-a -s -n -r -v -m -o` |
 | `sleep` | `NUMBER[smhd]...`, fractions |
 | `uniq` | `-c -d -u -i -f N -s N`, input operand |
