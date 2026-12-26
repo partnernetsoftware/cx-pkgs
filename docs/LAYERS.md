@@ -68,6 +68,7 @@ prefix:
 | Module | Export | Why it is exported |
 |---|---|---|
 | `sys.crash` | `sy_crash_init` | only the start hook of the base calls it, before `main`; no program or package may |
+| `sys.winsym` | `sy_winsym`, `sy_winsym_call4`, `sy_winsym_k32` | the lookup of `sys.winbridge`, apart so that `sys.crash` does not link the whole bridge; other modules use `sys.winbridge` |
 
 Before `v0.5.140` renames, moves and removals in `std`, `pkgs`, file formats and the CLI are made
 directly, without aliases or a deprecation period. From `v0.5.140` a `stable` entry is removed
