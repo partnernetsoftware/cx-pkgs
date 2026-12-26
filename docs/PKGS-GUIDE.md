@@ -215,6 +215,18 @@ int main(void) {
 - `sqlite.db` has the same API over the system's libsqlite3 and returns `SQ_E_NOLIB` where there
   is none. Use one of the two in a program, not both.
 
+## crypto.tls13, http.tlsconn
+
+For a TLS connection use `http.tlsconn` (or `http.httpc` above it). It runs the handshake and
+then checks the server's chain with `http.x509chain` against the trust store or the pins.
+
+`crypto.tls13` is the handshake only. It checks that the server holds the key of the certificate
+it sent, that the certificate names the host, and that its dates are valid. It does not check who
+issued the certificate, so on its own it also connects to a server with a self-signed certificate
+for the host. A program that drives `crypto.tls13` itself must pass the chain to
+`hc_verify_chain_identity` before it sends or trusts any data, as `http.tlsconn` and
+`proxy.tlsclient` do.
+
 ## The rest, in one line each
 
 - `bits.bits`: bit 0 is the least significant bit of byte 0. A read takes 0 to 64 bits; a
