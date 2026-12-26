@@ -61,6 +61,8 @@ Started under an applet's name (a copy or link called `seq`, `seq.exe`), the pro
 | `factor` | operands or standard input, numbers up to 2^64-1, `-h` / `--exponents` |
 | `strings` | `-n N` / `-N`, `-t d|o|x`, `-f`, `-a`; runs of printable characters and tabs |
 | `xxd` | the dump, `-p`, `-r` (also `-r -p`), `-c COLS`, `-g BYTES`, `-l LEN`, `-s OFFSET`, `-u`, `-i` |
+| `nproc` | `--all`, `--ignore=N`; honours `OMP_NUM_THREADS` and `OMP_THREAD_LIMIT` |
+| `hostname` | prints the host name, `-s` the short form (setting it is refused) |
 | `more` `less` | no terminal to page on: the files (or standard input) as they are |
 | `base64` | `-d`, `-i`, `-w COLS` (0: no wrapping) |
 | `expr` | `+ - * / %`, comparisons, `|` `&`, `( )`, `length substr index match`, `STRING : REGEX` (anchored, a `\(...\)` group gives its text) |
