@@ -24,6 +24,12 @@
  *   int  vbk_io(vbk_dev *b, uint64_t off, unsigned char *p, long n, int wr)   image bytes (overlay aware)
  *   int  vbk_zero(vbk_dev *b, uint64_t off, uint64_t len)                     zeros (a fork disk keeps them as holes)
  *   int  vbk_flush(vbk_dev *b)                                   data and overlay map to disk
+ *   void vbk_fault(vbk_dev *b, long cut, long torn, int vol, uint64_t seed)  inject write faults (tests of guest software):
+ *        CUT > 0: the power fails inside the CUT-th write that reaches the image; its first TORN bytes (whole sectors)
+ *        are written, nothing later is. VOL: writes stay in a drive cache until a flush and are lost at the cut;
+ *        with SEED != 0 each of them survives the cut with even odds, the same ones for the same seed.
+ *   int  vbk_fault_hit(const vbk_dev *b)                         the cut has happened
+ *   void vbk_fault_cut(vbk_dev *b)                               cut this disk now (another disk of the machine was cut)
  * vbk_io / vbk_flush let another disk controller (vm.nvme) use the same images and overlays.
  */
 #pragma cx use vm.virtio
@@ -52,11 +58,17 @@ typedef struct vbk_dev {
     char cow_map[1024];    /* OVERLAY.map */
     long cow_copies;       /* clusters copied up from the base */
     char path[1024];       /* absolute path of the image (the base of a fork disk): a snapshot can refer to it */
+    int f_on, f_vol, f_hit;        /* write faults (vbk_fault) */
+    long f_cut, f_torn, f_writes;
+    uint64_t f_seed;
+    unsigned char *f_q;            /* the drive cache: records of 8 bytes offset, 8 bytes length, then the data */
+    long f_len, f_cap;
 } vbk_dev;
 
 #define VBK_CLUSTER 4096L
 #define VBK_CT_L2 4096L
 #define VBK_MAP_MAGIC "CXOVL2\n\0"
+#define VBK_CACHE (64L << 20) /* the drive cache of a volatile disk: written back when full */
 
 static int vbk_rw(int fd, uint64_t off, unsigned char *p, long n, int wr) {
     long r = sy_lseek(fd, (long)off, SEEK_SET);
@@ -131,7 +143,7 @@ static int vbk_cow_io(vbk_dev *b, uint64_t k, long at, unsigned char *p, long n,
     return 0;
 }
 
-static int vbk_pio(vbk_dev *b, uint64_t off, unsigned char *p, long n, int wr) {
+static int vbk_media(vbk_dev *b, uint64_t off, unsigned char *p, long n, int wr) {
     if (!b->cow_on) return vbk_rw(b->fd, off, p, n, wr);
     while (n > 0) {
         uint64_t k = off / (uint64_t)VBK_CLUSTER;
@@ -144,6 +156,102 @@ static int vbk_pio(vbk_dev *b, uint64_t off, unsigned char *p, long n, int wr) {
         n -= len;
     }
     return 0;
+}
+
+static void vbk_rec_head(const unsigned char *r, uint64_t *off, long *n) {
+    uint64_t len;
+    memcpy(off, r, 8);
+    memcpy(&len, r + 8, 8);
+    *n = (long)len;
+}
+
+/* The drive cache to the image, in order. At a power cut (CUT) a record survives only by the seed's coin. */
+static int vbk_drain(vbk_dev *b, int cut) {
+    long at = 0, n;
+    uint64_t off, x = b->f_seed;
+    int r = 0;
+    while (at < b->f_len && r >= 0) {
+        vbk_rec_head(b->f_q + at, &off, &n);
+        if (x) { /* xorshift64 */
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+        }
+        if (!cut || ((x >> 33) & 1)) r = vbk_media(b, off, b->f_q + at + 16, n, 1);
+        at += 16 + n;
+    }
+    b->f_len = 0;
+    return r;
+}
+
+static int vbk_fault_write(vbk_dev *b, uint64_t off, unsigned char *p, long n) {
+    uint64_t len = (uint64_t)n;
+    if (b->f_hit) return 0; /* the power is off */
+    b->f_writes++;
+    if (b->f_cut > 0 && b->f_writes >= b->f_cut) {
+        long keep = b->f_torn < n ? b->f_torn & ~511L : n;
+        int r = vbk_drain(b, 1);
+        b->f_hit = 1;
+        if (r >= 0 && keep > 0) r = vbk_media(b, off, p, keep, 1);
+        return r;
+    }
+    if (!b->f_vol) return vbk_media(b, off, p, n, 1);
+    if (b->f_len + 16 + n > b->f_cap) {
+        long cap = b->f_cap ? b->f_cap : 1L << 16;
+        unsigned char *q;
+        if (b->f_len + 16 + n > VBK_CACHE) {
+            int r = vbk_drain(b, 0);
+            if (r < 0) return r;
+        }
+        while (cap < b->f_len + 16 + n) cap *= 2;
+        if (cap > b->f_cap) {
+            if (!(q = (unsigned char *)realloc(b->f_q, (size_t)cap))) return -ENOMEM;
+            b->f_q = q;
+            b->f_cap = cap;
+        }
+    }
+    memcpy(b->f_q + b->f_len, &off, 8);
+    memcpy(b->f_q + b->f_len + 8, &len, 8);
+    memcpy(b->f_q + b->f_len + 16, p, (size_t)n);
+    b->f_len += 16 + n;
+    return 0;
+}
+
+/* Every guest write and read of the image: through the faults when they are on. */
+static int vbk_pio(vbk_dev *b, uint64_t off, unsigned char *p, long n, int wr) {
+    long at = 0, len;
+    uint64_t o;
+    int r;
+    if (!b->f_on) return vbk_media(b, off, p, n, wr);
+    if (wr) return vbk_fault_write(b, off, p, n);
+    r = vbk_media(b, off, p, n, 0);
+    while (r >= 0 && at < b->f_len) { /* what the drive cache holds is newer than the image */
+        uint64_t lo, hi;
+        vbk_rec_head(b->f_q + at, &o, &len);
+        lo = o > off ? o : off;
+        hi = o + (uint64_t)len < off + (uint64_t)n ? o + (uint64_t)len : off + (uint64_t)n;
+        if (lo < hi) memcpy(p + (lo - off), b->f_q + at + 16 + (lo - o), (size_t)(hi - lo));
+        at += 16 + len;
+    }
+    return r;
+}
+
+void vbk_fault(vbk_dev *b, long cut, long torn, int vol, uint64_t seed) {
+    b->f_on = 1;
+    b->f_cut = cut;
+    b->f_torn = torn;
+    b->f_vol = vol;
+    b->f_seed = seed;
+}
+
+int vbk_fault_hit(const vbk_dev *b) { return b->f_hit; }
+
+/* The same machine lost power: B's drive cache goes the way of the disk that was cut. */
+void vbk_fault_cut(vbk_dev *b) {
+    if (b->f_hit || b->fd < 0 || b->readonly) return;
+    vbk_drain(b, 1);
+    b->f_on = 1;
+    b->f_hit = 1;
 }
 
 /* The log to stable storage (copy-on-write devices); 0 or -errno. */
@@ -177,7 +285,7 @@ int vbk_zero(vbk_dev *b, uint64_t off, uint64_t len) {
         uint64_t k = off / (uint64_t)VBK_CLUSTER;
         long at = (long)(off % (uint64_t)VBK_CLUSTER);
         uint64_t n = len > sizeof z ? sizeof z : len;
-        if (b->cow_on && at == 0 && len >= (uint64_t)VBK_CLUSTER && (k + 1) * (uint64_t)VBK_CLUSTER <= b->sectors * 512) {
+        if (b->cow_on && !b->f_on && at == 0 && len >= (uint64_t)VBK_CLUSTER && (k + 1) * (uint64_t)VBK_CLUSTER <= b->sectors * 512) {
             if (vbk_ct_get(b, k) != 1 && (r = vbk_ct_put(b, k, 1)) < 0) return r;
             off += (uint64_t)VBK_CLUSTER;
             len -= (uint64_t)VBK_CLUSTER;
@@ -195,7 +303,8 @@ int vbk_zero(vbk_dev *b, uint64_t off, uint64_t len) {
 int vbk_flush(vbk_dev *b) {
     int r;
     if (!b || b->fd < 0) return -EBADF;
-    if (b->readonly) return 0;
+    if (b->readonly || b->f_hit) return 0;
+    if ((r = vbk_drain(b, 0)) < 0) return r;
     r = vbk_sync_fd(b->fd);
     return r < 0 ? r : vbk_cow_sync(b);
 }
@@ -249,7 +358,7 @@ static unsigned char vbk_status(vbk_dev *b, const vio_chain *c, uint32_t *writte
         b->writes++;
         return VBK_S_OK;
     }
-    if (type == VBK_T_FLUSH) return vbk_sync_fd(b->fd) < 0 || vbk_cow_sync(b) < 0 ? VBK_S_IOERR : VBK_S_OK;
+    if (type == VBK_T_FLUSH) return vbk_flush(b) < 0 ? VBK_S_IOERR : VBK_S_OK;
     if (type == VBK_T_GET_ID) {
         char id[20];
         memset(id, 0, sizeof id);
@@ -410,6 +519,11 @@ fail:
 
 void vbk_close(vbk_dev *b) {
     long i;
+    if (b->fd >= 0 && !b->f_hit) vbk_drain(b, 0); /* a clean shutdown empties the drive cache */
+    free(b->f_q);
+    b->f_q = 0;
+    b->f_len = b->f_cap = 0;
+    b->f_on = 0;
     vbk_cow_sync(b);
     if (b->fd >= 0) sy_close(b->fd);
     b->fd = -1;
