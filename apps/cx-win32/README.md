@@ -471,11 +471,20 @@ These are the places where a pass here can still fail on Windows, or the reverse
   (measured, `pkgs/win/check-socket-exit-close.cx`): at its own end, and when another process terminates
   it (through `pidfd_getfd`, which the host allows for a descendant; elsewhere the connection ends the
   host's way, cleanly when nothing was unread). A process that crashes on a host signal is not covered.
-  A reset connection stays reset: every later `recv` fails with `WSAECONNRESET`.
+  A reset connection stays reset: every later `recv` fails with `WSAECONNRESET`, and what had arrived
+  but was not read is thrown away (`recv` and `recvfrom`; not `WSARecv`).
 - Sockets: `SO_REUSEADDR` needs the option on both sockets to share a port; a job's process
   memory limit is an address-space limit (stricter than a commit limit).
 - `GetComputerNameEx` answers from the host's node name: the part before the first dot is the DNS host
   name, the rest the domain; the NetBIOS name is the host name in upper case, 15 characters at most.
+- Handing a socket to another process (`WSADuplicateSocketW`) needs `pidfd_open` and `pidfd_getfd`.
+  Where the host refuses them (systemd-nspawn's default seccomp filter), the program ends with a message
+  that names the syscall; `systemd-nspawn --system-call-filter=pidfd_getfd` allows it.
+- A junction (`FSCTL_SET_REPARSE_POINT`, drive paths only) is a host symbolic link: reading it back
+  answers as for a symbolic link. A directory link opened as itself passes for a directory, a file link too.
+- A job that holds the calling process limits that process only (`RLIMIT_AS`, `RLIMIT_CPU`, soft limits).
+- An overlapped write to a full named pipe stays pending; a second one while it is pending is refused by name.
+- A child gets the descriptors of `STARTUPINFO`'s `lpReserved2` table under their numbers.
 - Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
   that keys files by process id can meet a stale one. `wincheck` gives every check its own
   temp directory for this reason.
