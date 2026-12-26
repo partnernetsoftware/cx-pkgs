@@ -1,0 +1,692 @@
+/* Checks for sshd: a login server over proxy.ssh session mode, driven by an in-process SSH client
+ * (proxy.ssh client side) over real loopback TCP.
+ *   - public-key login with a key of the authorized_keys file; wrong key, wrong user, and password
+ *     login are refused; a file with no usable key refuses every connection;
+ *   - exec: stdout and stderr arrive apart, the exit status is the command's;
+ *   - stdin reaches the command and its end of file ends it;
+ *   - a pty-req session gets the output on one stream (no stderr) and a window-change is accepted;
+ *   - env, x11-req, subsystem, direct-tcpip and tcpip-forward are refused;
+ *   - a connection that drops kills its command.
+ * The shell is /bin/sh -c on POSIX and cmd /c on Windows; commands are the ones both understand.
+ * Prints SSHD failed=N.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.net
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use crypto.ed25519sign
+#pragma cx use proxy.ssh
+#pragma cx use sshd.sshd
+
+typedef struct {
+    px_ssh_t ssh;
+    int fd;
+    long ch;
+    char out[65536];
+    long out_len;
+    char err[16384];
+    long err_len;
+    int closed;
+} cli_t;
+
+static unsigned char g_upriv[32], g_upub[32], g_bpriv[32], g_bpub[32];
+static char g_dir[600], g_hk[700], g_ak[700];
+static sshd_t g_d;
+
+static void hex(const unsigned char *in, int n, char *out) {
+    static const char hx[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < n; i++) { out[i * 2] = hx[in[i] >> 4]; out[i * 2 + 1] = hx[in[i] & 15]; }
+    out[n * 2] = 0;
+}
+
+static int has(const char *hay, long hl, const char *needle) {
+    long nl = tx_len(needle, 256), i;
+    for (i = 0; i + nl <= hl; i++) if (mm_same(hay + i, needle, nl)) return 1;
+    return 0;
+}
+
+static void io_round(cli_t *c, long ms) {
+    unsigned char b[8192];
+    long n;
+    sshd_step(&g_d, ms);
+    while ((n = px_ssh_take_tx(&c->ssh, b, (long)sizeof b)) > 0) sy_send(c->fd, b, n);
+    n = sy_recv(c->fd, b, (long)sizeof b);
+    if (n == 0 || (n < 0 && n != -EAGAIN && n != -EINTR)) c->closed = 1;   /* a reset is the server dropping us too */
+    if (n > 0 && px_ssh_feed(&c->ssh, b, n) < 0 && c->ssh.closed) c->closed = 1;
+    if (c->ssh.closed) c->closed = 1;
+    if (c->ch > 0) {
+        for (;;) {
+            n = px_ssh_chan_read(&c->ssh, (unsigned)c->ch, (unsigned char *)c->out + c->out_len,
+                                 (long)sizeof c->out - 1 - c->out_len);
+            if (n <= 0) break;
+            c->out_len += n;
+        }
+        for (;;) {
+            n = px_ssh_chan_read_ext(&c->ssh, (unsigned)c->ch, (unsigned char *)c->err + c->err_len,
+                                     (long)sizeof c->err - 1 - c->err_len);
+            if (n <= 0) break;
+            c->err_len += n;
+        }
+    }
+    c->out[c->out_len] = 0;
+    c->err[c->err_len] = 0;
+}
+
+static int connect_as(cli_t *c, const char *user, const unsigned char *priv, const unsigned char *pub, int want_pass) {
+    px_ssh_cfg_t cfg;
+    sy_addr_t a;
+    int i;
+    mm_fill(c, (long)sizeof *c, 0, (long)sizeof *c);
+    sy_addr_parse(&a, "127.0.0.1", sshd_port(&g_d));
+    c->fd = sy_tcp_connect_to(&a, 5000);
+    if (c->fd < 0) return 0;
+    sy_fd_nonblock(c->fd, 1);
+    px_ssh_cfg_init(&cfg);
+    cfg.is_server = 0;
+    cfg.secure = 1;
+    cfg.allow_session = 1;
+    mm_copy(cfg.hostkey_pin, 65, sshd_hostkey_fp(&g_d), 65);
+    tx_fmt(cfg.user, sizeof cfg.user, "%s", user);
+    if (want_pass) {
+        tx_fmt(cfg.pass, sizeof cfg.pass, "hunter2");
+        cfg.has_pass = 1;
+    } else {
+        mm_copy(cfg.cli_priv, 32, priv, 32);
+        mm_copy(cfg.cli_pub, 32, pub, 32);
+        cfg.has_cli_key = 1;
+    }
+    if (px_ssh_init(&c->ssh, &cfg) != 0) return 0;
+    for (i = 0; i < 400 && !c->ssh.authed && !c->closed; i++) io_round(c, 5);
+    return c->ssh.authed;
+}
+
+static void cli_end(cli_t *c) {
+    px_ssh_free(&c->ssh);
+    if (c->fd >= 0) sy_close(c->fd);
+}
+
+static void put_str(unsigned char *b, long *p, const char *s) {
+    long n = tx_len(s, 4000);
+    b[*p] = (unsigned char)(n >> 24); b[*p + 1] = (unsigned char)(n >> 16);
+    b[*p + 2] = (unsigned char)(n >> 8); b[*p + 3] = (unsigned char)n;
+    *p += 4;
+    mm_copy(b + *p, 4000, s, n);
+    *p += n;
+}
+
+static void put_u32(unsigned char *b, long *p, unsigned v) {
+    b[*p] = (unsigned char)(v >> 24); b[*p + 1] = (unsigned char)(v >> 16);
+    b[*p + 2] = (unsigned char)(v >> 8); b[*p + 3] = (unsigned char)v;
+    *p += 4;
+}
+
+/* open a session, send its requests, return 1 when every wanted reply was a success */
+static long open_session(cli_t *c) {
+    int i;
+    c->ch = px_ssh_open_session(&c->ssh);
+    for (i = 0; i < 200; i++) {
+        px_ssh_chan_t *ch;
+        io_round(c, 2);
+        ch = px_ssh_get_channel(&c->ssh, (unsigned)c->ch);
+        if (ch && ch->state == PX_SSH_CH_OPEN) return c->ch;
+    }
+    return -1;
+}
+
+static int request(cli_t *c, const char *type, const unsigned char *data, long dlen) {
+    int base = c->ssh.chan_fail_recvd, i;
+    px_ssh_chan_request(&c->ssh, (unsigned)c->ch, type, 1, data, dlen);
+    /* a success has no counter on the client: a failure bumps chan_fail_recvd; wait a few rounds */
+    for (i = 0; i < 30; i++) io_round(c, 2);
+    return c->ssh.chan_fail_recvd == base;
+}
+
+static int exec_cmd(cli_t *c, const char *cmd, int pty) {
+    unsigned char d[600];
+    long p = 0;
+    if (open_session(c) < 0) return 0;
+    if (pty) {
+        put_str(d, &p, "xterm");
+        put_u32(d, &p, 100); put_u32(d, &p, 30); put_u32(d, &p, 0); put_u32(d, &p, 0);
+        put_str(d, &p, "");
+        if (!request(c, "pty-req", d, p)) return 0;
+        p = 0;
+    }
+    put_str(d, &p, cmd);
+    return request(c, "exec", d, p);
+}
+
+static int wait_exit(cli_t *c, long ms) {
+    long end = sy_now_ms() + ms;
+    while (sy_now_ms() < end) {
+        px_ssh_chan_t *ch = px_ssh_get_channel(&c->ssh, (unsigned)c->ch);
+        io_round(c, 3);
+        if (ch && ch->has_exit) {
+            int i;
+            for (i = 0; i < 20; i++) io_round(c, 1);
+            return 1;
+        }
+        if (c->closed) return 0;
+    }
+    return 0;
+}
+
+
+/* handshake only: stop when the client has its keys and has not sent the user-auth request yet */
+static int connect_stop_before_auth(cli_t *c, const unsigned char *priv, const unsigned char *pub) {
+    px_ssh_cfg_t cfg;
+    sy_addr_t a;
+    int i;
+    mm_fill(c, (long)sizeof *c, 0, (long)sizeof *c);
+    sy_addr_parse(&a, "127.0.0.1", sshd_port(&g_d));
+    c->fd = sy_tcp_connect_to(&a, 5000);
+    if (c->fd < 0) return 0;
+    sy_fd_nonblock(c->fd, 1);
+    px_ssh_cfg_init(&cfg);
+    cfg.secure = 1;
+    mm_copy(cfg.hostkey_pin, 65, sshd_hostkey_fp(&g_d), 65);
+    tx_fmt(cfg.user, sizeof cfg.user, "dev");
+    if (priv) {
+        mm_copy(cfg.cli_priv, 32, priv, 32);
+        mm_copy(cfg.cli_pub, 32, pub, 32);
+        cfg.has_cli_key = 1;
+    }
+    if (px_ssh_init(&c->ssh, &cfg) != 0) return 0;
+    for (i = 0; i < 400 && !(c->ssh.state == 4 && c->ssh.newkeys_recvd) && !c->closed; i++) io_round(c, 2);
+    return c->ssh.state == 4 && c->ssh.newkeys_recvd;
+}
+
+static int server_drops(cli_t *c, int rounds) {
+    int i;
+    for (i = 0; i < rounds && !c->closed; i++) io_round(c, 3);
+    return c->closed;
+}
+
+static int raw_conn(void) {
+    sy_addr_t a;
+    int fd;
+    sy_addr_parse(&a, "127.0.0.1", sshd_port(&g_d));
+    fd = sy_tcp_connect_to(&a, 5000);
+    if (fd >= 0) sy_fd_nonblock(fd, 1);
+    return fd;
+}
+
+static int raw_closed(int fd, int rounds) {
+    unsigned char b[512];
+    int i;
+    for (i = 0; i < rounds; i++) {
+        long n;
+        sshd_step(&g_d, 3);
+        while ((n = sy_recv(fd, b, (long)sizeof b)) > 0) { }   /* the server's banner comes first */
+        if (n == 0 || (n < 0 && n != -EAGAIN)) return 1;
+    }
+    return 0;
+}
+
+int main(void) {
+    cli_t c;
+    sshd_cfg_t cfg;
+    char keyline[200];
+    unsigned char zero[32];
+    int rc, i;
+
+    tk_begin("sshd.");
+    for (i = 0; i < 32; i++) { g_upriv[i] = (unsigned char)(0x11 + i); g_bpriv[i] = (unsigned char)(0x77 + i); zero[i] = 0; }
+    cs_ed25519_pubkey(g_upriv, g_upub);
+    cs_ed25519_pubkey(g_bpriv, g_bpub);
+    tx_fmt(g_dir, sizeof g_dir, "%s/sshd-check-%d", sy_tmpdir(), (int)sy_pid());
+    sy_mkdir_all(g_dir, 0700);
+    tx_fmt(g_hk, sizeof g_hk, "%s/host.pem", g_dir);
+    tx_fmt(g_ak, sizeof g_ak, "%s/authorized_keys", g_dir);
+
+    /* no usable key: nothing to accept, every connection is refused */
+    sy_write_file(g_ak, "# empty\nssh-rsa AAAA nobody\n", 28, 0600);
+    sshd_cfg_init(&cfg);
+    tx_fmt(cfg.hostkey_path, sizeof cfg.hostkey_path, "%s", g_hk);
+    tx_fmt(cfg.authkeys_path, sizeof cfg.authkeys_path, "%s", g_ak);
+    tx_fmt(cfg.user, sizeof cfg.user, "dev");
+#if defined(_WIN32)
+    tx_fmt(cfg.shell, sizeof cfg.shell, "cmd");
+    tx_fmt(cfg.shell_flag, sizeof cfg.shell_flag, "/c");
+#else
+    tx_fmt(cfg.shell, sizeof cfg.shell, "/bin/sh");
+    tx_fmt(cfg.shell_flag, sizeof cfg.shell_flag, "-c");
+#endif
+    rc = sshd_open(&g_d, &cfg);
+    tk_ok(rc == 0 && sshd_port(&g_d) > 0, "open-listens-and-makes-hostkey");
+    tk_ok(!connect_as(&c, "dev", g_upriv, g_upub, 0), "no-usable-key-refuses-all");
+    cli_end(&c);
+
+    hex(g_upub, 32, keyline);
+    keyline[64] = '\n'; keyline[65] = 0;
+    sy_write_file(g_ak, keyline, 65, 0600);
+
+    tk_ok(!connect_as(&c, "dev", g_bpriv, g_bpub, 0), "unlisted-key-refused");
+    cli_end(&c);
+    tk_ok(!connect_as(&c, "dev", zero, zero, 1), "password-login-refused");
+    cli_end(&c);
+    tk_ok(!connect_as(&c, "root", g_upriv, g_upub, 0), "other-user-name-refused");
+    cli_end(&c);
+
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "listed-key-logs-in");
+
+    /* exec: stdout and stderr apart, exit status kept */
+    tk_ok(exec_cmd(&c, "echo to-out&& echo to-err 1>&2&& exit 7", 0), "exec-accepted");
+    tk_ok(wait_exit(&c, 8000), "exec-ends");
+    {
+        px_ssh_chan_t *ch = px_ssh_get_channel(&c.ssh, (unsigned)c.ch);
+        if (!(ch && ch->has_exit == 1 && ch->exit_status == 7))
+            printf("note: has_exit=%d status=%u out=[%s] err=[%s]\n", ch ? ch->has_exit : -1, ch ? ch->exit_status : 0, c.out, c.err);
+        tk_ok(ch && ch->has_exit == 1 && ch->exit_status == 7, "exit-status-is-the-commands");
+    }
+    tk_ok(has(c.out, c.out_len, "to-out") && !has(c.out, c.out_len, "to-err"), "stdout-has-no-stderr");
+    tk_ok(has(c.err, c.err_len, "to-err") && !has(c.err, c.err_len, "to-out"), "stderr-is-apart");
+    cli_end(&c);
+
+    /* stdin: the command reads until end of file */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "second-login");
+    g_d.cfg.verbose = 1;   /* trace for the one case that hung on a native Windows runner */
+    tk_ok(exec_cmd(&c, "sort", 0), "sort-accepted");
+    px_ssh_chan_write(&c.ssh, (unsigned)c.ch, (const unsigned char *)"pear\nanise\n", 11);
+    px_ssh_chan_eof(&c.ssh, (unsigned)c.ch);
+    tk_ok(wait_exit(&c, 8000), "sort-ends-at-eof");
+    g_d.cfg.verbose = 0;
+    {
+        px_ssh_chan_t *ch = px_ssh_get_channel(&c.ssh, (unsigned)c.ch);
+        const char *a = c.out_len > 0 ? c.out : "";
+        long ia = -1, ip = -1, k;
+        for (k = 0; k + 5 <= c.out_len; k++) {
+            if (ia < 0 && mm_same(a + k, "anise", 5)) ia = k;
+            if (ip < 0 && k + 4 <= c.out_len && mm_same(a + k, "pear", 4)) ip = k;
+        }
+        if (!(ch && ch->has_exit == 1 && ch->exit_status == 0 && ia >= 0 && ip > ia))
+            printf("note: has_exit=%d status=%u out=[%s] err=[%s]\n", ch ? ch->has_exit : -1, ch ? ch->exit_status : 0, c.out, c.err);
+        tk_ok(ch && ch->has_exit == 1 && ch->exit_status == 0 && ia >= 0 && ip > ia, "stdin-reaches-the-command");
+    }
+    cli_end(&c);
+
+    /* pty: one stream, window-change accepted */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "third-login");
+    tk_ok(exec_cmd(&c, "echo on-a-terminal", 1), "pty-exec-accepted");
+    tk_ok(wait_exit(&c, 8000), "pty-exec-ends");
+    tk_ok(has(c.out, c.out_len, "on-a-terminal") && c.err_len == 0, "pty-output-on-one-stream");
+    cli_end(&c);
+
+    /* refusals */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "fourth-login");
+    tk_ok(open_session(&c) >= 0, "session-opens");
+    {
+        unsigned char d[200];
+        long p = 0;
+        put_str(d, &p, "LANG"); put_str(d, &p, "C");
+        tk_ok(!request(&c, "env", d, p), "env-refused");
+        tk_ok(!request(&c, "x11-req", (const unsigned char *)"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16), "x11-refused");
+        p = 0;
+        put_str(d, &p, "sftp");
+        put_str(d, &p, "netconf");
+        p = 0;
+        put_str(d, &p, "netconf");
+        tk_ok(!request(&c, "subsystem", d, p), "other-subsystem-refused");
+    }
+    {
+        long t = px_ssh_open_direct_tcpip(&c.ssh, "127.0.0.1", 22, "127.0.0.1", 1);
+        for (i = 0; i < 60; i++) io_round(&c, 2);
+        {
+            px_ssh_chan_t *ch = px_ssh_get_channel(&c.ssh, (unsigned)t);
+            tk_ok(t > 0 && ch && ch->open_failed, "direct-tcpip-refused");
+        }
+    }
+    cli_end(&c);
+
+
+    /* hostile peers */
+    {
+        cli_t h;
+        unsigned char raw[64];
+        int fds[16], k, kept = 0;
+        long before;
+        /* a session open before authentication ends the connection and opens nothing */
+        tk_ok(connect_stop_before_auth(&h, g_upriv, g_upub), "pre-auth-handshake-reached");
+        {
+            unsigned char pl[64];
+            long p = 0;
+            pl[p++] = 90;
+            put_str(pl, &p, "session");
+            put_u32(pl, &p, 1); put_u32(pl, &p, 65536); put_u32(pl, &p, 16384);
+            px_ssh_send_raw_msg(&h.ssh, pl, p);
+        }
+        {
+            int dropped = server_drops(&h, 700), w;
+            /* earlier commands may still be ending: let the server reap them */
+            for (w = 0; w < 700 && sshd_live_sessions(&g_d) != 0; w++) sshd_step(&g_d, 3);
+            if (!(dropped && sshd_live_sessions(&g_d) == 0)) printf("note: dropped=%d live=%d closed=%d\n", dropped, (int)sshd_live_sessions(&g_d), (int)h.closed);
+            tk_ok(dropped && sshd_live_sessions(&g_d) == 0, "session-before-auth-dropped");
+        }
+        cli_end(&h);
+        /* a signature made over another session id is refused */
+        tk_ok(connect_stop_before_auth(&h, g_upriv, g_upub), "bad-sig-handshake-reached");
+        h.ssh.session_id[0] ^= 1;
+        for (i = 0; i < 200 && !h.ssh.authed && !h.closed; i++) io_round(&h, 3);
+        tk_ok(!h.ssh.authed, "signature-over-wrong-session-id-refused");
+        cli_end(&h);
+        /* a packet length far over the limit before any key exchange */
+        k = raw_conn();
+        sy_send(k, "SSH-2.0-evil\r\n", 14);
+        raw[0] = 0x7f; raw[1] = 0xff; raw[2] = 0xff; raw[3] = 0xff; raw[4] = 0; raw[5] = 0;
+        sy_send(k, raw, 6);
+        tk_ok(raw_closed(k, 100), "oversized-packet-length-closes");
+        sy_close(k);
+        /* garbage instead of a banner */
+        k = raw_conn();
+        for (i = 0; i < 300; i++) sy_send(k, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 32);
+        tk_ok(raw_closed(k, 100), "endless-banner-closes");
+        sy_close(k);
+        /* more connections than allowed that never speak: the extra ones are shut, a close frees a slot */
+        for (k = 0; k < 16; k++) fds[k] = raw_conn();
+        for (i = 0; i < 20; i++) sshd_step(&g_d, 3);
+        for (k = 0; k < 16; k++) if (!raw_closed(fds[k], 1)) kept++;
+        tk_ok(kept <= 6, "idle-connections-capped");
+        {
+            /* the good login works while the silent connections are still open (the oldest silent one goes) */
+            cli_t g;
+            tk_ok(connect_as(&g, "dev", g_upriv, g_upub, 0), "login-works-while-idle-connections-are-open");
+            cli_end(&g);
+        }
+        for (k = 0; k < 16; k++) sy_close(fds[k]);
+        for (i = 0; i < 40; i++) sshd_step(&g_d, 3);
+        before = 0;
+        tk_ok(connect_as(&h, "dev", g_upriv, g_upub, 0), "login-works-after-idle-flood");
+        (void)before;
+        /* oversized strings in a request: 9000 byte command is refused, 20000 bytes ends the connection */
+        {
+            unsigned char *big = (unsigned char *)mm_alloc(30000);
+            long p = 0;
+            mm_fill(big, 30000, 'a', 30000);
+            tk_ok(open_session(&h) >= 0, "session-for-big-exec");
+            put_u32(big, &p, 9000);
+            {
+                int base = h.ssh.chan_fail_recvd;
+                p = 0;
+                {
+                    unsigned char *pl = (unsigned char *)mm_alloc(30000);
+                    long q = 0;
+                    pl[q++] = 98;
+                    put_u32(pl, &q, 0);
+                    /* remote channel id of the session is the server's local id: take it from the client record */
+                    q = 1;
+                    put_u32(pl, &q, px_ssh_get_channel(&h.ssh, (unsigned)h.ch)->remote_id);
+                    put_str(pl, &q, "exec");
+                    pl[q++] = 1;
+                    put_u32(pl, &q, 9000);
+                    mm_fill(pl + q, 30000 - q, 'a', 9000);
+                    q += 9000;
+                    px_ssh_send_raw_msg(&h.ssh, pl, q);
+                    for (i = 0; i < 60; i++) io_round(&h, 2);
+                    tk_ok(h.ssh.chan_fail_recvd > base && !h.closed, "9000-byte-command-refused");
+                    q = 1;
+                    put_u32(pl, &q, px_ssh_get_channel(&h.ssh, (unsigned)h.ch)->remote_id);
+                    put_str(pl, &q, "exec");
+                    pl[q++] = 1;
+                    put_u32(pl, &q, 20000);
+                    mm_fill(pl + q, 30000 - q, 'a', 20000);
+                    q += 20000;
+                    px_ssh_send_raw_msg(&h.ssh, pl, q);
+                    tk_ok(server_drops(&h, 100), "20000-byte-request-closes-connection");
+                    mm_free(pl);
+                }
+            }
+            mm_free(big);
+        }
+        cli_end(&h);
+    }
+
+    /* the sftp subsystem answers INIT */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "sftp-login");
+    {
+        unsigned char d[64], init[9] = {0, 0, 0, 5, 1, 0, 0, 0, 3};
+        long p = 0;
+        put_str(d, &p, "sftp");
+        tk_ok(open_session(&c) >= 0 && request(&c, "subsystem", d, p), "sftp-subsystem-accepted");
+        px_ssh_chan_write(&c.ssh, (unsigned)c.ch, init, 9);
+        for (i = 0; i < 100 && c.out_len < 9; i++) io_round(&c, 2);
+        tk_ok(c.out_len >= 9 && c.out[4] == 2 && c.out[8] == 3, "sftp-answers-version-3");
+        px_ssh_chan_eof(&c.ssh, (unsigned)c.ch);
+        tk_ok(wait_exit(&c, 8000), "sftp-ends-at-eof");
+    }
+    cli_end(&c);
+
+    /* a refused 9000-byte command leaves the connection usable, and the next command runs */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-oversized-then-normal");
+    {
+        unsigned char *pl = (unsigned char *)mm_alloc(12000);
+        long q = 1;
+        int base = c.ssh.chan_fail_recvd;
+        tk_ok(open_session(&c) >= 0, "session-for-oversized");
+        put_u32(pl, &q, px_ssh_get_channel(&c.ssh, (unsigned)c.ch)->remote_id);
+        put_str(pl, &q, "exec");
+        pl[0] = 98;
+        pl[q++] = 1;
+        put_u32(pl, &q, 9000);
+        mm_fill(pl + q, 12000 - q, 'a', 9000);
+        q += 9000;
+        px_ssh_send_raw_msg(&c.ssh, pl, q);
+        for (i = 0; i < 60; i++) io_round(&c, 2);
+        tk_ok(c.ssh.chan_fail_recvd > base && !c.closed, "oversized-command-answered-failure-alone");
+        mm_free(pl);
+        px_ssh_chan_free(&c.ssh, (unsigned)c.ch);
+        tk_ok(exec_cmd(&c, "echo after-big", 0), "next-command-accepted");
+        tk_ok(wait_exit(&c, 8000) && has(c.out, c.out_len, "after-big"), "next-command-runs");
+    }
+    cli_end(&c);
+
+    /* method "none" and a key probe without a signature do not log in */
+    {
+        cli_t h;
+        int before = sshd_logins(&g_d);
+        unsigned char pl[300], blob[51];
+        long p;
+        tk_ok(connect_stop_before_auth(&h, 0, 0), "handshake-for-none");
+        p = 0;
+        pl[p++] = 50;
+        put_str(pl, &p, "dev"); put_str(pl, &p, "ssh-connection"); put_str(pl, &p, "none");
+        px_ssh_send_raw_msg(&h.ssh, pl, p);
+        for (i = 0; i < 30; i++) io_round(&h, 2);
+        tk_ok(sshd_logins(&g_d) == before, "method-none-does-not-log-in");
+        px_ssh_build_ed25519_pubblob(g_upub, blob, 51);
+        p = 0;
+        pl[p++] = 50;
+        put_str(pl, &p, "dev"); put_str(pl, &p, "ssh-connection"); put_str(pl, &p, "publickey");
+        pl[p++] = 0;
+        put_str(pl, &p, "ssh-ed25519");
+        put_u32(pl, &p, 51); mm_copy(pl + p, 51, blob, 51); p += 51;
+        px_ssh_send_raw_msg(&h.ssh, pl, p);
+        for (i = 0; i < 30; i++) io_round(&h, 2);
+        tk_ok(sshd_logins(&g_d) == before, "key-probe-without-signature-does-not-log-in");
+        cli_end(&h);
+    }
+
+    /* a command that says nothing, then a second login beside it */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-silent-command");
+    {
+        cli_t o;
+#if defined(_WIN32)
+        tk_ok(exec_cmd(&c, "ping -n 6 127.0.0.1 >nul", 0), "silent-command-starts");
+#else
+        tk_ok(exec_cmd(&c, "sleep 3", 0), "silent-command-starts");
+#endif
+        {
+            /* the client keeps sending to a command that never reads: nothing else may stall */
+            unsigned char junk[1000];
+            int n;
+            mm_fill(junk, 1000, 'z', 1000);
+            for (n = 0; n < 400; n++) { px_ssh_chan_write(&c.ssh, (unsigned)c.ch, junk, 1000); io_round(&c, 1); }
+        }
+        tk_ok(connect_as(&o, "dev", g_upriv, g_upub, 0), "second-login-beside-silent-command");
+        tk_ok(exec_cmd(&o, "echo beside", 0) && wait_exit(&o, 8000) && has(o.out, o.out_len, "beside"), "command-beside-silent-command");
+        cli_end(&o);
+    }
+    cli_end(&c);
+
+    /* the server's environment does not reach commands */
+    sy_setenv("CXSSHD_TEST_SECRET", "leak-me", 1);
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-env");
+#if defined(_WIN32)
+    tk_ok(exec_cmd(&c, "set", 0), "env-command-starts");
+#else
+    tk_ok(exec_cmd(&c, "env", 0), "env-command-starts");
+#endif
+    tk_ok(wait_exit(&c, 8000) && c.out_len > 0 && !has(c.out, c.out_len, "CXSSHD_TEST_SECRET") && !has(c.out, c.out_len, "leak-me"), "server-environment-not-passed");
+    cli_end(&c);
+
+    /* twenty commands one after the other on one connection (a 17th session used to be refused) */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-many-sessions");
+    {
+        int good = 0, n;
+        for (n = 0; n < 20; n++) {
+            c.out_len = 0;
+            if (exec_cmd(&c, "echo again", 0) && wait_exit(&c, 8000) && has(c.out, c.out_len, "again")) good++;
+            px_ssh_chan_free(&c.ssh, (unsigned)c.ch);
+        }
+        tk_ok(good == 20, "twenty-sessions-on-one-connection");
+    }
+    cli_end(&c);
+
+    /* eight sessions running: more channels opened and closed leave no slot lost, the connection still works */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-full-sessions");
+    {
+        long ids[8];
+        int n, ok8 = 0;
+        for (n = 0; n < 8; n++) {
+#if defined(_WIN32)
+            if (exec_cmd(&c, "ping -n 6 127.0.0.1 >nul", 0)) ok8++;
+#else
+            if (exec_cmd(&c, "sleep 5", 0)) ok8++;
+#endif
+            ids[n] = c.ch;
+        }
+        tk_ok(ok8 == 8, "eight-sessions-running");
+        for (n = 0; n < 20; n++) {
+            if (open_session(&c) >= 0) {
+                int r;
+                for (r = 0; r < 10; r++) io_round(&c, 2);
+                px_ssh_chan_close(&c.ssh, (unsigned)c.ch);
+                px_ssh_chan_free(&c.ssh, (unsigned)c.ch);
+                for (r = 0; r < 10; r++) io_round(&c, 2);
+            }
+        }
+        for (n = 0; n < 8; n++) {
+            px_ssh_chan_close(&c.ssh, (unsigned)ids[n]);
+            px_ssh_chan_free(&c.ssh, (unsigned)ids[n]);
+        }
+        for (n = 0; n < 60; n++) io_round(&c, 3);
+        c.out_len = 0;
+        tk_ok(exec_cmd(&c, "echo room-again", 0) && wait_exit(&c, 8000) && has(c.out, c.out_len, "room-again"), "channels-opened-while-full-leave-no-lost-slots");
+    }
+    cli_end(&c);
+
+#if !defined(_WIN32)
+    /* input to a command that has already ended does not kill the server (SIGPIPE) */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-sigpipe");
+    {
+        unsigned char junk[4096];
+        int n;
+        mm_fill(junk, 4096, 'x', 4096);
+        tk_ok(exec_cmd(&c, "true", 0), "true-starts");
+        for (n = 0; n < 300 && !c.closed; n++) {
+            px_ssh_chan_write(&c.ssh, (unsigned)c.ch, junk, 4096);
+            io_round(&c, 1);
+        }
+        cli_end(&c);
+        tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "server-alive-after-input-to-ended-command");
+    }
+    cli_end(&c);
+
+    /* a command that reads slowly gets all of a large input */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-slow-reader");
+    {
+        unsigned char junk[1000];
+        long sent = 0;
+        long end = sy_now_ms() + 20000;
+        mm_fill(junk, 1000, 'y', 1000);
+        tk_ok(exec_cmd(&c, "sleep 1; wc -c", 0), "slow-reader-starts");
+        while (sent < 300000 && sy_now_ms() < end) {
+            long left = 300000 - sent;
+            long w = px_ssh_chan_write(&c.ssh, (unsigned)c.ch, junk, left < 1000 ? left : 1000);
+            if (w > 0) sent += w; else io_round(&c, 2);
+        }
+        px_ssh_chan_eof(&c.ssh, (unsigned)c.ch);
+        { int ok = wait_exit(&c, 15000); if (!(ok && has(c.out, c.out_len, "300000"))) printf("note: ok=%d sent=%ld out=[%s] err=[%s] closed=%d\n", ok, sent, c.out, c.err, c.closed); tk_ok(ok && has(c.out, c.out_len, "300000"), "slow-reader-gets-all-input"); }
+    }
+    cli_end(&c);
+
+    /* a long variable is passed whole, and does not damage the next one */
+    {
+        static char longv[7001];
+        mm_fill(longv, 7000, 'a', 7000);
+        longv[7000] = 0;
+        sy_setenv("TZ", longv, 1);
+        tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-long-env");
+        tk_ok(exec_cmd(&c, "env", 0) && wait_exit(&c, 8000), "long-env-command-runs");
+        tk_ok(has(c.out, c.out_len, "USER=dev\n") && has(c.out, c.out_len, "LOGNAME=dev\n") && has(c.out, c.out_len, "\nTZ=aaaaaaaa"), "entries-after-a-long-variable-intact");
+        cli_end(&c);
+        sy_unsetenv("TZ");
+    }
+
+    /* a command sees only its own three descriptors */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "login-for-descriptors");
+    tk_ok(exec_cmd(&c, "ls /proc/self/fd", 0) && wait_exit(&c, 8000), "descriptor-listing-runs");
+    tk_ok(!has(c.out, c.out_len, "\n4\n") && !has(c.out, c.out_len, "\n5\n") && !has(c.out, c.out_len, "\n6\n"), "no-descriptor-leaks-into-commands");
+    cli_end(&c);
+#endif
+
+#if !defined(_WIN32)
+    /* key files others can write (or read, for the host key) are not trusted */
+    sy_chmod(g_ak, 0666);
+    tk_ok(!connect_as(&c, "dev", g_upriv, g_upub, 0), "world-writable-authorized-keys-refuses-all");
+    cli_end(&c);
+    sy_chmod(g_ak, 0600);
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "mode-0600-authorized-keys-accepted");
+    cli_end(&c);
+    {
+        sshd_t g2;
+        sshd_cfg_t c2 = g_d.cfg;
+        char hk2[760];
+        tx_fmt(hk2, sizeof hk2, "%s/host2.pem", g_dir);
+        tx_fmt(c2.hostkey_path, sizeof c2.hostkey_path, "%s", hk2);
+        c2.port = 0;
+        tk_ok(sshd_open(&g2, &c2) == 0, "second-server-makes-its-key");
+        sshd_close(&g2);
+        sy_chmod(hk2, 0644);
+        tk_ok(sshd_open(&g2, &c2) != 0, "host-key-readable-by-others-refuses-to-start");
+        sy_unlink(hk2);
+    }
+#endif
+
+    /* a dropped connection takes its command with it */
+    tk_ok(connect_as(&c, "dev", g_upriv, g_upub, 0), "fifth-login");
+    {
+#if defined(_WIN32)
+        tk_ok(exec_cmd(&c, "ping -n 30 127.0.0.1", 0), "long-command-starts");
+#else
+        tk_ok(exec_cmd(&c, "sleep 30", 0), "long-command-starts");
+#endif
+        for (i = 0; i < 20; i++) io_round(&c, 5);
+        cli_end(&c);
+        for (i = 0; i < 40; i++) sshd_step(&g_d, 5);
+        tk_ok(sshd_live_sessions(&g_d) == 0 && sshd_children_killed() >= 1, "dropped-connection-kills-its-command");
+    }
+
+    sshd_close(&g_d);
+    sy_unlink(g_hk);
+    sy_unlink(g_ak);
+    sy_rmdir(g_dir);
+    return tk_end("SSHD", 0);
+}

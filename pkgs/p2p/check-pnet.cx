@@ -6,6 +6,8 @@
 #pragma cx use sys.fs
 #pragma cx use sys.net
 #pragma cx use sys.time
+#pragma cx use sys.env
+#pragma cx use mem.heap
 #pragma cx use mem.bytes
 #pragma cx use text.text
 #pragma cx use crypto.ct
@@ -459,6 +461,7 @@ static void dgram_tests(void) {
         pid = (int)fork();
         if (pid == 0) {
             dg_resp_init(&resp, spub);
+            dg_resp_allow_any(&resp);
             { lph_conn_t *s = lph_accept(lfd, ss, 4000);
               if (s) { lph_handle(s, "/cx/dgram/1.0.0", dg_kx_serve, &resp); lph_handle(s, "/cx/dgecho/1.0.0", on_dgecho, &resp); lph_serve(s, 5000); lph_close(s); } }
             _exit(0);
@@ -484,6 +487,299 @@ static void dgram_tests(void) {
         waitpid(pid, &st, 0);
         tk_ok((st & 0x7f) == 0 && ((st >> 8) & 0xff) == 0, "dgram-server-exited-clean");
         sy_close(lfd);
+    }
+#endif
+}
+
+/* ---- cc's review of PR 661 (cases review-*): random failures, strangers, session age, stream release, refused admission, restarts, full sets ---- */
+static int rnd_fail(void *b, long n) { (void)b; (void)n; return -1; }
+static int gate_err(const lph_conn_t *c, void *ctx) { (void)c; (void)ctx; return -13; }      /* a gate that fails: must refuse */
+static long g_fake_ms;
+static long fake_ms(void) { return g_fake_ms; }
+
+#ifndef _WIN32
+/* a server that claims a newer list in its HELLO and then never sends it */
+static int on_liar(lph_conn_t *c, int sid, void *ctx) {
+    unsigned char *hello = (unsigned char *)ctx;
+    const unsigned char *p; long avail = lph_peek(c, sid, &p);
+    if (avail <= 0) return 0;
+    lph_skip(c, sid, avail);
+    lph_write_msg(c, sid, hello, 1 + MEM_CERT + 8);
+    lph_fin(c, sid);
+    return 1;
+}
+
+/* a server that claims list 99 in its HELLO and then sends an OLD list instead: ctx = hello (1 + cert + 8) followed by the old list message */
+typedef struct { unsigned char hello[1 + MEM_CERT + 8]; unsigned char oldmsg[1 + MEM_CRL_MAX]; long oldn; } liar2_t;
+static int on_liar2(lph_conn_t *c, int sid, void *ctx) {
+    liar2_t *l = (liar2_t *)ctx;
+    const unsigned char *p; long avail = lph_peek(c, sid, &p);
+    if (avail <= 0) return 0;
+    lph_skip(c, sid, avail);
+    lph_write_msg(c, sid, l->hello, 1 + MEM_CERT + 8);
+    lph_write_msg(c, sid, l->oldmsg, l->oldn);
+    lph_fin(c, sid);
+    return 1;
+}
+
+static int review_server(int lfd, const unsigned char seed[32], mem_t *sm, int mode, long ms) {
+    lph_conn_t *s = lph_accept(lfd, seed, 4000);
+    dg_resp_t resp; unsigned char pub[32];
+    if (!s) return 1;
+    cs_ed25519_pubkey(seed, pub);
+    dg_resp_init(&resp, pub);
+    if (mode == 1) dg_resp_gate(&resp, mem_gate_fn, sm);       /* mode 0: no gate at all */
+    if (mode == 2) dg_resp_gate(&resp, gate_err, 0);           /* mode 2: a gate that returns an error code */
+    lph_handle(s, "/cx/member/1.0.0", mem_serve, sm);
+    lph_handle(s, "/cx/dgram/1.0.0", dg_kx_serve, &resp);
+    lph_serve(s, ms);
+    lph_close(s);
+    return 0;
+}
+#endif
+
+static void review_tests(void) {
+    unsigned char adm_seed[32], adm_pub[32], a[32], b[32], pa[32], pb[32], k[64], key[32];
+    unsigned char cert[MEM_CERT], crl[MEM_CRL_MAX], crl2[MEM_CRL_MAX];
+    mem_t m, m2;
+    dg_kx_t kx;
+    int i, n, n2;
+    seedn(adm_seed, 1); cs_ed25519_pubkey(adm_seed, adm_pub);
+    seedn(a, 10); cs_ed25519_pubkey(a, pa); seedn(b, 20); cs_ed25519_pubkey(b, pb);
+
+    /* 1. a failing random generator is an error, never a key from an unfilled buffer */
+    dg_set_random(rnd_fail);
+    memset(&kx, 0x55, sizeof kx);
+    tk_ok(dg_kx_begin(&kx) == -EIO, "review-dgram-key-pair-fails-when-the-generator-fails");
+    { int z = 1; for (i = 0; i < (int)sizeof kx; i++) if (((unsigned char *)&kx)[i]) z = 0; tk_ok(z, "review-and-leaves-no-key-material-behind"); }
+    dg_set_random(0);
+    tk_ok(dg_kx_begin(&kx) == 0, "review-dgram-works-again-with-the-real-generator");
+    pnet_set_random(rnd_fail);
+    memset(key, 0x77, 32);
+    tk_ok(pnet_psk_new(key) == -EIO, "review-pnet-new-key-fails-when-the-generator-fails");
+    { int z = 1; for (i = 0; i < 32; i++) if (key[i]) z = 0; tk_ok(z, "review-and-the-key-buffer-is-zeroed"); }
+    {
+        int lfd = lph_listen(0), port = sy_tcp_port(lfd);
+        unsigned char seed[32]; seedn(seed, 0x31);
+        memset(key, 1, 32);
+        tk_ok(pnet_dial("127.0.0.1", port, seed, 1000, key) == 0, "review-pnet-dial-sends-no-nonce-it-could-not-draw");
+        sy_close(lfd);
+    }
+    pnet_set_random(0);
+    tk_ok(pnet_psk_new(key) == 0, "review-pnet-works-again-with-the-real-generator");
+
+    /* 3. a session ends by itself */
+    {
+        dg_t d1, d2; unsigned char f[100], o[100], msg[10] = { 1, 2, 3 };
+        g_fake_ms = 1000000; dg_set_clock(fake_ms);
+        tk_ok(pair(&d1, &d2, pa, pb), "review-session-pair");
+        tk_ok(dg_seal(&d1, msg, 3, f, sizeof f) == 3 + DG_OVER && dg_open(&d2, f, 3 + DG_OVER, o, sizeof o) == 3, "review-fresh-session-works");
+        g_fake_ms += DG_MAXAGE_MS - 1;
+        tk_ok(dg_seal(&d1, msg, 3, f, sizeof f) == 3 + DG_OVER && dg_open(&d2, f, 3 + DG_OVER, o, sizeof o) == 3, "review-one-millisecond-before-the-hard-age-still-works");
+        g_fake_ms += 1;
+        tk_ok(dg_seal(&d1, msg, 3, f, sizeof f) == -ESTALE, "review-sealing-stops-at-the-hard-age");
+        g_fake_ms -= 1; dg_seal(&d1, msg, 3, f, sizeof f); g_fake_ms += 1;
+        tk_ok(dg_open(&d2, f, 3 + DG_OVER, o, sizeof o) == -ESTALE, "review-opening-stops-at-the-hard-age");
+        dg_set_clock(0);
+        {   /* C. a wiped session seals and opens nothing */
+            dg_t w1, w2; unsigned char f2[100], o2[100], m2[3] = { 7, 8, 9 };
+            g_fake_ms = 1000; dg_set_clock(fake_ms);                      /* a clock near boot: a wiped session has born_ms 0 and looks young */
+            tk_ok(pair(&w1, &w2, pa, pb) && dg_seal(&w1, m2, 3, f2, sizeof f2) == 3 + DG_OVER, "review-C-session-before-the-wipe-works");
+            dg_wipe(&w1); dg_wipe(&w2);
+            tk_ok(dg_seal(&w1, m2, 3, f2, sizeof f2) == -ESTALE, "review-C-a-wiped-session-seals-nothing");
+            tk_ok(dg_open(&w2, f2, 3 + DG_OVER, o2, sizeof o2) == -ESTALE, "review-C-and-opens-nothing");
+            dg_set_clock(0);
+        }
+    }
+
+    /* 5 and 6 and 8 and 10: membership */
+    mem_init(&m, adm_pub); m.now = fixed_now;
+    tk_ok(mem_crl_issue(adm_seed, 0, NOW, 0, 0, 0, crl, (long)sizeof crl) == -EINVAL, "review-list-seq-0-is-never-issued");
+    mem_issue(adm_seed, pa, 1, NOW - 10, 0xffffffffffffffffULL, 0, cert);
+    tk_ok(mem_cert_check(&m, cert, pa, NOW) == 0, "review-a-not-after-of-2-to-the-64-minus-1-is-valid-not-expired");
+    {   /* the 65th member: expired entries go first, then a full set refuses, nobody connected is pushed out */
+        unsigned char pk[32]; int ok = 1;
+        for (i = 0; i < MEM_ADM; i++) { memset(pk, 0, 32); pk[0] = (unsigned char)i; pk[1] = 1; if (mem_admit_key(&m, pk, NOW + 100000) != 0) ok = 0; }
+        tk_ok(ok, "review-64-members-fit");
+        memset(pk, 0, 32); pk[0] = 99; pk[1] = 1;
+        tk_ok(mem_admit_key(&m, pk, NOW + 100000) == MEM_E_FULL, "review-the-65th-is-refused-with-a-reason");
+        memset(pk, 0, 32); pk[0] = 0; pk[1] = 1;
+        tk_ok(mem_is_admitted(&m, pk), "review-and-the-first-member-is-still-admitted");
+        mem_init(&m2, adm_pub); m2.now = fixed_now;
+        for (i = 0; i < MEM_ADM; i++) { memset(pk, 0, 32); pk[0] = (unsigned char)i; pk[1] = 2; mem_admit_key(&m2, pk, i == 5 ? (unsigned long long)(NOW - 100000) : (unsigned long long)(NOW + 100000)); }
+        memset(pk, 0, 32); pk[0] = 99; pk[1] = 2;
+        tk_ok(mem_admit_key(&m2, pk, NOW + 100000) == 0 && mem_is_admitted(&m2, pk), "review-an-expired-entry-makes-room-first");
+        memset(pk, 0, 32); pk[0] = 5; pk[1] = 2;
+        tk_ok(!mem_is_admitted(&m2, pk), "review-the-expired-one-is-gone");
+    }
+
+    /* 6. the newest list survives a restart */
+    {
+        char dir[256], path[300]; unsigned char pubs[32]; unsigned long long ser[1] = { 0 };
+        mem_init(&m, adm_pub); m.now = fixed_now;
+        memcpy(pubs, pb, 32);
+        n = mem_crl_issue(adm_seed, 5, NOW, pubs, ser, 1, crl, (long)sizeof crl);
+        n2 = mem_crl_issue(adm_seed, 4, NOW, pubs, ser, 1, crl2, (long)sizeof crl2);
+        tk_ok(n > 0 && n2 > 0 && mem_crl_apply(&m, crl, n) == 0, "review-list-5-applied");
+        if (sy_mkdtemp(sy_tmpdir(), "cx-pnet-crl-", dir, (int)sizeof dir) == 0) {
+            snprintf(path, sizeof path, "%s/crl.bin", dir);
+            tk_ok(mem_crl_save(&m, path) == 0, "review-list-saved");
+            mem_init(&m2, adm_pub); m2.now = fixed_now;
+            mem_issue(adm_seed, pb, 1, NOW - 10, NOW + 1000, 0, cert);
+            tk_ok(mem_cert_check(&m2, cert, pb, NOW) == 0, "review-after-a-restart-without-the-file-the-revoked-key-looks-valid");
+            tk_ok(mem_crl_load(&m2, path) == 0 && m2.crl_seq == 5, "review-load-restores-the-list");
+            tk_ok(mem_cert_check(&m2, cert, pb, NOW) == MEM_E_REVOKED, "review-and-the-revoked-key-is-refused-again");
+            tk_ok(mem_crl_apply(&m2, crl2, n2) == -EEXIST, "review-and-an-older-signed-list-is-refused-after-the-restart");
+            snprintf(path, sizeof path, "%s/missing.bin", dir);
+            tk_ok(mem_crl_load(&m2, path) < 0, "review-a-missing-file-is-an-error");
+            snprintf(path, sizeof path, "%s/crl.bin", dir);
+            {   /* damaged: one flipped byte, a truncated file, an empty file */
+                unsigned char *buf = 0; int64_t len = 0; int bad_ok = 1;
+                sy_read_file(path, &buf, &len, 4096);
+                if (buf && len > 0) {
+                    mem_t m3;
+                    char p2[300];
+                    snprintf(p2, sizeof p2, "%s/bad1.bin", dir);
+                    buf[len / 2] ^= 1; sy_write_file(p2, buf, len, 0600);
+                    mem_init(&m3, adm_pub); m3.now = fixed_now;
+                    if (mem_crl_load(&m3, p2) == 0 || m3.crl_seq != 0) bad_ok = 0;
+                    snprintf(p2, sizeof p2, "%s/bad2.bin", dir);
+                    sy_write_file(p2, buf, len - 10, 0600);
+                    if (mem_crl_load(&m3, p2) == 0 || m3.crl_seq != 0) bad_ok = 0;
+                    snprintf(p2, sizeof p2, "%s/bad3.bin", dir);
+                    sy_write_file(p2, buf, 0, 0600);
+                    if (mem_crl_load(&m3, p2) == 0 || m3.crl_seq != 0) bad_ok = 0;
+                    tk_ok(bad_ok, "review-a-damaged-truncated-or-empty-file-is-an-error-and-loads-nothing");
+                    mm_free(buf);
+                }
+            }
+        } else tk_ok(0, "review-temp-dir");
+    }
+
+#ifndef _WIN32
+    {   /* 2, 4, 5: forked servers */
+        unsigned char ss[32], cs[32], spub[32], cpub[32], scert[MEM_CERT], ccert[MEM_CERT];
+        int lfd, port, pid, st = 0;
+        mem_t sm, cm; lph_conn_t *c; dg_t d;
+        seedn(ss, 0x61); cs_ed25519_pubkey(ss, spub); seedn(cs, 0xa1); cs_ed25519_pubkey(cs, cpub);
+        mem_issue(adm_seed, spub, 1, NOW - 10, NOW + 100000, 0, scert);
+        mem_issue(adm_seed, cpub, 1, NOW - 10, NOW + 100000, 0, ccert);
+
+        /* a server with no gate refuses a peer that has no certificate and a peer that has one */
+        lfd = lph_listen(0); port = sy_tcp_port(lfd);
+        mem_init(&sm, adm_pub); sm.now = fixed_now; mem_set_cert(&sm, scert);
+        pid = (int)fork();
+        if (pid == 0) _exit(review_server(lfd, ss, &sm, 0, 2500));
+        mem_init(&cm, adm_pub); cm.now = fixed_now; mem_set_cert(&cm, ccert);
+        c = lph_dial("127.0.0.1", port, cs, 3000);
+        tk_ok(c != 0, "review-connection-to-the-server-without-a-gate");
+        if (c) {
+            tk_ok(dg_kx_stream(c, cpub, &d) != 0, "review-a-handler-without-a-gate-serves-nobody");
+            lph_close(c);
+        }
+        waitpid(pid, &st, 0); sy_close(lfd);
+
+        /* a server with the membership gate: strangers refused, members served, 200 rekeys and 200 admissions on one connection */
+        lfd = lph_listen(0); port = sy_tcp_port(lfd);
+        mem_init(&sm, adm_pub); sm.now = fixed_now; mem_set_cert(&sm, scert);
+        pid = (int)fork();
+        if (pid == 0) _exit(review_server(lfd, ss, &sm, 1, 55000));
+        c = lph_dial("127.0.0.1", port, cs, 3000);
+        tk_ok(c != 0, "review-connection-to-the-gated-server");
+        if (c) {
+            int ok = 1, ok2 = 1, ok3 = 1;
+            tk_ok(dg_kx_stream(c, cpub, &d) != 0, "review-a-peer-without-a-certificate-gets-no-session");
+            tk_ok(dg_kx_stream_gated(c, cpub, &d, mem_gate_fn, &cm) == -EACCES, "review-the-initiator-gate-refuses-before-sending-anything");
+            tk_ok(mem_admit(&cm, c) == 0 && mem_gate(&cm, c), "review-admission-with-a-certificate");
+            tk_ok(dg_kx_stream_gated(c, cpub, &d, mem_gate_fn, &cm) == 0, "review-a-member-gets-a-session");
+            for (i = 0; i < 200; i++) if (dg_kx_stream_gated(c, cpub, &d, mem_gate_fn, &cm) != 0) { ok = 0; break; }
+            tk_ok(ok, "review-200-rekeys-on-one-connection");
+            for (i = 0; i < 200; i++) if (mem_admit(&cm, c) != 0) { ok2 = 0; break; }
+            tk_ok(ok2, "review-200-admissions-on-one-connection");
+            for (i = 0; i < 200; i++) if (mem_push_crl(&cm, c) != 0) { ok3 = 0; break; }
+            tk_ok(ok3, "review-200-list-pushes-on-one-connection");
+            tk_ok(dg_kx_stream_gated(c, cpub, &d, mem_gate_fn, &cm) == 0, "review-and-a-rekey-still-works-afterwards");
+            tk_ok(dg_kx_stream_gated(c, cpub, &d, gate_err, 0) == -EACCES, "review-an-initiator-gate-that-returns-an-error-refuses");
+            lph_close(c);
+        }
+        waitpid(pid, &st, 0); sy_close(lfd);
+
+        /* 5. a refused admission leaves the gate closed: the server claims list 99 and never sends it */
+        {
+            unsigned char hello[1 + MEM_CERT + 8];
+            lfd = lph_listen(0); port = sy_tcp_port(lfd);
+            hello[0] = 1; memcpy(hello + 1, scert, MEM_CERT); memset(hello + 1 + MEM_CERT, 0, 8); hello[1 + MEM_CERT + 7] = 99;
+            pid = (int)fork();
+            if (pid == 0) {
+                lph_conn_t *s = lph_accept(lfd, ss, 4000);
+                if (s) { lph_handle(s, "/cx/member/1.0.0", on_liar, hello); lph_serve(s, 3000); lph_close(s); }
+                _exit(0);
+            }
+            mem_init(&cm, adm_pub); cm.now = fixed_now; mem_set_cert(&cm, ccert);
+            c = lph_dial("127.0.0.1", port, cs, 3000);
+            if (c) {
+                tk_ok(mem_admit(&cm, c) != 0, "review-admission-fails-when-the-list-it-claimed-never-comes");
+                tk_ok(!mem_gate(&cm, c), "review-and-the-gate-stays-closed");
+                lph_close(c);
+            } else tk_ok(0, "review-liar-connection");
+            waitpid(pid, &st, 0); sy_close(lfd);
+        }
+
+        /* A. a member that claims list 99 and sends an OLD list instead is not admitted (initiator side) */
+        {
+            static liar2_t l2;
+            unsigned char pubs[32]; unsigned long long ser[1] = { 0 };
+            int n5, n1;
+            memcpy(pubs, pb, 32);
+            n5 = mem_crl_issue(adm_seed, 5, NOW, pubs, ser, 1, crl, (long)sizeof crl);
+            n1 = mem_crl_issue(adm_seed, 1, NOW, pubs, ser, 1, crl2, (long)sizeof crl2);
+            l2.hello[0] = 1; memcpy(l2.hello + 1, scert, MEM_CERT); memset(l2.hello + 1 + MEM_CERT, 0, 8); l2.hello[1 + MEM_CERT + 7] = 99;
+            l2.oldmsg[0] = 2; memcpy(l2.oldmsg + 1, crl2, (size_t)n1); l2.oldn = 1 + n1;
+            lfd = lph_listen(0); port = sy_tcp_port(lfd);
+            pid = (int)fork();
+            if (pid == 0) {
+                lph_conn_t *s = lph_accept(lfd, ss, 4000);
+                if (s) { lph_handle(s, "/cx/member/1.0.0", on_liar2, &l2); lph_serve(s, 3000); lph_close(s); }
+                _exit(0);
+            }
+            mem_init(&cm, adm_pub); cm.now = fixed_now; mem_set_cert(&cm, ccert);
+            tk_ok(mem_crl_apply(&cm, crl, n5) == 0, "review-A-client-holds-list-5");
+            c = lph_dial("127.0.0.1", port, cs, 3000);
+            if (c) {
+                tk_ok(mem_admit(&cm, c) != 0 && !mem_gate(&cm, c), "review-A-a-claim-of-99-answered-with-list-1-is-not-admitted");
+                tk_ok(cm.crl_seq == 5, "review-A-and-our-list-stays-5");
+                lph_close(c);
+            } else tk_ok(0, "review-A-connection");
+            waitpid(pid, &st, 0); sy_close(lfd);
+
+            /* the same from the other side: a raw client claims 99 against a server that holds list 5, then sends list 1 */
+            lfd = lph_listen(0); port = sy_tcp_port(lfd);
+            mem_init(&sm, adm_pub); sm.now = fixed_now; mem_set_cert(&sm, scert);
+            mem_crl_apply(&sm, crl, n5);
+            pid = (int)fork();
+            if (pid == 0) _exit(review_server(lfd, ss, &sm, 1, 6000));
+            c = lph_dial("127.0.0.1", port, cs, 3000);
+            if (c) {
+                int sid = lph_open(c, "/cx/member/1.0.0"); unsigned char h[1 + MEM_CERT + 8], in[400];
+                h[0] = 1; memcpy(h + 1, ccert, MEM_CERT); memset(h + 1 + MEM_CERT, 0, 8); h[1 + MEM_CERT + 7] = 99;
+                lph_write_msg(c, sid, h, sizeof h);
+                lph_read_msg(c, sid, in, (long)sizeof in);                        /* the server's HELLO */
+                lph_write_msg(c, sid, l2.oldmsg, l2.oldn);
+                tk_ok(dg_kx_stream(c, cpub, &d) != 0, "review-A-the-server-did-not-admit-a-claim-of-99-answered-with-list-1");
+                lph_close(c);
+            } else tk_ok(0, "review-A-server-side-connection");
+            waitpid(pid, &st, 0); sy_close(lfd);
+        }
+
+        /* B. a gate that returns an error code serves nobody (responder side) */
+        lfd = lph_listen(0); port = sy_tcp_port(lfd);
+        mem_init(&sm, adm_pub); sm.now = fixed_now; mem_set_cert(&sm, scert);
+        pid = (int)fork();
+        if (pid == 0) _exit(review_server(lfd, ss, &sm, 2, 3000));
+        c = lph_dial("127.0.0.1", port, cs, 3000);
+        if (c) { tk_ok(dg_kx_stream(c, cpub, &d) != 0, "review-B-a-responder-gate-that-returns-an-error-serves-nobody"); lph_close(c); }
+        else tk_ok(0, "review-B-connection");
+        waitpid(pid, &st, 0); sy_close(lfd);
     }
 #endif
 }
@@ -604,5 +900,6 @@ int main(void) {
 #endif
     member_tests();
     dgram_tests();
+    review_tests();
     return tk_end("P2P-PNET", 0);
 }
