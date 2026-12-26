@@ -1,0 +1,180 @@
+#pragma cx module pnet
+#pragma cx use mem.bytes
+#pragma cx use sys.net
+#pragma cx use sys.syscall
+#pragma cx use sys.time
+#pragma cx use crypto.b64
+#pragma cx use crypto.shake128
+#pragma cx use crypto.xsalsa20
+#pragma cx use crypto.ct
+#pragma cx use p2p.host
+/* p2p.pnet -- libp2p private networks with a pre-shared key (libp2p/specs, pnet/Private-Networks-PSK-V1.md).
+ *
+ * A node that does not hold the 32-byte key cannot join: after the TCP connection opens, each side sends a random 24-byte nonce and
+ * every following byte, in both directions, is XORed with the XSalsa20 stream of the key and the sender's nonce. Multistream, Noise
+ * and yamux then run inside that stream unchanged, so a connection from a peer with another key fails in the first bytes.
+ *
+ *   pnet_psk_parse(text, n, key32)        the key file: "/key/swarm/psk/1.0.0/", "/base16/" or "/base64/", then the key; 0 or -EINVAL
+ *   pnet_psk_format(key32, base64, out, cap)   the same file text for a key (NUL ended); length, or -ERANGE
+ *   pnet_psk_new(key32)                   a random key
+ *   pnet_fingerprint(key32, out16)        16 bytes (SHAKE128 of the key) for logs: the same key gives the same value on every node,
+ *                                         and the value does not reveal the key
+ *   pnet_dial(ip, port, id_seed, timeout_ms, key32)  -> conn* or NULL    a private-network /ip4/IP/tcp/PORT dial
+ *   pnet_accept(listen_fd, id_seed, timeout_ms, key32) -> conn* or NULL  the accepting side
+ *   Both return the same lph_conn_t as lph_dial/lph_accept: lph_pending counts decrypted bytes the transport still holds.
+ *
+ * This is a stream cipher without authentication, as the spec defines it: the key keeps strangers out, and Noise gives the
+ * authenticated channel. Not done: the WebSocket transport under pnet (the spec covers raw TCP and WebSocket; here TCP only). */
+
+enum { PN_NONCE = 24, PN_TX = 4096 };
+
+typedef struct {
+    int fd, got_nonce;
+    cs_xsalsa20_t wc, rc;
+    unsigned char key[32];
+} pn_t;
+
+static void pn_free(void *xp) {
+    pn_t *s = (pn_t *)xp;
+    if (!s) return;
+    cs_xsalsa20_wipe(&s->wc); cs_xsalsa20_wipe(&s->rc);
+    cs_ct_wipe(s, (long)sizeof *s);
+    free(s);
+}
+
+static long pn_send(void *xp, const void *p, long n, sy_deadline_t d) {
+    pn_t *s = (pn_t *)xp;
+    const unsigned char *q = (const unsigned char *)p;
+    unsigned char tmp[PN_TX];
+    long left = n;
+    while (left > 0) {
+        long k = left > PN_TX ? PN_TX : left, sent = 0;
+        memcpy(tmp, q, (size_t)k);
+        cs_xsalsa20_xor(&s->wc, tmp, k);                     /* the stream position moves with the bytes: the chunk goes out whole */
+        while (sent < k) {
+            long r = sy_tcp_send_until(s->fd, tmp + sent, k - sent, d);
+            if (r <= 0) { cs_ct_wipe(tmp, k); return r < 0 ? r : -EPIPE; }
+            sent += r;
+        }
+        q += k; left -= k;
+    }
+    cs_ct_wipe(tmp, PN_TX);
+    return n;
+}
+
+static int pn_read_nonce(pn_t *s, sy_deadline_t d) {
+    unsigned char nonce[PN_NONCE];
+    long got = 0;
+    while (got < PN_NONCE) {
+        long r = sy_tcp_recv_until(s->fd, nonce + got, PN_NONCE - got, d);
+        if (r == 0) return -ECONNRESET;
+        if (r < 0) return (int)r;
+        got += r;
+    }
+    cs_xsalsa20_init(&s->rc, s->key, nonce);
+    s->got_nonce = 1;
+    return 0;
+}
+
+static long pn_recv(void *xp, void *p, long cap, sy_deadline_t d) {
+    pn_t *s = (pn_t *)xp;
+    long r;
+    if (!s->got_nonce) { int rc = pn_read_nonce(s, d); if (rc < 0) return rc; }   /* the peer's nonce comes first, as in the spec */
+    r = sy_tcp_recv_until(s->fd, p, cap, d);
+    if (r > 0) cs_xsalsa20_xor(&s->rc, (unsigned char *)p, r);
+    return r;
+}
+
+static int pn_pend(void *xp) { (void)xp; return 0; }
+
+typedef struct { const unsigned char *key; int timeout_ms; } pn_ctx;
+
+static int pn_open(lph_conn_t *c, int initiator, void *ctx) {
+    pn_ctx *pc = (pn_ctx *)ctx;
+    unsigned char nonce[PN_NONCE];
+    pn_t *s;
+    long sent = 0;
+    sy_deadline_t d = sy_deadline_in(pc->timeout_ms);
+    (void)initiator;
+    s = (pn_t *)calloc(1, sizeof *s);
+    if (!s) return -ENOMEM;
+    s->fd = lph_fd_of(c);
+    memcpy(s->key, pc->key, 32);
+    sy_random(nonce, PN_NONCE);
+    cs_xsalsa20_init(&s->wc, s->key, nonce);
+    while (sent < PN_NONCE) {
+        long r = sy_tcp_send_until(s->fd, nonce + sent, PN_NONCE - sent, d);
+        if (r <= 0) { pn_free(s); return r < 0 ? (int)r : -EPIPE; }
+        sent += r;
+    }
+    lph_set_xport(c, s, pn_send, pn_recv, pn_pend, pn_free);
+    return 0;
+}
+
+lph_conn_t *pnet_dial(const char *ip, int port, const unsigned char seed[32], int timeout_ms, const unsigned char key[32]) {
+    pn_ctx pc;
+    pc.key = key; pc.timeout_ms = timeout_ms;
+    return lph_dial_x(ip, port, seed, timeout_ms, 0, pn_open, &pc);
+}
+
+lph_conn_t *pnet_accept(int lfd, const unsigned char seed[32], int timeout_ms, const unsigned char key[32]) {
+    pn_ctx pc;
+    pc.key = key; pc.timeout_ms = timeout_ms;
+    return lph_accept_x(lfd, seed, timeout_ms, 0, pn_open, &pc);
+}
+
+/* ---- the key file ---- */
+static const char PN_HDR[] = "/key/swarm/psk/1.0.0/";
+
+/* next line of text[*pos..n): start and length without the line break and trailing blanks; 0 when none is left */
+static int pn_line(const char *t, long n, long *pos, const char **ln, long *len) {
+    long a = *pos, b;
+    if (a >= n) return 0;
+    b = a;
+    while (b < n && t[b] != '\n') b++;
+    *pos = b < n ? b + 1 : b;
+    while (b > a && (t[b - 1] == '\r' || t[b - 1] == ' ' || t[b - 1] == '\t')) b--;
+    *ln = t + a; *len = b - a;
+    return 1;
+}
+
+int pnet_psk_parse(const char *text, long n, unsigned char key[32]) {
+    long pos = 0, l1, l2, l3;
+    const char *a, *b, *c;
+    unsigned char tmp[64];
+    int w;
+    if (!text || !key || n <= 0) return -EINVAL;
+    if (!pn_line(text, n, &pos, &a, &l1) || !pn_line(text, n, &pos, &b, &l2) || !pn_line(text, n, &pos, &c, &l3)) return -EINVAL;
+    if (l1 != (long)sizeof PN_HDR - 1 || memcmp(a, PN_HDR, (size_t)l1) != 0) return -EINVAL;
+    if (l2 == 8 && memcmp(b, "/base16/", 8) == 0) {
+        if (l3 != 64) return -EINVAL;
+        w = cs_hex_decode(c, l3, tmp, 32);
+        if (w != 32) return -EINVAL;
+    } else if (l2 == 8 && memcmp(b, "/base64/", 8) == 0) {
+        if (l3 > 64) return -EINVAL;
+        w = cs_b64_decode(c, l3, tmp, 64);
+        if (w != 32) return -EINVAL;
+    } else return -EINVAL;
+    memcpy(key, tmp, 32);
+    cs_ct_wipe(tmp, 64);
+    return 0;
+}
+
+int pnet_psk_format(const unsigned char key[32], int base64, char *out, long cap) {
+    char body[100];
+    long hl = (long)sizeof PN_HDR - 1, bl, l;
+    if (!key || !out) return -EINVAL;
+    if (base64) { int w = cs_b64_encode(key, 32, body, (long)sizeof body); if (w < 0) return w; bl = w; }
+    else { int w = cs_hex_encode(key, 32, body, (long)sizeof body); if (w < 0) return w; bl = 64; }
+    l = hl + 1 + 8 + 1 + bl + 1;
+    if (cap < l + 1) return -ERANGE;
+    memcpy(out, PN_HDR, (size_t)hl); out[hl] = '\n';
+    memcpy(out + hl + 1, base64 ? "/base64/" : "/base16/", 8); out[hl + 9] = '\n';
+    memcpy(out + hl + 10, body, (size_t)bl); out[hl + 10 + bl] = '\n'; out[l] = 0;
+    cs_ct_wipe(body, (long)sizeof body);
+    return (int)l;
+}
+
+void pnet_psk_new(unsigned char key[32]) { sy_random(key, 32); }
+
+void pnet_fingerprint(const unsigned char key[32], unsigned char out[16]) { cs_shake128(key, 32, out, 16); }

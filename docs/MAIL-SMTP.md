@@ -5,12 +5,13 @@
 TCP. It is transport-only: message construction, credentials and rate limits stay in the
 consuming repo.
 
-    cx pkgs/mail/check-smtp.cx --         # 20 assertions, network-free
+    cx pkgs/mail/check-smtp.cx --         # 29 assertions, network-free
     cx tools/verify-index.cx --           # index row + sha256
 
 Offline check covers reply parsing (single/multiline/partial/malformed), CRLF normalisation and
-dot-stuffing, AUTH LOGIN base64 tokens, and argument rejection. Delivery itself needs a server
-and credentials, so it is verified by the consumer, not by the gate.
+dot-stuffing, AUTH LOGIN base64 tokens, argument rejection, and the refusal of addresses that would
+write another command or add command parameters. Delivery itself needs a server and credentials, so
+it is verified by the consumer, not by the gate.
 
 ## Verified end to end
 
