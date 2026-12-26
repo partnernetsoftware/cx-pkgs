@@ -25,7 +25,15 @@
  *   resp  0x63 | initiator index u32 | sender index u32 | noise message 2 | mac1 16   (278 bytes)   payload: certificate 141 | signature 64
  * The signatures are by the identity key over the static keys (and, for the answer, both ephemeral keys), so a certificate cannot be
  * moved to another key or another exchange. mac1 is a keyed hash under a key derived from the receiver's public static key: it drops
- * blind garbage for the price of one hash. Nothing in a node changes until a message has passed every check: a tag, the certificate (not
+ * blind garbage for the price of one hash.
+ * Under load (the shared allowance is half used up, or always after tnl_require_cookie) a first message costs no X25519 until its sender has shown that
+ * it can receive at the address it sends from: the node answers with a cookie, keyed to that address and port, and takes the same message again
+ * with a mac2 made with the cookie. Someone who watches the path can make a cookie
+ * reply with a good tag, so a node takes one only from the peer's endpoint (when it knows one) and up to 4 per first message.
+ *   cookie 0x64 | initiator index u32 | cookie 16 | tag 16               (37 bytes; smaller than what caused it)
+ *   init with cookie 0x65 | the init from its second byte on | mac2 16   (346 bytes)
+ * Cookie-bearing messages are counted per source address (IPv6: per /64;
+ * 5 a second) and then against a shared allowance of their own. Nothing in a node changes until a message has passed every check: a tag, the certificate (not
  * expired, not revoked, the right subject), the signature and the timestamp (per peer and certificate serial it must rise).
  *   data  0x61 | receiver index u32 | counter u64 | ciphertext | tag 16          (29 bytes over the payload; p2p.dgram frames)
  * Sessions: the initiator uses its new session at once; the responder holds it as pending and uses it only after a frame has opened
@@ -46,11 +54,12 @@
  *                                     restart is stopped only by its certificate running out
  *   tnl_in(t, pkt, n, src, now_ms, out, cap, &r)   r.kind: TNL_REPLY (send out[0..r.len] to src, or to the peer's endpoint when r.to_ep), TNL_DATA (write inner[..] to the TUN), TNL_NONE
  *   tnl_out(t, inner, n, now_ms, out, cap, &peer) -> frame length (send to that peer's endpoint) or -errno
+ *   tnl_require_cookie(t, 1)        a node whose port is open to the public: ask every unknown sender for a cookie first
  *   tnl_recheck(t, now_ms)          after a revocation list arrived or a certificate expired: cuts the sessions of peers that are not admitted
  */
 
 enum { TNL_MAX = 16, TNL_INIT = 0x62, TNL_RESP = 0x63, TNL_DATA_T = 0x61, TNL_LEN_INIT = 330, TNL_LEN_RESP = 278, TNL_FRAME = 29,
-       TNL_MTU = 1280, TNL_HOLD_MS = 5000, TNL_IDLE_MS = 10000, TNL_PEND_MS = 25000, TNL_TIE_MS = 5000, TNL_SEEN = 32, TNL_E_ADDR = -2001, TNL_E_NET = -2002 };
+       TNL_MTU = 1280, TNL_HOLD_MS = 5000, TNL_IDLE_MS = 10000, TNL_PEND_MS = 25000, TNL_COOKIE = 0x64, TNL_INIT_C = 0x65, TNL_LEN_COOKIE = 37, TNL_LEN_INIT_C = 346, TNL_LOAD = 100, TNL_IPS = 32, TNL_COOKIE_MS = 120000, TNL_TIE_MS = 5000, TNL_SEEN = 32, TNL_E_ADDR = -2001, TNL_E_NET = -2002 };
 enum { TNL_NONE = 0, TNL_REPLY = 1, TNL_DATA = 2 };
 
 typedef struct { dg_t d; unsigned lidx, ridx; int on; long born_ms; } tnl_sess_t;
@@ -66,6 +75,7 @@ typedef struct {
     int tokens; long tok_ms;
     long last_send, last_recv;
     unsigned long long dropped;
+    unsigned char li[TNL_LEN_INIT]; int cookied;                    /* our last first message, to send again with a cookie (at most 4 times) */
 } tnl_peer_t;
 typedef struct {
     unsigned char ed_seed[32], ed_pub[32], xs_priv[32], xs_pub[32], cert[MEM_CERT], net[4], ip[4];
@@ -76,6 +86,10 @@ typedef struct {
     int gtokens; long gtok_ms;
     unsigned char seen_e[TNL_SEEN][32]; int seen_n;                    /* ephemeral keys of the last first messages we decrypted: an exact replay is dropped before any work */
     unsigned long long dropped;
+    unsigned long long work;                                           /* first messages that reached an X25519 */
+    int need_cookie, ctokens; long ctok_ms;                            /* ctokens: the allowance all cookie-bearing senders share */
+    unsigned char secret[2][32]; long secret_ms; int has_secret;
+    struct { unsigned char ip[16]; int used, tokens; long tok_ms; } ips[TNL_IPS];
 } tnl_t;
 typedef struct { int kind, peer; long len; unsigned long long dropped; int to_ep; } tnl_res_t;      /* to_ep: send the reply to the peer's endpoint, not to the source of this packet */
 
@@ -116,7 +130,7 @@ int tnl_init(tnl_t *t, const unsigned char ed_seed[32], const unsigned char xs_p
     cs_ct_wipe(sc, 32);
     memcpy(t->cert, cert, MEM_CERT); memcpy(t->net, net, 4); t->bits = bits; t->mem = mem;
     tnl_addr(t, t->ed_pub, t->ip);
-    t->gtokens = 200;
+    t->gtokens = 200; t->ctokens = 200;
     return 0;
 }
 void tnl_my_ip(const tnl_t *t, unsigned char ip[4]) { memcpy(ip, t->ip, 4); }
@@ -186,12 +200,59 @@ static unsigned tnl_new_index(const tnl_t *t) {
     return v;
 }
 
-static int tnl_take(int *tokens, long *tok_ms, int max, long per_ms, long now) {
+static void tnl_refill(int *tokens, long *tok_ms, int max, long per_ms, long now) {
     long el = now - *tok_ms;
     if (*tok_ms == 0 || el < 0) { *tok_ms = now; el = 0; }
     if (el >= per_ms) { long add = el / per_ms; *tokens = (*tokens + add > max) ? max : (int)(*tokens + add); *tok_ms += add * per_ms; }
+}
+static int tnl_take(int *tokens, long *tok_ms, int max, long per_ms, long now) {
+    tnl_refill(tokens, tok_ms, max, per_ms, now);
     if (*tokens <= 0) return 0;
     (*tokens)--; return 1;
+}
+
+void tnl_require_cookie(tnl_t *t, int on) { t->need_cookie = on; }
+
+/* the cookie of a source address under one of our rotating secrets */
+static void tnl_cookie_of(const unsigned char secret[32], const sy_addr_t *a, unsigned char out[16]) {
+    unsigned char m[20], mac[32];
+    m[0] = (unsigned char)a->family; m[1] = (unsigned char)(a->port >> 8); m[2] = (unsigned char)a->port; m[3] = 0;
+    memcpy(m + 4, a->ip, 16);
+    cs_hmac_blake2s(secret, 32, m, 20, mac);
+    memcpy(out, mac, 16);
+}
+static int tnl_cookie_secrets(tnl_t *t, long now_ms) {
+    if (t->has_secret && now_ms - t->secret_ms < TNL_COOKIE_MS) return 1;
+    if (t->has_secret && now_ms - t->secret_ms >= 2L * TNL_COOKIE_MS) t->has_secret = 0;       /* after a quiet time neither is still good */
+    if (t->has_secret) memcpy(t->secret[1], t->secret[0], 32);
+    if (tnl_random(t->secret[0], 32) != 0) return 0;
+    if (!t->has_secret) memcpy(t->secret[1], t->secret[0], 32);
+    t->has_secret = 1; t->secret_ms = now_ms;
+    return 1;
+}
+/* what protects a cookie reply: a key anyone who knows the answerer's static key can make, over the cookie and the mac1 of the message it answers */
+static void tnl_cookie_tag(const unsigned char xs_from[32], const unsigned char cookie[16], const unsigned char mac1[16], unsigned char out[16]) {
+    unsigned char buf[45], key[32], m[32], mac[32];
+    memcpy(buf, "cx-tun-cookie", 13); memcpy(buf + 13, xs_from, 32);
+    cs_blake2s(buf, 45, key);
+    memcpy(m, cookie, 16); memcpy(m + 16, mac1, 16);
+    cs_hmac_blake2s(key, 32, m, 32, mac);
+    memcpy(out, mac, 16);
+}
+/* 5 cookie-bearing first messages a second from one IPv4 address or IPv6 /64; the table forgets the oldest when it is full, so
+ * tnl_handle_init also holds all of them to one shared allowance */
+static int tnl_ip_take(tnl_t *t, const sy_addr_t *a, long now_ms) {
+    int i, k = 0;
+    unsigned char ip[16];
+    memcpy(ip, a->ip, 16);
+    if (a->family == SY_AF_INET6) memset(ip + 8, 0, 8);
+    for (i = 0; i < TNL_IPS; i++) {
+        if (t->ips[i].used && memcmp(t->ips[i].ip, ip, 16) == 0) return tnl_take(&t->ips[i].tokens, &t->ips[i].tok_ms, 5, 200, now_ms);
+        if (!t->ips[i].used) { k = i; break; }
+        if (t->ips[i].tok_ms < t->ips[k].tok_ms) k = i;
+    }
+    memcpy(t->ips[k].ip, ip, 16); t->ips[k].used = 1; t->ips[k].tokens = 5; t->ips[k].tok_ms = 0;
+    return tnl_take(&t->ips[k].tokens, &t->ips[k].tok_ms, 5, 200, now_ms);
 }
 
 static const char TNL_PROLOGUE[] = "cx-tun-v1";
@@ -224,6 +285,7 @@ static long tnl_build_init(tnl_t *t, int i, long now_ms, unsigned char *out, lon
     n = 5 + r;
     if (n + 16 != TNL_LEN_INIT) { memset(&p->hs, 0, sizeof p->hs); return -EPROTO; }
     tnl_mac1(p->xs, out, n, mac); memcpy(out + n, mac, 16);
+    memcpy(p->li, out, TNL_LEN_INIT); p->cookied = 0;
     p->hs_on = 1; p->hs_ms = now_ms; t->ts_last = ts;
     if (tnl_random(&p->hs_jit, 4) != 0) p->hs_jit = (unsigned)now_ms * 2654435761u;      /* the retry wait below gets up to 50% on top, so two sides that started together do not stay in step */
     return TNL_LEN_INIT;
@@ -311,7 +373,7 @@ static void tnl_confirm(tnl_peer_t *p, long now_ms) {
     p->hs_fail = 0;
 }
 
-static int tnl_handle_init(tnl_t *t, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned char *out, long cap, tnl_res_t *res) {
+static int tnl_handle_init(tnl_t *t, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned char *out, long cap, tnl_res_t *res, int proven) {
     unsigned char mac[16], pay[141 + 8 + 64], rp[141 + 64];
     nz_t h; nz_cs_t snd, rcv;
     long r;
@@ -323,9 +385,23 @@ static int tnl_handle_init(tnl_t *t, const unsigned char *pk, long n, const sy_a
     if (cs_ct_eq(mac, pk + n - 16, 16) != 1) return 0;                                     /* blind garbage */
     /* an exact replay of a first message we already decrypted costs nothing and takes nothing from anybody's allowance */
     for (i = 0; i < t->seen_n && i < TNL_SEEN; i++) if (memcmp(t->seen_e[i], pk + 5, 32) == 0) return 0;
-    /* before the sender is known only one large allowance for everybody; a cookie (a mac2 over the sender's address) is the full cure for a flood of valid-looking first messages and is not built yet */
-    if (!tnl_take(&t->gtokens, &t->gtok_ms, 200, 10, now_ms)) return 0;
+    /* before the sender is known: under load only a sender that has shown it receives at its address is worth an X25519 */
+    if (proven) { if (!tnl_ip_take(t, src, now_ms) || !tnl_take(&t->ctokens, &t->ctok_ms, 200, 10, now_ms)) return 0; }
+    else {
+        tnl_refill(&t->gtokens, &t->gtok_ms, 200, 10, now_ms);
+        if (t->need_cookie || t->gtokens < TNL_LOAD) {
+            unsigned char ck[16];
+            if (!tnl_cookie_secrets(t, now_ms)) return 0;
+            tnl_cookie_of(t->secret[0], src, ck);
+            out[0] = TNL_COOKIE; memcpy(out + 1, pk + 1, 4); memcpy(out + 5, ck, 16);
+            tnl_cookie_tag(t->xs_pub, ck, pk + n - 16, out + 21);
+            tnl_res(res, TNL_REPLY, -1, TNL_LEN_COOKIE);
+            return TNL_REPLY;
+        }
+        if (!tnl_take(&t->gtokens, &t->gtok_ms, 200, 10, now_ms)) return 0;
+    }
     if (nz_init(&h, 0, t->xs_priv, 0, TNL_PROLOGUE, 9) != 0) return 0;
+    t->work++;
     r = nz_read(&h, pk + 5, n - 5 - 16, pay, (long)sizeof pay);
     if (r != (long)sizeof pay) { memset(&h, 0, sizeof h); return 0; }
     i = tnl_find_by_xs(t, nz_remote_static(&h));
@@ -431,10 +507,47 @@ static tnl_sess_t *tnl_find_sess(tnl_t *t, unsigned idx, int *peer, int *which) 
 }
 
 /* `inner` receives the payload of a data frame (cap >= TNL_MTU); a reply (handshake answer or confirmation) goes to `out` */
+static void tnl_handle_init_c(tnl_t *t, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned char *out, long cap, tnl_res_t *res) {
+    unsigned char ck[16], mac[32], one[TNL_LEN_INIT];
+    int i, ok = 0;
+    if (n != TNL_LEN_INIT_C || !t->has_secret || !tnl_cookie_secrets(t, now_ms)) return;
+    for (i = 0; i < 2 && !ok; i++) {
+        tnl_cookie_of(t->secret[i], src, ck);
+        cs_hmac_blake2s(ck, 16, pk, TNL_LEN_INIT, mac);
+        ok = cs_ct_eq(mac, pk + TNL_LEN_INIT, 16) == 1;
+    }
+    if (!ok) return;
+    memcpy(one, pk, TNL_LEN_INIT); one[0] = TNL_INIT;                  /* mac1 was made over the plain type */
+    tnl_handle_init(t, one, TNL_LEN_INIT, src, now_ms, out, cap, res, 1);
+}
+/* the answerer is busy and wants proof of our address: send the same first message again with mac2, up to 4 times */
+static void tnl_handle_cookie(tnl_t *t, const unsigned char *pk, long n, const sy_addr_t *src, unsigned char *out, long cap, tnl_res_t *res) {
+    unsigned char tag[16], mac[32];
+    unsigned li;
+    int i;
+    if (n != TNL_LEN_COOKIE || cap < TNL_LEN_INIT_C) return;
+    li = tnl_rd32(pk + 1);
+    for (i = 0; i < TNL_MAX; i++) {
+        tnl_peer_t *p = &t->peer[i];
+        if (!p->used || !p->hs_on || p->hs_idx != li || p->cookied >= 4) continue;
+        if (p->has_ep && !tnl_same_addr(&p->ep, src)) return;                                   /* only from where we sent it, when we know */
+        tnl_cookie_tag(p->xs, pk + 5, p->li + TNL_LEN_INIT - 16, tag);
+        if (cs_ct_eq(tag, pk + 21, 16) != 1) return;
+        p->cookied++;
+        memcpy(out, p->li, TNL_LEN_INIT); out[0] = TNL_INIT_C;
+        cs_hmac_blake2s(pk + 5, 16, out, TNL_LEN_INIT, mac); memcpy(out + TNL_LEN_INIT, mac, 16);
+        tnl_res(res, TNL_REPLY, i, TNL_LEN_INIT_C);
+        res->to_ep = p->has_ep;
+        return;
+    }
+}
+
 int tnl_in(tnl_t *t, const unsigned char *pk, long n, const sy_addr_t *src, long now_ms, unsigned char *out, long cap, tnl_res_t *res, unsigned char *inner, long icap) {
     tnl_res(res, TNL_NONE, -1, 0);
     if (!t || !pk || n < 1 || !src) return 0;
-    if (pk[0] == TNL_INIT) { tnl_handle_init(t, pk, n, src, now_ms, out, cap, res); return res->kind; }
+    if (pk[0] == TNL_INIT) { tnl_handle_init(t, pk, n, src, now_ms, out, cap, res, 0); return res->kind; }
+    if (pk[0] == TNL_INIT_C) { tnl_handle_init_c(t, pk, n, src, now_ms, out, cap, res); return res->kind; }
+    if (pk[0] == TNL_COOKIE) { tnl_handle_cookie(t, pk, n, src, out, cap, res); return res->kind; }
     if (pk[0] == TNL_RESP) { tnl_handle_resp(t, pk, n, src, now_ms, out, cap, res); return res->kind; }
     if (pk[0] == TNL_DATA_T && n >= TNL_FRAME) {
         unsigned char f[DG_MAXPAY + DG_OVER];
