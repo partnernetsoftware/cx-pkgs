@@ -71,6 +71,9 @@ What the generated code guarantees:
   declared before the types that have fields of it (no two types that contain each other yet).
 - Everything generated is `static`: a type belongs to the file that declares it.
 - 64 types per file, 64 constructors per type, 8 fields per constructor, names of 63 bytes.
+- A C keyword cannot name a type, a field, or a constructor with fields, and `ad` cannot name a
+  type. A type named like a library function that the program or the generated code calls (`free`,
+  `memset`, `printf`, `abort`) hides that function, as in C.
 - Not yet: growable tables for ordinary records, results with early return, generic containers.
 
 ## Check
