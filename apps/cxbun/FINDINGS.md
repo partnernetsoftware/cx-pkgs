@@ -3026,7 +3026,7 @@ error"); 0.5.152 and 0.5.156 build both, so the port takes a pointer to the elem
 939 recorded zip files and about 40,000 damaged ones give what Bun 1.5.0 gives, apart from what
 is marked not ported.
 
-## F37. An enumeration constant declared twice is accepted, and the last value wins
+## F38. An enumeration constant declared twice is accepted, and the last value wins
 
 ```c
 #include <stdio.h>
