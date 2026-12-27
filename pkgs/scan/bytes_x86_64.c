@@ -7,7 +7,7 @@
    independent, call nothing, never move the stack pointer, read only s[0..n), write only the frame, use
    rax, rcx, rdx, rsi, rdi, r8-r10 and ymm0-ymm5, and end with vzeroupper.  The listing beside the
    bytes is the source. */
-#if defined(__x86_64__) && !defined(__CX_LINUX_TAPE__)
+#if defined(__x86_64__)
 /* byte(s, n, c): offset of the first byte c, or -1.  128 bytes a step while none of them is c, then
    32, then single bytes. */
 __attribute__((section(".text"))) static const unsigned char scn_x86_byte_code[] = {
