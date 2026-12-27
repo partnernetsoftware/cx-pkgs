@@ -13,6 +13,7 @@
 #pragma cx use mem.heap
 #pragma cx use mem.bytes
 #pragma cx use text.text
+#pragma cx use sys.io
 #pragma cx use proxy.h2
 
 static int pump_h2(px_h2_t *a, px_h2_t *b, long now_ms) {
@@ -56,8 +57,156 @@ static int take_vlen(void *ud, const char *name, long nlen, const char *val, lon
     return 0;
 }
 
+/* ---- the receive window of a stream -------------------------------------------------------- */
+static void win_pump(px_h2_t *a, px_h2_t *b) {
+    static unsigned char buf[16384];
+    int moved;
+    do {
+        long n = px_h2_take_tx(a, buf, (long)sizeof buf);
+        moved = n > 0;
+        if (n > 0) px_h2_feed(b, buf, n, 9000);
+        n = px_h2_take_tx(b, buf, (long)sizeof buf);
+        if (n > 0) { px_h2_feed(a, buf, n, 9000); moved = 1; }
+    } while (moved);
+}
+
+/* writes until the windows are used up (or `want` is reached); the bytes taken */
+static long win_fill(px_h2_t *c, px_h2_t *s, unsigned sid, long want) {
+    static unsigned char data[16384];
+    long sent = 0;
+    for (;;) {
+        long n = want - sent < (long)sizeof data ? want - sent : (long)sizeof data;
+        long w;
+        if (n <= 0) return sent;
+        w = px_h2_stream_write(c, sid, data, n, 0);
+        win_pump(c, s);
+        if (w <= 0) return sent;
+        sent += w;
+    }
+}
+
+/* A peer that pads its DATA frames: the padding comes out of the window and must go back.
+   `flen` bytes of frame payload, `pad` of them padding (plus the pad-length byte), sent as the
+   windows the server grants allow; returns the frames sent, at most `want`. */
+static long padded_run(long flen, long pad, long want) {
+    static px_h2_t s;
+    static unsigned char df[9 + 16384], hf[10], out[16384], rbuf[16384];
+    long swin = 65535, cwin = 65535, sent = 0, n, data = flen - 1 - pad;
+    px_h2_init(&s, 1);
+    px_h2_feed(&s, (const unsigned char *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, 9500);
+    put_h2_hdr(hf, 1, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, 1);
+    hf[9] = 0x82;
+    px_h2_feed(&s, hf, 10, 9500);
+    mm_fill(df, (long)sizeof df, 0, (long)sizeof df);
+    for (;;) {
+        while ((n = px_h2_take_tx(&s, out, (long)sizeof out)) > 0) {
+            long at = 0;
+            while (at + 9 <= n) {
+                long len = ((long)out[at] << 16) | ((long)out[at + 1] << 8) | out[at + 2];
+                if (out[at + 3] == 8 && len == 4) {
+                    long inc = ((long)(out[at + 9] & 0x7f) << 24) | ((long)out[at + 10] << 16) |
+                               ((long)out[at + 11] << 8) | out[at + 12];
+                    if (out[at + 8] == 1) swin += inc;
+                    else if (out[at + 8] == 0) cwin += inc;
+                }
+                at += 9 + len;
+            }
+        }
+        if (sent >= want || swin < flen || cwin < flen) break;
+        put_h2_hdr(df, flen, PX_H2_FT_DATA, PX_H2_FL_PADDED, 1);
+        df[9] = (unsigned char)pad;
+        if (px_h2_feed(&s, df, 9 + flen, 9500) != 0) break;
+        swin -= flen;
+        cwin -= flen;
+        sent++;
+        if (data > 0)
+            while (px_h2_stream_read(&s, 1, rbuf, (long)sizeof rbuf) > 0) {
+            }
+    }
+    px_h2_free(&s);
+    return sent;
+}
+
+static void window_cases(void) {
+    static px_h2_t c, s;
+    static unsigned char rbuf[65536];
+    unsigned sid[100];
+    int i, ok;
+    long got, n, peak;
+
+    /* one stream gets 1 MiB; a second does not, as 98 more must still fit; closing returns it */
+    px_h2_init(&c, 0);
+    px_h2_init(&s, 1);
+    win_pump(&c, &s);
+    sid[0] = (unsigned)px_h2_open_grpc(&c, "h", "/a/b", 1, 0);
+    sid[1] = (unsigned)px_h2_open_grpc(&c, "h", "/a/b", 1, 0);
+    win_pump(&c, &s);
+    tk_ok(win_fill(&c, &s, sid[0], 4L << 20) == 1048576L, "a-first-stream-takes-1-mib-unread");
+    tk_ok(win_fill(&c, &s, sid[1], 4L << 20) == 65535L, "a-second-stream-takes-64-kib-unread");
+    px_h2_stream_reset(&c, sid[0], 8);
+    win_pump(&c, &s);
+    px_h2_stream_free(&s, sid[0]);          /* the owner closes its side */
+    sid[2] = (unsigned)px_h2_open_grpc(&c, "h", "/a/b", 1, 0);
+    win_pump(&c, &s);
+    tk_ok(win_fill(&c, &s, sid[2], 4L << 20) == 1048576L, "a-closed-stream-returns-its-window");
+    px_h2_free(&c);
+    px_h2_free(&s);
+
+    /* 99 streams that nobody reads; one more still gets its data, and PING an answer */
+    px_h2_init(&c, 0);
+    px_h2_init(&s, 1);
+    win_pump(&c, &s);
+    ok = 1;
+    for (i = 0; i < 99; i++) {
+        sid[i] = (unsigned)px_h2_open_grpc(&c, "h", "/a/b", 1, 0);
+        win_pump(&c, &s);
+        if (win_fill(&c, &s, sid[i], 4L << 20) <= 0) ok = 0;
+    }
+    peak = s.conn_buf_bytes;
+    sid[99] = (unsigned)px_h2_open_grpc(&c, "h", "/a/b", 1, 0);
+    win_pump(&c, &s);
+    got = 0;
+    for (n = 0; n < 64 && got < 1048576L; n++) {
+        long r;
+        win_fill(&c, &s, sid[99], 65535L);
+        while ((r = px_h2_stream_read(&s, sid[99], rbuf, (long)sizeof rbuf)) > 0) got += r;
+        win_pump(&c, &s);
+    }
+    px_h2_emit_frame(&c, 6, 0, 0, (const unsigned char *)"abcdefgh", 8);
+    win_pump(&c, &s);
+    tk_ok(ok && !s.rx_paused && got >= 1048576L, "one-more-stream-gets-its-data-beside-99-unread");
+    tk_ok(c.pongs_recvd == 1, "ping-is-answered-beside-99-unread");
+    sy_printf("INFO\th2 unread bytes held, 99 stalled streams: %ld of %ld\n", peak, s.max_conn_buf);
+    tk_ok(peak <= s.max_conn_buf, "unread-bytes-stay-within-the-connection-limit");
+    px_h2_free(&c);
+    px_h2_free(&s);
+
+    /* many short streams, one after another: each finds the large window free again */
+    px_h2_init(&c, 0);
+    px_h2_init(&s, 1);
+    win_pump(&c, &s);
+    ok = 1;
+    for (i = 0; i < 300; i++) {
+        unsigned id = (unsigned)px_h2_open_grpc(&c, "h", "/a/b", 1, 0);
+        px_h2_stream_t *st;
+        win_pump(&c, &s);
+        st = px_h2_get_stream(&s, id);
+        if (!st || st->rx_cap != 1048576L) ok = 0;
+        px_h2_stream_reset(&c, id, 8);
+        win_pump(&c, &s);
+        px_h2_stream_free(&s, id);
+        s.rst_rate.count = 0;          /* the reset flood guard is not what this case is about */
+    }
+    tk_ok(ok && !s.closed, "300-short-streams-each-get-the-large-window");
+    px_h2_free(&c);
+    px_h2_free(&s);
+}
+
 int main(void) {
     tk_begin("h2.");
+    window_cases();
+    tk_ok(padded_run(8192, 255, 5000) == 5000, "a-padded-stream-longer-than-many-windows");
+    tk_ok(padded_run(256, 255, 20000) == 20000, "frames-of-padding-alone-return-their-window");
 
     /* 1. Official RFC 7541 Appendix C.4.1 & C.4.2 (Huffman + dynamic table) */
     {
@@ -356,6 +505,7 @@ int main(void) {
         /* Expand peer-allowed window above 65536B to test per-stream buffer pause under legal window */
         srv.conn_recv_win = 131072;
         srv.streams[0].recv_win = 131072;
+        srv.streams[0].rx_cap = 65536;     /* the case is about a stream with the small buffer */
         for (chunk = 0; chunk < 4; chunk++) {
             put_h2_hdr(df, 16384, PX_H2_FT_DATA, 0, 1);
             mm_fill(df + 9, 16384, (unsigned char)('P' + chunk), 16384);
