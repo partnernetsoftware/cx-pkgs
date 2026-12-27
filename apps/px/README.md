@@ -81,8 +81,14 @@ stream.  px warns when a listener or a first hop runs KCP without it.
 ### Listener limits and target rules
 
 - `public_targets_only = true` (TOML or `?public_targets_only=true`): a listener whose clients pick
-  the target refuses every destination that is not a public address, for TCP and for UDP.  Off by
-  default.  With a hop chain the last hop resolves and connects, so this px does not judge those targets.
+  the target refuses every destination that is not a public address, for TCP and for UDP.  When the
+  option is not given it is **on for a listener that is not on loopback** (a Unix socket counts as
+  local) and off otherwise, or when `allow_private = true` is set.  The start log then says that
+  private targets are refused on the listener, and the first refusal says it again; both name the
+  option.  Targets the operator wrote (ingress rules, the hosts table) pass it; bypass and router
+  rules apply to them as before.  A client that must reach a private network by address or by DNS
+  name needs `public_targets_only = false`, also through a middle hop.  With a hop chain the last
+  hop resolves and connects, so this px does not judge those targets.
 - `max_conns_per_ip`: connections one source may hold on a listener; IPv6 sources count by /64.
   Off by default; for a public listener 64 is a reasonable start.  Users behind one NAT or a
   PROXY-protocol balancer share a source address.  KCP sessions are not counted.
@@ -213,6 +219,11 @@ connection, no stream gets the large window.
 
 Memory: a stream whose reader is slow holds up to its window, so up to 1 MiB for the large one and
 64 KiB for each other one, and never more than 8 MiB per connection.
+
+## Changes
+
+- **0.5.0** (`px`, `proxy.server`, `proxy.config`): `public_targets_only` is on by default for a
+  listener that is not on loopback.  Set it to `false` where clients must reach a private network.
 
 ## Mux and KCP behaviour to know
 
