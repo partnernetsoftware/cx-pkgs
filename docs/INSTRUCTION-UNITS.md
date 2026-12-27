@@ -93,18 +93,18 @@ one byte of a unit changes the next `cx run` (checked on both backends).
 `tools/check-purity.cx` allows only these file names; `tools/check-no-include.cx` allows an owner exactly
 as many `#include` lines as it has listed units.
 
-## Where units run today (cx v0.5.150)
+## Where units run today
 
 | Target | Default backend | `--via-tape` |
 |---|---|---|
-| lnx/x86_64 | runs | left out: Tape refuses a program that has both text-section data and a signal handler |
-| osx/x86_64, win/x86_64 | runs | runs |
-| lnx/arm64, win/arm64 | not possible: the array is placed in a data section | lnx: same refusal as above |
+| lnx/x86_64, osx/x86_64, win/x86_64 | runs | runs |
+| lnx/arm64, win/arm64 | not possible: the array is placed in a data section | not verified |
 | osx/arm64 | not verified | not verified |
 
-Where a unit is left out, its stub answers 0 and the portable code runs; `cpu.feat` reports 0 on Linux
-x86_64 under Tape for the same reason. The arm64 units for SHA-256 and CRC-32 are written and pass under
-emulation; they come in when cx places text-section data in the text section on arm64.
+A unit does not test which back end builds it: `pkgs/cpu/check-cpu-feat.cx` refuses that, because a unit
+left out still passes every result check, only slower and, for AES, without constant time. The arm64 units
+for SHA-256 and CRC-32 are written and pass under emulation; they come in when cx places text-section data
+in the text section on arm64.
 
 ## Units in the registry
 
