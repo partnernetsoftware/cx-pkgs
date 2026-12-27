@@ -129,7 +129,7 @@ at a time and rebuilt after each merge. The two generated ones are no longer com
 | `docs/api/**` | `tools/gen-api-docs.cx -- --write` | not committed (`.gitignore`). CI runs `--write` on every change to prove the generator works; openc99 `docs-sync.yml` generates the published copy from cx-pkgs main |
 | `facts/ci-test-ledger.tsv` | `tools/check-ci-ledger.cx -- --write` | not committed. CI writes it for the PR tree and for the base tree, then runs `--base` on the two, so a lost test still fails |
 | `apps/cxemu/PRD.md` | `tools/gen-prd.cx -- --write` from `apps/cxemu/prd/` (one file per section, one file per matrix cell) | not committed (`.gitignore`). CI runs `--write` on every change, so a malformed fragment fails; edit the fragments, never PRD.md |
-| `index.tsv` | version, tier, deps, desc by hand; sha256 column by `tools/gen-index.cx -- --write` | still committed (it is the registry). After a rebase conflict take either side, then run `gen-index.cx -- --write`: the sha256 of every row is recomputed from the files, nothing to redo by hand |
+| `index.tsv`, `std/manifest.tsv` | by hand / `tools/gen-manifest.cx -- --write`; the sha256 column holds `-` (`tools/gen-index.cx -- --write` puts it there) | committed. No content hash, so two changes conflict only when they edit the same row's other columns. `verify-index` refuses a row without its file and any hash in the column; `cx pkg` hashes the files itself |
 | `facts/test-replacements.d/*.tsv` | by hand, one new file per pull request or change | committed; two pull requests never touch the same file |
 | `facts/test-replacements.tsv` (no new rows), `facts/apps-case-known-break.tsv`, `facts/ci-ledger-moves.tsv` | by hand, appended | still committed; append-only, re-add your rows last on rebase |
 
@@ -180,10 +180,10 @@ Rules:
 ## Short Linux jobs on the TH host pool
 
 The hosted limit (about 20 jobs at once, shared with cx) is what pull requests wait for. Repository
-variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates`, `Windows user mode` and `ci-ok` jobs of same-repository
-events to `[self-hosted, cxq-runner, cxq-fast]`; fork pull requests stay hosted. Unset or any other
+variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates` and `Windows user mode` jobs of same-repository
+events to `[self-hosted, cxq-runner, cxq-fast]` and the `ci-ok` job (seconds long) to `[self-hosted, cxq-runner, cxq-ci-ok]`, a slot of its own so it never waits behind jobs of minutes; fork pull requests stay hosted. Unset or any other
 value keeps the hosted runners, so setting the variable back is the whole way out if the pool is down. The
-pool has three slots: slots 1 and 2 carry both labels `cxq-fast` and `cxq-lnx-x64`, slot 3 carries `cxq-fast`
+pool has five slots: slot 5 carries `cxq-ci-ok` only; slots 1 and 2 carry both labels `cxq-fast` and `cxq-lnx-x64`, slots 3 and 4 carry `cxq-fast`
 only, so two long `lnx/x86_64` cells can never hold the slot that the short jobs use. The pool shares a CPU limit
 of 960 % of the host (about 9.6 of 16 cores).
 If the pool on the TH host is stopped, clear `CX_PKGS_FAST_RUNNER` first (delete the variable or set it to anything but `cxq`): `ci-ok` and the short jobs wait for these runners, and with no runner online every pull request would hang.

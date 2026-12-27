@@ -422,7 +422,7 @@ All packages in this repo use `#pragma cx` (`min_core = 0.1.12`).
 
 1. Every public package ships an offline `check-<pkg>.cx` that passes with zero failures (`testx.check`).
 2. No direct calls to raw libc/POSIX: go through `sys.*` / `text.*` / `mem.*` and declared dependencies so the package builds on every target.
-3. Keep a header comment stating the purpose and the interface, and register the exact SHA256 in `index.tsv`.
+3. Keep a header comment stating the purpose and the interface, and add a row in `index.tsv` (its `sha256` column holds `-`; `cx pkg` hashes the module files itself).
 
 cx-pkgs `main` accepts linear history only: a push whose range contains a merge commit is refused by
 `tools/check-no-test-shrink.cx`, which attributes every deleted test line to the single commit that
