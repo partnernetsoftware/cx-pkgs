@@ -45,9 +45,7 @@ typedef struct {
     long app_off;
     long app_len;
     /* TLS 1.3 messages after the handshake, which may span records */
-    unsigned char ph_hdr[4];
-    int ph_n;           /* header bytes held */
-    long ph_left;       /* body bytes of an ignored message still to come */
+    cs_tls13_post post;  /* a post-handshake message split over records */
 } HcTlsConn;
 
 static void hct_set_err(char *err, long cap, const char *msg) {
@@ -486,6 +484,13 @@ static int hct_handshake(HcTlsConn *tc, int fd, const cs_x509_identity *peer, lo
         }
     }
 
+    /* Nothing may follow the server's Finished under the handshake keys (RFC 8446 5.1). */
+    if (hs_len != 0) {
+        hct_set_err(err, errcap, "TLS data after Finished");
+        rc = HC_ETLS;
+        goto cleanup;
+    }
+
     /* Send client Finished. */
     if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
     r = cs_tls13_client_finished(&tc->cl, done);
@@ -508,8 +513,7 @@ static int hct_handshake(HcTlsConn *tc, int fd, const cs_x509_identity *peer, lo
     if (r != HC_OK) { rc = r; goto cleanup; }
     if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
 
-    tc->ph_n = 0;
-    tc->ph_left = 0;
+    memset(&tc->post, 0, sizeof tc->post);
     tc->connected = 1;
     rc = HC_OK;
     goto cleanup;
@@ -624,41 +628,16 @@ static int hct_open(HcTlsConn *tc, const unsigned char *rec, long rlen, unsigned
 }
 
 /* The next generation of the keys of one direction (RFC 8446 7.2). */
-static int hct_rekey(unsigned char *secret, int suite, cs_tls13_keys *k) {
-    unsigned char next[CS_TLS13_HASH];
-    int r = cs_tls13_traffic_secret_update(secret, next);
-    if (!r) r = cs_tls13_traffic_keys(next, suite, k);
-    if (!r) memcpy(secret, next, CS_TLS13_HASH);
-    cs_ct_wipe(next, (long)sizeof next);
-    return r;
-}
-
-/* Handshake bytes P[0..N) that arrived after a TLS 1.3 handshake.  A KeyUpdate changes the keys we
- * read with; other messages are ignored.  Returns the length of a record put in OUT (CAP at least 64)
- * to send before anything else (the peer asked us to change our keys too), 0 for none, or -1. */
+/* Handshake bytes P[0..N) that arrived after a TLS 1.3 handshake.  Returns the length of a record
+ * put in OUT (CAP at least 64) to send before anything else (the peer asked us to change our keys
+ * too), 0 for none, or -1. */
 static long hct_post_handshake(HcTlsConn *tc, const unsigned char *p, long n, unsigned char *out, long cap) {
-    long i = 0, send = 0;
-    while (i < n) {
-        if (tc->ph_left > 0) {
-            long k = n - i < tc->ph_left ? n - i : tc->ph_left;
-            tc->ph_left -= k;
-            i += k;
-            continue;
-        }
-        tc->ph_hdr[tc->ph_n++] = p[i++];
-        if (tc->ph_n < 4) continue;
-        tc->ph_n = 0;
-        long len = ((long)tc->ph_hdr[1] << 16) | ((long)tc->ph_hdr[2] << 8) | tc->ph_hdr[3];
-        if (tc->ph_hdr[0] != 24) { tc->ph_left = len; continue; }
-        /* KeyUpdate: one byte, and nothing may follow it under the old keys (5.1) */
-        if (len != 1 || i + 1 != n || p[i] > 1) return -1;
-        if (hct_rekey(tc->cl.s_ap, tc->cl.suite, &tc->cl.ap_read)) return -1;
-        if (p[i++] == 1) {
-            static const unsigned char update[5] = {24, 0, 0, 1, 0};
-            send = cs_tls13_record_seal(&tc->cl.ap_write, 22, update, 5, out, cap);
-            if (send < 0 || hct_rekey(tc->cl.c_ap, tc->cl.suite, &tc->cl.ap_write)) return -1;
-        }
-    }
+    static const unsigned char update[5] = {24, 0, 0, 1, 0};
+    int asked = cs_tls13_client_post(&tc->cl, &tc->post, p, n);
+    long send;
+    if (asked <= 0) return asked < 0 ? -1 : 0;
+    send = cs_tls13_record_seal(&tc->cl.ap_write, 22, update, 5, out, cap);
+    if (send < 0 || cs_tls13_client_update_write(&tc->cl)) return -1;
     return send;
 }
 
@@ -739,6 +718,7 @@ long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeou
 
         r = hct_open(tc, rec, 5 + len, tc->app_buf, HC_TLS_REC_CAP, &outn, &inner);
         if (r != 0) { mm_free(rec); return HC_ETLS; }
+        if (inner != 22 && !tc->v12 && cs_tls13_post_partial(&tc->post)) { mm_free(rec); return HC_ETLS; }
 
         if (inner == 23) {
             if (outn == 0) continue;
@@ -773,7 +753,12 @@ long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeou
             unsigned char reply[64];
             long m = hct_post_handshake(tc, tc->app_buf, outn, reply, (long)sizeof reply);
             if (m < 0) { mm_free(rec); return HC_ETLS; }
-            if (m > 0 && sy_send_all(tc->fd, reply, m) != 0) { mm_free(rec); return HC_EIO; }
+            if (m > 0) {                   /* within the read's time limit, like the read itself */
+                long rem = deadline_ms - hck_now_ms();
+                const HctGate gate = {hck_deadline_in(rem > 0 ? rem : 0), timeout_rc};
+                r = hct_xfer_until(tc->fd, 0, reply, m, &gate);
+                if (r != HC_OK) { mm_free(rec); return r; }
+            }
         }
     }
 }
@@ -960,6 +945,7 @@ long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b) {
             result = HC_ETLS;
             break;
         }
+        if (inner != 22 && !tc->v12 && cs_tls13_post_partial(&tc->post)) { result = HC_ETLS; break; }
         int fresh = inner == 23 && plain > 0;
         rc = hct_budget_tick(b, fresh);
         /* A record's plaintext, once read, is the result even when a deadline passed while it
