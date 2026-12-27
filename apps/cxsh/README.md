@@ -135,8 +135,9 @@ backslashes; scripts and `-c` follow the shell rules, so quote it there or use `
 to `cmd /c` reaches cmd as written. A `.bat` or `.cmd` file runs through cmd, and an argument cmd would
 read as syntax is refused. A `.ps1` file named as a command runs under PowerShell.
 An SSH server passes `--typed` instead of `-c` for a command a person sent: it follows the prompt's rule for
-drive paths. There and at the prompt, `dir del erase copy move ver md rd ren rename start cls` that no
-program on `PATH` provides run through cmd (`/` in their paths becomes `\`), and `type FILE` shows a file.
+drive paths. There and at the prompt, `dir del erase copy move ver md rd ren rename start cls
+assoc call color ftype mklink title vol` that no program on `PATH` provides run through cmd (`/` in their paths
+becomes `\`), and `type FILE` shows a file. `date`, `time` and `path` are not cmd's here.
 
 - Prompts: `PS1` (default `$ `, `# ` for the superuser) before each command and `PS2` (default
   `> `) before each continuation line, written to standard error. Both are parameter-expanded
