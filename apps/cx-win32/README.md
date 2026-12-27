@@ -687,7 +687,7 @@ What was tried, and what each still needs (December 2026):
 `winhttp.dll` answers one request at a time, without callbacks: `WinHttpOpen`, `WinHttpSetTimeouts`,
 `WinHttpConnect`, `WinHttpOpenRequest`, `WinHttpAddRequestHeaders`, `WinHttpSendRequest`,
 `WinHttpReceiveResponse`, `WinHttpQueryHeaders`, `WinHttpQueryDataAvailable`, `WinHttpReadData`,
-`WinHttpCloseHandle`. The request is HTTP/1.1 over the runner's Winsock calls; an answer with a length, a
+`WinHttpCloseHandle`, `WinHttpCrackUrl` (http and https; the escaping flags are refused). The request is HTTP/1.1 over the runner's Winsock calls; an answer with a length, a
 chunked answer and one that ends at the close are read. With `WINHTTP_FLAG_SECURE` the bytes go through the
 Schannel calls of the next section, with the same trust rules; a certificate that does not verify ends
 `WinHttpSendRequest` with `ERROR_WINHTTP_SECURE_FAILURE`. Named and refused for now: the asynchronous mode, a
