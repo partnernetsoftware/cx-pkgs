@@ -137,7 +137,9 @@ read as syntax is refused. A `.ps1` file named as a command runs under PowerShel
 An SSH server passes `--typed` instead of `-c` for a command a person sent: it follows the prompt's rule for
 drive paths. There and at the prompt, `dir del erase copy move ver md rd ren rename start cls
 assoc call color ftype mklink title vol` that no program on `PATH` provides run through cmd (`/` in their paths
-becomes `\`), and `type FILE` shows a file. `date`, `time` and `path` are not cmd's here.
+becomes `\`), and `type FILE` shows a file. `date`, `time` and `path` are not cmd's here. `set` is the shell's; `where` is `where.exe`.
+Output ends lines with LF on every system, as programs reading it over SSH expect; `findstr /x` on it matches
+nothing, so match without `/x`.
 
 - Prompts: `PS1` (default `$ `, `# ` for the superuser) before each command and `PS2` (default
   `> `) before each continuation line, written to standard error. Both are parameter-expanded
