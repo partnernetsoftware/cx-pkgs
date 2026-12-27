@@ -1,5 +1,12 @@
 # proof: a small proof kernel in cx (Track FR, step F2)
 
+**Status of results about C code: OPEN.** `proof.cfront` reads C integers as natural numbers with one
+largest value. That is wrong for functions that mix integer widths (narrowing and `int` arithmetic are
+not checked) and for negative numbers (they are read as larger than every number, so signed comparisons
+come out the wrong way round). Both can make a faulty function look safe. No result obtained through
+the translator counts as proved until it is redone in the new integer model. The kernel itself, and
+theorems that do not come from C code, are not affected.
+
 `proof.kernel` checks proofs. It does not find them. A proof is a complete term in a small type
 theory; the kernel type-checks it against the statement and either accepts or refuses. Everything
 else (tactics, search, language models writing proofs, contracts turned into obligations) sits
@@ -325,6 +332,13 @@ length, with no axiom. No index, no multiplication or addition leaves its range.
 not fit in `int` is refused by the code itself. What is still assumed: the constant of that limit is small
 enough for the type (`2 * CS_HEX_MAX_IN + 1 <= MAX`), every input byte is at most MAX, and `out` does not
 overlap `in`.
+
+Contradictory premises prove anything, so every loop in the checks must also name one assignment that
+satisfies its invariant and condition (`witness` in check-proof-cfront.cx, `cf_loop` part -1).
+
+`check-proof-attack.cx` attacks the translator with random small functions, many of them wrong on
+purpose, and compares what the definitions accept with what an interpreter sees. The checks run a small
+fixed round; `-- SEED CASES INPUTS` runs larger ones. Add new syntax to its generator before relying on it.
 
 `cs_b64_encode` is proved the same way (`corpus/b64e.pf`), with the invariant
 `i == 3 * q && o == 4 * q && i <= n` where q counts the turns (a ghost number of cf_loop): every index, the
