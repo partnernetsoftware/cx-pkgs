@@ -18,26 +18,30 @@ library written for Lean can be used as it is, without rewriting its proofs.
 | `kernel.cx` | module `lean.kernel`: the checker |
 | `lean-check.cx` | command line tool around it |
 | `check-lean-kernel.cx` | the check: a real export is accepted, wrong proofs are refused |
-| `fixtures/basics.txt` | export of 129 theorems with everything they depend on |
+| `fixtures/basics.txt` | export of 195 theorems with everything they depend on |
 | `fixtures/basics.lean.txt` | the Lean source that export was made from |
+| `fixtures/core.txt`, `fixtures/core-arith.txt` | two small worlds cut out of that export (`Nat`, `Eq`, `Bool`, `True`, `False`; the second with real addition, multiplication and order) for cases that declare a special name wrongly |
+| `fixtures/review-cases.txt` | 34 small whole files from a review, each with the verdict it must get |
 
 ## Use
 
 ```
 cx build pkgs/lean/lean-check.cx -o lean-check
-./lean-check FILE.ndjson [--strict] [--quiet] [--steps N] [--terms N]
+./lean-check FILE.ndjson [--trust-arithmetic] [--quiet] [--steps N] [--terms N]
 ```
 
 The tool prints `ACCEPTED` or `REFUSED` (with the line, the declaration and
 the reason), the counts, and the axioms the file declares. Exit status 0
-means accepted.
+means accepted. One file per run. A file without declarations, a directory
+and a read error are not accepted. A file cut off at the end of a line cannot
+be told from a whole one: compare the counts with what the exporter reported.
 
 From cx code:
 
 ```c
 #pragma cx use lean.kernel
 
-lk_open(0, 1);                 /* step limit (0 = default), strict (kept for later use: nothing is taken on trust now) */
+lk_open(0, 1);                 /* step limit (0 = default), strict: 1 = no shortcut that was not checked */
 while (...) if (!lk_line(p, n)) break;   /* one line of the export */
 if (lk_error()[0]) ...         /* refused: the reason */
 lk_count(1);                   /* theorems accepted */
@@ -70,6 +74,37 @@ is, `lk_axioms(buf, cap)` lists the axioms. One checker per process.
   is taken from the file here either.
 - Quotients: the four constants must have exactly the expected types, and
   `Eq` must have the expected shape.
+- **No name is believed.** Where the rules give a name a special meaning,
+  the declaration behind the name is checked first:
+  - `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind` can only be declared by the
+    four quotient lines, in that order; the computation rule is on only when
+    all four are there.
+  - A number literal is a `Nat` only when `Nat` is the inductive type with
+    exactly `zero : Nat` and `succ : Nat -> Nat`. A string literal needs
+    `String.ofList`, `List.nil`, `List.cons` and `Char.ofNat` with their
+    exact types.
+  - Arithmetic on big numbers: `Nat.add`, `Nat.sub`, `Nat.mul`, `Nat.pow`,
+    `Nat.beq`, `Nat.ble` and `Nat.shiftLeft` are computed directly only after
+    the file's definition has been compared with the defining equations on
+    free variables (`add x 0 = x`, `add x (succ y) = succ (add x y)`, and so
+    on). `Nat.div`, `Nat.mod` and `Nat.gcd` do not unfold on free variables;
+    they are computed directly only after the file has proved, as theorems
+    accepted here, the statements that determine them (`Nat.div_add_mod`,
+    `Nat.mod_lt`, `Nat.div_zero`, `Nat.mod_zero`, `Nat.gcd_zero_left`,
+    `Nat.gcd_succ`; the statements are built by the checker and compared, and
+    `Nat.le` and `Eq` must be the standard families). `Nat.shiftRight` rests
+    on division. Until then the definition is unfolded like any other.
+  - `Nat.land`, `Nat.lor`, `Nat.xor` and `Nat.log2` have no such check yet and
+    are unfolded like any other definition. `--trust-arithmetic` (strict = 0)
+    computes them, and division before its statements are proved, from name
+    and type alone; the output then counts them as `arithmetic_on_trust`, and
+    the verdict rests on those definitions being the standard ones.
+- The axiom list prints a name so that it cannot pass for another: a part
+  with a dot, a control character or only digits is quoted and escaped, and
+  `propext`, `Classical.choice` and `Quot.sound` are marked when their
+  statement is not the standard one.
+- Counts in the file must fit (at most 100 million); the constructor index
+  and each group's list of its types must be right.
 - A theorem's statement must be a proposition and its proof must have that
   statement as its type. `unsafe` and `partial` declarations are refused.
 
@@ -77,16 +112,20 @@ is, `lk_axioms(buf, cap)` lists the axioms. One checker per process.
 
 Stated plainly, because a checker is only worth what it refuses:
 
-1. **Fast arithmetic on literals.** `Nat.add`, `Nat.mul`, `Nat.pow` and the
-   like are computed on big numbers directly. That the definitions in the
-   file with those names really are the standard ones is assumed, not
-   verified.
-2. The universe ordering test is sound but not complete: it can refuse a
+1. The universe ordering test is sound but not complete: it can refuse a
    valid file, never accept a wrong one.
-3. Limits: recursion depth 20000, a step budget and a term budget; a file
+2. Limits: recursion depth 20000, a step budget and a term budget; a file
    that exceeds them is refused, not accepted.
-4. No comparison run against other checkers on a shared collection of wrong
-   proofs yet.
+3. The certificate for division, remainder and gcd is a proof in the file,
+   not a comparison of definitions: computing `7 / 2` to `3` is then a
+   conversion backed by a proved equation. This keeps every model of the
+   file's axioms, but it is a wider conversion rule than Lean's own kernel
+   states for a file with other definitions under these names.
+4. Comparison with another checker (development time only) covers the
+   review files and about 2,000 random one-place changes of the fixture so
+   far: no change was accepted here and refused there for a reason that
+   holds here. Larger runs, published collections of known kernel faults,
+   damaged files and deep nesting are still to do.
 
 Axioms are accepted as axioms and listed; whether a result may rest on an
 axiom is the reader's decision. `sorryAx` appears in the list when the
@@ -94,22 +133,32 @@ library declares it.
 
 ## Measured
 
-Toolchain 4.37.1, linux x86_64, one core, checker built by cx (172 KB):
+Toolchain 4.37.1, linux x86_64, one core, checker built by cx (210 KB),
+default mode (no arithmetic on trust):
 
 | Library | Export | Declarations | Theorems | Inductive groups | Time | Peak memory |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Init` | 369 MB, 6.9 million lines | 62,454 | 44,311 | 613 | about 56 s | about 0.5 GB |
-| `Std` (contains `Init`) | 606 MB, 10.9 million lines | 103,111 | 71,417 | 1,043 | about 87 s | about 0.9 GB |
+| `Init` | 369 MB, 6.9 million lines | 62,454 | 44,311 | 613 | about 54 s | about 0.9 GB |
+| `Std` (contains `Init`) | 606 MB, 10.9 million lines | 103,111 | 71,417 | 1,043 | about 84 s | about 1.0 GB |
 
-Both are accepted whole, with every inductive group rebuilt.
+Both are accepted whole, with every inductive group rebuilt and ten
+arithmetic functions checked before use.
 
-The fixture (129 theorems, 571 declarations, two nested groups) checks in
+The fixture (195 theorems, 654 declarations, two nested groups) checks in
 under a second. The check also builds about 35 wrong inputs and requires each to
 be refused: a proof of `False`, `Type : Type`, `0 = 1` and `2 + 2 = 5` by
 reflexivity, a witness taken out of an existence proof into data, a wrong
 recursor rule, a non-positive inductive type, a field in too large a
-universe, malformed lines, and more. It also gives 42 theorems the proof of
-another theorem and requires all 42 to be refused.
+universe, malformed lines, and more. It gives 65 theorems the proof of
+another theorem and requires all 65 to be refused. It declares each of the
+fifteen arithmetic names as another definition, as an axiom, as an opaque
+constant and not at all, and requires that a true statement about the real
+function is then refused (60 cases); the same for `Nat`, `String`, `Eq`
+and the quotient names (13 cases) and for division whose statements are
+only axioms or say something else. Last, the 34 review files: fake
+quotients, a fake `Nat` or `String` behind literals, numbered names that
+used to collide, counts that used to be cut to 32 bits, recursors with
+ill-typed types, and axioms hidden behind look-alike names.
 
 ## How the fixture is made
 
