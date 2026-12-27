@@ -201,6 +201,18 @@ Give a hop that might hang a short `timeout_ms`, and a service that names its ta
 With one, a datagram that names its target is kept while the name is looked up (at most 4 for one
 client and 16 in all; more are dropped) and everything else goes on.
 
+## HTTP/2 and gRPC windows
+
+Over a long path a stream moves at most one window per round trip, so `px` grants a stream a
+1 MiB receive window (HTTP/2's own is 64 KiB). The window is fixed when the stream opens: it is
+1 MiB while the windows of the open streams stay within half of the connection's 8 MiB buffer
+limit and every further stream could still get 64 KiB, and 64 KiB otherwise. With the default of
+100 streams per connection that is one large stream per connection, which is what a `px` client
+opens; a lower `max_streams` leaves room for up to four.
+
+Memory: a stream whose reader is slow holds up to its window, so up to 1 MiB for the large one and
+64 KiB for each other one, and never more than 8 MiB per connection.
+
 ## Mux and KCP behaviour to know
 
 - A stream that nobody reads holds up its whole mux session once 64 KB wait in it.

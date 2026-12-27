@@ -79,6 +79,7 @@ enum {
     PX_H2_MAX_RST_PER_SEC  = 32,
     PX_H2_MAX_CTRL_PER_SEC = 32,
     PX_H2_STREAM_BUF       = 65536,
+    PX_H2_BIG_WIN          = 1048576,  /* receive window of a stream that has room for it */
     PX_H2_TX_CAP           = 131072,
     PX_H2_RX_CAP           = 65536,
     PX_GRPC_MAX_MSG        = 32768,
@@ -140,6 +141,7 @@ typedef struct {
     unsigned char *rx;
     long rx_off;
     long rx_len;
+    long rx_cap;          /* receive window and buffer size, fixed when the stream opens */
 } px_h2_stream_t;
 
 typedef struct {
@@ -373,10 +375,34 @@ static px_h2_stream_t *pxh2_alloc_stream(px_h2_t *h, unsigned sid, int accepted)
             st->accepted = accepted;
             st->send_win = h->peer_init_win;
             st->recv_win = PX_H2_INIT_WIN;
+            st->rx_cap = PX_H2_STREAM_BUF;
             return st;
         }
     }
     return 0;
+}
+
+/* Decide a new stream's window, once its HEADERS are in.  A large one is granted while the windows
+   of all open streams stay within half of the connection's buffer limit, and while every further
+   stream could still get the small one without passing the limit: streams whose reader stalls can
+   then never fill the connection buffer, so the other streams and PING go on.  The sum is taken
+   over the open streams, so a closed stream returns its share. */
+static void pxh2_grant_window(px_h2_t *h, px_h2_stream_t *st) {
+    unsigned char wu[4];
+    long sum = PX_H2_BIG_WIN, more;
+    int i, open = 1;
+    for (i = 0; i < h->streams_cap; i++) {
+        if (h->streams[i].state == PX_H2S_FREE || &h->streams[i] == st) continue;
+        open++;                                 /* it holds a slot until it is freed */
+        if (h->streams[i].state == PX_H2S_CLOSED && h->streams[i].rx_len == 0) continue;
+        sum += h->streams[i].rx_cap;
+    }
+    more = h->max_streams > open ? (long)(h->max_streams - open) * PX_H2_STREAM_BUF : 0;
+    if (sum > h->max_conn_buf / 2 || sum + more > h->max_conn_buf) return;
+    pxh2_put_be32(wu, (unsigned)(PX_H2_BIG_WIN - PX_H2_INIT_WIN));
+    if (px_h2_emit_frame(h, PX_H2_FT_WINDOW_UPDATE, 0, st->sid, wu, 4) != 0) return;
+    st->rx_cap = PX_H2_BIG_WIN;
+    st->recv_win += PX_H2_BIG_WIN - PX_H2_INIT_WIN;
 }
 
 void px_h2_stream_free(px_h2_t *h, unsigned sid) {
@@ -430,6 +456,12 @@ int px_h2_init(px_h2_t *h, int is_server) {
         h->preface_done = 1;
     }
     pxh2_emit_settings(h);
+    /* The connection window covers the whole buffer limit; SETTINGS can not set it. */
+    {
+        unsigned char wu[4];
+        pxh2_put_be32(wu, (unsigned)(h->max_conn_buf - PX_H2_INIT_WIN));
+        if (px_h2_emit_frame(h, PX_H2_FT_WINDOW_UPDATE, 0, 0, wu, 4) == 0) h->conn_recv_win = h->max_conn_buf;
+    }
     return 0;
 }
 
@@ -519,7 +551,7 @@ static void pxh2_apply_headers(px_h2_stream_t *st, const px_h2_hdrs_t *hdrs) {
 static int pxh2_finish_header_block(px_h2_t *h, unsigned sid) {
     px_h2_hdrs_t *hdrs = (px_h2_hdrs_t *)mm_alloc((unsigned long)sizeof(px_h2_hdrs_t));
     px_h2_stream_t *st;
-    int rc;
+    int rc, fresh = 0;
     if (!hdrs) return -ENOMEM;
     rc = px_hpack_decode(&h->hpack_dec, h->hdr_acc, h->hdr_acc_len, hdrs);
     h->expect_cont_sid = 0;
@@ -546,6 +578,7 @@ static int pxh2_finish_header_block(px_h2_t *h, unsigned sid) {
                 return PX_H2_ERR_OVERCAP;
             }
             h->last_peer_sid = sid;
+            fresh = 1;
         } else {
             mm_free(hdrs);
             return 0; /* ignore late response headers on closed stream */
@@ -556,6 +589,8 @@ static int pxh2_finish_header_block(px_h2_t *h, unsigned sid) {
         st->peer_eof = 1;
         if (st->local_eof) st->state = PX_H2S_CLOSED;
         else st->state = PX_H2S_HALF_REM;
+    } else if (fresh) {
+        pxh2_grant_window(h, st);
     }
     mm_free(hdrs);
     return 0;
@@ -770,7 +805,7 @@ static int pxh2_handle_frame(px_h2_t *h, int ftype, unsigned flags, unsigned sid
         }
         h->conn_recv_win -= flen;
         h->conn_rx_consumed += flen;
-        if (h->conn_rx_consumed >= PX_H2_INIT_WIN / 2) {
+        if (h->conn_rx_consumed >= PX_H2_BIG_WIN / 4) {
             unsigned char wu[4];
             pxh2_put_be32(wu, (unsigned)h->conn_rx_consumed);
             if (px_h2_emit_frame(h, PX_H2_FT_WINDOW_UPDATE, 0, 0, wu, 4) == 0) {
@@ -790,22 +825,22 @@ static int pxh2_handle_frame(px_h2_t *h, int ftype, unsigned flags, unsigned sid
         st->recv_win -= flen;
         if (dlen > 0) {
             if (!st->rx) {
-                st->rx = (unsigned char *)mm_alloc(PX_H2_STREAM_BUF);
+                st->rx = (unsigned char *)mm_alloc(st->rx_cap);
                 if (!st->rx) return -ENOMEM;
                 st->rx_off = 0;
                 st->rx_len = 0;
             }
-            if (st->rx_off > 0) {
-                if (st->rx_len > 0) mm_move(st->rx, PX_H2_STREAM_BUF, st->rx + st->rx_off, st->rx_len);
+            if (st->rx_off > 0 && st->rx_off + st->rx_len + dlen > st->rx_cap) {   /* room at the end first */
+                if (st->rx_len > 0) mm_move(st->rx, st->rx_cap, st->rx + st->rx_off, st->rx_len);
                 st->rx_off = 0;
             }
-            if (st->rx_len + dlen > PX_H2_STREAM_BUF) {
+            if (st->rx_len + dlen > st->rx_cap) {
                 st->reset = 1;
                 st->state = PX_H2S_CLOSED;
                 pxh2_emit_rst(h, sid, PX_H2_EC_FLOW_CONTROL);
                 return PX_H2_ERR_FLOW;
             }
-            mm_copy(st->rx + st->rx_len, PX_H2_STREAM_BUF - st->rx_len, pl + off, dlen);
+            mm_copy(st->rx + st->rx_off + st->rx_len, st->rx_cap - st->rx_off - st->rx_len, pl + off, dlen);
             st->rx_len += dlen;
             h->conn_buf_bytes += dlen;
             if (h->conn_buf_bytes >= h->max_conn_buf) h->rx_paused = 1;
@@ -861,7 +896,7 @@ int px_h2_feed(px_h2_t *h, const unsigned char *wire, long len, long now_ms) {
             px_h2_stream_t *dst = pxh2_find(h, sid);
             if (h->conn_buf_bytes + flen > h->max_conn_buf ||
                 (dst && flen <= h->conn_recv_win && flen <= dst->recv_win &&
-                 dst->rx_len + flen > PX_H2_STREAM_BUF)) {
+                 dst->rx_len + flen > dst->rx_cap)) {
                 h->rx_paused = 1;
                 break;
             }
@@ -951,6 +986,7 @@ long px_h2_open_connect(px_h2_t *h, const char *authority, const char *proxy_aut
         px_h2_stream_free(h, sid);
         return -ENOBUFS;
     }
+    pxh2_grant_window(h, st);       /* after HEADERS: the stream is no longer idle */
     return (long)sid;
 }
 
@@ -1000,6 +1036,7 @@ long px_h2_open_grpc(px_h2_t *h, const char *authority, const char *path, int is
         px_h2_stream_free(h, sid);
         return -ENOBUFS;
     }
+    pxh2_grant_window(h, st);       /* after HEADERS: the stream is no longer idle */
     return (long)sid;
 }
 
@@ -1100,7 +1137,7 @@ long px_h2_stream_read(px_h2_t *h, unsigned sid, unsigned char *out, long cap) {
             mm_free(st->rx);
             st->rx = 0;
         }
-        if (!st->peer_eof && !st->reset && st->rx_consumed >= PX_H2_INIT_WIN / 2) {
+        if (!st->peer_eof && !st->reset && st->rx_consumed >= st->rx_cap / 2) {
             unsigned char wu[4];
             pxh2_put_be32(wu, (unsigned)st->rx_consumed);
             if (px_h2_emit_frame(h, PX_H2_FT_WINDOW_UPDATE, 0, sid, wu, 4) == 0) {
