@@ -192,6 +192,10 @@ The two times are the same build on two cloud hosts of different speed.
 Both are accepted whole, with every inductive group rebuilt and eleven
 arithmetic functions checked before use.
 
+A library that passes whole shows only that nothing in it is refused
+wrongly; it says nothing about wrong proofs being refused. That is what
+the cases and comparisons above are for.
+
 Mathlib (the release for the same toolchain, 9,211 modules, exported whole
 with everything it imports: 6.2 GB, 114.8 million lines) is accepted in
 default mode: 758,648 declarations, 537,346 of them theorems, 7,308 inductive
