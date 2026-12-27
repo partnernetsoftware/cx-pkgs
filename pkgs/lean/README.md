@@ -54,6 +54,57 @@ lk_close();
 `lk_limits(steps, terms)` bounds the work, `lk_kind(name)` tells what a name
 is, `lk_axioms(buf, cap)` lists the axioms. One checker per process.
 
+### Without an export file
+
+A program that makes its own proofs (a proof language, a tool that proves
+statements about cx code) builds terms and declares them directly. The
+declaration is checked by the same code as a line of an export, and the two
+ways can be mixed: read an export for the library, declare on top of it.
+
+```c
+int nat  = lk_x_const(lk_x_dotted("Nat"), 0, 0);
+int l1[1]; l1[0] = lk_x_lsucc(lk_x_lzero());
+int eq   = lk_x_app(lk_x_const(lk_x_dotted("Eq"), l1, 1), nat);
+int refl = lk_x_app(lk_x_const(lk_x_dotted("Eq.refl"), l1, 1), nat);
+/* theorem my.self : forall n : Nat, n = n := fun n => Eq.refl n */
+int type = lk_x_pi(nat, lk_x_app(lk_x_app(eq, lk_x_bvar(0)), lk_x_bvar(0)));
+int proof = lk_x_lam(nat, lk_x_app(refl, lk_x_bvar(0)));
+int save = lk_x_save();
+if (lk_x_declare(3, lk_x_dotted("my.self"), 0, 0, type, proof, 0) != 0) {
+    lk_error();                          /* "my.self: the term does not have the stated type" */
+    lk_error_types(want, got, cap);      /* the two types that should have been equal, as text */
+    lk_x_restore(save);                  /* as if it had not been tried; go on */
+}
+```
+
+| | |
+|---|---|
+| names | `lk_x_name(prefix, part)`, `lk_x_dotted("A.b.c")` |
+| levels | `lk_x_lzero`, `lk_x_lsucc`, `lk_x_lmax`, `lk_x_limax`, `lk_x_lparam(name)` |
+| terms | `lk_x_bvar(i)` (0 = innermost binder), `lk_x_sort`, `lk_x_const(name, levels, n)`, `lk_x_app`, `lk_x_lam(type, body)`, `lk_x_pi`, `lk_x_let(type, value, body)`, `lk_x_proj(structure, field, term)`, `lk_x_nat("digits")`, `lk_x_nat_u64` |
+| declare | `lk_x_declare(kind, name, lparams, n, type, value, how)`: kind 1 axiom, 2 definition, 3 theorem, 4 opaque. A name is declared once; a second time is refused. Inductive types come from an export. |
+| state | `lk_x_save()`, `lk_x_restore(save)`, `lk_x_forget(save)`: up to 32 saves, one inside the other |
+| ask | `lk_statement(name, buf, cap)`: kind and statement as text; `lk_axioms_of(name, buf, cap)`: the axioms this one declaration rests on; `lk_error_types` |
+
+Every result is a number; 0 means refused, and what is not a name, level or
+term made by these functions is refused, not followed. Terms are shared: the
+same term built twice is the same number. A term has no binder names, so
+text shows bound variables as `#0`, `#1` from the innermost binder.
+
+A refusal stops everything, as with an export; `lk_x_restore` to an
+earlier save is the one way on. It takes back every declaration, term,
+number and export line since the save, and the verdicts on the arithmetic
+names with them. It does not clear a refused export line or the end of
+memory. The check reads every review file again after a whole library was
+read and taken back, and requires the same verdicts; at development time
+88 files of the public collection gave the same verdict and the same reason
+that way as on a fresh start.
+
+`lk_axioms_of` follows the statement and the proof or value of the name and
+of everything they mention. A number literal counts as a use of `Nat`; a
+use of division, remainder, gcd or shifting right, where those are computed
+on numbers, counts as a use of the theorems that allowed it.
+
 ## What is checked
 
 - Terms are well scoped and well typed: sorts, constants with their universe
@@ -149,7 +200,11 @@ Stated plainly, because a checker is only worth what it refuses:
    to the two files with the inductive types, half of them inside
    inductive declarations (types, counts, universe levels, recursor rules):
    672 refused, 111 accepted by both checkers, none accepted only here, no
-   crash; 32 refused only here (30 of them an `isUnsafe` flag set).
+   crash; 32 refused only here: 30 set the `isUnsafe` flag, which this
+   checker refuses on every declaration and the reference does not read
+   on all of them; the others state a number of indices that differs from
+   the type, which the reference does not compare (it counts them itself)
+   and this checker requires to agree.
    The reference checker accepts the same whole-mathlib export; it needs
    12 minutes and 4.7 GB on one core where this checker needs 43 minutes
    and 7.8 GB.
@@ -199,7 +254,10 @@ the cases and comparisons above are for.
 Mathlib (the release for the same toolchain, 9,211 modules, exported whole
 with everything it imports: 6.2 GB, 114.8 million lines) is accepted in
 default mode: 758,648 declarations, 537,346 of them theorems, 7,308 inductive
-groups, in 43 minutes with a peak of 7.8 GB on the same kind of host. Single
+groups, in 43 minutes with a peak of 7.8 GB on the same kind of host. (The
+reference checker reports 740,809 for the same file: it counts the records
+of the file, where one inductive record holds its types, constructors and
+recursors; 758,648 counts every constant.) Single
 modules with their imports take one to three minutes (for example
 `Mathlib.Analysis.Asymptotics.Defs`: 259,150 declarations, 155 s, 1.9 GB).
 
