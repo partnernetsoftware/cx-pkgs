@@ -1,4 +1,4 @@
-/* sqlite-cx.c -- the SQLite amalgamation (sqlite3.c, verbatim upstream, public domain) configured
+/* sqlite-cx.c -- the SQLite amalgamation (sqlite3.c, upstream, public domain; MANIFEST.tsv names its one changed line) configured
  * for cx, with SQLite's own POSIX and Windows file layers. One translation unit: compile it with the program, e.g.
  *   cx build --via-tape app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c -o app
  * Configuration: no threads, no extension loading, no memory-mapped database I/O (WAL maps only its index), no compiler intrinsics,
