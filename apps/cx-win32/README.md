@@ -682,6 +682,13 @@ What was tried, and what each still needs (December 2026):
 | clang-format 19.1.5 (PyPI wheel: Visual C++ with the runtime DLLs) | does not start: it needs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` (the C++ library and C++ exceptions), which are not written here |
 
 
+## Network adapters
+
+`iphlpapi!GetAdaptersAddresses` lists the host's interfaces with their Linux names: index, state, type,
+hardware address, unicast addresses, gateways and the host's IPv4 resolvers. Prefixes and anycast and
+multicast lists are not filled; asking for prefixes is refused by name. `IP_UNICAST_IF` and
+`IPV6_UNICAST_IF` work. `pkgs/win/check-adapters.cx` asks real Windows about the loopback adapter.
+
 ## WinHTTP
 
 `winhttp.dll` answers one request at a time, without callbacks: `WinHttpOpen`, `WinHttpSetTimeouts`,
