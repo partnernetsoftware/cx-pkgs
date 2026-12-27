@@ -211,10 +211,8 @@ int main(void) {
   `sq_errmsg(db)` until the next call on the connection.
 - A `COMMIT` that returns `SQ_E_BUSY` leaves the transaction open: run it again or roll back.
   Set `sq_busy_timeout` when several processes write one file.
-- No WAL mode: `PRAGMA journal_mode=WAL` is refused (`sq_errmsg` starts with
-  `CXM-sqlite-wal-unsupported`). `PRAGMA journal_mode` returns the mode really in use; a program
-  that calls the C API of `sqlite-cx.c` directly should read that row, because there the request
-  is not refused and the mode stays `delete`.
+- WAL mode works (`PRAGMA journal_mode=WAL`): readers run beside one writer. The processes that
+  share a WAL database must be on one machine, not on a network file system. Needs cx v0.5.157 or later.
 - A `COMMIT` that has returned survives a power cut: this build's default is `synchronous=EXTRA`.
   SQLite's own default, FULL, may lose the last transaction with a rollback journal (it does not
   sync the directory after the journal is removed). `PRAGMA synchronous=FULL` on a connection

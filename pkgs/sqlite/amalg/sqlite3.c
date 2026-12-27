@@ -22044,7 +22044,7 @@ SQLITE_PRIVATE   int sqlite3MutexEnd(void);
 #if !defined(SQLITE_MUTEX_OMIT) && !defined(SQLITE_MUTEX_NOOP)
 SQLITE_PRIVATE   void sqlite3MemoryBarrier(void);
 #else
-# define sqlite3MemoryBarrier()
+# define sqlite3MemoryBarrier() __sync_synchronize()   /* cx: WAL shares memory between processes */
 #endif
 
 SQLITE_PRIVATE sqlite3_int64 sqlite3StatusValue(int);
