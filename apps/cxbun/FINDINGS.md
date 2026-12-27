@@ -3025,3 +3025,17 @@ struct member (`bytes b = a.places[i].name;` and `place whole = a.places[i];`, "
 error"); 0.5.152 and 0.5.156 build both, so the port takes a pointer to the element first. All
 939 recorded zip files and about 40,000 damaged ones give what Bun 1.5.0 gives, apart from what
 is marked not ported.
+
+## F37. An enumeration constant declared twice is accepted, and the last value wins
+
+```c
+#include <stdio.h>
+enum { A, B };          /* B is 1 */
+enum { C, B };          /* gcc: error: redeclaration of enumerator 'B' */
+int main(void) { printf("%d\n", B); return 0; }
+```
+
+0.5.152 and 0.5.156 build this on the default backend, with `--via-tape` and under `run --check`,
+and print `1`; no message. In the port a node kind and a printing level had both been named
+`BJE_YIELD`: every `yield` node was made with the level's number and printed as another kind of
+node. The first sign was wrong output, not a diagnostic. A redeclaration should be refused.
