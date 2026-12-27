@@ -201,6 +201,12 @@ Give a hop that might hang a short `timeout_ms`, and a service that names its ta
 With one, a datagram that names its target is kept while the name is looked up (at most 4 for one
 client and 16 in all; more are dropped) and everything else goes on.
 
+## Mux and KCP behaviour to know
+
+- A stream that nobody reads holds up its whole mux session once 64 KB wait in it.
+- KCP without a cipher: if the server's first answers are all lost and the client has nothing more
+  to send, both sides wait; in px the mux keepalive ends such a session.
+
 ## Known issues in earlier versions
 
 - **HTTP/2 header values over 1024 bytes were cut (fixed in `proxy.h2` 0.4.0).** From cx-pkgs
