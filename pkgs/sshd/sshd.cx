@@ -48,6 +48,8 @@ enum {
     SSHD_FWD_DRAIN_MS = 10000,   /* after the peer closed a forward: time to write what it sent to the target */
     SSHD_MAX_KEYS = 64,
     SSHD_BUF = 16384,
+    SSHD_OUT_ROUNDS = 2,             /* chunks a tick per session: more delays other sessions' keystrokes */
+    SSHD_POLL_OUT = 64,          /* command output pipes the loop waits on (POSIX); more are still read every 5 ms */
     SSHD_STDIN_CHUNK = 4096,     /* a write to a child's stdin pipe may block on Windows when the pipe is full: keep it small */
     SSHD_GRACE_MS = 30000,       /* time to authenticate */
     SSHD_DRAIN_MS = 500          /* after the child exits: quiet time before its output is cut */
@@ -88,6 +90,7 @@ typedef struct {
     char term[64];
     sy_child_t child;
     int have_child;
+    int detached;                /* the child only starts a detached job: the end of the session leaves it running */
     int in_fd, out_fd, err_fd;   /* pipes or the master, -1 when closed */
     int out_eof, err_eof;
     sftp_t *sf;                  /* the sftp subsystem, when this session is one */
@@ -141,6 +144,8 @@ typedef struct {
     unsigned char pip[16];       /* the peer's address, to tell who crowds the pre-login room */
 } sshd_conn_t;
 
+enum { SSHD_MAX_LOOSE = 64 };    /* shells starting a detached job whose session ended before they did */
+
 typedef struct {
     sshd_cfg_t cfg;
     int lfd;
@@ -150,6 +155,8 @@ typedef struct {
     sshd_conn_t *conns;          /* SSHD_MAX_CONNS */
     int logins;                  /* completed logins, for tests */
     int shells;                  /* sessions started */
+    sy_child_t loose[SSHD_MAX_LOOSE];   /* not killed: collected by sshd_step when they end */
+    unsigned char loose_used[SSHD_MAX_LOOSE];
 } sshd_t;
 
 static void sshd_log(const sshd_t *d, const char *msg) {
@@ -296,8 +303,37 @@ static void sess_kill(sshd_sess_t *s) {
     }
 }
 
-static void sess_free(sshd_sess_t *s) {
+/* The shell of a detached start has not ended and its session does: killing it could take the job it has yet to
+   start. It runs on and is collected later (with the table full it stays uncollected, which only leaves a zombie). */
+static void sess_let_go(sshd_t *d, sshd_sess_t *s) {
+    int i;
+    for (i = 0; i < SSHD_MAX_LOOSE && d->loose_used[i]; i++) {}
+    if (i < SSHD_MAX_LOOSE) {
+        d->loose[i] = s->child;
+        d->loose_used[i] = 1;
+    } else {
+        sy_proc_close(&s->child);
+    }
+    s->have_child = 0;
+}
+
+static void reap_loose(sshd_t *d) {
+    int i;
+    for (i = 0; i < SSHD_MAX_LOOSE; i++) {
+        sy_exit_t st;
+        if (d->loose_used[i] && sy_proc_try_wait(&d->loose[i], &st) != 0) {
+            sy_proc_close(&d->loose[i]);
+            d->loose_used[i] = 0;
+        }
+    }
+}
+
+static void sess_free(sshd_t *d, sshd_sess_t *s) {
     if (s->sf) { sftp_free(s->sf); s->sf = 0; }
+    if (s->detached && s->have_child && !s->exited) {
+        sess_close_fds(s);
+        sess_let_go(d, s);
+    }
     sess_kill(s);
     sess_close_fds(s);
     if (s->have_child) sy_proc_close(&s->child);
@@ -496,7 +532,9 @@ static int sess_spawn(sshd_t *d, sshd_sess_t *s, const char *command) {
    ends a command's whole process tree; on POSIX the shell puts it in the background and returns. */
 static int sess_detach(sshd_t *d, sshd_sess_t *s, const char *command) {
     sy_spawn_t o;
+#if defined(_WIN32)
     sy_child_t ch;
+#endif
     char *argv[4];
     char cmdbuf[8300];
     char *envp[40];
@@ -518,11 +556,22 @@ static int sess_detach(sshd_t *d, sshd_sess_t *s, const char *command) {
     if (d->cfg.cwd[0]) o.cwd = d->cfg.cwd;
     o.in_fd = o.out_fd = o.err_fd = SY_STDIO_NULL;
     o.pgroup = -1;
+#if !defined(_WIN32)
+    /* the shell only starts the job and returns: wait for it like for any command (the server has one loop), so that
+       what it says (a line it cannot read) reaches the client */
+    rc = spawn_child(&o, &s->child);
+    if (rc != 0) return rc;
+    s->have_child = 1;
+    s->detached = 1;
+    d->shells++;
+    s->started = 1;
+    s->last_out = sy_now_ms();
+    s->out_eof = s->err_eof = 1;
+    sshd_log(d, "command started detached");
+    return 0;
+#else
     rc = spawn_child(&o, &ch);
     if (rc != 0) return rc;
-#if !defined(_WIN32)
-    { sy_exit_t st; sy_proc_wait(&ch, &st); }
-#endif
     sy_proc_close(&ch);
     d->shells++;
     s->started = 1;
@@ -533,6 +582,7 @@ static int sess_detach(sshd_t *d, sshd_sess_t *s, const char *command) {
     s->out_eof = s->err_eof = 1;
     sshd_log(d, "command started detached");
     return 0;
+#endif
 }
 
 static void handle_request(sshd_t *d, sshd_conn_t *c, unsigned lid, const char *type, int want,
@@ -804,13 +854,15 @@ static void fwd_pump(sshd_t *d, sshd_conn_t *c, sshd_fwd_t *f) {
     if (f->sent_eof && f->shut && f->ob_off >= f->ob_len && f->ib_off >= f->ib_len) fwd_free(c, f);
 }
 
+static void conn_flush(sshd_conn_t *c);
+
 /* One pass over a session: bytes in both directions, exit. */
 static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
     px_ssh_chan_t *ch = px_ssh_get_channel(&c->ssh, s->lid);
     long now = sy_now_ms();
     if (!ch || ch->state == PX_SSH_CH_CLOSED || ch->peer_closed) {
         unsigned lid = s->lid;
-        sess_free(s);
+        sess_free(d, s);
         if (ch) px_ssh_chan_free(&c->ssh, lid);   /* the slot is free for the next session */
         return;
     }
@@ -873,35 +925,44 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
         }
     }
 
-    /* child -> channel: stdout, then stderr */
-    if (s->ob_len == 0 && !s->out_eof && s->out_fd >= 0 && (s->pty || readable(s->out_fd))) {
-        long room = px_ssh_chan_send_room(&c->ssh, s->lid);
-        if (room > 0) {
-            long n;
-            sshd_log(d, "stdout: reading");
-            n = sy_read(s->out_fd, s->ob, room < SSHD_BUF ? room : SSHD_BUF);
-            sshd_log(d, "stdout: read");
-            if (n > 0) { s->ob_len = n; s->ob_off = 0; s->last_out = now; }
-            else if (n == 0 || (n < 0 && n != -EAGAIN && n != -EINTR)) s->out_eof = 1;
+    /* child -> channel: stdout, then stderr; several rounds per tick while there is output and room for it (one chunk
+       per tick was about 3 MB/s) */
+    {
+        int round;
+        for (round = 0; round < SSHD_OUT_ROUNDS; round++) {
+            int got = 0;
+            if (s->ob_len == 0 && !s->out_eof && s->out_fd >= 0 && (s->pty || readable(s->out_fd))) {
+                long room = px_ssh_chan_send_room(&c->ssh, s->lid);
+                if (room > 0) {
+                    long n;
+                    sshd_log(d, "stdout: reading");
+                    n = sy_read(s->out_fd, s->ob, room < SSHD_BUF ? room : SSHD_BUF);
+                    sshd_log(d, "stdout: read");
+                    if (n > 0) { s->ob_len = n; s->ob_off = 0; s->last_out = now; got = 1; }
+                    else if (n == 0 || (n < 0 && n != -EAGAIN && n != -EINTR)) s->out_eof = 1;
+                }
+            }
+            if (s->ob_off < s->ob_len) {
+                long w = px_ssh_chan_write(&c->ssh, s->lid, s->ob + s->ob_off, s->ob_len - s->ob_off);
+                if (w > 0) s->ob_off += w;
+                if (s->ob_off >= s->ob_len) s->ob_len = s->ob_off = 0;
+            }
+            if (s->eb_len == 0 && !s->err_eof && s->err_fd >= 0 && readable(s->err_fd)) {
+                long room = px_ssh_chan_send_room(&c->ssh, s->lid);
+                if (room > 0) {
+                    long n = sy_read(s->err_fd, s->eb, room < SSHD_BUF ? room : SSHD_BUF);
+                    if (n > 0) { s->eb_len = n; s->eb_off = 0; s->last_out = now; got = 1; }
+                    else if (n == 0 || (n < 0 && n != -EAGAIN && n != -EINTR)) s->err_eof = 1;
+                }
+            }
+            if (s->eb_off < s->eb_len) {
+                long w = px_ssh_chan_write_ext(&c->ssh, s->lid, s->eb + s->eb_off, s->eb_len - s->eb_off);
+                if (w > 0) s->eb_off += w;
+                if (s->eb_off >= s->eb_len) s->eb_len = s->eb_off = 0;
+            }
+            if (!got) break;
+            conn_flush(c);
         }
-    }
-    if (s->ob_off < s->ob_len) {
-        long w = px_ssh_chan_write(&c->ssh, s->lid, s->ob + s->ob_off, s->ob_len - s->ob_off);
-        if (w > 0) s->ob_off += w;
-        if (s->ob_off >= s->ob_len) s->ob_len = s->ob_off = 0;
-    }
-    if (s->eb_len == 0 && !s->err_eof && s->err_fd >= 0 && readable(s->err_fd)) {
-        long room = px_ssh_chan_send_room(&c->ssh, s->lid);
-        if (room > 0) {
-            long n = sy_read(s->err_fd, s->eb, room < SSHD_BUF ? room : SSHD_BUF);
-            if (n > 0) { s->eb_len = n; s->eb_off = 0; s->last_out = now; }
-            else if (n == 0 || (n < 0 && n != -EAGAIN && n != -EINTR)) s->err_eof = 1;
-        }
-    }
-    if (s->eb_off < s->eb_len) {
-        long w = px_ssh_chan_write_ext(&c->ssh, s->lid, s->eb + s->eb_off, s->eb_len - s->eb_off);
-        if (w > 0) s->eb_off += w;
-        if (s->eb_off >= s->eb_len) s->eb_len = s->eb_off = 0;
     }
 
     /* exit */
@@ -938,7 +999,7 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
 static void conn_drop(sshd_t *d, sshd_conn_t *c) {
     int i;
     (void)d;
-    for (i = 0; i < c->nsess; i++) if (c->sess[i].used) sess_free(&c->sess[i]);
+    for (i = 0; i < c->nsess; i++) if (c->sess[i].used) sess_free(d, &c->sess[i]);
     if (c->sess) { cs_ct_wipe(c->sess, (long)sizeof(sshd_sess_t) * c->nsess); mm_free(c->sess); }
     for (i = 0; i < SSHD_MAX_FWD; i++) if (c->fwd[i].used && c->fwd[i].fd >= 0) sy_close(c->fwd[i].fd);
     if (c->ssh_up) px_ssh_free(&c->ssh);
@@ -1105,11 +1166,39 @@ static void accept_conn(sshd_t *d) {
 
 /* One round: poll for up to MS milliseconds, then serve every connection. Returns the number of
    live connections. */
+/* The commands' output pipes join the poll, after the N entries of the sockets, so that output is moved as it comes.
+   Windows pipes cannot be polled: there the 5 ms tick reads them. */
+static int poll_outputs(sshd_t *d, sy_pollfd_t *pf, int n) {
+    int np = n;
+#if !defined(_WIN32)
+    int i, j;
+    for (i = 0; i < SSHD_MAX_CONNS; i++) {
+        sshd_conn_t *c = &d->conns[i];
+        if (!c->used) continue;
+        for (j = 0; j < c->nsess && np < n + SSHD_POLL_OUT; j++) {
+            sshd_sess_t *s = &c->sess[j];
+            if (!s->used || !s->started || s->closing || s->sf) continue;
+            if (px_ssh_chan_send_room(&c->ssh, s->lid) <= 0) continue;
+            if (!s->out_eof && s->out_fd >= 0 && s->ob_len == 0) {
+                pf[np].fd = s->out_fd; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++;
+            }
+            if (!s->err_eof && s->err_fd >= 0 && s->eb_len == 0 && np < n + SSHD_POLL_OUT) {
+                pf[np].fd = s->err_fd; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++;
+            }
+        }
+    }
+#else
+    (void)d; (void)pf;
+#endif
+    return np;
+}
+
 int sshd_step(sshd_t *d, long ms) {
-    sy_pollfd_t pf[SSHD_MAX_CONNS + 1];
+    sy_pollfd_t pf[SSHD_MAX_CONNS + 1 + SSHD_POLL_OUT];
     int idx[SSHD_MAX_CONNS + 1];
-    int n = 0, i, live = 0, active = 0;
+    int n = 0, i, live = 0, active = 0, np;
     long now;
+    reap_loose(d);
     pf[n].fd = d->lfd; pf[n].events = SY_POLLIN; pf[n].revents = 0; idx[n] = -1; n++;
     for (i = 0; i < SSHD_MAX_CONNS; i++) {
         sshd_conn_t *c = &d->conns[i];
@@ -1126,7 +1215,9 @@ int sshd_step(sshd_t *d, long ms) {
         n++;
     }
     if (active && ms > 5) ms = 5;
-    sy_poll(pf, n, ms);
+    np = n;
+    np = poll_outputs(d, pf, n);
+    sy_poll(pf, np, ms);
     now = sy_now_ms();
     if (pf[0].revents & SY_POLLIN) accept_conn(d);
     for (i = 1; i < n; i++) {
@@ -1184,6 +1275,7 @@ void sshd_close(sshd_t *d) {
         mm_free(d->conns);
         d->conns = 0;
     }
+    reap_loose(d);
     if (d->lfd >= 0) sy_close(d->lfd);
     d->lfd = -1;
     cs_ct_wipe(d->host_priv, 32);

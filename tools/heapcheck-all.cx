@@ -1,0 +1,233 @@
+/* tools/heapcheck-all.cx -- run every package check under the heap checker.
+ *
+ *   sh cx.com run tools/heapcheck-all.cx -- [--cx PATH] [--jobs N] [--timeout SEC] [--out DIR] [--list]
+ *
+ * From the root of a cx-pkgs checkout.  Every pkgs/<dir>/check-*.cx and std/<dir>/check-*.cx is run
+ * with `cx run --check` (the checked heap: out-of-bounds access, use after free, double free).
+ * A new check is included without any change here; the checks in hc_skip are passed over, each
+ * with its reason.  Linux and macOS hosts (the checker does not run on Windows yet).
+ *
+ * A check counts as:
+ *   clean     exit 0 and no checker report
+ *   HEAP      the checker reported an error (a line starting "cx-check: ERROR")
+ *   TIMEOUT   still running after --timeout seconds (default 180)
+ *   other     any other failure; it is run once more without the checker, and only a check that
+ *             then passes counts as failing here ("only under the checker")
+ * Output: one line per failing check, then
+ *   HEAPCHECK_ALL PASS|FAIL run=<R> clean=<C> heap=<H> timeout=<T> only_checked=<O> same_without=<S> skipped=<K>
+ * and exit 0 iff heap, timeout and only_checked are all 0.  The output of each run stays in DIR.
+ * CHECK_JSON_SMALL=1 is set for the runs (the 200,000-key case needs more than the checker holds). */
+#pragma cx use sys.posix
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use mem.heap
+
+typedef struct { const char *path; const char *why; } hc_skip_t;
+static const hc_skip_t hc_skip[] = {
+    {"pkgs/os/check-cg.cx", "starts threads; the checked heap is for one thread"},
+    {"pkgs/vm/check-hvf.cx", "starts threads; the checked heap is for one thread"},
+    {"pkgs/vm/check-vz.cx", "starts threads; the checked heap is for one thread"},
+    {"pkgs/vm/check-win32.cx", "starts threads; the checked heap is for one thread"},
+    {"pkgs/win/check-file-object-serial-proc.cx", "starts threads; the checked heap is for one thread"},
+    {"pkgs/win/check-file-object-serial.cx", "starts threads; the checked heap is for one thread"},
+    {"pkgs/kv/check-kv.cx", "needs more blocks than the checker holds (heap-check-resource-exhausted)"},
+    {"std/sys/check-os-layout.cx", "a tool with required arguments, not a self-running check"},
+    {"std/libc/check-sscanf-many.cx", "the Tape front end, which --check uses, does not take this file yet"},
+};
+enum { HC_NSKIP = (int)(sizeof hc_skip / sizeof hc_skip[0]), HC_MAX = 4096, HC_JOBS = 64, HC_PATH = 400 };
+
+static char hc_names[HC_MAX][HC_PATH];
+static int hc_n;
+
+static const char *skip_reason(const char *p) {
+    int i;
+    for (i = 0; i < HC_NSKIP; i++) if (!strcmp(hc_skip[i].path, p)) return hc_skip[i].why;
+    return 0;
+}
+
+static int is_check(const char *n) {
+    long l = (long)strlen(n);
+    return l > 9 && !strncmp(n, "check-", 6) && !strcmp(n + l - 3, ".cx");
+}
+
+static void collect(const char *top) {
+    sy_dir_t d, e;
+    char sub[256], name[256], dir[HC_PATH];
+    if (sy_dir_open(&d, top) < 0) return;
+    while (sy_dir_next_name(&d, sub, sizeof sub) == 1) {
+        if (sub[0] == '.') continue;
+        snprintf(dir, sizeof dir, "%s/%s", top, sub);
+        if (sy_dir_open(&e, dir) < 0) continue;
+        while (sy_dir_next_name(&e, name, sizeof name) == 1) {
+            if (!is_check(name) || hc_n >= HC_MAX) continue;
+            snprintf(hc_names[hc_n], HC_PATH, "%s/%s", dir, name);
+            hc_n++;
+        }
+        sy_dir_close(&e);
+    }
+    sy_dir_close(&d);
+}
+
+static void sort_names(void) {
+    int i, j;
+    char t[HC_PATH];
+    for (i = 1; i < hc_n; i++) {
+        memcpy(t, hc_names[i], HC_PATH);
+        for (j = i; j > 0 && strcmp(hc_names[j - 1], t) > 0; j--) memcpy(hc_names[j], hc_names[j - 1], HC_PATH);
+        memcpy(hc_names[j], t, HC_PATH);
+    }
+}
+
+static void out_path(char *o, long cap, const char *dir, const char *check, const char *tag) {
+    long i, k;
+    snprintf(o, (unsigned long)cap, "%s/", dir);
+    k = (long)strlen(o);
+    for (i = 0; check[i] && k < cap - 16; i++) o[k++] = check[i] == '/' ? '_' : check[i];
+    o[k] = 0;
+    snprintf(o + k, (unsigned long)(cap - k), "%s.out", tag);
+}
+
+/* start `sh CX run [--check] CHECK` with its output in the file OUT; the pid or -errno */
+static int start(const char *cx, const char *check, const char *out, int checked) {
+    char *argv[8];
+    int fd = -1, pid;
+    argv[0] = "sh"; argv[1] = "-c";
+    argv[2] = checked ? "CHECK_JSON_SMALL=1 exec sh \"$1\" run --check \"$2\" > \"$3\" 2>&1"
+                      : "CHECK_JSON_SMALL=1 exec sh \"$1\" run \"$2\" > \"$3\" 2>&1";
+    argv[3] = "heapcheck"; argv[4] = (char *)cx; argv[5] = (char *)check; argv[6] = (char *)out; argv[7] = 0;
+    pid = sy_spawn_pipe(argv, 0, 0, &fd, 0);
+    if (fd >= 0) sy_close(fd);
+    return pid;
+}
+
+static int has_report(const char *out, char *line, long cap) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    int hit = 0;
+    line[0] = 0;
+    if (sy_read_file(out, &b, &n, 8 << 20) < 0 || !b) return 0;
+    {
+        static const char key[] = "cx-check: ERROR";
+        long i, k = (long)sizeof key - 1;
+        for (i = 0; i + k <= (long)n; i++) {
+            if ((i == 0 || b[i - 1] == '\n') && !memcmp(b + i, key, (unsigned long)k)) {
+                long j = 0;
+                while (i + j < (long)n && b[i + j] != '\n' && j < cap - 1) { line[j] = (char)b[i + j]; j++; }
+                line[j] = 0;
+                hit = 1;
+                break;
+            }
+        }
+    }
+    mm_free(b);
+    return hit;
+}
+
+typedef struct { int pid, idx, checked; long t0; } job_t;
+enum { R_CLEAN = 0, R_HEAP, R_TIMEOUT, R_OTHER };
+static unsigned char hc_res[HC_MAX], hc_res2[HC_MAX];
+static int hc_code[HC_MAX];
+
+/* run the checks whose hc_res is WANT (or all when WANT < 0), CHECKED or not; results into RES */
+static void run_all(const char *cx, const char *dir, int jobs, long tmo_ms, int want, int checked, unsigned char *res) {
+    job_t job[HC_JOBS];
+    int next = 0, live = 0, i;
+    char out[HC_PATH + 64], line[200];
+    for (i = 0; i < jobs; i++) job[i].pid = 0;
+    for (;;) {
+        for (i = 0; i < jobs; i++) {
+            if (job[i].pid) continue;
+            while (next < hc_n && (skip_reason(hc_names[next]) || (want >= 0 && hc_res[next] != want))) next++;
+            if (next >= hc_n) break;
+            out_path(out, sizeof out, dir, hc_names[next], checked ? "" : ".plain");
+            job[i].pid = start(cx, hc_names[next], out, checked);
+            job[i].idx = next; job[i].checked = checked; job[i].t0 = sy_now_ms();
+            if (job[i].pid <= 0) { res[next] = R_OTHER; hc_code[next] = -1; job[i].pid = 0; } else live++;
+            next++;
+        }
+        if (!live && next >= hc_n) break;
+        for (i = 0; i < jobs; i++) {
+            int exited = 0, code = 0, sig = 0, r;
+            if (!job[i].pid) continue;
+            r = sy_wait_status(job[i].pid, 1, &exited, &code, &sig);
+            if (r == 0) {
+                if (sy_now_ms() - job[i].t0 < tmo_ms) continue;
+                sy_killpg(job[i].pid, 9);
+                sy_wait_status(job[i].pid, 0, 0, 0, 0);
+                res[job[i].idx] = R_TIMEOUT;
+            } else {
+                out_path(out, sizeof out, dir, hc_names[job[i].idx], checked ? "" : ".plain");
+                if (checked && has_report(out, line, sizeof line)) res[job[i].idx] = R_HEAP;
+                else res[job[i].idx] = (r > 0 && exited && code == 0) ? R_CLEAN : R_OTHER;
+                hc_code[job[i].idx] = exited ? code : 128 + sig;
+            }
+            job[i].pid = 0;
+            live--;
+        }
+        sy_sleep_ms(20);
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *cx = "cx.com", *dir = 0;
+    char dirbuf[64], out[HC_PATH + 64], line[200];
+    int jobs = 4, list = 0, i;
+    long tmo = 180;
+    int run = 0, clean = 0, heap = 0, timeout = 0, only = 0, same = 0, skipped = 0;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--cx") && i + 1 < argc) cx = argv[++i];
+        else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) tmo = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc) dir = argv[++i];
+        else if (!strcmp(argv[i], "--list")) list = 1;
+        else { sy_printf("usage: heapcheck-all [--cx PATH] [--jobs N] [--timeout SEC] [--out DIR] [--list]\n"); return 2; }
+    }
+    if (jobs < 1) jobs = 1;
+    if (jobs > HC_JOBS) jobs = HC_JOBS;
+    if (tmo < 1) tmo = 1;
+    collect("pkgs");
+    collect("std");
+    sort_names();
+    if (!hc_n) { sy_printf("HEAPCHECK_ALL FAIL no check found: run from the root of a cx-pkgs checkout\n"); return 2; }
+    for (i = 0; i < HC_NSKIP; i++) {
+        sy_stat_t st;
+        if (sy_stat(hc_skip[i].path, &st) != 0) { sy_printf("HEAPCHECK_ALL FAIL the skip list names a missing file: %s\n", hc_skip[i].path); return 2; }
+    }
+    if (list) {
+        for (i = 0; i < hc_n; i++) {
+            const char *why = skip_reason(hc_names[i]);
+            if (why) sy_printf("skip\t%s\t%s\n", hc_names[i], why); else sy_printf("run\t%s\n", hc_names[i]);
+        }
+        return 0;
+    }
+    if (!dir) { snprintf(dirbuf, sizeof dirbuf, "/tmp/heapcheck-%d", sy_pid()); dir = dirbuf; }
+    sy_mkdir(dir, 0700);
+    run_all(cx, dir, jobs, tmo * 1000, -1, 1, hc_res);
+    /* a failure the checker did not name: does the check pass without the checker? */
+    run_all(cx, dir, jobs, tmo * 1000, R_OTHER, 0, hc_res2);
+    for (i = 0; i < hc_n; i++) {
+        if (skip_reason(hc_names[i])) { skipped++; continue; }
+        run++;
+        if (hc_res[i] == R_CLEAN) { clean++; continue; }
+        out_path(out, sizeof out, dir, hc_names[i], "");
+        if (hc_res[i] == R_HEAP) {
+            heap++;
+            has_report(out, line, sizeof line);
+            sy_printf("HEAP\t%s\t%s\n", hc_names[i], line);
+        } else if (hc_res[i] == R_TIMEOUT) {
+            timeout++;
+            sy_printf("TIMEOUT\t%s\tover %ld s\n", hc_names[i], tmo);
+        } else if (hc_res2[i] == R_CLEAN) {
+            only++;
+            sy_printf("ONLY_CHECKED\t%s\texit %d under the checker, passes without it\n", hc_names[i], hc_code[i]);
+        } else {
+            same++;
+            sy_printf("same_without\t%s\tfails without the checker too (not counted)\n", hc_names[i]);
+        }
+    }
+    sy_printf("HEAPCHECK_ALL %s run=%d clean=%d heap=%d timeout=%d only_checked=%d same_without=%d skipped=%d out=%s\n",
+              heap || timeout || only ? "FAIL" : "PASS", run, clean, heap, timeout, only, same, skipped, dir);
+    return heap || timeout || only ? 1 : 0;
+}
