@@ -155,6 +155,13 @@ commits of a PR delete lines from the same file, the squash has a third hash: th
 of the squash step, and the row for it goes beside the per-commit rows. A hash row also covers a later deletion
 of the same text from the same file. The table `facts/test-replacements.tsv` may be up to 262,144 bytes.
 
+A changed line that belongs to no case (no double quote in it, such as a buffer declaration in a
+`check-*.cx`) cannot be named by a case. Its row is `FILE:line:<hash of the old line>`,
+`FILE:line:<hash of the new line>`, `REVIEWER: reason` (not the author), then the commit or `h:` hash as
+for any row. A refusal prints the old line's item. Such rows cover a commit alone only when they name
+every line it deleted from the file. The replacing line may be any line the file has, so this rule rests on the
+reviewer reading the old line.
+
 Rules:
 
 1. Never commit `docs/api/` or `facts/ci-test-ledger.tsv`. If your branch still has them from
