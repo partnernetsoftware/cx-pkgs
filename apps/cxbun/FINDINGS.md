@@ -3025,3 +3025,44 @@ struct member (`bytes b = a.places[i].name;` and `place whole = a.places[i];`, "
 error"); 0.5.152 and 0.5.156 build both, so the port takes a pointer to the element first. All
 939 recorded zip files and about 40,000 damaged ones give what Bun 1.5.0 gives, apart from what
 is marked not ported.
+
+## F38. An enumeration constant declared twice is accepted, and the last value wins
+
+```c
+#include <stdio.h>
+enum { A, B };          /* B is 1 */
+enum { C, B };          /* gcc: error: redeclaration of enumerator 'B' */
+int main(void) { printf("%d\n", B); return 0; }
+```
+
+0.5.152 and 0.5.156 build this on the default backend, with `--via-tape` and under `run --check`,
+and print `1`; no message. In the port a node kind and a printing level had both been named
+`BJE_YIELD`: every `yield` node was made with the level's number and printed as another kind of
+node. The first sign was wrong output, not a diagnostic. A redeclaration should be refused.
+
+## F39. The default back end accepts a name before its `enum` declares it
+
+```c
+#include <stdio.h>
+static int f(void) { return LATER; }
+enum { ZERO, LATER };
+int main(void) { printf("%d\n", f()); return 0; }
+```
+
+cx 0.5.152 and 0.5.156: the default back end builds it and prints 1; `--via-tape` and `--check` refuse it
+(`CXM-tape-unknown-symbol: LATER`), as gcc does. The value is right, but a program written this way runs until
+somebody builds it another way. Found while writing the transpiler; the code was wrong and was corrected.
+
+## F40. The default back end lets a `void` call be used as a value
+
+```c
+#include <stdio.h>
+static void g(void) {}
+static long f(void) { return g(); }
+int main(void) { printf("%ld\n", f()); return 0; }
+```
+
+cx 0.5.152 and 0.5.156: the default back end builds it and prints 0; `--via-tape` and `--check` refuse it, and
+gcc says "void value not ignored as it ought to be". The refusal under `--via-tape` names no file or line, only
+"Tape parser stopped near". Found in the transpiler, where the line was wrong and was corrected.
+

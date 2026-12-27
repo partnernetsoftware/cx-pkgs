@@ -11,6 +11,10 @@ and `tests/vectors/` holds test inputs and expected results taken from upstream'
 `tests/vectors/semver*` is derived from `test/cli/install/semver.test.ts`, `semver-fixture.js` and
 `__snapshots__/semver.test.ts.snap`, and from the unit tables in `src/semver`.
 
+`bun/jslex.cx` and `bun/jsparse.cx` are derived from `src/js_parser`, `src/js_printer` and `src/ast`
+(MIT, as Bun); `tests/vectors/transpiler.vectors.tsv` is derived from
+`test/bundler/transpiler/transpiler.test.js`.
+
 `bun/zipread.cx` and `bun/zipend.cx` are derived from `src/zip` and from the zip layer of Bun's
 `node:zlib`; `tests/vectors/zip.vectors.tsv` holds zip files that Bun's tests make, damaged copies of
 them and what Bun 1.5.0 shows of each.
