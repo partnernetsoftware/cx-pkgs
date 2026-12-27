@@ -850,3 +850,9 @@ A line of the list may carry a mark after a tab:
 Any other check that does not pass fails the run. `pkgs/vm/check-win32.cx` is the small
 self-test of the layer (fixture built for win/x86_64, both drive layouts, the unimplemented rule).
 Both run in the `win32-user` job of `.github/workflows/vm-kvm.yml`.
+
+## Console input
+
+`PeekConsoleInput`, `GetNumberOfConsoleInputEvents` and a wait on the console handle see key presses and releases,
+focus reports and size changes of the terminal. Limits: in line input mode keys show once the line is complete, and
+starting a process while looked-at input is still unread stops the run by name.
