@@ -57,6 +57,9 @@ Tests: `pkgs/json/check-json.cx`.
   A run that needs more stack than its budget ends with the error "too deep for the stack budget" instead of
   overflowing the stack; the default budget is 384 KB, and `jq_set_stack_budget(prog, bytes)` changes it (a
   command-line tool on a main thread can allow several MB, a fiber should give less).
+- Values are shared and copied only when changed, so memory grows with what a program builds. Comparing,
+  merging and path edits stop past 5000 levels ("value nested too deeply", "path too deep"); walking a value
+  uses the stack budget. Values of one program and its input are used by one thread at a time.
 - When memory runs out, compiling or running ends with the error "out of memory"; no partial result is returned.
 
 Tests: `pkgs/json/check-jq.cx` (filters recorded from jq 1.7) and the `jq-cli-*` cases of `apps/cxbox/tests/check-cxbox.cx`.
