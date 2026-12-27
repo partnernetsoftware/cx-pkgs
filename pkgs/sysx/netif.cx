@@ -1,0 +1,246 @@
+/* sysx.netif: the host's network interfaces, and tying a socket to one of them.
+ *
+ *   int sx_netif_list(sx_netif_t *out, int cap)
+ *     Fills up to CAP entries and returns how many interfaces there are (may be more than CAP),
+ *     or -errno. Linux only; -ENOSYS elsewhere.
+ *
+ *   int sx_netif_index(const char *name)
+ *     The interface index (> 0) of NAME, or of a decimal index given as text. -ENODEV when there
+ *     is none. Windows takes a number only (-ENOSYS for a name).
+ *
+ *   int sx_netif_bind(int fd, int family, int index)
+ *     What FD (SY_AF_INET4 or SY_AF_INET6) sends leaves through interface INDEX, whatever the
+ *     routing table prefers; index 0 removes the tie. 0, -EPERM, -ENODEV or -ENOSYS. On Linux,
+ *     changing or removing a tie that is already there needs CAP_NET_RAW (-EPERM). macOS:
+ *     IP_BOUND_IF. Windows: IP_UNICAST_IF, which steers what is sent only.
+ *
+ *   int sx_netif_tcp_connect_start(const char *ip, int port, int index, int *in_progress)
+ *     A non-blocking TCP connect to the address IP that leaves through INDEX (0: as usual).
+ *     The fd, with *IN_PROGRESS 1 while the connect goes on (as sy_tcp_connect_start), or -errno.
+ */
+#pragma cx module netif
+#pragma cx use sys.netraw
+#pragma cx use sys.net
+#pragma cx use sys.posix
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use mem.heap
+#pragma cx export sx_netif_list
+#pragma cx export sx_netif_index
+#pragma cx export sx_netif_bind
+#pragma cx export sx_netif_tcp_connect_start
+
+#pragma cx import "libSystem" socket
+#pragma cx import "libSystem" connect
+#pragma cx import "libSystem" setsockopt
+#pragma cx import "libSystem" if_nametoindex
+#pragma cx import "libSystem" if_indextoname
+
+enum { SX_NETIF_UP = 1, SX_NETIF_LOOPBACK = 2, SX_NETIF_TUNNEL = 4, SX_NETIF_DEFAULT4 = 8, SX_NETIF_DEFAULT6 = 16 };
+typedef struct { char name[64]; int index; int flags; } sx_netif_t;
+
+static int sx_number(const char *s) {
+    long n = 0;
+    int i;
+    for (i = 0; s[i] >= '0' && s[i] <= '9' && n < 10000000L; i++) n = n * 10 + (s[i] - '0');
+    return i && !s[i] ? (int)n : -1;
+}
+
+#if defined(__linux__)
+/* the text of a small /sys or /proc file, NUL-terminated; 0 when it cannot be read */
+static char *sx_text(const char *path) {
+    unsigned char *d = 0;
+    int64_t n = 0;
+    char *t;
+    if (sy_read_file(path, &d, &n, 1 << 20) != 0 || !d) return 0;
+    t = malloc((size_t)n + 1);
+    if (t) { memcpy(t, d, (size_t)n); t[n] = 0; }
+    free(d);
+    return t;
+}
+
+static long sx_attr(const char *name, const char *attr, int base) {
+    char path[160], *t;
+    long v;
+    snprintf(path, sizeof path, "/sys/class/net/%s/%s", name, attr);
+    t = sx_text(path);
+    if (!t) return -1;
+    v = strtol(t, 0, base);
+    free(t);
+    return v;
+}
+
+/* a line of /proc/net/route (FAMILY 4) or /proc/net/ipv6_route (6) that is a default route */
+static int sx_has_default(const char *table, const char *name, int family) {
+    const char *p = table;
+    while (p && *p) {
+        char f[10][40];
+        int n = 0, k;
+        while (*p && *p != '\n' && n < 10) {
+            while (*p == ' ' || *p == '\t') p++;
+            for (k = 0; *p && *p != ' ' && *p != '\t' && *p != '\n'; p++) if (k < 39) f[n][k++] = *p;
+            f[n][k] = 0;
+            if (k) n++;
+        }
+        if (family == 4) {   /* Iface Destination Gateway Flags RefCnt Use Metric Mask */
+            if (n >= 8 && !strcmp(f[0], name) && !strcmp(f[1], "00000000") && !strcmp(f[7], "00000000")) return 1;
+        } else {             /* dest prefix src prefix nexthop metric ref use flags iface */
+            if (n >= 10 && !strcmp(f[9], name) && !strcmp(f[0], "00000000000000000000000000000000")
+                && !strcmp(f[1], "00") && !(strtoul(f[8], 0, 16) & 0x200u)) return 1;   /* not RTF_REJECT */
+        }
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+    }
+    return 0;
+}
+
+static int sx_list_os(sx_netif_t *out, int cap) {
+    sy_dir_t d;
+    char name[64], *r4, *r6;
+    int count = 0, rc = sy_dir_open(&d, "/sys/class/net");
+    if (rc < 0) return rc;
+    r4 = sx_text("/proc/net/route");
+    r6 = sx_text("/proc/net/ipv6_route");
+    while (sy_dir_next_name(&d, name, sizeof name) > 0) {
+        long index, flags, type;
+        if (name[0] == '.') continue;
+        index = sx_attr(name, "ifindex", 10);
+        if (index <= 0) continue;   /* bonding_masters and other plain files */
+        if (count < cap) {
+            sx_netif_t *e = &out[count];
+            flags = sx_attr(name, "flags", 16);
+            type = sx_attr(name, "type", 10);
+            memset(e, 0, sizeof *e);
+            snprintf(e->name, sizeof e->name, "%s", name);
+            e->index = (int)index;
+            if (flags > 0 && (flags & 1)) e->flags |= SX_NETIF_UP;
+            if (flags > 0 && (flags & 8)) e->flags |= SX_NETIF_LOOPBACK;
+            /* point-to-point, no link layer (tun, wireguard), or an IP tunnel type */
+            if ((flags > 0 && (flags & 16)) || type == 65534 || type == 768 || type == 769 || type == 776 || type == 778)
+                e->flags |= SX_NETIF_TUNNEL;
+            if (r4 && sx_has_default(r4, name, 4)) e->flags |= SX_NETIF_DEFAULT4;
+            if (r6 && !(e->flags & SX_NETIF_LOOPBACK) && sx_has_default(r6, name, 6)) e->flags |= SX_NETIF_DEFAULT6;
+        }
+        count++;
+    }
+    sy_dir_close(&d);
+    free(r4);
+    free(r6);
+    return count;
+}
+
+static int sx_index_os(const char *name) {
+    long n;
+    if (strchr(name, '/') || name[0] == '.') return -ENODEV;
+    n = sx_attr(name, "ifindex", 10);
+    return n > 0 ? (int)n : -ENODEV;
+}
+
+static int sx_exists_os(int index) {
+    sy_dir_t d;
+    char name[64];
+    int found = 0;
+    if (sy_dir_open(&d, "/sys/class/net") < 0) return 1;   /* no sysfs: let the kernel judge */
+    while (!found && sy_dir_next_name(&d, name, sizeof name) > 0)
+        if (name[0] != '.' && sx_attr(name, "ifindex", 10) == index) found = 1;
+    sy_dir_close(&d);
+    return found;
+}
+
+static int sx_bind_os(int fd, int family, int index) {
+    (void)family;   /* one option for both */
+    if (index && !sx_exists_os(index)) return -ENODEV;
+    return sy_sock_setopt(fd, 1 /* SOL_SOCKET */, 62 /* SO_BINDTOIFINDEX */, index);
+}
+#elif defined(__APPLE__)
+static int sx_list_os(sx_netif_t *out, int cap) { (void)out; (void)cap; return -ENOSYS; }
+static int sx_index_os(const char *name) {
+    extern unsigned int if_nametoindex(const char *name);
+    unsigned int n = if_nametoindex(name);
+    return n ? (int)n : -ENODEV;
+}
+static int sx_bind_os(int fd, int family, int index) {
+    extern int setsockopt(int fd, int level, int opt, const void *val, unsigned int len);
+    extern char *if_indextoname(unsigned int index, char *name);
+    char name[64];
+    int v = index;
+    if (index && !if_indextoname((unsigned int)index, name)) return -ENODEV;
+    if (setsockopt(fd, family == SY_AF_INET6 ? 41 : 0, family == SY_AF_INET6 ? 125 : 25, &v, sizeof v) != 0) return -errno;
+    return 0;
+}
+#elif defined(_WIN32)
+static int sx_list_os(sx_netif_t *out, int cap) { (void)out; (void)cap; return -ENOSYS; }
+static int sx_index_os(const char *name) { (void)name; return -ENOSYS; }
+static int sx_bind_os(int fd, int family, int index) {
+    unsigned int u = (unsigned int)index;
+    /* IPv4 takes the index in network byte order, IPv6 in host order */
+    if (family == SY_AF_INET4) u = (u >> 24) | ((u >> 8) & 0xff00u) | ((u << 8) & 0xff0000u) | (u << 24);
+    return sy_sock_setopt(fd, family == SY_AF_INET6 ? 41 : 0, 31 /* IP(V6)_UNICAST_IF */, (int)u);
+}
+#else
+static int sx_list_os(sx_netif_t *out, int cap) { (void)out; (void)cap; return -ENOSYS; }
+static int sx_index_os(const char *name) { (void)name; return -ENOSYS; }
+static int sx_bind_os(int fd, int family, int index) { (void)fd; (void)family; (void)index; return -ENOSYS; }
+#endif
+
+#if defined(__APPLE__)
+static int sx_socket_os(int family) {
+    extern int socket(int domain, int type, int protocol);
+    int s = socket(family == SY_AF_INET6 ? 30 : 2, 1 /* SOCK_STREAM */, 0);
+    return s < 0 ? -errno : s;
+}
+static int sx_connect_os(int fd, const unsigned char *sa, int len) {
+    extern int connect(int fd, const void *sa, unsigned int len);
+    return connect(fd, sa, (unsigned int)len) == 0 ? 0 : -errno;
+}
+#else
+static int sx_socket_os(int family) {
+    return sy_sock_open((int)sy_sock_num(family == SY_AF_INET6 ? SY_SN_AF_INET6 : SY_SN_AF_INET4),
+                        (int)sy_sock_num(SY_SN_SOCK_STREAM));
+}
+static int sx_connect_os(int fd, const unsigned char *sa, int len) { return sy_sock_connect(fd, sa, len); }
+#endif
+
+int sx_netif_list(sx_netif_t *out, int cap) {
+    if (cap < 0 || (cap > 0 && !out)) return -EINVAL;
+    return sx_list_os(out, cap);
+}
+
+int sx_netif_index(const char *name) {
+    int n;
+    if (!name || !*name || strlen(name) > 63) return -ENODEV;
+    n = sx_number(name);
+    if (n >= 0) return n > 0 ? n : -ENODEV;
+    return sx_index_os(name);
+}
+
+int sx_netif_bind(int fd, int family, int index) {
+    if (family != SY_AF_INET4 && family != SY_AF_INET6) return -EINVAL;
+    if (index < 0) return -ENODEV;
+    return sx_bind_os(fd, family, index);
+}
+
+int sx_netif_tcp_connect_start(const char *ip, int port, int index, int *in_progress) {
+    sy_addr_t a;
+    unsigned char sa[64];
+    int s, len, rc;
+    if (in_progress) *in_progress = 0;
+    rc = sy_addr_parse(&a, ip, port);
+    if (rc < 0) return rc;
+    len = a.family == SY_AF_INET6 ? sy_sa_inet6(sa, sizeof sa, a.ip, port, a.scope)
+                                  : sy_sa_inet4(sa, sizeof sa, a.ip, port);
+    if (len < 0) return len;
+    s = sx_socket_os(a.family);
+    if (s < 0) return s;
+    rc = index ? sx_netif_bind(s, a.family, index) : 0;
+    if (!rc) rc = sy_fd_nonblock(s, 1);
+    if (!rc) {
+        rc = sx_connect_os(s, sa, len);
+        if (rc == -EINPROGRESS || rc == -EALREADY || rc == -EAGAIN || rc == -EWOULDBLOCK || rc == -EINTR) {
+            if (in_progress) *in_progress = 1;
+            rc = 0;
+        }
+    }
+    if (rc) { sy_close(s); return rc; }
+    return s;
+}
