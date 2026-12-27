@@ -136,8 +136,9 @@ to `cmd /c` reaches cmd as written. A `.bat` or `.cmd` file runs through cmd, an
 read as syntax is refused. A `.ps1` file named as a command runs under PowerShell.
 An SSH server passes `--typed` instead of `-c` for a command a person sent: it follows the prompt's rule for
 drive paths. There and at the prompt, `dir del erase copy move ver md rd ren rename start cls
-assoc call color ftype mklink title vol` that no program on `PATH` provides run through cmd (`/` in their paths
-becomes `\`), and `type FILE` shows a file. `date`, `time` and `path` are not cmd's here. `set` is the shell's; `where` is `where.exe`.
+assoc call color ftype mklink title vol` run through cmd, as in cmd.exe also when a program of that name is on
+`PATH` (`/` in their paths becomes `\`; a function, an alias or a path such as `./dir` still wins), and
+`type FILE` shows a file. `date`, `time` and `path` are not cmd's here. `set` is the shell's; `where` is `where.exe`.
 Output ends lines with LF on every system, as programs reading it over SSH expect; `findstr /x` on it matches
 nothing, so match without `/x`.
 
