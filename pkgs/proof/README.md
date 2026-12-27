@@ -233,6 +233,9 @@ array `(lam (k) (buf (e + k)))` with `len - e` bytes left, and the call needs `e
 with the shape of its parameters (`cf_callee`), may stand once per statement and only where it is always
 evaluated, and its result and the cells it changes are bound before the statement. `(long)x` is `x` with the
 condition `x <= MAX`; `-NAME` is one negative number (`MAX + 1`), so two error codes are not told apart.
+Assumed there: two such pointers of one function never point to the same number, and none points into an array
+that is read. A literal is read as the largest value of a type only in the two sixteen-digit forms; 0x7fffffff and
+0xffffffff are written out exactly.
 
 What is proved (`corpus/cursor.pf`, `ssh0.pf`, `ssh.pf`), for every `MAX`, buffer, `len`, `pos` with
 `len + 4 <= MAX` and `pos <= len`:
