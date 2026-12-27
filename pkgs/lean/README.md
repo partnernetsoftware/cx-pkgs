@@ -21,13 +21,13 @@ library written for Lean can be used as it is, without rewriting its proofs.
 | `fixtures/basics.txt` | export of 195 theorems with everything they depend on |
 | `fixtures/basics.lean.txt` | the Lean source that export was made from |
 | `fixtures/core.txt`, `fixtures/core-arith.txt` | two small worlds cut out of that export (`Nat`, `Eq`, `Bool`, `True`, `False`; the second with real addition, multiplication and order) for cases that declare a special name wrongly |
-| `fixtures/review-cases.txt` | 34 small whole files from a review, each with the verdict it must get |
+| `fixtures/review-cases.txt` | 46 small whole files from a review, each with the verdict it must get |
 
 ## Use
 
 ```
 cx build pkgs/lean/lean-check.cx -o lean-check
-./lean-check FILE.ndjson [--trust-arithmetic] [--quiet] [--steps N] [--terms N]
+./lean-check FILE.ndjson [--trust-arithmetic] [--quiet] [--steps N] [--terms N] [--stack-kb N]
 ```
 
 The tool prints `ACCEPTED` or `REFUSED` (with the line, the declaration and
@@ -105,6 +105,8 @@ is, `lk_axioms(buf, cap)` lists the axioms. One checker per process.
   statement is not the standard one.
 - Counts in the file must fit (at most 100 million); the constructor index
   and each group's list of its types must be right.
+- The constructor types of a group are checked while no constructor of that
+  group exists, so none can mention one.
 - A theorem's statement must be a proposition and its proof must have that
   statement as its type. `unsafe` and `partial` declarations are refused.
 
@@ -114,8 +116,15 @@ Stated plainly, because a checker is only worth what it refuses:
 
 1. The universe ordering test is sound but not complete: it can refuse a
    valid file, never accept a wrong one.
-2. Limits: recursion depth 20000, a step budget and a term budget; a file
-   that exceeds them is refused, not accepted.
+2. Limits, all of which refuse and never accept: recursion depth 20000 and
+   640 KB of stack per line (so a 1 MB stack is never used up;
+   `lk_stack_limit` and `--stack-kb` allow more where the stack is larger),
+   universe levels nested 2000 deep, names of 1000 parts, number literals of
+   200,000 digits, a step budget and a term budget. Lean's `Init` and `Std`
+   need about 0.9 MB of stack with the default back end and 1.5 MB with the
+   Tape back end, so they are checked with `--stack-kb 6000` on a system
+   with an 8 MB stack and cannot be checked on a 1 MB stack yet: the checker
+   would have to run on a stack of its own.
 3. The certificate for division, remainder and gcd is a proof in the file,
    not a comparison of definitions: computing `7 / 2` to `3` is then a
    conversion backed by a proved equation. This keeps every model of the
@@ -124,8 +133,10 @@ Stated plainly, because a checker is only worth what it refuses:
 4. Comparison with another checker (development time only) covers the
    review files and about 2,000 random one-place changes of the fixture so
    far: no change was accepted here and refused there for a reason that
-   holds here. Larger runs, published collections of known kernel faults,
-   damaged files and deep nesting are still to do.
+   holds here. 4,500 damaged copies of a small export (cut, bytes changed,
+   pieces inserted, lines swapped or repeated) under a build with memory
+   checks: no crash. Larger runs and published collections of known kernel
+   faults are still to do.
 
 Axioms are accepted as axioms and listed; whether a result may rest on an
 axiom is the reader's decision. `sorryAx` appears in the list when the
@@ -133,15 +144,17 @@ library declares it.
 
 ## Measured
 
-Toolchain 4.37.1, linux x86_64, one core, checker built by cx (210 KB),
-default mode (no arithmetic on trust):
+Toolchain 4.37.1, linux x86_64, one core, checker built by cx (215 KB),
+default mode (no arithmetic on trust), `--stack-kb 6000`:
 
 | Library | Export | Declarations | Theorems | Inductive groups | Time | Peak memory |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Init` | 369 MB, 6.9 million lines | 62,454 | 44,311 | 613 | about 54 s | about 0.9 GB |
-| `Std` (contains `Init`) | 606 MB, 10.9 million lines | 103,111 | 71,417 | 1,043 | about 84 s | about 1.0 GB |
+| `Init` | 369 MB, 6.9 million lines | 62,454 | 44,311 | 613 | 54 to 90 s | about 0.9 GB |
+| `Std` (contains `Init`) | 606 MB, 10.9 million lines | 103,111 | 71,417 | 1,043 | 84 to 160 s | about 1.0 GB |
 
-Both are accepted whole, with every inductive group rebuilt and ten
+The two times are the same build on two cloud hosts of different speed.
+
+Both are accepted whole, with every inductive group rebuilt and eleven
 arithmetic functions checked before use.
 
 The fixture (195 theorems, 654 declarations, two nested groups) checks in
@@ -158,7 +171,13 @@ and the quotient names (13 cases) and for division whose statements are
 only axioms or say something else. Last, the 34 review files: fake
 quotients, a fake `Nat` or `String` behind literals, numbered names that
 used to collide, counts that used to be cut to 32 bits, recursors with
-ill-typed types, and axioms hidden behind look-alike names.
+ill-typed types, axioms hidden behind look-alike names, and constructor
+types that mention a constructor of their own group. Chains 300,000 deep of
+applications, `let`, projections, universe levels and name parts, and a
+literal of a million digits, must be refused without a crash. The
+special-name cases and the review files then run once more with every table
+of the checker moving at each growth (`lk_test_tight`); under
+`cx run --check` that finds a pointer kept across a growth.
 
 ## How the fixture is made
 
