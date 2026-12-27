@@ -7,6 +7,7 @@
 #pragma cx use sys.time
 #pragma cx use sys.sysinfo
 #pragma cx use sys.posix
+#pragma cx use sys.sig
 
 /* sys.aio on descriptors: TCP accept / connect / read / write, UDP, pipes, a regular file,
  * readiness watches, cancel and close with work pending. Every case runs on the system's own
@@ -690,6 +691,153 @@ static void auto_cases(void) {
     } else puts("CHECK_AIO_NET auto=port, without-driver=reference");
 }
 
+/* ---- held records: the ways a record leaves the loop ---- */
+
+/* The thirteen submit calls.  A record submitted again from inside its own callback is accepted,
+   except where the loop holds it through that callback (an idle source and a signal watch stay
+   armed). */
+enum { HK_READ, HK_WRITE, HK_ACCEPT, HK_CONNECT, HK_RECV, HK_SEND, HK_WATCH, HK_TIMER, HK_POST, HK_IDLE, HK_EXT,
+       HK_SIGNAL, HK_CHILD, HK_N };
+
+typedef struct {
+    int kind, rp[2], wp[2], lfd, u1, u2, calls, again, sig;
+    long pid, pid2;
+    long long token;
+    sy_addr_t at, uat, from, peer;
+    char buf[8];
+} hk_t;
+
+static void hk_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx);
+
+static long hk_child(void) {
+#ifdef _WIN32
+    return -ENOSYS;
+#else
+    char *argv[] = { "sh", "-c", "exit 0", 0 };
+    return sy_spawn(argv);
+#endif
+}
+
+static int hk_submit(sy_aio_t *L, sy_aio_op_t *op, hk_t *h) {
+    switch (h->kind) {
+    case HK_READ:    return sy_aio_read(L, op, h->rp[0], h->buf, 1, hk_cb, h);
+    case HK_WRITE:   return sy_aio_write(L, op, h->wp[1], "w", 1, hk_cb, h);
+    case HK_ACCEPT:  return sy_aio_accept(L, op, h->lfd, &h->peer, hk_cb, h);
+    case HK_CONNECT: return sy_aio_connect(L, op, &h->at, hk_cb, h);
+    case HK_RECV:    return sy_aio_recv_from(L, op, h->u1, h->buf, 1, &h->from, hk_cb, h);
+    case HK_SEND:    return sy_aio_send_to(L, op, h->u2, "u", 1, &h->uat, hk_cb, h);
+    case HK_WATCH:   return sy_aio_watch(L, op, h->rp[0], SY_AIO_READ, hk_cb, h);
+    case HK_TIMER:   return sy_aio_timer(L, op, 1, 0, hk_cb, h);
+    case HK_POST:    return sy_aio_post(L, op, hk_cb, h);
+    case HK_IDLE:    return sy_aio_idle(L, op, 1000, hk_cb, h);
+    case HK_EXT:     h->token = sy_aio_ext_begin(L, op, hk_cb, h); return h->token > 0 ? 0 : (int)h->token;
+    case HK_SIGNAL:  return sy_aio_signal(L, op, h->sig, hk_cb, h);
+    default:         return sy_aio_child(L, op, h->pid, hk_cb, h);
+    }
+}
+
+static void hk_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    hk_t *h = (hk_t *)ctx;
+    if ((h->kind == HK_ACCEPT || h->kind == HK_CONNECT) && res >= 0) (void)sy_close((int)res);
+    h->calls += 1;
+    if (h->calls != 1) return;
+    if (h->kind == HK_CHILD) h->pid = h->pid2;
+    h->again = hk_submit(L, op, h);
+    (void)sy_aio_cancel(L, op);
+}
+
+static void hk_forgot(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    int *seen = (int *)ctx;
+    (void)L; (void)op;
+    *seen = res == -ECANCELED ? 1 : 2;
+}
+
+/* armed sources: the callback runs while the loop still holds the record */
+static void hk_armed(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    hk_t *h = (hk_t *)ctx;
+    if (res == -ECANCELED) return;
+    h->calls += 1;
+    h->again = sy_aio_post(L, op, hk_armed, h);
+    (void)sy_aio_cancel(L, op);
+}
+
+static void held_exit_cases(int be) {
+    sy_aio_t *L = 0;
+    sy_aio_op_t op;
+    hk_t h;
+    sy_addr_t any;
+    int k, fill, seen, p[2];
+    memset(&h, 0, sizeof h);
+    sy_addr_loopback(&any, SY_AF_INET4, 0);
+    if (sy_aio_new(&L, be) != 0) { fail("hk-new", be); return; }
+    h.lfd = sy_tcp_listen_at(&any, 16, 0);
+    h.u1 = sy_udp_bind(&any);
+    h.u2 = sy_udp_bind(&any);
+    if (sy_pipe(h.rp) != 0 || sy_pipe(h.wp) != 0 || h.lfd < 0 || h.u1 < 0 || h.u2 < 0 ||
+        sy_sock_local(h.lfd, &h.at) != 0 || sy_sock_local(h.u1, &h.uat) != 0) { fail("hk-setup", be); return; }
+    h.sig = sy_sig_number("SIGTERM");
+    /* never submitted, whatever the memory holds: accepted; and again from the callback */
+    for (fill = 0; fill < 2; fill += 1) {
+        for (k = 0; k < HK_N; k += 1) {
+            int rc, client = -1;
+            h.kind = k; h.calls = 0; h.again = 99;
+            if (k == HK_CHILD) {
+                h.pid = hk_child(); h.pid2 = hk_child();
+                if (h.pid <= 0 || h.pid2 <= 0) continue;
+            }
+            if (k == HK_READ || k == HK_WATCH) (void)sy_write(h.rp[1], "r", 1);
+            if (k == HK_ACCEPT) client = sy_tcp_connect_to(&h.at, 5000);
+            if (k == HK_RECV) (void)sy_udp_send_to(h.u2, "d", 1, &h.uat);
+            memset(&op, fill ? 0x5a : 0xff, sizeof op);
+            rc = hk_submit(L, &op, &h);
+            if (rc == -ENOSYS && k == HK_SIGNAL) continue;
+            if (rc != 0) { fprintf(stderr, "CHECK_AIO_NET FAIL hk-first kind=%d fill=%d rc=%d backend=%d\n", k, fill, rc, be); g_fails += 1; continue; }
+            if (k == HK_EXT) (void)sy_aio_ext_done(L, h.token, 1);
+            if (k == HK_SIGNAL) (void)sy_raise(h.sig);
+            (void)sy_aio_step(L, 0);
+            /* an idle source and a signal watch are still armed in their callback: -EBUSY there */
+            while (h.calls == 0 && sy_aio_step(L, 2000) > 0) { }
+            (void)sy_aio_run(L);
+            while (k == HK_IDLE && h.calls < 2 && sy_aio_step(L, 100) >= 0) { }
+            if (h.again != ((k == HK_IDLE || k == HK_SIGNAL) ? -EBUSY : 0)) {
+                fprintf(stderr, "CHECK_AIO_NET FAIL hk-again kind=%d rc=%d calls=%d backend=%d\n", k, h.again, h.calls, be);
+                g_fails += 1;
+            }
+            /* and once the last callback has been made, the record is free */
+            if (sy_aio_post(L, &op, hk_forgot, &seen) != 0) { fail("hk-after", be); }
+            (void)sy_aio_run(L);
+            if (client >= 0) (void)sy_close(client);
+        }
+    }
+    /* dropped by sy_aio_forget and by sy_aio_close */
+    for (k = 0; k < 2; k += 1) {
+        seen = 0;
+        if (sy_pipe(p) != 0) { fail("hk-pipe", be); break; }
+        if (sy_aio_read(L, &op, p[0], h.buf, 1, hk_forgot, &seen) != 0 || (k ? sy_aio_close(L, p[0]) : sy_aio_forget(L, p[0])) != 0) fail("hk-drop", be);
+        if (sy_aio_post(L, &op, hk_forgot, &seen) != -EBUSY) fail("hk-dropped-held", be);
+        (void)sy_aio_run(L);
+        if (seen != 1 || sy_aio_post(L, &op, hk_forgot, &seen) != 0) fail("hk-dropped-free", be);
+        (void)sy_aio_run(L);
+        if (!k) (void)sy_close(p[0]);
+        (void)sy_close(p[1]);
+    }
+    /* a multishot watch and a periodic timer are held while armed, and free after the cancel */
+    for (k = 0; k < 2; k += 1) {
+        h.calls = 0; h.again = 99;
+        (void)sy_write(h.rp[1], "m", 1);
+        if ((k ? sy_aio_timer(L, &op, 1, 1, hk_armed, &h) : sy_aio_watch(L, &op, h.rp[0], SY_AIO_READ | SY_AIO_MULTI, hk_armed, &h)) != 0 ||
+            sy_aio_post(L, &op, hk_armed, &h) != -EBUSY) fail("hk-armed-before", be);
+        (void)sy_aio_run(L);
+        if (h.calls != 1 || h.again != -EBUSY || sy_aio_post(L, &op, hk_forgot, &seen) != 0) fail("hk-armed-after", be);
+        (void)sy_aio_run(L);
+    }
+    (void)sy_aio_forget(L, h.rp[0]); (void)sy_aio_forget(L, h.wp[1]); (void)sy_aio_forget(L, h.lfd);
+    (void)sy_aio_forget(L, h.u1); (void)sy_aio_forget(L, h.u2);
+    (void)sy_close(h.rp[0]); (void)sy_close(h.rp[1]); (void)sy_close(h.wp[0]); (void)sy_close(h.wp[1]);
+    (void)sy_close(h.lfd); (void)sy_close(h.u1); (void)sy_close(h.u2);
+    if (sy_aio_free(L) != 0) fail("hk-free", be);
+}
+
 int main(void) {
     static char first[4096];
     const char *want =
@@ -729,6 +877,8 @@ int main(void) {
         port_cases();
         auto_cases();
     }
+    held_exit_cases(SY_AIO_BACKEND_AUTO);
+    held_exit_cases(SY_AIO_BACKEND_POLL);
     if (g_fails) return 1;
     puts("CHECK_AIO_NET PASS");
     return 0;
