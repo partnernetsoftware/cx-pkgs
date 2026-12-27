@@ -18,7 +18,7 @@ library written for Lean can be used as it is, without rewriting its proofs.
 | `kernel.cx` | module `lean.kernel`: the checker |
 | `lean-check.cx` | command line tool around it |
 | `check-lean-kernel.cx` | the check: a real export is accepted, wrong proofs are refused |
-| `fixtures/basics.txt` | export of 126 theorems with everything they depend on |
+| `fixtures/basics.txt` | export of 129 theorems with everything they depend on |
 | `fixtures/basics.lean.txt` | the Lean source that export was made from |
 
 ## Use
@@ -37,7 +37,7 @@ From cx code:
 ```c
 #pragma cx use lean.kernel
 
-lk_open(0, 1);                 /* step limit (0 = default), strict */
+lk_open(0, 1);                 /* step limit (0 = default), strict (kept for later use: nothing is taken on trust now) */
 while (...) if (!lk_line(p, n)) break;   /* one line of the export */
 if (lk_error()[0]) ...         /* refused: the reason */
 lk_count(1);                   /* theorems accepted */
@@ -63,6 +63,11 @@ is, `lk_axioms(buf, cap)` lists the axioms. One checker per process.
   eliminate into. The recursor types and computation rules are **built here
   from the constructors** and compared with the ones in the file; the file's
   version is not believed.
+- Nested inductive types (the type occurs inside the parameters of an earlier
+  type in its own constructors, such as `node : List Tree -> Tree`): the
+  group is turned into an ordinary mutual group with one auxiliary type per
+  nested use, checked as such, and the recursors are written back. Nothing
+  is taken from the file here either.
 - Quotients: the four constants must have exactly the expected types, and
   `Eq` must have the expected shape.
 - A theorem's statement must be a proposition and its proof must have that
@@ -72,20 +77,15 @@ is, `lk_axioms(buf, cap)` lists the axioms. One checker per process.
 
 Stated plainly, because a checker is only worth what it refuses:
 
-1. **Nested inductive types** (a type that occurs inside another type's
-   arguments in its own constructors, for example `Lean.Syntax`). Their
-   recursors are type-checked but taken from the file instead of rebuilt.
-   Each such group is counted (`nested_groups_on_trust`), and `--strict`
-   refuses them. The fixture passes in strict mode.
-2. **Fast arithmetic on literals.** `Nat.add`, `Nat.mul`, `Nat.pow` and the
+1. **Fast arithmetic on literals.** `Nat.add`, `Nat.mul`, `Nat.pow` and the
    like are computed on big numbers directly. That the definitions in the
    file with those names really are the standard ones is assumed, not
    verified.
-3. The universe ordering test is sound but not complete: it can refuse a
+2. The universe ordering test is sound but not complete: it can refuse a
    valid file, never accept a wrong one.
-4. Limits: recursion depth 20000, a step budget and a term budget; a file
+3. Limits: recursion depth 20000, a step budget and a term budget; a file
    that exceeds them is refused, not accepted.
-5. No comparison run against other checkers on a shared collection of wrong
+4. No comparison run against other checkers on a shared collection of wrong
    proofs yet.
 
 Axioms are accepted as axioms and listed; whether a result may rest on an
@@ -94,20 +94,17 @@ library declares it.
 
 ## Measured
 
-Lean's `Init` library (toolchain 4.37.1), exported to 369 MB of text,
-6.9 million lines:
+Toolchain 4.37.1, linux x86_64, one core, checker built by cx (172 KB):
 
-| | |
-| --- | --- |
-| declarations accepted | 62,454 |
-| of them theorems | 44,311 |
-| inductive groups rebuilt | 613 (1 nested group on trust) |
-| time, linux x86_64, one core | about 63 s |
-| peak memory | about 0.45 GB (sampled once a second) |
-| size of the checker executable | 172 KB |
+| Library | Export | Declarations | Theorems | Inductive groups | Time | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Init` | 369 MB, 6.9 million lines | 62,454 | 44,311 | 613 | about 56 s | about 0.5 GB |
+| `Std` (contains `Init`) | 606 MB, 10.9 million lines | 103,111 | 71,417 | 1,043 | about 87 s | about 0.9 GB |
 
-The fixture (126 theorems, 541 declarations) checks in strict mode in under
-a second. The check also builds about 35 wrong inputs and requires each to
+Both are accepted whole, with every inductive group rebuilt.
+
+The fixture (129 theorems, 571 declarations, two nested groups) checks in
+under a second. The check also builds about 35 wrong inputs and requires each to
 be refused: a proof of `False`, `Type : Type`, `0 = 1` and `2 + 2 = 5` by
 reflexivity, a witness taken out of an existence proof into data, a wrong
 recursor rule, a non-positive inductive type, a field in too large a
