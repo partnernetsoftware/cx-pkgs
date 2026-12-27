@@ -45,9 +45,8 @@ typedef struct {
     long app_off;
     long app_len;
     /* TLS 1.3 messages after the handshake, which may span records */
-    unsigned char ph_hdr[4];
-    int ph_n;           /* header bytes held */
-    long ph_left;       /* body bytes of an ignored message still to come */
+    cs_tls13_post post;  /* a post-handshake message split over records */
+    int failed;          /* a record failed: every later read and write gives this */
 } HcTlsConn;
 
 static void hct_set_err(char *err, long cap, const char *msg) {
@@ -486,6 +485,13 @@ static int hct_handshake(HcTlsConn *tc, int fd, const cs_x509_identity *peer, lo
         }
     }
 
+    /* Nothing may follow the server's Finished under the handshake keys (RFC 8446 5.1). */
+    if (hs_len != 0) {
+        hct_set_err(err, errcap, "TLS data after Finished");
+        rc = HC_ETLS;
+        goto cleanup;
+    }
+
     /* Send client Finished. */
     if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
     r = cs_tls13_client_finished(&tc->cl, done);
@@ -508,8 +514,8 @@ static int hct_handshake(HcTlsConn *tc, int fd, const cs_x509_identity *peer, lo
     if (r != HC_OK) { rc = r; goto cleanup; }
     if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
 
-    tc->ph_n = 0;
-    tc->ph_left = 0;
+    memset(&tc->post, 0, sizeof tc->post);
+    tc->failed = 0;
     tc->connected = 1;
     rc = HC_OK;
     goto cleanup;
@@ -623,43 +629,24 @@ static int hct_open(HcTlsConn *tc, const unsigned char *rec, long rlen, unsigned
     return cs_tls13_record_open(&tc->cl.ap_read, rec, rlen, out, cap, outn, inner);
 }
 
-/* The next generation of the keys of one direction (RFC 8446 7.2). */
-static int hct_rekey(unsigned char *secret, int suite, cs_tls13_keys *k) {
-    unsigned char next[CS_TLS13_HASH];
-    int r = cs_tls13_traffic_secret_update(secret, next);
-    if (!r) r = cs_tls13_traffic_keys(next, suite, k);
-    if (!r) memcpy(secret, next, CS_TLS13_HASH);
-    cs_ct_wipe(next, (long)sizeof next);
-    return r;
+/* Handshake bytes P[0..N) that arrived after a TLS 1.3 handshake.  Returns the length of a record
+ * put in OUT (CAP at least 64) to send before anything else (the peer asked us to change our keys
+ * too), 0 for none, or -1. */
+static long hct_post_handshake(HcTlsConn *tc, const unsigned char *p, long n, unsigned char *out, long cap) {
+    static const unsigned char update[5] = {24, 0, 0, 1, 0};
+    int asked = cs_tls13_client_post(&tc->cl, &tc->post, p, n);
+    long send;
+    if (asked <= 0) return asked < 0 ? -1 : 0;
+    send = cs_tls13_record_seal(&tc->cl.ap_write, 22, update, 5, out, cap);
+    if (send < 0 || cs_tls13_client_update_write(&tc->cl)) return -1;
+    return send;
 }
 
-/* Handshake bytes P[0..N) that arrived after a TLS 1.3 handshake.  A KeyUpdate changes the keys we
- * read with; other messages are ignored.  Returns the length of a record put in OUT (CAP at least 64)
- * to send before anything else (the peer asked us to change our keys too), 0 for none, or -1. */
-static long hct_post_handshake(HcTlsConn *tc, const unsigned char *p, long n, unsigned char *out, long cap) {
-    long i = 0, send = 0;
-    while (i < n) {
-        if (tc->ph_left > 0) {
-            long k = n - i < tc->ph_left ? n - i : tc->ph_left;
-            tc->ph_left -= k;
-            i += k;
-            continue;
-        }
-        tc->ph_hdr[tc->ph_n++] = p[i++];
-        if (tc->ph_n < 4) continue;
-        tc->ph_n = 0;
-        long len = ((long)tc->ph_hdr[1] << 16) | ((long)tc->ph_hdr[2] << 8) | tc->ph_hdr[3];
-        if (tc->ph_hdr[0] != 24) { tc->ph_left = len; continue; }
-        /* KeyUpdate: one byte, and nothing may follow it under the old keys (5.1) */
-        if (len != 1 || i + 1 != n || p[i] > 1) return -1;
-        if (hct_rekey(tc->cl.s_ap, tc->cl.suite, &tc->cl.ap_read)) return -1;
-        if (p[i++] == 1) {
-            static const unsigned char update[5] = {24, 0, 0, 1, 0};
-            send = cs_tls13_record_seal(&tc->cl.ap_write, 22, update, 5, out, cap);
-            if (send < 0 || hct_rekey(tc->cl.c_ap, tc->cl.suite, &tc->cl.ap_write)) return -1;
-        }
-    }
-    return send;
+/* The connection is dead (RFC 8446 6.2): remember why, send nothing more. */
+static int hct_dead(HcTlsConn *tc, int why) {
+    tc->failed = why;
+    tc->eof = 1;
+    return why;
 }
 
 /* The negotiated protocol version: 0x0304 (TLS 1.3), 0x0303 (TLS 1.2), or 0 before a handshake. */
@@ -672,14 +659,16 @@ int hc_tls_write_all(HcTlsConn *tc, const void *buf, long n) {
     const unsigned char *p = (const unsigned char *)buf;
     unsigned char *rec;
     if (!tc || !tc->connected || n < 0 || (n > 0 && !buf)) return HC_EINVAL;
+    if (tc->failed) return tc->failed;
     if (n == 0) return HC_OK;
     rec = (unsigned char *)mm_alloc(HC_TLS_REC_CAP + 5);
     if (!rec) return HC_ENOMEM;
     while (n > 0) {
         long chunk = n > HC_TLS_APP_MAX ? HC_TLS_APP_MAX : n;
         long rlen = hct_seal(tc, 23, p, chunk, rec, HC_TLS_REC_CAP + 5);
-        if (rlen < 0) { mm_free(rec); return HC_ETLS; }
-        if (sy_send_all(tc->fd, rec, rlen) != 0) { mm_free(rec); return HC_EIO; }
+        if (rlen < 0) { mm_free(rec); return hct_dead(tc, HC_ETLS); }
+        /* part of a record may be out: the next write would start in the middle of it */
+        if (sy_send_all(tc->fd, rec, rlen) != 0) { mm_free(rec); return hct_dead(tc, HC_EIO); }
         p += chunk;
         n -= chunk;
     }
@@ -693,6 +682,7 @@ long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeou
     unsigned char *rec;
     long deadline_ms;
     if (!tc || !tc->connected || !buf || cap <= 0) return HC_EINVAL;
+    if (tc->failed) return tc->failed;
 
     if (tc->app_len > tc->app_off) {
         long avail = tc->app_len - tc->app_off;
@@ -723,22 +713,23 @@ long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeou
             if (rd < 0) { mm_free(rec); return HC_EIO; }
             if (rd == 0) { mm_free(rec); return timeout_rc; }
             k = sy_recv(tc->fd, hdr, 1);
-            if (k < 0) { mm_free(rec); return HC_EIO; }
+            if (k < 0) { mm_free(rec); return hct_dead(tc, HC_EIO); }
             if (k == 0) { tc->eof = 1; mm_free(rec); return 0; }
             r = hct_read_full_deadline(tc->fd, hdr + 1, 4, deadline_ms, timeout_rc);
-            if (r != HC_OK) { mm_free(rec); return r; }
+            if (r != HC_OK) { mm_free(rec); return hct_dead(tc, r); }
         }
         len = ((long)hdr[3] << 8) | (long)hdr[4];
-        if (5 + len > HC_TLS_REC_CAP + 5) { mm_free(rec); return HC_ETLS; }
+        if (5 + len > HC_TLS_REC_CAP + 5) { mm_free(rec); return hct_dead(tc, HC_ETLS); }
         memcpy(rec, hdr, 5);
         if (len > 0) {
             r = hct_read_full_deadline(tc->fd, rec + 5, len, deadline_ms, timeout_rc);
-            if (r != HC_OK) { mm_free(rec); return r; }
+            if (r != HC_OK) { mm_free(rec); return hct_dead(tc, r); }
         }
         if (rec[0] == 20 && !tc->v12) continue; /* compatibility change_cipher_spec (1.3 only) */
 
         r = hct_open(tc, rec, 5 + len, tc->app_buf, HC_TLS_REC_CAP, &outn, &inner);
-        if (r != 0) { mm_free(rec); return HC_ETLS; }
+        if (r != 0) { mm_free(rec); return hct_dead(tc, HC_ETLS); }
+        if (inner != 22 && !tc->v12 && cs_tls13_post_partial(&tc->post)) { mm_free(rec); return hct_dead(tc, HC_ETLS); }
 
         if (inner == 23) {
             if (outn == 0) continue;
@@ -759,21 +750,26 @@ long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeou
             cs_tls12_client_post_handshake(tc->app_buf, outn);
             tc->eof = 1;
             mm_free(rec);
-            return HC_ETLS_RENEG;
+            return hct_dead(tc, HC_ETLS_RENEG);
         }
         if (inner == 21) {
             /* Alert: close_notify (desc == 0) is clean EOF. */
             tc->eof = 1;
             mm_free(rec);
             if (outn >= 2 && tc->app_buf[1] == 0) { tc->notified = 1; return 0; }
-            return HC_ETLS;
+            return hct_dead(tc, HC_ETLS);
         }
         /* Post-handshake messages: KeyUpdate acted on, the rest (NewSessionTicket) ignored. */
         if (inner == 22) {
             unsigned char reply[64];
             long m = hct_post_handshake(tc, tc->app_buf, outn, reply, (long)sizeof reply);
-            if (m < 0) { mm_free(rec); return HC_ETLS; }
-            if (m > 0 && sy_send_all(tc->fd, reply, m) != 0) { mm_free(rec); return HC_EIO; }
+            if (m < 0) { mm_free(rec); return hct_dead(tc, HC_ETLS); }
+            if (m > 0) {                   /* within the read's time limit, like the read itself */
+                long rem = deadline_ms - hck_now_ms();
+                const HctGate gate = {hck_deadline_in(rem > 0 ? rem : 0), timeout_rc};
+                r = hct_xfer_until(tc->fd, 0, reply, m, &gate);
+                if (r != HC_OK) { mm_free(rec); return hct_dead(tc, r); }
+            }
         }
     }
 }
@@ -889,6 +885,7 @@ static int hct_app_send(int fd, const unsigned char *rec, long n, HcIoBudget *b)
  * A transport/record failure discards the context, not the caller's FD. */
 int hc_tls_write_until(HcTlsConn *tc, const void *buf, long n, HcIoBudget *b) {
     if (!tc || !tc->connected || n < 0 || (n > 0 && !buf) || !hct_budget_valid(b)) return HC_EINVAL;
+    if (tc->failed) return tc->failed;
     int rc = hct_budget_tick(b, 0);
     if (rc != HC_OK) { hc_tls_discard(tc); return rc; }
     if (!n) return HC_OK;
@@ -938,6 +935,7 @@ static long hct_app_take(HcTlsConn *tc, void *out, long cap) {
 /* Cached plaintext and control records do not renew the receive gate. */
 long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b) {
     if (!tc || !tc->connected || !buf || cap <= 0 || !hct_budget_valid(b)) return HC_EINVAL;
+    if (tc->failed) return tc->failed;
     int rc = hct_budget_tick(b, 0);
     if (rc != HC_OK) { hc_tls_discard(tc); return rc; }
     if (tc->app_off < tc->app_len) return hct_app_take(tc, buf, cap);
@@ -960,6 +958,7 @@ long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b) {
             result = HC_ETLS;
             break;
         }
+        if (inner != 22 && !tc->v12 && cs_tls13_post_partial(&tc->post)) { result = HC_ETLS; break; }
         int fresh = inner == 23 && plain > 0;
         rc = hct_budget_tick(b, fresh);
         /* A record's plaintext, once read, is the result even when a deadline passed while it
