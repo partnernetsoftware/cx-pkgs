@@ -859,4 +859,8 @@ starting a process while looked-at input is still unread stops the run by name.
 
 Input that was looked at and not read belongs to the console, so a child started on the same console sees it. A
 child that a job holds still gets the terminal's Ctrl+C. `mode con` reports the terminal's size; every other use of
-`mode` is named as unimplemented. The built-in `cmd` does not run batch files and says so.
+`mode` is named as unimplemented.
+
+The built-in `cmd` runs simple batch files: commands one after another, hidden by `@` or `echo off`,
+with `%0` to `%9`, `%~N`, `%*` and `exit /b`. `goto`, `call`, `if`, `for`, `setlocal`, a batch file started by
+another one and commands that would have to be shown are named as unimplemented.
