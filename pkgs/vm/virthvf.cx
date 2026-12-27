@@ -20,7 +20,110 @@
 #pragma cx use vm.virt
 #pragma cx use sys.env
 
-enum { VMHV_TICK_MS = 20, VMHV_MAX_SLOTS = 8 };
+enum { VMHV_TICK_MS = 20, VMHV_MAX_SLOTS = 8, VMHV_MAX_CPUS = 4 };
+
+/* Several vCPUs (vmhv_smp before vmhv_open): vCPU 0 stays on the calling thread, each further one has its own host
+   thread and waits for PSCI CPU_ON. One mutex guards the machine: a thread holds it except while it is inside
+   hv_vcpu_run or asleep. */
+static int vmhv_ncpu = 1;
+static volatile int vmhv_on[VMHV_MAX_CPUS], vmhv_up[VMHV_MAX_CPUS], vmhv_quit, vmhv_stop_kind;
+static uint64_t vmhv_entry[VMHV_MAX_CPUS], vmhv_ctx[VMHV_MAX_CPUS], vmhv_mx[8], vmhv_id[VMHV_MAX_CPUS];
+static void *vmhv_thr[VMHV_MAX_CPUS];
+static vmh_vm *vmhv_vmp;
+static vma_vm *vmhv_machine;
+
+/* ---- snapshots (a->save / a->load) ----
+ * Blob: header, x0..x30 + PC + FPCR + FPSR + CPSR, Q0..Q31, the system registers of vmhv_sys that
+ * the framework let us read (id, value), the virtual counter at save time, the timer mask, and the
+ * framework's GIC state. Load, before the first run: registers, then the counter offset
+ * (host counter now - saved counter, so the guest's clock continues where it stopped), then the
+ * GIC. Untested on a Mac until the self-test (pkgs/vm/hvf-snap-selftest.cx) has run there. */
+enum { VMHV_SNAP_MAGIC = 0x31465648, VMHV_NGP = 35, VMHV_MAXSYS = 64 };
+
+/* order matters on load: translation set-up before SCTLR_EL1 */
+static const uint16_t vmhv_sys[] = {
+    0xc005, 0xd000, 0xc081, 0xc082,
+    0xc100, 0xc101, 0xc102,
+    0xc288, 0xc289, 0xc290, 0xc300,
+    0xc3a0, 0xc510, 0xc518, 0xc600,
+    0xc681, 0xc684, 0xde82, 0xde83,
+    0xde87, 0xc687, 0xc208, 0xe208,
+    0xc201, 0xc200, 0x8012, 0xc708,
+    0xdf11, 0xdf12,
+    0xc108, 0xc109, 0xc10a, 0xc10b,
+    0xc110, 0xc111, 0xc112, 0xc113,
+    0xc118, 0xc119,
+    0xc080, /* SCTLR_EL1 after the translation registers */
+    0xdf1a, 0xdf19, /* virtual timer: compare value, then control */
+};
+
+/* header: six 64-bit words: magic, nsys, gic_n, vcount, vmask, nicc (no struct: the floor compiler's table is nearly full) */
+enum { VMHV_HDR = 48, VMHV_NICC = 9 };
+
+/* CPU interface registers the framework's GIC state does not carry; SRE first */
+static const uint16_t vmhv_icc[] = {0xc665, 0xc664, 0xc230, 0xc643, 0xc663, 0xc666, 0xc667, 0xc644, 0xc648};
+
+static long vmhv_snapsize(long nsys, long nicc, long gic_n) {
+    return VMHV_HDR + VMHV_NGP * 8 + 32 * 16 + nsys * 16 + nicc * 16 + ((gic_n + 7) & ~7L);
+}
+
+static int vmhv_gpreg(int i) { return i < 31 ? VMH_REG_X0 + i : i == 31 ? VMH_REG_PC : i == 32 ? VMH_REG_FPCR : i == 33 ? VMH_REG_FPSR : VMH_REG_CPSR; }
+
+enum { VMHV_SMP_MAGIC = 0x32465648, VMHV_REC = 2560, VMHV_REQ_SAVE = 1, VMHV_REQ_REGS = 2, VMHV_REQ_ICC = 3 };
+
+/* several vCPUs: a vCPU's state is read and written by its own thread, on request */
+static volatile int vmhv_hold, vmhv_req[VMHV_MAX_CPUS], vmhv_running[VMHV_MAX_CPUS];
+static unsigned char vmhv_rec[VMHV_MAX_CPUS][VMHV_REC];
+static long vmhv_recn[VMHV_MAX_CPUS];
+static uint64_t vmhv_ticks;
+
+/* CX_HVF_STATE=N: one line per vCPU every N seconds (off by default), so that a stopped boot shows where each one
+   is. A vCPU can only be read by its own thread: vCPU 0 raises the flags and kicks the others out of the guest. */
+static long vmhv_every;
+static uint64_t vmhv_state_next;
+static volatile int vmhv_want[VMHV_MAX_CPUS];
+static long vmhv_runs[VMHV_MAX_CPUS], vmhv_wfis[VMHV_MAX_CPUS], vmhv_mmios[VMHV_MAX_CPUS], vmhv_hvcs[VMHV_MAX_CPUS];
+
+static void vmhv_state(vmh_vcpu *c, int me) {
+    uint64_t pc = 0, cpsr = 0, ctl = 0, cval = 0, vc = 0, en = 0, pend = 0, act = 0, pmr = 0, grp = 0;
+    int irq = -1;
+    vmh_get_reg(c, VMH_REG_PC, &pc);
+    vmh_get_reg(c, VMH_REG_CPSR, &cpsr);
+    vmh_get_sys_reg(c, 0xdf19, &ctl);  /* CNTV_CTL_EL0 */
+    vmh_get_sys_reg(c, 0xdf1a, &cval); /* CNTV_CVAL_EL0 */
+    vmh_vcount(c, &vc);
+    vmh_irq_pending(c, 0, &irq);
+    vmh_gic_get_icc(c, 0xc230, &pmr);       /* ICC_PMR_EL1 */
+    vmh_gic_get_icc(c, 0xc667, &grp);       /* ICC_IGRPEN1_EL1 */
+    vmh_gic_get_redist(c, 0x10100, &en);    /* GICR_ISENABLER0 */
+    vmh_gic_get_redist(c, 0x10200, &pend);  /* GICR_ISPENDR0 */
+    vmh_gic_get_redist(c, 0x10300, &act);   /* GICR_ISACTIVER0 */
+    fprintf(stderr, "hvf-state cpu%d: on=%d pc=0x%llx cpsr=0x%llx runs=%ld wfi=%ld mmio=%ld hvc=%ld | vtimer ctl=%llx due=%lld | irq=%d pmr=%llx grp1=%llx sgi/ppi en=%llx pend=%llx act=%llx\n",
+            me, vmhv_on[me], (unsigned long long)pc, (unsigned long long)cpsr, vmhv_runs[me], vmhv_wfis[me], vmhv_mmios[me], vmhv_hvcs[me],
+            (unsigned long long)ctl, (long long)(cval - vc), irq, (unsigned long long)pmr, (unsigned long long)grp,
+            (unsigned long long)en, (unsigned long long)pend, (unsigned long long)act);
+}
+
+static void vmhv_kick_cpu(int i) {
+    vmh_vcpu c, *cs = &c;
+    memset(&c, 0, sizeof c);
+    c.id = vmhv_id[i];
+    c.live = vmhv_up[i] > 0;
+    if (c.live) vmh_kick(&cs, 1);
+}
+
+static void vmhv_state_tick(vmh_vcpu *boot) {
+    uint64_t now = vmh_host_ticks(), ns;
+    int i;
+    if (now < vmhv_state_next) return;
+    ns = vmh_ticks_ns(1000000000ULL);
+    vmhv_state_next = now + (ns ? 1000000000ULL * 1000000000ULL / ns : 24000000ULL) * (uint64_t)vmhv_every;
+    vmhv_state(boot, 0);
+    for (i = 1; i < vmhv_ncpu; i++) {
+        vmhv_want[i] = 1;
+        vmhv_kick_cpu(i);
+    }
+}
 
 typedef struct vmhv_hvf {
     vmh_vm vm;
@@ -127,6 +230,7 @@ static int vmhv_dirty(void *ud, int slot, uint64_t *bitmap, long words) {
 
 static int vmhv_spi(void *ud, int spi, int level) {
     vmhv_hvf *h = (vmhv_hvf *)ud;
+    if (level == 2) return vmh_gic_send_msi(&h->vm, h->vm.msi + 0x40, (uint32_t)(32 + spi));
     return vmh_gic_spi(&h->vm, (uint32_t)(32 + spi), level);
 }
 
@@ -139,23 +243,69 @@ static int vmhv_set_reg(void *ud, int reg, uint64_t v) {
     return -EINVAL;
 }
 
+void vmhv_smp(int n) {
+    int i;
+    vmhv_ncpu = n < 1 ? 1 : n > VMHV_MAX_CPUS ? VMHV_MAX_CPUS : n;
+    for (i = 0; i < VMHV_MAX_CPUS; i++) {
+        vmhv_on[i] = i == 0;
+        vmhv_running[i] = i == 0;
+        vmhv_req[i] = 0;
+    }
+    vmhv_quit = vmhv_stop_kind = vmhv_hold = 0;
+}
+
+/* The PSCI calls that depend on the processors: CPU_ON, CPU_OFF (by vCPU ME) and AFFINITY_INFO. 1 and *RET when FN
+   is one of them; 0 for any other function. */
+int vmhv_psci_cpu(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, int me, uint64_t *ret) {
+    uint64_t t = a1 & 0xff00ffffffULL;
+    fn &= 0xffffffffULL;
+    if (fn == 0x84000003 || fn == 0xc4000003) {                        /* CPU_ON */
+        if (t >= (uint64_t)vmhv_ncpu) *ret = (uint64_t)-2;             /* INVALID_PARAMETERS */
+        else if (vmhv_on[t]) *ret = (uint64_t)-4;                      /* ALREADY_ON */
+        else {
+            vmhv_entry[t] = a2;
+            vmhv_ctx[t] = a3;
+            vmhv_on[t] = 1;
+            *ret = 0;
+            if (vmhv_every) fprintf(stderr, "hvf-state: CPU_ON %d entry=0x%llx\n", (int)t, (unsigned long long)a2);
+        }
+        return 1;
+    }
+    if (fn == 0x84000002) {                                            /* CPU_OFF */
+        if (me > 0 && me < vmhv_ncpu) vmhv_on[me] = 0;
+        *ret = me > 0 ? 0 : (uint64_t)-3;                              /* DENIED for the first one */
+        return 1;
+    }
+    if (fn == 0x84000004 || fn == 0xc4000004) {                        /* AFFINITY_INFO */
+        *ret = t >= (uint64_t)vmhv_ncpu ? (uint64_t)-2 : vmhv_on[t] ? 0 : 1;
+        return 1;
+    }
+    return 0;
+}
+
 /* PSCI over HVC: function id in x0, result in x0. 1 when the guest asked to stop (E filled). */
 static int vmhv_psci(vmhv_hvf *h, vma_exit *e) {
     uint64_t fn = 0, a1 = 0, ret;
     vmh_get_reg(&h->cpu, VMH_REG_X0, &fn);
     vmh_get_reg(&h->cpu, VMH_REG_X0 + 1, &a1);
     fn &= 0xffffffffULL;
+    {
+        uint64_t a2 = 0, a3 = 0;
+        vmh_get_reg(&h->cpu, VMH_REG_X0 + 2, &a2);
+        vmh_get_reg(&h->cpu, VMH_REG_X0 + 3, &a3);
+        if (vmhv_psci_cpu(fn, a1, a2, a3, 0, &ret)) {
+            vmh_set_reg(&h->cpu, VMH_REG_X0, ret);
+            return 0;
+        }
+    }
     switch (fn) {
     case 0x84000000: ret = 0x00010000; break;                          /* PSCI_VERSION: 1.0 */
     case 0x84000008: h->phase = 3; e->kind = VMA_X_POWEROFF; e->detail = fn; return 1; /* SYSTEM_OFF; phase 3 = stopped, the watchdog is quiet */
     case 0x84000009: e->kind = VMA_X_RESET; e->detail = fn; return 1;    /* SYSTEM_RESET */
-    case 0x84000004: case 0xc4000004:                                   /* AFFINITY_INFO */
-        ret = (a1 & 0xffffff) == 0 ? 0 /* ON */ : (uint64_t)-2;
-        break;
     case 0x84000006: ret = 2; break;                                    /* MIGRATE_INFO_TYPE: none */
     case 0x8400000a:                                                    /* PSCI_FEATURES */
         a1 &= 0xffffffffULL;
-        ret = (a1 == 0x84000000 || a1 == 0x84000008 || a1 == 0x84000009 || a1 == 0x84000004 ||
+        ret = (a1 == 0x84000002 || a1 == 0x84000003 || a1 == 0xc4000003 || a1 == 0x84000000 || a1 == 0x84000008 || a1 == 0x84000009 || a1 == 0x84000004 ||
                a1 == 0xc4000004 || a1 == 0x84000006 || a1 == 0x8400000a) ? 0 : (uint64_t)-1;
         break;
     default: ret = (uint64_t)-1; break;                                 /* NOT_SUPPORTED */
@@ -172,8 +322,239 @@ static void vmhv_wait(vmhv_hvf *h) {
         if (cval <= now) return;
         if (vmh_ticks_ns(cval - now) < ns) ns = vmh_ticks_ns(cval - now);
     }
-    if (ns >= 1000) vmh_usleep((uint32_t)(ns / 1000));
+    if (vmhv_ncpu > 1 && ns > 500000) ns = 500000; /* an interrupt from another vCPU does not wake the sleep */
+    if (ns >= 1000) {
+        if (vmhv_ncpu > 1) vmh_mutex_unlock(vmhv_mx);
+        vmh_usleep((uint32_t)(ns / 1000));
+        if (vmhv_ncpu > 1) vmh_mutex_lock(vmhv_mx);
+    }
 }
+
+/* One vCPU's record: the header above with gic_n 0, then its registers. Only the vCPU's own thread may call these
+   three. TICKS is one host time for all vCPUs, so that their counters stay in step. DST must hold VMHV_REC bytes. */
+static long vmhv_cpu_rec(vmh_vcpu *c, unsigned char *dst, uint64_t ticks) {
+    uint64_t hd[6], v, off = 0;
+    uint64_t iccv[VMHV_NICC];
+    uint16_t iccid[VMHV_NICC];
+    long nicc = 0, n, i, ns = 0;
+    unsigned char *p;
+    int r, mask = 0;
+    uint64_t sysv[VMHV_MAXSYS];
+    uint16_t sysid[VMHV_MAXSYS];
+    for (i = 0; i < (long)(sizeof vmhv_sys / sizeof vmhv_sys[0]) && ns < VMHV_MAXSYS; i++)
+        if (vmh_get_sys_reg(c, vmhv_sys[i], &v) == 0) {
+            sysid[ns] = vmhv_sys[i];
+            sysv[ns++] = v;
+        }
+    for (i = 0; i < VMHV_NICC; i++)
+        if (vmh_gic_get_icc(c, vmhv_icc[i], &v) == 0) {
+            iccid[nicc] = vmhv_icc[i];
+            iccv[nicc++] = v;
+        }
+    n = vmhv_snapsize(ns, nicc, 0);
+    hd[0] = VMHV_SNAP_MAGIC;
+    hd[1] = (uint64_t)ns;
+    hd[2] = 0;
+    hd[5] = (uint64_t)nicc;
+    r = vmh_vtimer_offset(c, &off);
+    if (r < 0) return r;
+    hd[3] = ticks - off;
+    vmh_vtimer_masked(c, &mask);
+    hd[4] = (uint64_t)mask;
+    memset(dst, 0, (size_t)n);
+    memcpy(dst, hd, VMHV_HDR);
+    p = dst + VMHV_HDR;
+    for (i = 0; i < VMHV_NGP; i++) {
+        r = vmh_get_reg(c, vmhv_gpreg((int)i), &v);
+        if (r < 0) return r;
+        memcpy(p + i * 8, &v, 8);
+    }
+    p += VMHV_NGP * 8;
+    for (i = 0; i < 32; i++) {
+        r = vmh_get_simd(c, (int)i, p + i * 16);
+        if (r < 0) return r;
+    }
+    p += 32 * 16;
+    for (i = 0; i < ns; i++) {
+        uint64_t id = sysid[i];
+        memcpy(p + i * 16, &id, 8);
+        memcpy(p + i * 16 + 8, &sysv[i], 8);
+    }
+    p += ns * 16;
+    for (i = 0; i < nicc; i++) {
+        uint64_t id = iccid[i];
+        memcpy(p + i * 16, &id, 8);
+        memcpy(p + i * 16 + 8, &iccv[i], 8);
+    }
+    return n;
+}
+
+/* 1 when the N bytes at B start a record of this version, GIC state included */
+static int vmhv_rec_ok(const unsigned char *b, long n) {
+    uint64_t hd[6];
+    if (n < VMHV_HDR) return 0;
+    memcpy(hd, b, VMHV_HDR);
+    return hd[0] == VMHV_SNAP_MAGIC && hd[1] <= VMHV_MAXSYS && hd[2] <= (1UL << 30) && hd[5] <= VMHV_NICC &&
+           n == vmhv_snapsize((long)hd[1], (long)hd[5], (long)hd[2]);
+}
+
+static int vmhv_cpu_regs(vmh_vcpu *c, const unsigned char *b, uint64_t ticks, char *why, long whyn) {
+    uint64_t hd[6], v;
+    const unsigned char *p = b + VMHV_HDR;
+    long i;
+    int r;
+    memcpy(hd, b, VMHV_HDR);
+    for (i = 0; i < (long)hd[1]; i++) {
+        uint64_t id;
+        memcpy(&id, p + VMHV_NGP * 8 + 32 * 16 + i * 16, 8);
+        memcpy(&v, p + VMHV_NGP * 8 + 32 * 16 + i * 16 + 8, 8);
+        r = vmh_set_sys_reg(c, (uint16_t)id, v);
+        if (r < 0) {
+            snprintf(why, (size_t)whyn, "hv_vcpu_set_sys_reg 0x%llx: %s", (unsigned long long)id, strerror(-r));
+            return r;
+        }
+    }
+    for (i = 0; i < VMHV_NGP; i++) {
+        memcpy(&v, p + i * 8, 8);
+        r = vmh_set_reg(c, vmhv_gpreg((int)i), v);
+        if (r < 0) return r;
+    }
+    for (i = 0; i < 32; i++) {
+        r = vmh_set_simd(c, (int)i, p + VMHV_NGP * 8 + i * 16);
+        if (r < 0) return r;
+    }
+    r = vmh_set_vtimer_offset(c, ticks - hd[3]);
+    if (r < 0) return r;
+    if (hd[4]) vmh_vtimer_mask(c, 1);
+    return 0;
+}
+
+/* the CPU interface, after the GIC state (which leaves it at its reset values) */
+static void vmhv_cpu_icc(vmh_vcpu *c, const unsigned char *b) {
+    uint64_t hd[6], id, v;
+    long i;
+    int r;
+    memcpy(hd, b, VMHV_HDR);
+    for (i = 0; i < (long)hd[5]; i++) {
+        const unsigned char *q = b + VMHV_HDR + VMHV_NGP * 8 + 32 * 16 + hd[1] * 16 + i * 16;
+        memcpy(&id, q, 8);
+        memcpy(&v, q + 8, 8);
+        r = vmh_gic_set_icc(c, (uint32_t)id, v);
+        if (r < 0) fprintf(stderr, "hvf: hv_gic_set_icc_reg 0x%llx: %s\n", (unsigned long long)id, strerror(-r)); /* not fatal */
+    }
+}
+
+/* a further vCPU: its own thread from creation to close */
+static void *vmhv_cpu_main(void *arg) {
+    int me = (int)(uintptr_t)arg;
+    vmh_vcpu cpu;
+    vmh_mmio ld;
+    unsigned char data[8];
+    int r = vmh_vcpu_create(vmhv_vmp, &cpu), ld_pending = 0;
+    if (r == 0) r = vmh_set_sys_reg(&cpu, VMH_SYSREG_MPIDR_EL1, 0x80000000ULL | (uint64_t)me);
+    if (r == 0) {
+        uint64_t dfr0 = 0;
+        if (vmh_get_sys_reg(&cpu, VMH_SYSREG_ID_AA64DFR0_EL1, &dfr0) == 0 && !(dfr0 & 0xf00ULL))
+            vmh_set_sys_reg(&cpu, VMH_SYSREG_ID_AA64DFR0_EL1, dfr0 | 0x100ULL);
+    }
+    vmhv_id[me] = cpu.id;
+    vmhv_up[me] = r == 0 ? 1 : -1;
+    while (r == 0 && !vmhv_quit) {
+        uint64_t esr, v;
+        int reason, ec;
+        if (vmhv_want[me]) {
+            vmhv_want[me] = 0;
+            vmhv_state(&cpu, me);
+        }
+        if (ld_pending) {
+            uint64_t x = 0;
+            memcpy(&x, data, (size_t)ld.size);
+            ld_pending = 0;
+            vmh_mmio_load_done(&cpu, &ld, x);
+        }
+        if (vmhv_req[me]) {
+            char why[96];
+            int what = vmhv_req[me];
+            why[0] = 0;
+            if (what == VMHV_REQ_SAVE) vmhv_recn[me] = vmhv_cpu_rec(&cpu, vmhv_rec[me], vmhv_ticks);
+            else if (what == VMHV_REQ_REGS) vmhv_recn[me] = vmhv_cpu_regs(&cpu, vmhv_rec[me], vmhv_ticks, why, (long)sizeof why);
+            else vmhv_cpu_icc(&cpu, vmhv_rec[me]);
+            if (why[0]) fprintf(stderr, "hvf: vCPU %d: %s\n", me, why);
+            vmhv_req[me] = 0;
+        }
+        if (vmhv_hold) {
+            vmh_usleep(500);
+            continue;
+        }
+        if (!vmhv_on[me] || vmhv_stop_kind) {
+            vmhv_running[me] = 0;
+            vmh_usleep(500);
+            continue;
+        }
+        if (!vmhv_running[me]) {
+            vmh_set_reg(&cpu, VMH_REG_CPSR, VMH_CPSR_EL1H_MASKED);
+            vmh_set_reg(&cpu, VMH_REG_PC, vmhv_entry[me]);
+            vmh_set_reg(&cpu, VMH_REG_X0, vmhv_ctx[me]);
+            vmhv_running[me] = 1;
+        }
+        if (vmh_run(&cpu) < 0) break;
+        vmhv_runs[me]++;
+        reason = vmh_exit_reason(&cpu);
+        if (reason == VMH_EXIT_VTIMER) vmh_vtimer_mask(&cpu, 0);
+        if (reason != VMH_EXIT_EXCEPTION) continue;
+        esr = vmh_exit_syndrome(&cpu);
+        ec = vmh_esr_class(esr);
+        if (ec == VMH_EC_DABT_LOW) {
+            vmh_mmio m;
+            uint64_t pa = vmh_exit_pa(&cpu);
+            vmhv_mmios[me]++;
+            if (vmh_mmio_decode(esr, &m) < 0 || !vmhv_machine) break;
+            memset(data, 0, sizeof data);
+            if (m.write) {
+                if (vmh_mmio_store_value(&cpu, &m, &v) < 0 || vmh_skip(&cpu) < 0) break;
+                memcpy(data, &v, 8);
+            }
+            vmh_mutex_lock(vmhv_mx);
+            vma_mmio(vmhv_machine, pa, data, m.size, m.write);
+            vmh_mutex_unlock(vmhv_mx);
+            if (!m.write) {
+                ld = m;
+                ld_pending = 1;
+            }
+        } else if (ec == VMH_EC_HVC64 || ec == VMH_EC_SMC64) {
+            uint64_t fn = 0, a1 = 0, a2 = 0, a3 = 0, ret = (uint64_t)-1;
+            vmh_get_reg(&cpu, VMH_REG_X0, &fn);
+            vmh_get_reg(&cpu, VMH_REG_X0 + 1, &a1);
+            vmh_get_reg(&cpu, VMH_REG_X0 + 2, &a2);
+            vmh_get_reg(&cpu, VMH_REG_X0 + 3, &a3);
+            if (ec == VMH_EC_SMC64) vmh_skip(&cpu);
+            vmhv_hvcs[me]++;
+            fn &= 0xffffffffULL;
+            vmh_mutex_lock(vmhv_mx);
+            if (fn == 0x84000008) vmhv_stop_kind = VMA_X_POWEROFF;
+            else if (fn == 0x84000009) vmhv_stop_kind = VMA_X_RESET;
+            else if (!vmhv_psci_cpu(fn, a1, a2, a3, me, &ret)) ret = fn == 0x84000000 ? 0x00010000 : fn == 0x84000006 ? 2 : (uint64_t)-1;
+            vmh_mutex_unlock(vmhv_mx);
+            vmh_set_reg(&cpu, VMH_REG_X0, ret);
+        } else if (ec == VMH_EC_SYSREG) {
+            int rt = (int)((esr >> 5) & 0x1f);
+            if ((esr & 1) && rt != 31) vmh_set_reg(&cpu, VMH_REG_X0 + rt, 0);
+            vmh_skip(&cpu);
+        } else if (ec == VMH_EC_WFX) {
+            vmh_skip(&cpu);
+            vmhv_wfis[me]++;
+            if (!(esr & 1)) vmh_usleep(200);
+        } else {
+            fprintf(stderr, "cxemu: vCPU %d: unhandled exception class 0x%x\n", me, ec);
+            break;
+        }
+    }
+    if (cpu.live) vmh_vcpu_close(&cpu);
+    return 0;
+}
+
+/* The machine whose devices the further vCPUs' accesses go to. */
+void vmhv_bind(vma_vm *m) { vmhv_machine = m; }
 
 static int vmhv_run(void *ud, vma_exit *e) {
     vmhv_hvf *h = (vmhv_hvf *)ud;
@@ -197,7 +578,20 @@ static int vmhv_run(void *ud, vma_exit *e) {
         if (r < 0) return vmhv_fail(h, "kicker thread", r);
     }
     h->phase = 1;
+    vmhv_hold = 0;
+    if (vmhv_ncpu > 1) {
+        if (vmhv_stop_kind) { /* another vCPU asked for power off or reset */
+            memset(e, 0, sizeof *e);
+            e->kind = vmhv_stop_kind;
+            h->phase = 3;
+            return 0;
+        }
+        vmh_mutex_unlock(vmhv_mx);
+    }
     r = vmh_run(&h->cpu);
+    if (vmhv_ncpu > 1) vmh_mutex_lock(vmhv_mx);
+    vmhv_runs[0]++;
+    if (vmhv_every) vmhv_state_tick(&h->cpu);
     h->phase = 2;
     h->runs++;
     if (r < 0) return vmhv_fail(h, "hv_vcpu_run", r);
@@ -233,6 +627,7 @@ static int vmhv_run(void *ud, vma_exit *e) {
             return 0;
         }
         h->cnt[m.write ? 3 : 2]++;
+        vmhv_mmios[0]++;
         e->kind = VMA_X_MMIO;
         e->addr = vmh_exit_pa(&h->cpu);
         h->last_mmio = (long)e->addr;
@@ -253,6 +648,7 @@ static int vmhv_run(void *ud, vma_exit *e) {
     }
     if (ec == VMH_EC_HVC64) {
         h->cnt[4]++;
+        vmhv_hvcs[0]++;
         if (vmhv_psci(h, e)) return 0;
         e->kind = VMA_X_TICK;
         return 0;
@@ -275,6 +671,7 @@ static int vmhv_run(void *ud, vma_exit *e) {
     }
     if (ec == VMH_EC_WFX) {
         h->wfi++;
+        vmhv_wfis[0]++;
         h->cnt[(esr & 1) ? 8 : 7]++;
         vmh_skip(&h->cpu);
         if (!(esr & 1)) vmhv_wait(h); /* WFI; WFE just yields */
@@ -292,54 +689,34 @@ static int vmhv_run(void *ud, vma_exit *e) {
     return 0;
 }
 
-/* ---- snapshots (a->save / a->load) ----
- * Blob: header, x0..x30 + PC + FPCR + FPSR + CPSR, Q0..Q31, the system registers of vmhv_sys that
- * the framework let us read (id, value), the virtual counter at save time, the timer mask, and the
- * framework's GIC state. Load, before the first run: registers, then the counter offset
- * (host counter now - saved counter, so the guest's clock continues where it stopped), then the
- * GIC. Untested on a Mac until the self-test (pkgs/vm/hvf-snap-selftest.cx) has run there. */
-enum { VMHV_SNAP_MAGIC = 0x31465648, VMHV_NGP = 35, VMHV_MAXSYS = 64 };
-
-/* order matters on load: translation set-up before SCTLR_EL1 */
-static const uint16_t vmhv_sys[] = {
-    0xc005, 0xd000, 0xc081, 0xc082,
-    0xc100, 0xc101, 0xc102,
-    0xc288, 0xc289, 0xc290, 0xc300,
-    0xc3a0, 0xc510, 0xc518, 0xc600,
-    0xc681, 0xc684, 0xde82, 0xde83,
-    0xde87, 0xc687, 0xc208, 0xe208,
-    0xc201, 0xc200, 0x8012, 0xc708,
-    0xdf11, 0xdf12,
-    0xc108, 0xc109, 0xc10a, 0xc10b,
-    0xc110, 0xc111, 0xc112, 0xc113,
-    0xc118, 0xc119,
-    0xc080, /* SCTLR_EL1 after the translation registers */
-    0xdf1a, 0xdf19, /* virtual timer: compare value, then control */
-};
-
-/* header: six 64-bit words: magic, nsys, gic_n, vcount, vmask, nicc (no struct: the floor compiler's table is nearly full) */
-enum { VMHV_HDR = 48, VMHV_NICC = 9 };
-
-/* CPU interface registers the framework's GIC state does not carry; SRE first */
-static const uint16_t vmhv_icc[] = {0xc665, 0xc664, 0xc230, 0xc643, 0xc663, 0xc666, 0xc667, 0xc644, 0xc648};
-
-static long vmhv_snapsize(long nsys, long nicc, long gic_n) {
-    return VMHV_HDR + VMHV_NGP * 8 + 32 * 16 + nsys * 16 + nicc * 16 + ((gic_n + 7) & ~7L);
+/* Have every further vCPU do WHAT (VMHV_REQ_*) on its own thread and wait for them. vCPU 0 holds the mutex; it is
+   let go while waiting. They stay out of the guest until vCPU 0 runs again. */
+static int vmhv_ask(int what) {
+    int i, busy, tries;
+    vmhv_hold = 1;
+    for (i = 1; i < vmhv_ncpu; i++) vmhv_req[i] = what;
+    for (tries = 0; tries < 25000; tries++) {
+        for (i = 1, busy = 0; i < vmhv_ncpu; i++)
+            if (vmhv_req[i]) {
+                busy = 1;
+                vmhv_kick_cpu(i);
+            }
+        if (!busy) return 0;
+        vmh_mutex_unlock(vmhv_mx);
+        vmh_usleep(200);
+        vmh_mutex_lock(vmhv_mx);
+    }
+    return -ETIMEDOUT;
 }
 
-static int vmhv_gpreg(int i) { return i < 31 ? VMH_REG_X0 + i : i == 31 ? VMH_REG_PC : i == 32 ? VMH_REG_FPCR : i == 33 ? VMH_REG_FPSR : VMH_REG_CPSR; }
-
+/* Several vCPUs: header {VMHV_SMP_MAGIC, ncpu, gic_n}, then for each vCPU five words (on, running, entry, context,
+   record length) and its record, then the GIC state. One vCPU: its record with the GIC state after it. */
 static long vmhv_save(void *ud, unsigned char *dst, long cap) {
     vmhv_hvf *h = (vmhv_hvf *)ud;
-    uint64_t hd[6], v, off = 0, ticks;
-    uint64_t iccv[VMHV_NICC];
-    uint16_t iccid[VMHV_NICC];
-    long nicc = 0;
+    uint64_t hd[6], w[5], ticks;
     unsigned char *p;
-    long gic_n, n, i, ns = 0;
-    int r, mask = 0;
-    uint64_t sysv[VMHV_MAXSYS];
-    uint16_t sysid[VMHV_MAXSYS];
+    long gic_n, n, k, i;
+    int r;
     if (h->ld_pending) { /* the machine has answered an MMIO load that the guest has not seen yet: finish it as the next run would */
         uint64_t x = 0;
         memcpy(&x, h->data, (size_t)h->ld.size);
@@ -348,57 +725,48 @@ static long vmhv_save(void *ud, unsigned char *dst, long cap) {
         if (r < 0) return vmhv_fail(h, "mmio load", r);
     }
     if (h->diag && dst) vmhv_dump(h, "save");
+    vmhv_ticks = vmh_host_ticks();
+    ticks = vmhv_ticks;
+    if (vmhv_ncpu > 1 && (r = vmhv_ask(VMHV_REQ_SAVE)) < 0) return vmhv_fail(h, "vCPUs did not stop", r);
+    k = vmhv_cpu_rec(&h->cpu, vmhv_rec[0], ticks);
+    if (k < 0) return vmhv_fail(h, "vCPU registers", (int)k);
+    vmhv_recn[0] = k;
     gic_n = vmh_gic_state(&h->vm, 0, 0);
     if (gic_n < 0) return vmhv_fail(h, "hv_gic_state", (int)gic_n);
-    for (i = 0; i < (long)(sizeof vmhv_sys / sizeof vmhv_sys[0]) && ns < VMHV_MAXSYS; i++)
-        if (vmh_get_sys_reg(&h->cpu, vmhv_sys[i], &v) == 0) {
-            sysid[ns] = vmhv_sys[i];
-            sysv[ns++] = v;
+    if (vmhv_ncpu == 1) {
+        n = k + ((gic_n + 7) & ~7L);
+        if (!dst) return n;
+        if (cap < n) return -ENOSPC;
+        memset(dst, 0, (size_t)n);
+        memcpy(dst, vmhv_rec[0], (size_t)k);
+        memcpy(dst + 16, &gic_n, 8); /* header word 2 */
+        p = dst + k;
+    } else {
+        n = VMHV_HDR + ((gic_n + 7) & ~7L);
+        for (i = 0; i < vmhv_ncpu; i++) {
+            if (vmhv_recn[i] < 0) return vmhv_fail(h, "vCPU registers", (int)vmhv_recn[i]);
+            n += 40 + vmhv_recn[i];
         }
-    for (i = 0; i < VMHV_NICC; i++)
-        if (vmh_gic_get_icc(&h->cpu, vmhv_icc[i], &v) == 0) {
-            iccid[nicc] = vmhv_icc[i];
-            iccv[nicc++] = v;
+        if (!dst) return n;
+        if (cap < n) return -ENOSPC;
+        memset(dst, 0, (size_t)n);
+        memset(hd, 0, sizeof hd);
+        hd[0] = VMHV_SMP_MAGIC;
+        hd[1] = (uint64_t)vmhv_ncpu;
+        hd[2] = (uint64_t)gic_n;
+        memcpy(dst, hd, VMHV_HDR);
+        p = dst + VMHV_HDR;
+        for (i = 0; i < vmhv_ncpu; i++) {
+            w[0] = (uint64_t)vmhv_on[i];
+            w[1] = (uint64_t)vmhv_running[i];
+            w[2] = vmhv_entry[i];
+            w[3] = vmhv_ctx[i];
+            w[4] = (uint64_t)vmhv_recn[i];
+            memcpy(p, w, 40);
+            memcpy(p + 40, vmhv_rec[i], (size_t)vmhv_recn[i]);
+            p += 40 + vmhv_recn[i];
         }
-    n = vmhv_snapsize(ns, nicc, gic_n);
-    if (!dst) return n;
-    if (cap < n) return -ENOSPC;
-    hd[0] = VMHV_SNAP_MAGIC;
-    hd[1] = (uint64_t)ns;
-    hd[2] = (uint64_t)gic_n;
-    hd[5] = (uint64_t)nicc;
-    r = vmh_vtimer_offset(&h->cpu, &off);
-    if (r < 0) return vmhv_fail(h, "hv_vcpu_get_vtimer_offset", r);
-    ticks = vmh_host_ticks();
-    hd[3] = ticks - off;
-    vmh_vtimer_masked(&h->cpu, &mask);
-    hd[4] = (uint64_t)mask;
-    memset(dst, 0, (size_t)n);
-    memcpy(dst, hd, VMHV_HDR);
-    p = dst + VMHV_HDR;
-    for (i = 0; i < VMHV_NGP; i++) {
-        r = vmh_get_reg(&h->cpu, vmhv_gpreg((int)i), &v);
-        if (r < 0) return vmhv_fail(h, "hv_vcpu_get_reg", r);
-        memcpy(p + i * 8, &v, 8);
     }
-    p += VMHV_NGP * 8;
-    for (i = 0; i < 32; i++) {
-        r = vmh_get_simd(&h->cpu, (int)i, p + i * 16);
-        if (r < 0) return vmhv_fail(h, "hv_vcpu_get_simd_fp_reg", r);
-    }
-    p += 32 * 16;
-    for (i = 0; i < ns; i++) {
-        uint64_t id = sysid[i];
-        memcpy(p + i * 16, &id, 8);
-        memcpy(p + i * 16 + 8, &sysv[i], 8);
-    }
-    p += ns * 16;
-    for (i = 0; i < nicc; i++) {
-        uint64_t id = iccid[i];
-        memcpy(p + i * 16, &id, 8);
-        memcpy(p + i * 16 + 8, &iccv[i], 8);
-    }
-    p += nicc * 16;
     r = (int)vmh_gic_state(&h->vm, p, gic_n);
     if (r < 0) return vmhv_fail(h, "hv_gic_state_get_data", r);
     return n;
@@ -406,53 +774,62 @@ static long vmhv_save(void *ud, unsigned char *dst, long cap) {
 
 static int vmhv_load(void *ud, const unsigned char *b, long n) {
     vmhv_hvf *h = (vmhv_hvf *)ud;
-    uint64_t hd[6];
-    const unsigned char *p;
-    long i;
-    int r;
-    uint64_t v;
-    if (n < VMHV_HDR) return -EBADMSG;
-    memcpy(hd, b, VMHV_HDR);
-    if (hd[0] != VMHV_SNAP_MAGIC || hd[1] > VMHV_MAXSYS || hd[2] > (1L << 30) || hd[5] > VMHV_NICC || n != vmhv_snapsize((long)hd[1], (long)hd[5], (long)hd[2])) {
+    uint64_t hd[6], w[5], gic_n = 0;
+    const unsigned char *gic = 0, *q;
+    long i, k;
+    int r, ok = 0;
+    char why[96];
+    why[0] = 0;
+    if (n >= VMHV_HDR) memcpy(hd, b, VMHV_HDR);
+    if (n >= VMHV_HDR && hd[0] == VMHV_SMP_MAGIC) {
+        if (hd[1] != (uint64_t)vmhv_ncpu || vmhv_ncpu < 2) {
+            snprintf(h->a->why, sizeof h->a->why, "the snapshot has %d vCPUs, the machine %d", (int)hd[1], vmhv_ncpu);
+            return -EBADMSG;
+        }
+        gic_n = hd[2];
+        q = b + VMHV_HDR;
+        ok = 1;
+        for (i = 0; ok && i < vmhv_ncpu; i++) {
+            ok = b + n - q >= 40;
+            if (!ok) break;
+            memcpy(w, q, 40);
+            k = (long)w[4];
+            ok = k > 0 && k <= VMHV_REC && k <= b + n - q - 40 && vmhv_rec_ok(q + 40, k);
+            if (!ok) break;
+            memcpy(vmhv_rec[i], q + 40, (size_t)k);
+            vmhv_on[i] = (int)w[0];
+            vmhv_running[i] = (int)w[1];
+            vmhv_entry[i] = w[2];
+            vmhv_ctx[i] = w[3];
+            q += 40 + k;
+        }
+        ok = ok && gic_n <= (1UL << 30) && b + n - q == (long)((gic_n + 7) & ~7UL);
+        gic = q;
+    } else if (vmhv_ncpu == 1 && vmhv_rec_ok(b, n)) {
+        gic_n = hd[2];
+        gic = b + vmhv_snapsize((long)hd[1], (long)hd[5], 0);
+        ok = 1;
+    }
+    if (!ok) {
         snprintf(h->a->why, sizeof h->a->why, "not an hvf snapshot of this version (size %ld)", n);
         return -EBADMSG;
     }
-    p = b + VMHV_HDR;
-    for (i = 0; i < (long)hd[1]; i++) {
-        uint64_t id;
-        memcpy(&id, p + VMHV_NGP * 8 + 32 * 16 + i * 16, 8);
-        memcpy(&v, p + VMHV_NGP * 8 + 32 * 16 + i * 16 + 8, 8);
-        r = vmh_set_sys_reg(&h->cpu, (uint16_t)id, v);
-        if (r < 0) {
-            snprintf(h->a->why, sizeof h->a->why, "hv_vcpu_set_sys_reg 0x%llx: %s", (unsigned long long)id, strerror(-r));
-            return r;
-        }
+    vmhv_ticks = vmh_host_ticks();
+    r = vmhv_cpu_regs(&h->cpu, vmhv_ncpu > 1 ? vmhv_rec[0] : b, vmhv_ticks, why, (long)sizeof why);
+    if (r < 0) {
+        if (!why[0]) return vmhv_fail(h, "vCPU registers", r);
+        snprintf(h->a->why, sizeof h->a->why, "%s", why);
+        return r;
     }
-    for (i = 0; i < VMHV_NGP; i++) {
-        memcpy(&v, p + i * 8, 8);
-        r = vmh_set_reg(&h->cpu, vmhv_gpreg((int)i), v);
-        if (r < 0) return vmhv_fail(h, "hv_vcpu_set_reg", r);
+    if (vmhv_ncpu > 1) {
+        if ((r = vmhv_ask(VMHV_REQ_REGS)) < 0) return vmhv_fail(h, "vCPUs did not stop", r);
+        for (i = 1; i < vmhv_ncpu; i++)
+            if (vmhv_recn[i] < 0) return vmhv_fail(h, "vCPU registers", (int)vmhv_recn[i]);
     }
-    for (i = 0; i < 32; i++) {
-        r = vmh_set_simd(&h->cpu, (int)i, p + VMHV_NGP * 8 + i * 16);
-        if (r < 0) return vmhv_fail(h, "hv_vcpu_set_simd_fp_reg", r);
-    }
-    r = vmh_set_vtimer_offset(&h->cpu, vmh_host_ticks() - hd[3]);
-    if (r < 0) return vmhv_fail(h, "hv_vcpu_set_vtimer_offset", r);
-    if (hd[4]) vmh_vtimer_mask(&h->cpu, 1);
-    r = vmh_gic_set_state(&h->vm, p + VMHV_NGP * 8 + 32 * 16 + hd[1] * 16 + hd[5] * 16, (long)hd[2]);
+    r = vmh_gic_set_state(&h->vm, gic, (long)gic_n);
     if (r < 0) return vmhv_fail(h, "hv_gic_set_state", r);
-    for (i = 0; i < (long)hd[5]; i++) { /* the CPU interface, after the GIC state (which leaves it at its reset values) */
-        uint64_t id;
-        const unsigned char *q = p + VMHV_NGP * 8 + 32 * 16 + hd[1] * 16 + i * 16;
-        memcpy(&id, q, 8);
-        memcpy(&v, q + 8, 8);
-        r = vmh_gic_set_icc(&h->cpu, (uint32_t)id, v);
-        if (r < 0) { /* not fatal: report it and go on, the dump shows what stuck */
-            snprintf(h->a->why, sizeof h->a->why, "hv_gic_set_icc_reg 0x%llx: %s", (unsigned long long)id, strerror(-r));
-            fprintf(stderr, "hvf: %s\n", h->a->why);
-        }
-    }
+    vmhv_cpu_icc(&h->cpu, vmhv_ncpu > 1 ? vmhv_rec[0] : b);
+    if (vmhv_ncpu > 1 && (r = vmhv_ask(VMHV_REQ_ICC)) < 0) return vmhv_fail(h, "vCPUs did not stop", r);
     if (h->diag) {
         vmhv_dump(h, "load");
         h->diag_left = 6;
@@ -464,6 +841,22 @@ static int vmhv_load(void *ud, const unsigned char *b, long n) {
 static void vmhv_close(void *ud) {
     vmhv_hvf *h = (vmhv_hvf *)ud;
     vmh_kicker_stop(&h->kick);
+    if (vmhv_ncpu > 1) {
+        int i;
+        vmhv_quit = 1;
+        vmh_mutex_unlock(vmhv_mx);
+        for (i = 1; i < vmhv_ncpu; i++)
+            if (vmhv_thr[i]) {
+                vmh_vcpu c, *cs = &c;
+                memset(&c, 0, sizeof c);
+                c.id = vmhv_id[i];
+                c.live = vmhv_up[i] > 0;
+                if (c.live) vmh_kick(&cs, 1);
+                vmh_thread_join(vmhv_thr[i]);
+                vmhv_thr[i] = 0;
+            }
+        vmhv_ncpu = 1;
+    }
     vmh_vcpu_close(&h->cpu);
     vmh_close(&h->vm);
 }
@@ -477,6 +870,8 @@ int vmhv_open(vmhv_hvf *h, vma_accel *a) {
     memset(a, 0, sizeof *a);
     h->a = a;
     h->diag = sy_env("CX_HVF_DIAG") ? 1 : 0;
+    vmhv_every = sy_env("CX_HVF_STATE") ? strtol(sy_env("CX_HVF_STATE"), 0, 10) : 0;
+    vmhv_state_next = 0;
     a->ud = h;
     a->name = "hvf";
     a->map = vmhv_map;
@@ -513,6 +908,28 @@ int vmhv_open(vmhv_hvf *h, vma_accel *a) {
         vmhv_fail(h, "hv_vcpu_create", r);
         vmhv_close(h);
         return r;
+    }
+    if (vmhv_ncpu > 1) {
+        int i, k, want = vmhv_ncpu;
+        vmhv_vmp = &h->vm;
+        if ((r = vmh_mutex_init(vmhv_mx)) < 0) {
+            vmhv_ncpu = 1;
+            vmhv_fail(h, "pthread_mutex_init", r);
+            vmhv_close(h);
+            return r;
+        }
+        vmh_mutex_lock(vmhv_mx);
+        for (i = 1; i < want; i++) { /* one at a time: the framework wants every vCPU made before the guest runs */
+            vmhv_up[i] = 0;
+            r = vmh_thread_start(&vmhv_thr[i], (void *)vmhv_cpu_main, (void *)(uintptr_t)i);
+            for (k = 0; !r && !vmhv_up[i] && k < 2000; k++) vmh_usleep(1000);
+            if (r || vmhv_up[i] != 1) {
+                vmhv_fail(h, "starting a further vCPU", r ? r : -EIO);
+                vmhv_close(h);
+                return r ? r : -EIO;
+            }
+        }
+        a->ncpu = want;
     }
     return 0;
 }
