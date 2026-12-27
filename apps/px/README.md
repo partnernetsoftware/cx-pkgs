@@ -208,7 +208,8 @@ Over a long path a stream moves at most one window per round trip, so `px` grant
 1 MiB while the windows of the open streams stay within half of the connection's 8 MiB buffer
 limit and every further stream could still get 64 KiB, and 64 KiB otherwise. With the default of
 100 streams per connection that is one large stream per connection, which is what a `px` client
-opens; a lower `max_streams` leaves room for up to four.
+opens; a lower `max_streams` leaves room for up to four. With more than 113 streams allowed per
+connection, no stream gets the large window.
 
 Memory: a stream whose reader is slow holds up to its window, so up to 1 MiB for the large one and
 64 KiB for each other one, and never more than 8 MiB per connection.
