@@ -3039,3 +3039,16 @@ int main(void) { printf("%d\n", B); return 0; }
 and print `1`; no message. In the port a node kind and a printing level had both been named
 `BJE_YIELD`: every `yield` node was made with the level's number and printed as another kind of
 node. The first sign was wrong output, not a diagnostic. A redeclaration should be refused.
+
+## F39. The default back end accepts a name before its `enum` declares it
+
+```c
+#include <stdio.h>
+static int f(void) { return LATER; }
+enum { ZERO, LATER };
+int main(void) { printf("%d\n", f()); return 0; }
+```
+
+cx 0.5.152 and 0.5.156: the default back end builds it and prints 1; `--via-tape` and `--check` refuse it
+(`CXM-tape-unknown-symbol: LATER`), as gcc does. The value is right, but a program written this way runs until
+somebody builds it another way. Found while writing the transpiler; the code was wrong and was corrected.
