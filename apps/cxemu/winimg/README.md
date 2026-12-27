@@ -50,6 +50,13 @@ minutes after the ISO download:
 
 Build facts go to `C:\cxq\image.tsv` in the image and `OUT.vhdx.facts.tsv` beside it.
 
+## Quiet guest before a snapshot
+
+A restored guest runs whatever was about to run when the snapshot was taken. On one processor, Edge's updater can
+hold it for minutes, and Windows lets lower-priority processes wait seconds behind it. Setup therefore disables the
+Edge update services and tasks (Defender stays on), the agent raises itself to normal priority (Task Scheduler
+starts tasks below normal), and a snapshot should be taken only after the processor has been idle for a while.
+
 ## Runner variant (`--runner DIR`)
 
 The GitHub Actions runner image for cxq-runner (one job per VM, then power-off). The workflow

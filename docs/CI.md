@@ -12,11 +12,13 @@ owner's account, so a red run on any branch, however temporary, lands in the own
 | Workflow | Runs on | Purpose |
 |---|---|---|
 | `ci.yml` | push to `main` and `lane/**`, every pull request, manual | std + apps on six targets, static gates (with the backend split matrix), `ci-ok` |
-| `ci-rerun.yml` | after a failed CI run, when a main run ends, and every 30 minutes | one rerun when every failure is infra; a cell the M4's priority rule held back ("runner-priority: probe job held back" in its "Set up runner" step) is repeated on its own: at once only the first time, then by the sweep (end of a main run, and every 30 minutes), up to four reruns in all, while all failures of the attempt are such cells and no main job waits for the Mac; the sweep looks at pull request runs of the last 24 hours |
+| `ci-rerun.yml` | after a failed CI run, when a main run ends, and every 30 minutes | one rerun when every failure is infra; a cell the M4's priority rule held back ("runner-priority: probe job held back" in its "Set up runner" step) is repeated on its own: at once only the first time, then by the sweep (end of a main run, and every 30 minutes), up to four reruns in all, while all failures of the attempt are such cells and no main job waits for the Mac; the sweep looks at pull request runs of the last 24 hours. A run is repeated only while its head is the present head of its open pull request (or branch); if the head moves during the request, the repeat is cancelled and the newer head's run, if it was cancelled, is repeated |
 | `tls-interop.yml` | push to `main` and `lane/**`, manual | TLS against pinned peers |
 | `ports-native.yml`, `px-windows.yml` | nightly; PR and `main` only when `compat.tsv`, `ports/**` or `apps/px/**` change | native port and px checks |
 | `bench-shell.yml` | tags, manual | shell benchmarks |
 | `vm-kvm.yml`, `vm-kvm-arm64.yml`, `win-guest-agent.yml` | only when `pkgs/vm/**`, `apps/cxemu/**` (or the guest agent) change; manual | cxemu (incubating here; moves to its own repo when it splits) |
+
+A run of a pull request from a fork is never repeated by `ci-rerun.yml` (untrusted code; that workflow can write to Actions).
 
 ## Rules
 
@@ -128,7 +130,12 @@ at a time and rebuilt after each merge. The two generated ones are no longer com
 | `facts/ci-test-ledger.tsv` | `tools/check-ci-ledger.cx -- --write` | not committed. CI writes it for the PR tree and for the base tree, then runs `--base` on the two, so a lost test still fails |
 | `apps/cxemu/PRD.md` | `tools/gen-prd.cx -- --write` from `apps/cxemu/prd/` (one file per section, one file per matrix cell) | not committed (`.gitignore`). CI runs `--write` on every change, so a malformed fragment fails; edit the fragments, never PRD.md |
 | `index.tsv` | version, tier, deps, desc by hand; sha256 column by `tools/gen-index.cx -- --write` | still committed (it is the registry). After a rebase conflict take either side, then run `gen-index.cx -- --write`: the sha256 of every row is recomputed from the files, nothing to redo by hand |
-| `facts/test-replacements.tsv`, `facts/apps-case-known-break.tsv`, `facts/ci-ledger-moves.tsv` | by hand, appended | still committed; append-only, re-add your rows last on rebase |
+| `facts/test-replacements.d/*.tsv` | by hand, one new file per pull request or change | committed; two pull requests never touch the same file |
+| `facts/test-replacements.tsv` (no new rows), `facts/apps-case-known-break.tsv`, `facts/ci-ledger-moves.tsv` | by hand, appended | still committed; append-only, re-add your rows last on rebase |
+
+New rows go in a new file `facts/test-replacements.d/<pr-or-change>.tsv` (the same four tab-separated columns,
+no header line). The gate reads the old table and every such file; the old table stays valid and takes no new
+rows. The size limit below is for all of them together.
 
 A row in `facts/test-replacements.tsv` that replaces a deleted test case names the deleting commit in its 4th
 column. Squash-merging a PR replaces every commit of it, so a row with the sha of a PR commit passes in the PR
@@ -166,23 +173,28 @@ Rules:
 ## Short Linux jobs on the TH host pool
 
 The hosted limit (about 20 jobs at once, shared with cx) is what pull requests wait for. Repository
-variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates` and `Windows user mode` jobs of same-repository
-events to `[self-hosted, cxq-runner, cxq-lnx-x64]`; fork pull requests stay hosted. Unset or any other
+variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates`, `Windows user mode` and `ci-ok` jobs of same-repository
+events to `[self-hosted, cxq-runner, cxq-fast]`; fork pull requests stay hosted. Unset or any other
 value keeps the hosted runners, so setting the variable back is the whole way out if the pool is down. The
-host has 4 cores: keep the pool at two jobs at a time.
+pool has three slots: slots 1 and 2 carry both labels `cxq-fast` and `cxq-lnx-x64`, slot 3 carries `cxq-fast`
+only, so two long `lnx/x86_64` cells can never hold the slot that the short jobs use. The pool shares a CPU limit
+of 960 % of the host (about 9.6 of 16 cores).
+If the pool on the TH host is stopped, clear `CX_PKGS_FAST_RUNNER` first (delete the variable or set it to anything but `cxq`): `ci-ok` and the short jobs wait for these runners, and with no runner online every pull request would hang.
 
 ## lnx/x86_64 on the cxq runners (TH host containers)
 
 What the label `[self-hosted, cxq-runner, cxq-lnx-x64]` means today: one-job runners in systemd-nspawn
 containers on the TH host (`cxq-sbx-1` to `3`, pool `cxq-runner@cx-pkgs`). They share the host's kernel; they
-are not VMs and have no KVM of their own. The host has 4 cores for CI: at most two jobs run at a time. By the
+are not VMs and have no KVM of their own. Every job starts from a fresh copy of the image root: files written
+into home, `/usr`, `/etc`, `/tmp` or the runner directory by one job are not there in the next (tested with a job
+that writes into each and a second job that looks). The pool has three slots, at most three jobs at a time. By the
 host's firewall rules a job reaches the public internet but not the host's services, private networks or other
 jobs (read from the rules, not yet tested from inside a job). Never a pull request from a fork: the `runs-on`
 expressions, the job-started hook and the fork-approval setting all refuse it.
 
 Repository variable `CX_PKGS_LNX_X64_RUNNER=cxq` (or the `lnx_x64_runner` dispatch input `cxq`) sends the
 `lnx/x86_64` cell of `push` and `workflow_dispatch` runs there; `CX_PKGS_LNX_X64_PR_RUNNER=cxq` sends it
-for same-repository pull requests too (it is set). Unset or `hosted` keeps GitHub's runners; setting the
+for same-repository pull requests too (it is not set at present: pull requests run their `lnx/x86_64` cell on hosted runners). Unset or `hosted` keeps GitHub's runners; setting the
 variable back is the way to fall back if the pool is down (no automatic fallback: a workflow cannot see the
 pool's state). An older pool of the same label ran fresh KVM machines and is not registered now; if it ever
 returns it needs a label of its own, because a job cannot tell the two apart by `cxq-lnx-x64`.
