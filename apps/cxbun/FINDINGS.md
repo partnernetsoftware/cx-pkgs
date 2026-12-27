@@ -3052,3 +3052,17 @@ int main(void) { printf("%d\n", f()); return 0; }
 cx 0.5.152 and 0.5.156: the default back end builds it and prints 1; `--via-tape` and `--check` refuse it
 (`CXM-tape-unknown-symbol: LATER`), as gcc does. The value is right, but a program written this way runs until
 somebody builds it another way. Found while writing the transpiler; the code was wrong and was corrected.
+
+## F40. The default back end lets a `void` call be used as a value
+
+```c
+#include <stdio.h>
+static void g(void) {}
+static long f(void) { return g(); }
+int main(void) { printf("%ld\n", f()); return 0; }
+```
+
+cx 0.5.152 and 0.5.156: the default back end builds it and prints 0; `--via-tape` and `--check` refuse it, and
+gcc says "void value not ignored as it ought to be". The refusal under `--via-tape` names no file or line, only
+"Tape parser stopped near". Found in the transpiler, where the line was wrong and was corrected.
+
