@@ -361,3 +361,12 @@ below 256, `out` does not overlap `in`, and the ghost products fit. Not covered:
 right bytes, and that the loop ends.
 
 A term nested more than 2000 calls deep, as text or during reduction, is refused with `term too deep`.
+
+## New integer model: cs_hex_val and cs_b64_val (`corpus/b64val*.pf`)
+
+For every byte, `cs_hex_val` and `cs_b64_val` of `pkgs/crypto/b64.cx` do no signed operation that leaves `int`, and
+return the value in the table at the top of each value theorem, -1 for every other byte. Trusted: the kernel, the
+translator `proof.ctrans` and the compiler; the byte range of the argument is given by its type `unsigned char`.
+The value theorems are read with 1 <= B. `check-proof-b64val.cx` has the kernel check the proofs (no axioms),
+translates `b64.cx` again and compares the result with the definitions proved about, and holds the compiled
+functions against the alphabets written out, over all 256 bytes.
