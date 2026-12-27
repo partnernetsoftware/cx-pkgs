@@ -13,7 +13,7 @@
    Windows flag and room to keep registers) as the first argument on Windows and as the fourth elsewhere,
    so it arrives in rcx.  The routines keep rbx, rdi, rsi and, where they use them on Windows, xmm6-xmm15
    in the frame and put them back.  The listing beside the bytes is the source. */
-#if defined(__x86_64__) && !defined(__CX_LINUX_TAPE__)
+#if defined(__x86_64__)
 /* 1 when FEAT (cpu.feat's mask) has what the routines below need */
 static int cs_aes_ni_have(long feat) {
     return (feat & (CF_AESNI | CF_SSE41)) == (CF_AESNI | CF_SSE41);

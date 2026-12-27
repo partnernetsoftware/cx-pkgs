@@ -4,7 +4,7 @@
    both x86_64 conventions: the wrapper passes a frame { leaf, sub, out } as the first argument on Windows
    and as the fourth elsewhere, so it arrives in rcx.  CPUID overwrites rbx; the routine keeps it in r11
    and puts it back.  The listing beside the bytes is the source. */
-#if defined(__x86_64__) && !defined(__CX_LINUX_TAPE__)
+#if defined(__x86_64__)
 __attribute__((section(".text"))) static const unsigned char cf_cpuid_code[] = {
     0x49,0x89,0xca,                                  /* mov r10,rcx */
     0x49,0x89,0xdb,                                  /* mov r11,rbx */
