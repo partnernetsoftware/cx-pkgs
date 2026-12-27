@@ -18,6 +18,7 @@ library written for Lean can be used as it is, without rewriting its proofs.
 | `kernel.cx` | module `lean.kernel`: the checker |
 | `lean-check.cx` | command line tool around it |
 | `check-lean-kernel.cx` | the check: a real export is accepted, wrong proofs are refused |
+| `check-lean-kernel-long.cx` | its long cases (proof swaps, deep chains, review cases after a restore), a file of their own for slow runners |
 | `fixtures/basics.txt` | export of 195 theorems with everything they depend on |
 | `fixtures/basics.lean.txt` | the Lean source that export was made from |
 | `fixtures/core.txt`, `fixtures/core-arith.txt` | two small worlds cut out of that export (`Nat`, `Eq`, `Bool`, `True`, `False`; the second with real addition, multiplication and order) for cases that declare a special name wrongly |
