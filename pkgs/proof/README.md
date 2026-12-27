@@ -375,3 +375,8 @@ Constant tables: `ctrans` bounds every index of a `static const` `char` table, b
 theorem holds for any contents. A theorem that uses the size of an element (`t[a] + 1` stays in `int`) therefore
 needs the assumption that the elements are bytes. For a table that is a property of the file, not of the caller,
 so the statement has to name it until the contents are read as a definition of their own.
+
+Bit operations: `ctrans` reads `&`, `|` and `^` on operands that are not negative (anything else is refused).
+The model gives `a & b` as a sum over the bits and derives the other two from it (`corpus/cint.pf`). `check-proof-int`
+evaluates these three on small values only, because checking the sum over many bits is expensive for the kernel;
+larger values are covered by the comparison of the underlying C operations with compiled code.
