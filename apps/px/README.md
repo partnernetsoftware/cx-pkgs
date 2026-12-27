@@ -211,11 +211,12 @@ client and 16 in all; more are dropped) and everything else goes on.
 
 Over a long path a stream moves at most one window per round trip, so `px` grants a stream a
 1 MiB receive window (HTTP/2's own is 64 KiB). The window is fixed when the stream opens: it is
-1 MiB while the windows of the open streams stay within half of the connection's 8 MiB buffer
-limit and every further stream could still get 64 KiB, and 64 KiB otherwise. With the default of
-100 streams per connection that is one large stream per connection, which is what a `px` client
-opens; a lower `max_streams` leaves room for up to four. With more than 113 streams allowed per
-connection, no stream gets the large window.
+what is left, up to 1 MiB, while the windows of the open streams stay within half of the
+connection's 8 MiB buffer limit and every further stream could still get 64 KiB; less than
+128 KiB left means 64 KiB. With the default of 100 streams per connection that is 1 MiB for the
+first stream (a `px` client opens one) and 896 KiB for a second; a lower `max_streams` leaves room
+for up to four of 1 MiB. With more than 127 streams allowed per connection, no stream gets more
+than 64 KiB.
 
 Memory: a stream whose reader is slow holds up to its window, so up to 1 MiB for the large one and
 64 KiB for each other one, and never more than 8 MiB per connection.
