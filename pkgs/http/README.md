@@ -13,6 +13,11 @@ it locally to `docs/api/pkgs/http.md`).
 
 ## Known issues, fixed
 
+**A response head at the limit was refused or accepted by chance.** Fixed in http.httpc 0.11.3.
+A head whose empty line starts at `max_hdr`, or up to two bytes before it, was `HC_ETOO_LARGE` when the
+network cut it inside that empty line and accepted when it arrived whole. It is now accepted either
+way; a head whose empty line starts after `max_hdr` is still refused either way.
+
 **A response body was delimited by the wrong rule.** Fixed in http.httpc 0.11.2 and http.h2client
 0.1.1; earlier versions are affected.
 
