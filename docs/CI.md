@@ -129,7 +129,7 @@ at a time and rebuilt after each merge. The two generated ones are no longer com
 | `docs/api/**` | `tools/gen-api-docs.cx -- --write` | not committed (`.gitignore`). CI runs `--write` on every change to prove the generator works; openc99 `docs-sync.yml` generates the published copy from cx-pkgs main |
 | `facts/ci-test-ledger.tsv` | `tools/check-ci-ledger.cx -- --write` | not committed. CI writes it for the PR tree and for the base tree, then runs `--base` on the two, so a lost test still fails |
 | `apps/cxemu/PRD.md` | `tools/gen-prd.cx -- --write` from `apps/cxemu/prd/` (one file per section, one file per matrix cell) | not committed (`.gitignore`). CI runs `--write` on every change, so a malformed fragment fails; edit the fragments, never PRD.md |
-| `index.tsv` | version, tier, deps, desc by hand; sha256 column by `tools/gen-index.cx -- --write` | still committed (it is the registry). After a rebase conflict take either side, then run `gen-index.cx -- --write`: the sha256 of every row is recomputed from the files, nothing to redo by hand |
+| `index.tsv`, `std/manifest.tsv` | by hand / `tools/gen-manifest.cx -- --write`; the sha256 column holds `-` (`tools/gen-index.cx -- --write` puts it there) | committed. No content hash, so two changes conflict only when they edit the same row's other columns. `verify-index` refuses a row without its file and any hash in the column; `cx pkg` hashes the files itself |
 | `facts/test-replacements.d/*.tsv` | by hand, one new file per pull request or change | committed; two pull requests never touch the same file |
 | `facts/test-replacements.tsv` (no new rows), `facts/apps-case-known-break.tsv`, `facts/ci-ledger-moves.tsv` | by hand, appended | still committed; append-only, re-add your rows last on rebase |
 
