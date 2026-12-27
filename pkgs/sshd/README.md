@@ -45,6 +45,16 @@ exit codes and stderr pass.
   RekeyLimit) and by the server after 1 GiB or 2^30 packets (`rekey_bytes` in the config). Checked
   with OpenSSH at RekeyLimit 32K. The tunnel server proxy.ssh keeps refusing a rekey (opt-in).
 
+## Long-running use
+
+- `cfg.keepalive_ms` / `keepalive_count` (off / 3): a client that has sent nothing for that long is asked for an answer;
+  after that many unanswered asks the connection and its commands are dropped (a lost route or a powered-off machine
+  never closes a connection by itself).
+- `cfg.max_sessions` (8, at most 64): commands, shells and sftp at once on one connection.
+- A command still running when its connection ends is killed with its children; on Windows what it left in the
+  background (`start /b`) ends with it too. For a build that must outlive the connection set `cfg.detach_word`, say
+  `cxsshd-detach`: `ssh host "cxsshd-detach make > build.log 2>&1"` starts the command and returns at once.
+
 ## Port forwarding (`ssh -L`)
 Off by default. `cfg.fwd_rules` is a list of `ADDR:PORT` or `ADDR:LOW-HIGH` entries separated by commas or spaces; ADDR is an
 address literal (IPv6 bare or in brackets), `localhost` (= 127.0.0.1) or `*`. Rules and the client's target are compared as
@@ -53,7 +63,8 @@ binary addresses, never as text: the host the client sends must parse as an addr
 except the special ones: this host `0.0.0.0/8`, loopback, link-local (`169.254.0.0/16`, which holds the cloud metadata
 address, and `fe80::/10`), multicast and reserved `224.0.0.0+`, `::`, `::1`, `ff00::/8`, and the host services of clouds (`100.100.100.200`,
 `192.0.0.192`, `168.63.129.16`, `fd00:ec2::254`, `fd00:ec2::23`, `fd20:ce::254`); those are allowed only by an entry that
-names them. Note that `*` does include this host's own non-loopback addresses: a service bound to `0.0.0.0` can be reached
+names them. The list is `net.addrclass`'s `px_addr_is_host_local`, which also judges the IPv4 address inside a NAT64 or
+6to4 address. Note that `*` does include this host's own non-loopback addresses: a service bound to `0.0.0.0` can be reached
 through them. A target that is not allowed is refused when the channel opens ("administratively
 prohibited") and never dialled. Names are not looked up: give IP addresses in the rules and in `-L`. At most 8 forwarded
 connections per login; one that is not connected within `cfg.fwd_connect_ms` (10 s) is closed. A client that writes and closes at once (Go's x/crypto does) still gets everything it sent written to the target (up to 10 s

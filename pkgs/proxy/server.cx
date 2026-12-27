@@ -147,6 +147,10 @@ enum {
 
 /* One UDP-over-stream target session of a Trojan/VLESS connection (server side) or of a
  * SOCKS5 UDP association relayed through a trojan/vless chain (client side). */
+/* Datagrams kept while the resolver looks their name up: in all, and for one client. */
+enum { PX_UDP_NAME_WAIT = 16, PX_UDP_NAME_WAIT_EACH = 4 };
+enum { PX_UDPN_STREAM = 1, PX_UDPN_S5 = 2, PX_UDPN_SSU = 3 };
+
 typedef struct {
     int used;
     int slot;            /* udp_tbl slot (server side) */
@@ -310,6 +314,17 @@ typedef struct {
     long accept_retry_ms;   /* listeners are not watched until then: no descriptor was left for accept */
     long accept_log_ms;     /* when that was last logged */
     long udp_refused_log_ms;
+    struct {                    /* datagrams waiting for their target's name */
+        int used, kind, cid, svc_idx, port, src_port;
+        char host[256];
+        sy_addr_t from;
+        unsigned long long cli_sid, cli_pid;
+        unsigned char *pl;
+        long plen;
+        long deadline_ms;   /* dropped then, should the lookup never be reported */
+    } udp_wait[PX_UDP_NAME_WAIT];
+    const char *udp_named_host;  /* set while such a datagram is sent on: its name ... */
+    sy_addr_t udp_named_addr;    /* ... and the answer */
     /* KCP sessions that have ended, kept a short time without a slot: see pxs_kcp_linger_put */
     struct { px_kcp_t *k; int svc_idx; unsigned conv; sy_addr_t peer; long until_ms; } kcp_linger[PX_SRV_KCP_LINGER];
     px_metrics_t metrics;
@@ -572,6 +587,8 @@ static void pxs_end_trace(px_srv_t *s, int cid) {
 }
 
 static void pxs_sync_events(px_srv_t *s, int cid);
+static void pxs_udp_forget(px_srv_t *s, int e);
+
 static void pxs_close_conn(px_srv_t *s, int cid) {
     px_conn_t *c;
     if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
@@ -580,6 +597,14 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
     pxs_end_trace(s, cid);
     if (c->state == PX_ST_DNS_WAIT) {
         px_dns_mux_cancel_conn(&s->dns_mux, cid);
+    }
+    {
+        int w;
+        for (w = 0; w < PX_UDP_NAME_WAIT; w++) {
+            if (!s->udp_wait[w].used || s->udp_wait[w].cid != cid) continue;
+            px_dns_mux_cancel_conn(&s->dns_mux, PX_SRV_MAX_CONNS + w);
+            pxs_udp_forget(s, w);
+        }
     }
     if (c->up_dial) {
         if (c->up_fd >= 0) px_ev_del(&s->ev, c->up_fd);
@@ -765,6 +790,7 @@ void px_srv_close(px_srv_t *s) {
         px_ev_del(&s->ev, s->dns_mux.udp_fd);
         px_dns_mux_close(&s->dns_mux);
     }
+    for (i = 0; i < PX_UDP_NAME_WAIT; i++) pxs_udp_forget(s, i);
     for (i = 0; i < s->nsvcs; i++) {
         int k;
         if (s->svcs[i].listen_fd >= 0) {
@@ -923,6 +949,91 @@ static int pxs_bind_addr(const char *host, int port, sy_addr_t *out) {
     if (n <= 0) return n < 0 ? n : -EHOSTUNREACH;
     *out = addrs[0];
     return 0;
+}
+
+/* Whether a 2022 datagram has been seen: it waits for a name already, or its session's window has
+ * it.  The window itself is not moved; that is done when the datagram is sent on. */
+static int pxs_udp_replayed(px_srv_t *s, int svc_idx, unsigned long long sid, unsigned long long pid) {
+    int i;
+    for (i = 0; i < PX_UDP_NAME_WAIT; i++) {
+        if (s->udp_wait[i].used && s->udp_wait[i].kind == PX_UDPN_SSU && s->udp_wait[i].svc_idx == svc_idx &&
+            s->udp_wait[i].cli_sid == sid && s->udp_wait[i].cli_pid == pid) return 1;
+    }
+    for (i = 0; i < PX_UDP_MAX_SESS; i++) {
+        unsigned long long max, bm;
+        int init;
+        if (!s->udp_tbl.slots[i].used || s->udp_svc_by_slot[i] != svc_idx || s->udp_ss_cli_sid[i] != sid) continue;
+        max = s->udp_ss_win_max[i];
+        bm = s->udp_ss_win_bm[i];
+        init = s->udp_ss_win_init[i];
+        if (px_ss_udp_win_check(&max, &bm, &init, pid) != 0) return 1;
+    }
+    return 0;
+}
+
+/* The address of a datagram's target, without waiting for a name server when the service has a
+ * resolver.  0: *OUT is set.  1: the lookup is under way; the datagram is kept and pxs_udp_named
+ * sends it on.  <0: drop it. */
+static int pxs_udp_name(px_srv_t *s, int kind, int cid, int svc_idx, const char *host, int port,
+                        const sy_addr_t *from, unsigned long long cli_sid,
+                        unsigned long long cli_pid, const unsigned char *pl, long plen, sy_addr_t *out) {
+    px_svc_rt_t *svc = &s->svcs[svc_idx];
+    px_dns_res_t imm;
+    int i, e = -1, mine = 0, rc;
+    if (host == s->udp_named_host) {
+        *out = s->udp_named_addr;
+        return 0;
+    }
+    if (sy_addr_parse(out, host, port) == 0) return 0;
+    if (svc->cfg.hosts && svc->cfg.hosts->count > 0 &&
+        px_hosts_lookup(svc->cfg.hosts, host, port, out, 1) > 0) return 0;
+    if (!svc->cfg.resolver.enabled || s->dns_mux.udp_fd < 0) return pxs_bind_addr(host, port, out);
+    for (i = 0; i < PX_UDP_NAME_WAIT; i++) {
+        if (!s->udp_wait[i].used) {
+            if (e < 0) e = i;
+        } else if (s->udp_wait[i].svc_idx == svc_idx && s->udp_wait[i].cid == cid &&
+                   (cid >= 0 || px_addr_same_source(&s->udp_wait[i].from, from))) {
+            mine++;
+        }
+    }
+    if (e < 0 || mine >= PX_UDP_NAME_WAIT_EACH || plen < 0) return -ENOSPC;
+    if (kind == PX_UDPN_SSU && svc->ss_cfg && svc->ss_cfg->is_2022 &&
+        pxs_udp_replayed(s, svc_idx, cli_sid, cli_pid)) return -EALREADY;
+    rc = px_dns_mux_submit(&s->dns_mux, &svc->cfg.resolver, s->dns_cache, host, PX_DNS_QTYPE_A,
+                           PX_SRV_MAX_CONNS + e, svc_idx, sy_now_ms(), &imm);
+    if (rc == 1) {
+        if (imm.err != 0 || imm.naddrs <= 0) return imm.err ? imm.err : -EHOSTUNREACH;
+        *out = imm.addrs[0];
+        out->port = port;
+        return 0;
+    }
+    if (rc != 0) return rc;
+    s->udp_wait[e].pl = (unsigned char *)mm_alloc(plen > 0 ? plen : 1);
+    if (!s->udp_wait[e].pl) {
+        px_dns_mux_cancel_conn(&s->dns_mux, PX_SRV_MAX_CONNS + e);
+        return -ENOMEM;
+    }
+    mm_copy(s->udp_wait[e].pl, plen, pl, plen);
+    s->udp_wait[e].plen = plen;
+    s->udp_wait[e].used = 1;
+    s->udp_wait[e].kind = kind;
+    s->udp_wait[e].cid = cid;
+    s->udp_wait[e].svc_idx = svc_idx;
+    s->udp_wait[e].port = port;
+    mm_copy(s->udp_wait[e].host, 256, host, tx_len(host, 255));
+    s->udp_wait[e].host[tx_len(host, 255)] = 0;
+    s->udp_wait[e].from = *from;
+    s->udp_wait[e].cli_sid = cli_sid;
+    s->udp_wait[e].cli_pid = cli_pid;
+    s->udp_wait[e].deadline_ms = sy_now_ms() + 5000 +
+        2 * (long)svc->cfg.resolver.nservers * (svc->cfg.resolver.timeout_ms > 0 ? svc->cfg.resolver.timeout_ms : 2000);
+    return 1;
+}
+
+static void pxs_udp_forget(px_srv_t *s, int e) {
+    if (s->udp_wait[e].pl) mm_free(s->udp_wait[e].pl);
+    s->udp_wait[e].pl = 0;
+    s->udp_wait[e].used = 0;
 }
 
 static int pxs_start_rtcp_bind_slot(px_srv_t *s, int svc_idx, int slot) {
@@ -2066,6 +2177,13 @@ static int pxs_connect_upstream_addr(px_srv_t *s, int cid, const sy_addr_t *addr
     return 0;
 }
 
+static void pxs_udps_send(px_srv_t *s, int cid, const char *host, int port,
+                          const unsigned char *pl, long plen);
+static void pxs_s5udp_direct(px_srv_t *s, int cid, const sy_addr_t *from, sy_addr_t dst,
+                             const unsigned char *pl, long plen);
+static void pxs_ssu_deliver(px_srv_t *s, int svc_idx, const sy_addr_t *from, const char *dhost, int dport,
+                            const unsigned char *pl, long plen,
+                            unsigned long long cli_sid, unsigned long long cli_pid);
 static void pxs_close_conn(px_srv_t *s, int cid);
 static void pxs_pp_no_room(px_srv_t *s, int cid) {
     pxs_log_conn(s, LOG_WARN, "proxy_header_not_sent", cid, s->conns[cid].dns_host, s->conns[cid].dns_port, -ENOSPC);
@@ -2696,9 +2814,54 @@ static void pxs_after_wait_connect(px_srv_t *s, int cid) {
     pxs_check_relay_done(s, cid);
 }
 
+/* The name a kept datagram waited for has its answer. */
+static void pxs_udp_named(px_srv_t *s, int e, const px_dns_res_t *res) {
+    int kind, cid, svc_idx, port;
+    char host[256];
+    sy_addr_t from;
+    unsigned long long sid, pid;
+    unsigned char *pl;
+    long plen;
+    if (e < 0 || e >= PX_UDP_NAME_WAIT || !s->udp_wait[e].used) return;
+    kind = s->udp_wait[e].kind;
+    cid = s->udp_wait[e].cid;
+    svc_idx = s->udp_wait[e].svc_idx;
+    port = s->udp_wait[e].port;
+    mm_copy(host, 256, s->udp_wait[e].host, 256);
+    from = s->udp_wait[e].from;
+    sid = s->udp_wait[e].cli_sid;
+    pid = s->udp_wait[e].cli_pid;
+    pl = s->udp_wait[e].pl;
+    plen = s->udp_wait[e].plen;
+    s->udp_wait[e].pl = 0;
+    s->udp_wait[e].used = 0;
+    if (res->err != 0 || res->naddrs <= 0) {
+        pxs_log_conn(s, LOG_DEBUG, "udp_resolve_failed", cid, host, port, res->err ? res->err : -EHOSTUNREACH);
+        mm_free(pl);
+        return;
+    }
+    s->udp_named_addr = res->addrs[0];
+    s->udp_named_addr.port = port;
+    s->udp_named_host = host;
+    if (kind == PX_UDPN_SSU) {
+        pxs_ssu_deliver(s, svc_idx, &from, host, port, pl, plen, sid, pid);
+    } else if (cid >= 0 && kind == PX_UDPN_S5) {
+        if (s->conns[cid].state == PX_ST_S5_UDP_CTRL)
+            pxs_s5udp_direct(s, cid, &from, s->udp_named_addr, pl, plen);
+    } else if (cid >= 0 && s->conns[cid].udps) {
+        pxs_udps_send(s, cid, host, port, pl, plen);
+    }
+    s->udp_named_host = 0;
+    mm_free(pl);
+}
+
 static void pxs_on_dns_done(px_srv_t *s, int cid, const px_dns_res_t *res) {
     px_conn_t *c;
-    if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS || !res) return;
+    if (!s || cid < 0 || !res) return;
+    if (cid >= PX_SRV_MAX_CONNS) {
+        pxs_udp_named(s, cid - PX_SRV_MAX_CONNS, res);
+        return;
+    }
     c = &s->conns[cid];
     if (c->state != PX_ST_DNS_WAIT) return;
 
@@ -3520,7 +3683,8 @@ static int pxs_addr_host(const sy_addr_t *a, char *out, long cap) {
 
 /* Route and resolve one UDP-over-stream target: Bypass, Router (udp), private guard and the
  * post-DNS checks. Chain routes are not available for UDP; such datagrams are dropped. */
-static int pxs_udps_resolve(px_srv_t *s, int cid, const char *host, int port, sy_addr_t *out) {
+static int pxs_udps_resolve(px_srv_t *s, int cid, const char *host, int port,
+                            const unsigned char *pl, long plen, sy_addr_t *out) {
     px_conn_t *c = &s->conns[cid];
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
     int direct = 0;
@@ -3556,10 +3720,13 @@ static int pxs_udps_resolve(px_srv_t *s, int cid, const char *host, int port, sy
         }
         return -EAFNOSUPPORT;
     }
-    if (sy_addr_parse(out, host, port) != 0) {
-        if (!(svc->cfg.hosts && svc->cfg.hosts->count > 0 &&
-              px_hosts_lookup(svc->cfg.hosts, host, port, out, 1) > 0) &&
-            pxs_bind_addr(host, port, out) != 0) {
+    {
+        sy_addr_t none;
+        int rc;
+        sy_addr_any(&none, SY_AF_INET4, 0);
+        rc = pxs_udp_name(s, PX_UDPN_STREAM, cid, c->svc_idx, host, port, &none, 0, 0, pl, plen, out);
+        if (rc > 0) return -EAGAIN;
+        if (rc < 0) {
             pxs_log_conn(s, LOG_DEBUG, "udp_resolve_failed", cid, host, port, -EHOSTUNREACH);
             return -EHOSTUNREACH;
         }
@@ -3599,7 +3766,7 @@ static void pxs_udps_send(px_srv_t *s, int cid, const char *host, int port,
             }
             return;
         }
-        if (pxs_udps_resolve(s, cid, host, port, &dst) != 0) return;
+        if (pxs_udps_resolve(s, cid, host, port, pl, plen, &dst) != 0) return;
         slot = px_udp_alloc(&s->udp_tbl, cid, &dst, &dst, now, &is_new, &evfd);
         if (evfd >= 0) { px_ev_del(&s->ev, evfd); sy_close(evfd); }
         if (slot < 0) return;
@@ -5722,6 +5889,103 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
     pxs_check_relay_done(s, cid);
 }
 
+/* Send a datagram received on the listener of service SVC_IDX on to DST. */
+static void pxs_udpl_deliver(px_srv_t *s, int svc_idx, const sy_addr_t *from, sy_addr_t dst,
+                             const unsigned char *send_buf, long send_len,
+                             unsigned long long cli_sid, unsigned long long cli_pid) {
+    px_svc_rt_t *svc = &s->svcs[svc_idx];
+    const px_url_t *u = &svc->cfg.listener;
+    long now = sy_now_ms();
+    int is_new = 0, evfd = -1, slot;
+    slot = px_udp_alloc(&s->udp_tbl, -(svc_idx + 10), from, &dst, now, &is_new, &evfd);
+    if (evfd >= 0) {
+        px_ev_del(&s->ev, evfd);
+        sy_close(evfd);
+    }
+    if (slot < 0) return;
+    if (is_new) {
+        sy_addr_t ba;
+        int ufd;
+        sy_addr_any(&ba, dst.family, 0);
+        ufd = sy_udp_bind(&ba);
+        if (ufd < 0) {
+            px_udp_remove(&s->udp_tbl, slot, 0);
+            return;
+        }
+        if (px_ev_add(&s->ev, ufd, PX_EV_READ, PX_TAG_UDP_UP, slot) != 0) {
+            sy_close(ufd);
+            px_udp_remove(&s->udp_tbl, slot, 0);
+            return;
+        }
+        s->udp_tbl.slots[slot].upstream_fd = ufd;
+        s->udp_svc_by_slot[slot] = svc_idx;
+        s->udp_ss_cli_sid[slot] = cli_sid;
+        s->udp_ss_win_max[slot] = 0;
+        s->udp_ss_win_bm[slot] = 0;
+        s->udp_ss_win_init[slot] = 0;
+        s->udp_ss_tx_pid[slot] = 0;
+        {
+            unsigned char rb[8];
+            if (sy_random(rb, 8) == 0) {
+                unsigned long long sidv = 0;
+                int bi;
+                for (bi = 0; bi < 8; bi++) sidv = (sidv << 8) | (unsigned long long)rb[bi];
+                s->udp_ss_srv_sid[slot] = sidv ? sidv : 1ULL;
+            } else {
+                s->udp_ss_srv_sid[slot] = (unsigned long long)(slot + 1);
+            }
+        }
+        if (u->ntargets > 0) svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
+    }
+
+    if (u->handler == PX_H_SSU && svc->ss_cfg && svc->ss_cfg->is_2022) {
+        /* SIP022 UDP per-session 64-bit sliding replay window */
+        if (s->udp_ss_cli_sid[slot] != cli_sid) {
+            s->udp_ss_cli_sid[slot] = cli_sid;
+            s->udp_ss_win_max[slot] = 0;
+            s->udp_ss_win_bm[slot] = 0;
+            s->udp_ss_win_init[slot] = 0;
+        }
+        if (px_ss_udp_win_check(&s->udp_ss_win_max[slot], &s->udp_ss_win_bm[slot],
+                                &s->udp_ss_win_init[slot], cli_pid) != 0) {
+            s->total_rejected++;
+            return; /* Silent drop on UDP replay */
+        }
+    }
+
+    if (u->handler == PX_H_SSU) {
+        sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, send_buf, send_len, &dst);
+    } else if (svc->up_ss_cfg && u->ntargets > 0) {
+        int ti = svc->rr_idx % u->ntargets;
+        long slen;
+        s->udp_ss_tx_pid[slot]++;
+        slen = px_ss_udp_seal(svc->up_ss_cfg, 0, s->udp_ss_srv_sid[slot], s->udp_ss_tx_pid[slot],
+                              pxs_wall_s(s), u->targets[ti].host, u->targets[ti].port,
+                              send_buf, send_len, s->udp_out, 65536);
+        if (slen > 0) {
+            sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, s->udp_out, slen, &s->udp_tbl.slots[slot].target);
+        }
+    } else {
+        sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, send_buf, send_len, &s->udp_tbl.slots[slot].target);
+    }
+}
+
+/* A Shadowsocks UDP server's datagram for DHOST:DPORT: the rules for its target, then on. */
+static void pxs_ssu_deliver(px_srv_t *s, int svc_idx, const sy_addr_t *from, const char *dhost, int dport,
+                            const unsigned char *pl, long plen,
+                            unsigned long long cli_sid, unsigned long long cli_pid) {
+    px_svc_rt_t *svc = &s->svcs[svc_idx];
+    sy_addr_t dst;
+    if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
+        px_bypass_match_host(svc->cfg.bypass, dhost, dport) == 1) return;
+    if (pxs_udp_name(s, PX_UDPN_SSU, -1, svc_idx, dhost, dport, from, cli_sid, cli_pid,
+                     pl, plen, &dst) != 0) return;
+    if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
+        px_bypass_match_resolved_addr(svc->cfg.bypass, &dst, dport) == 1) return;
+    if (pxs_udp_dst_refused(s, svc_idx, &dst)) return;
+    pxs_udpl_deliver(s, svc_idx, from, dst, pl, plen, cli_sid, cli_pid);
+}
+
 static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
     px_svc_rt_t *svc = &s->svcs[svc_idx];
     const px_url_t *u = &svc->cfg.listener;
@@ -5871,18 +6135,8 @@ static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
                 }
                 continue; /* Silent drop: zero reply -> zero amplification */
             }
-            if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
-                px_bypass_match_host(svc->cfg.bypass, dhost, dport) == 1) {
-                continue;
-            }
-            if (pxs_bind_addr(dhost, dport, &dst) != 0) continue;
-            if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
-                px_bypass_match_resolved_addr(svc->cfg.bypass, &dst, dport) == 1) {
-                continue;
-            }
-            if (pxs_udp_dst_refused(s, svc_idx, &dst)) continue;
-            send_buf = s->udp_out;
-            send_len = plen;
+            pxs_ssu_deliver(s, svc_idx, &from, dhost, dport, s->udp_out, plen, cli_sid, cli_pid);
+            continue;
         } else if (svc->up_ss_cfg && svc->cfg.chain.nhops > 0) {
             /* Local UDP port forwarder encapsulated into upstream ssu:// hop */
             const px_url_t *sh = &svc->cfg.chain.hops[0];
@@ -5892,77 +6146,7 @@ static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
             if (pxs_bind_addr(u->targets[ti].host, u->targets[ti].port, &dst) != 0) continue;
         }
 
-        slot = px_udp_alloc(&s->udp_tbl, -(svc_idx + 10), &from, &dst, now, &is_new, &evfd);
-        if (evfd >= 0) {
-            px_ev_del(&s->ev, evfd);
-            sy_close(evfd);
-        }
-        if (slot < 0) continue;
-        if (is_new) {
-            sy_addr_t ba;
-            int ufd;
-            sy_addr_any(&ba, dst.family, 0);
-            ufd = sy_udp_bind(&ba);
-            if (ufd < 0) {
-                px_udp_remove(&s->udp_tbl, slot, 0);
-                continue;
-            }
-            if (px_ev_add(&s->ev, ufd, PX_EV_READ, PX_TAG_UDP_UP, slot) != 0) {
-                sy_close(ufd);
-                px_udp_remove(&s->udp_tbl, slot, 0);
-                continue;
-            }
-            s->udp_tbl.slots[slot].upstream_fd = ufd;
-            s->udp_svc_by_slot[slot] = svc_idx;
-            s->udp_ss_cli_sid[slot] = cli_sid;
-            s->udp_ss_win_max[slot] = 0;
-            s->udp_ss_win_bm[slot] = 0;
-            s->udp_ss_win_init[slot] = 0;
-            s->udp_ss_tx_pid[slot] = 0;
-            {
-                unsigned char rb[8];
-                if (sy_random(rb, 8) == 0) {
-                    unsigned long long sidv = 0;
-                    int bi;
-                    for (bi = 0; bi < 8; bi++) sidv = (sidv << 8) | (unsigned long long)rb[bi];
-                    s->udp_ss_srv_sid[slot] = sidv ? sidv : 1ULL;
-                } else {
-                    s->udp_ss_srv_sid[slot] = (unsigned long long)(slot + 1);
-                }
-            }
-            if (u->ntargets > 0) svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
-        }
-
-        if (u->handler == PX_H_SSU && svc->ss_cfg && svc->ss_cfg->is_2022) {
-            /* SIP022 UDP per-session 64-bit sliding replay window */
-            if (s->udp_ss_cli_sid[slot] != cli_sid) {
-                s->udp_ss_cli_sid[slot] = cli_sid;
-                s->udp_ss_win_max[slot] = 0;
-                s->udp_ss_win_bm[slot] = 0;
-                s->udp_ss_win_init[slot] = 0;
-            }
-            if (px_ss_udp_win_check(&s->udp_ss_win_max[slot], &s->udp_ss_win_bm[slot],
-                                    &s->udp_ss_win_init[slot], cli_pid) != 0) {
-                s->total_rejected++;
-                continue; /* Silent drop on UDP replay */
-            }
-        }
-
-        if (u->handler == PX_H_SSU) {
-            sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, send_buf, send_len, &dst);
-        } else if (svc->up_ss_cfg && u->ntargets > 0) {
-            int ti = svc->rr_idx % u->ntargets;
-            long slen;
-            s->udp_ss_tx_pid[slot]++;
-            slen = px_ss_udp_seal(svc->up_ss_cfg, 0, s->udp_ss_srv_sid[slot], s->udp_ss_tx_pid[slot],
-                                  pxs_wall_s(s), u->targets[ti].host, u->targets[ti].port,
-                                  s->udp_pkt, r, s->udp_out, 65536);
-            if (slen > 0) {
-                sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, s->udp_out, slen, &s->udp_tbl.slots[slot].target);
-            }
-        } else {
-            sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, s->udp_pkt, r, &s->udp_tbl.slots[slot].target);
-        }
+        pxs_udpl_deliver(s, svc_idx, &from, dst, send_buf, send_len, cli_sid, cli_pid);
     }
 }
 
@@ -6039,6 +6223,43 @@ static void pxs_on_udp_up(px_srv_t *s, int slot) {
     }
 }
 
+/* Send one SOCKS5 UDP datagram of association CID on to DST. */
+static void pxs_s5udp_direct(px_srv_t *s, int cid, const sy_addr_t *from, sy_addr_t dst,
+                             const unsigned char *pl, long plen) {
+    px_conn_t *c = &s->conns[cid];
+    long now = sy_now_ms();
+    int is_new = 0, evfd = -1, slot;
+    if (pxs_udp_dst_refused(s, c->svc_idx, &dst)) return;
+    c->s5_udp_cli = *from;
+    c->s5_udp_has_cli = 1;
+    c->last_ms = now;
+
+    slot = px_udp_alloc(&s->udp_tbl, cid, from, &dst, now, &is_new, &evfd);
+    if (evfd >= 0) {
+        px_ev_del(&s->ev, evfd);
+        sy_close(evfd);
+    }
+    if (slot < 0) return;
+    if (is_new) {
+        sy_addr_t ba;
+        int ufd;
+        sy_addr_any(&ba, dst.family, 0);
+        ufd = sy_udp_bind(&ba);
+        if (ufd < 0) {
+            px_udp_remove(&s->udp_tbl, slot, 0);
+            return;
+        }
+        if (px_ev_add(&s->ev, ufd, PX_EV_READ, PX_TAG_UDP_UP, slot) != 0) {
+            sy_close(ufd);
+            px_udp_remove(&s->udp_tbl, slot, 0);
+            return;
+        }
+        s->udp_tbl.slots[slot].upstream_fd = ufd;
+        s->udp_svc_by_slot[slot] = -1;
+    }
+    sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, pl, plen, &dst);
+}
+
 static void pxs_on_s5_udp(px_srv_t *s, int cid) {
     px_conn_t *c = &s->conns[cid];
     long now = sy_now_ms();
@@ -6065,37 +6286,10 @@ static void pxs_on_s5_udp(px_srv_t *s, int cid) {
             continue;
         }
         if (px_s5_addr_to_sy(&s5dst, &dst) != 0) {
-            if (pxs_bind_addr(s5dst.host, s5dst.port, &dst) != 0) continue;
+            if (pxs_udp_name(s, PX_UDPN_S5, cid, c->svc_idx, s5dst.host, s5dst.port, &from, 0, 0,
+                             pl, plen, &dst) != 0) continue;
         }
-        if (pxs_udp_dst_refused(s, c->svc_idx, &dst)) continue;
-        c->s5_udp_cli = from;
-        c->s5_udp_has_cli = 1;
-        c->last_ms = now;
-
-        slot = px_udp_alloc(&s->udp_tbl, cid, &from, &dst, now, &is_new, &evfd);
-        if (evfd >= 0) {
-            px_ev_del(&s->ev, evfd);
-            sy_close(evfd);
-        }
-        if (slot < 0) continue;
-        if (is_new) {
-            sy_addr_t ba;
-            int ufd;
-            sy_addr_any(&ba, dst.family, 0);
-            ufd = sy_udp_bind(&ba);
-            if (ufd < 0) {
-                px_udp_remove(&s->udp_tbl, slot, 0);
-                continue;
-            }
-            if (px_ev_add(&s->ev, ufd, PX_EV_READ, PX_TAG_UDP_UP, slot) != 0) {
-                sy_close(ufd);
-                px_udp_remove(&s->udp_tbl, slot, 0);
-                continue;
-            }
-            s->udp_tbl.slots[slot].upstream_fd = ufd;
-            s->udp_svc_by_slot[slot] = -1;
-        }
-        sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, pl, plen, &dst);
+        pxs_s5udp_direct(s, cid, &from, dst, pl, plen);
     }
 }
 
@@ -6103,6 +6297,12 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
     int i;
     int rfds[PX_UDP_MAX_SESS];
     int nr;
+
+    for (i = 0; i < PX_UDP_NAME_WAIT; i++) {
+        if (!s->udp_wait[i].used || now < s->udp_wait[i].deadline_ms) continue;
+        px_dns_mux_cancel_conn(&s->dns_mux, PX_SRV_MAX_CONNS + i);
+        pxs_udp_forget(s, i);
+    }
 
     for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
         px_conn_t *c = &s->conns[i];

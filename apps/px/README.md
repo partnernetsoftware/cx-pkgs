@@ -86,6 +86,8 @@ stream.  px warns when a listener or a first hop runs KCP without it.
 - `max_conns_per_ip`: connections one source may hold on a listener; IPv6 sources count by /64.
   Off by default; for a public listener 64 is a reasonable start.  Users behind one NAT or a
   PROXY-protocol balancer share a source address.  KCP sessions are not counted.
+- SOCKS5 UDP also obeys the bypass block list and the router's reject rules for addresses, with
+  `public_targets_only` off too. Before, such datagrams went out.
 
 ## Build & Run
 
@@ -193,9 +195,11 @@ their end before any other connection is served; each is bounded by the `timeout
 | A forwarder with several targets, or an ingress rule: every target is tried in turn before the next is picked | `timeout_ms` per target that does not answer |
 | The `fallback=` target of a TLS listener, and the local target of a reverse forward (`rtcp`) | `timeout_ms` per dial |
 | A health probe of a forwarder with several targets | 250 ms |
-| The name of a hop, and of a target when the service has no `resolver` | as long as the system resolver takes |
+| The name of a hop, and of a target (TCP or UDP) when the service has no `resolver` | as long as the system resolver takes |
 
 Give a hop that might hang a short `timeout_ms`, and a service that names its targets a `[resolver.*]`.
+With one, a datagram that names its target is kept while the name is looked up (at most 4 for one
+client and 16 in all; more are dropped) and everything else goes on.
 
 ## Known issues in earlier versions
 
