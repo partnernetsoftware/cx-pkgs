@@ -224,3 +224,28 @@ reverted, and the check or the product gets an owner who fixes it within a day. 
 run that one check over each merge since the last green run to find the cause; 30 minutes after
 that merge is known and no fix is green, revert only that merge, by a pull request whose commit
 message has the line `CI: native-macos`. Its author repairs it in a new pull request.
+
+## The cell plan of a pull request
+
+`tools/check-ci-cell-plan.cx` picks, for a pull request, which tests the cells other than lnx/x86_64 run:
+the packages and applications the change touches and everything that depends on them. lnx/x86_64, the
+win32 and darwin user mode jobs and every run on main are unchanged. A change under std/, tools/,
+.github/, pkgs/testx/, a facts table, a deleted or renamed file, or anything the planner cannot place
+runs everything; so does the label `full-ci` (then re-run the jobs or push). Every run that is not a pull
+request (a push to main or to a lane/ branch, the nightly run, a manual run) runs everything.
+Two tests are never left out: `std/sys/tests/check-rlimit-limits.cx` and `pkgs/sshd/check-sshd.cx`.
+
+The job log of `tools` lists the chosen directories with the reason, and every test left out is printed
+as `SKIP ... not run (cell plan)`.
+
+ci-ok of a pull request fails unless every cell has a green verdict on main that is at most 20 merges
+old (a test failure or a job that ran out of time is red; `CI_MAIN` lines name
+each cell). For osx/x86_64 that is the native cell of a push or, when the push left it out, the darwin
+user mode job. The native osx/x86_64 cell (nightly or any run of main) must also be green and at most 36
+hours old. A red native run holds until a newer native run of main (by hand counts) is green; a run
+still going neither replaces the last finished one nor extends its 36 hours. The repair or
+revert carries the line `CI: fixes-main` in its newest commit message; it runs every test and ci-ok lets
+it through. For an old or missing verdict, run ci.yml on main. ci-ok only sees main as it was when it ran,
+so whoever merges looks at main at that moment and waits if a cell is red.
+
+A release or a change of the compiler floor needs a full green run of main at that commit.

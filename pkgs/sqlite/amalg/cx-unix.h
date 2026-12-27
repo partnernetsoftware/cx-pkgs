@@ -12,6 +12,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <stdarg.h>
+#include <sys/mman.h>
 #ifdef __linux__
 static int cxu_sys(long r) {
   if (r >= 0) return 0;
@@ -21,13 +22,31 @@ static int cxu_sys(long r) {
 #ifdef __aarch64__
 #define CXU_FCHMOD 52
 #define CXU_FCHOWN 55
+#define CXU_MMAP 222
+#define CXU_MUNMAP 215
+#define CXU_MPROTECT 226
 #else
 #define CXU_FCHMOD 91
 #define CXU_FCHOWN 93
+#define CXU_MMAP 9
+#define CXU_MUNMAP 11
+#define CXU_MPROTECT 10
 #endif
 static int cxu_fchmod(int fd, mode_t m) { return cxu_sys(__syscall6(CXU_FCHMOD, fd, m, 0, 0, 0, 0)); }
 static int cxu_fchown(int fd, uid_t u, gid_t g) { return cxu_sys(__syscall6(CXU_FCHOWN, fd, u, g, 0, 0, 0)); }
+static void *cxu_mmap(void *a, size_t n, int prot, int flags, int fd, off_t o) {
+  long r = __syscall6(CXU_MMAP, a, n, prot, flags, fd, o);
+  if (r < 0 && r > -4096) { errno = (int)-r; return (void *)-1; }
+  return (void *)r;
+}
+static int cxu_munmap(void *a, size_t n) { return cxu_sys(__syscall6(CXU_MUNMAP, a, n, 0, 0, 0, 0)); }
 #else
+#pragma cx import "libSystem" mmap
+#pragma cx import "libSystem" munmap
+extern void *mmap(void *a, unsigned long n, int prot, int flags, int fd, long o);
+extern int munmap(void *a, unsigned long n);
+static void *cxu_mmap(void *a, size_t n, int prot, int flags, int fd, off_t o) { return mmap(a, n, prot, flags, fd, o); }
+static int cxu_munmap(void *a, size_t n) { return munmap(a, n); }
 #pragma cx import "libSystem" fchmod
 #pragma cx import "libSystem" fchown
 extern int fchmod(int fd, int m);
@@ -91,6 +110,37 @@ static long cxu_pwrite(int fd, const void *b, size_t n, off_t o) { return pwrite
 static int cxu_lstat(const char *p, struct cxu_stat *o) { struct stat s; return cxu_copy(lstat(p, &s), &s, o); }
 static long cxu_readlink(const char *p, char *b, size_t n) { return readlink(p, b, n); }
 #define fchmod cxu_fchmod
+#define mmap cxu_mmap
+/* WAL maps its index in 32 KiB regions, and two at a time where pages are 64 KiB. It has to be the system's
+ * page size: a process that believes in bigger pages than the others cannot read the index they made. */
+#ifdef __linux__
+/* mprotect takes only an address that starts a page: in a fresh mapping, the smallest of the three arm64 and
+ * x86_64 page sizes it accepts as an offset is the page size. No /proc is needed, and the mapping stays whole
+ * until it is unmapped, so no other thread can get memory inside it. -1 if the map fails. */
+static int cxu_getpagesize(void) {
+  static const int sizes[3] = { 4096, 16384, 65536 };
+  static int page;
+  if (!page) {
+    char *m = cxu_mmap(0, 196608, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == (char *)-1) return -1;
+    for (int i = 0; i < 3 && !page; i++) {
+      /* from an address aligned to 64 KiB inside the mapping, so that only the offset is tried */
+      char *at = (char *)(((unsigned long)m + 65535) & ~65535UL);
+      if (!__syscall6(CXU_MPROTECT, at + sizes[i], sizes[i], PROT_NONE, 0, 0, 0)) page = sizes[i];
+    }
+    cxu_munmap(m, 196608);
+  }
+  return page ? page : -1;
+}
+#else
+#pragma cx import "libSystem" getpagesize
+extern int getpagesize(void);
+static int cxu_getpagesize(void) { return getpagesize(); }
+#endif
+#define _BSD_SOURCE 1
+#define getpagesize cxu_getpagesize
+#define HAVE_MREMAP 0
+#define munmap cxu_munmap
 #define lstat cxu_lstat
 #define readlink cxu_readlink
 static uid_t cxu_geteuid(void) { return geteuid(); }
