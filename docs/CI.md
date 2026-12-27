@@ -166,23 +166,27 @@ Rules:
 ## Short Linux jobs on the TH host pool
 
 The hosted limit (about 20 jobs at once, shared with cx) is what pull requests wait for. Repository
-variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates` and `Windows user mode` jobs of same-repository
-events to `[self-hosted, cxq-runner, cxq-lnx-x64]`; fork pull requests stay hosted. Unset or any other
+variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates`, `Windows user mode` and `ci-ok` jobs of same-repository
+events to `[self-hosted, cxq-runner, cxq-fast]`; fork pull requests stay hosted. Unset or any other
 value keeps the hosted runners, so setting the variable back is the whole way out if the pool is down. The
-host has 4 cores: keep the pool at two jobs at a time.
+pool has three slots: slots 1 and 2 carry both labels `cxq-fast` and `cxq-lnx-x64`, slot 3 carries `cxq-fast`
+only, so two long `lnx/x86_64` cells can never hold the slot that the short jobs use. The pool shares a CPU limit
+of 960 % of the host (about 9.6 of 16 cores).
 
 ## lnx/x86_64 on the cxq runners (TH host containers)
 
 What the label `[self-hosted, cxq-runner, cxq-lnx-x64]` means today: one-job runners in systemd-nspawn
 containers on the TH host (`cxq-sbx-1` to `3`, pool `cxq-runner@cx-pkgs`). They share the host's kernel; they
-are not VMs and have no KVM of their own. The host has 4 cores for CI: at most two jobs run at a time. By the
+are not VMs and have no KVM of their own. Every job starts from a fresh copy of the image root: files written
+into home, `/usr`, `/etc`, `/tmp` or the runner directory by one job are not there in the next (tested with a job
+that writes into each and a second job that looks). The pool has three slots, at most three jobs at a time. By the
 host's firewall rules a job reaches the public internet but not the host's services, private networks or other
 jobs (read from the rules, not yet tested from inside a job). Never a pull request from a fork: the `runs-on`
 expressions, the job-started hook and the fork-approval setting all refuse it.
 
 Repository variable `CX_PKGS_LNX_X64_RUNNER=cxq` (or the `lnx_x64_runner` dispatch input `cxq`) sends the
 `lnx/x86_64` cell of `push` and `workflow_dispatch` runs there; `CX_PKGS_LNX_X64_PR_RUNNER=cxq` sends it
-for same-repository pull requests too (it is set). Unset or `hosted` keeps GitHub's runners; setting the
+for same-repository pull requests too (it is not set at present: pull requests run their `lnx/x86_64` cell on hosted runners). Unset or `hosted` keeps GitHub's runners; setting the
 variable back is the way to fall back if the pool is down (no automatic fallback: a workflow cannot see the
 pool's state). An older pool of the same label ran fresh KVM machines and is not registered now; if it ever
 returns it needs a label of its own, because a job cannot tell the two apart by `cxq-lnx-x64`.
