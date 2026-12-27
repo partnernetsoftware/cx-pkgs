@@ -829,7 +829,7 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 
 `apps/cx-win32/fixtures/native-pass.txt` lists the checks that pass on the win/x86_64 job of the CI run
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
-(the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
+(the tree at `C:\w`, four at a time, 60 s each, 180 s for the two named in `wc_limit_ms`), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
 unimplemented calls they hit. With cx 0.5.149 the 203 checks take under a minute and a half, builds
 included (202 pass on a host with an IPv6 loopback; the marked one refuses to run outside a GitHub
