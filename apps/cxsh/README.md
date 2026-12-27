@@ -130,6 +130,18 @@ here; the test suite records them only as information.
 
 ## Interactive use
 
+**Windows programs.** A drive path typed bare at the prompt (`C:\dir\file`, also after `=`) keeps its
+backslashes; scripts and `-c` follow the shell rules, so quote it there or use `/`. The one string given
+to `cmd /c` reaches cmd as written. A `.bat` or `.cmd` file runs through cmd, and an argument cmd would
+read as syntax is refused. A `.ps1` file named as a command runs under PowerShell.
+An SSH server passes `--typed` instead of `-c` for a command a person sent: it follows the prompt's rule for
+drive paths. There and at the prompt, `dir del erase copy move ver md rd ren rename start cls
+assoc call color ftype mklink title vol` run through cmd, as in cmd.exe also when a program of that name is on
+`PATH` (`/` in their paths becomes `\`; a function, an alias or a path such as `./dir` still wins), and
+`type FILE` shows a file. `date`, `time` and `path` are not cmd's here. `set` is the shell's; `where` is `where.exe`.
+Output ends lines with LF on every system, as programs reading it over SSH expect; `findstr /x` on it matches
+nothing, so match without `/x`.
+
 - Prompts: `PS1` (default `$ `, `# ` for the superuser) before each command and `PS2` (default
   `> `) before each continuation line, written to standard error. Both are parameter-expanded
   (command substitution and arithmetic expansion are also performed); in `PS1` each `!` becomes
@@ -281,8 +293,8 @@ Known breaks, each with its plan (std or pkgs, base gaps go to the base team):
 
 ### `^Z` on Windows
 
-The console sends no signal for `^Z`, and a foreground child shares the console input with the shell. With
-job control (`set -m`) on a terminal, a foreground utility therefore runs on its own pseudo console and the
+The console sends no signal for `^Z`, and a foreground child shares the console input with the shell. After
+`set -m` (asked for; the monitor option an interactive shell has by itself is not enough) on a terminal, a foreground utility therefore runs on its own pseudo console and the
 shell moves the bytes: keys to the pseudo console, output to standard output, the console switched to raw
 input meanwhile. A `^Z` (0x1A) in the input suspends the utility (the `kill -STOP` path), turns it into a
 Stopped job, reports it, and gives the prompt back; `fg` and `bg` resume it with `SIGCONT`. The job keeps its pseudo console: `fg`

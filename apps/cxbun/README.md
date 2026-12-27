@@ -2019,6 +2019,9 @@ Later additions: private class names; `__dirname` and `__filename`; `void` of a 
 `Infinity`; small constant arithmetic after `import()`; and the first few shapes of `minify.syntax`
 (line mode `m` of `cxjs`), everything else under minify being answered "not ported".
 
+Also since: constants after `import()` fold as upstream folds them, and a function declared in a
+block of a module is written as `let name = function` at the top of the block.
+
 ## Open on Windows
 
 The walk builds for Windows and the 133 upstream cases are judged there like everywhere else.

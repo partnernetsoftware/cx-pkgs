@@ -106,6 +106,7 @@ static const int PX_SSH_CH_FREE                = 0;
 static const int PX_SSH_DEF_CHANNELS           = 64;
 static const int PX_SSH_HARD_MAX_CHANNELS      = 256;
 static const int PX_SSH_CHAN_BUF               = 65536;
+static const int PX_SSH_SESS_BUF               = 1048576;  /* a session's window when the connection has room: upload is at most this per round trip */
 static const int PX_SSH_DEF_CONN_BUF           = 8388608;  /* 8 MiB per-connection RX cap */
 static const int PX_SSH_INIT_WIN               = 262144;   /* 256 KiB per-channel initial window */
 static const int PX_SSH_MAX_WIN                = 2147483647;
@@ -138,6 +139,7 @@ typedef struct {
     unsigned open_fail_code;
     long send_win;
     long recv_win;
+    long rx_cap;                 /* bytes held unread at most, fixed at open (0 = PX_SSH_CHAN_BUF) */
     long rx_consumed;
     unsigned peer_max_pkt;
     char target_host[256];
@@ -209,6 +211,8 @@ typedef struct {
     int open_fail_recvd;
     int chan_fail_recvd;
     char peer_hostkey_fp[65];
+    char authed_user[64];         /* server: the name and public key that logged in, for the server's log */
+    unsigned char authed_pub[32];
     char err_msg[256];
 
     px_ssh_cfg_t cfg;
@@ -958,6 +962,23 @@ static int pxsh_send_userauth_req(px_ssh_t *s) {
 
 /* ---- Channel Table Helpers ---- */
 
+/* bytes a channel may hold unread: the window a server offers a session never exceeds it */
+static long pxsh_rx_cap(const px_ssh_chan_t *ch) {
+    return ch->rx_cap > 0 ? ch->rx_cap : PX_SSH_CHAN_BUF;
+}
+
+/* A new session's capacity, decided once: the large one while all open channels together stay within half of the
+   connection's limit, so that sessions nobody reads cannot fill it and stop the whole connection. */
+static long pxsh_session_cap(const px_ssh_t *s, const px_ssh_chan_t *opening) {
+    long sum = 0;
+    int i;
+    for (i = 0; i < s->max_channels; i++) {
+        const px_ssh_chan_t *ch = &s->chans[i];
+        if (ch != opening && ch->state != PX_SSH_CH_FREE) sum += pxsh_rx_cap(ch);
+    }
+    return sum + PX_SSH_SESS_BUF <= s->max_conn_buf / 2 ? PX_SSH_SESS_BUF : PX_SSH_CHAN_BUF;
+}
+
 static px_ssh_chan_t *pxsh_find_chan(px_ssh_t *s, unsigned local_id) {
     int i;
     if (!s || !s->chans) return 0;
@@ -1431,7 +1452,13 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
                     tosign[tpos++] = 1;
                     pxsh_put_str(tosign, (long)sizeof tosign, &tpos, alg, algl);
                     pxsh_put_str(tosign, (long)sizeof tosign, &tpos, pblob, pbl);
-                    if (cs_ed25519_verify(kp, tosign, tpos, sraw) == 0) ok = 1;
+                    if (cs_ed25519_verify(kp, tosign, tpos, sraw) == 0) {
+                        long nl = ulen < (long)sizeof s->authed_user - 1 ? ulen : (long)sizeof s->authed_user - 1;
+                        ok = 1;
+                        mm_copy(s->authed_user, (long)sizeof s->authed_user, user, nl);
+                        s->authed_user[nl] = 0;
+                        mm_copy(s->authed_pub, 32, kp, 32);
+                    }
                 }
             }
         }
@@ -1509,7 +1536,8 @@ static int pxsh_handle_channel_open(px_ssh_t *s, const unsigned char *pl, long p
         }
         ch->state = PX_SSH_CH_OPEN;
         ch->kind = 1;
-        ch->recv_win = PX_SSH_CHAN_BUF;   /* never more in flight than the channel buffer holds */
+        ch->rx_cap = pxsh_session_cap(s, ch);
+        ch->recv_win = ch->rx_cap;   /* never more in flight than the channel buffer holds */
         ch->remote_id = peer_cid;
         ch->send_win = (long)init_win;
         if (ch->send_win > PX_SSH_MAX_WIN) ch->send_win = PX_SSH_MAX_WIN;
@@ -1854,20 +1882,20 @@ static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
         ch->recv_win -= dlen;
         if (dlen > 0) {
             if (!ch->rx) {
-                ch->rx = (unsigned char *)mm_alloc(PX_SSH_CHAN_BUF);
+                ch->rx = (unsigned char *)mm_alloc(pxsh_rx_cap(ch));
                 if (!ch->rx) return -ENOMEM;
                 ch->rx_off = 0;
                 ch->rx_len = 0;
             }
-            if (ch->rx_off > 0) {
-                if (ch->rx_len > 0) mm_move(ch->rx, PX_SSH_CHAN_BUF, ch->rx + ch->rx_off, ch->rx_len);
+            if (ch->rx_off > 0 && ch->rx_off + ch->rx_len + dlen > pxsh_rx_cap(ch)) {   /* only when the tail is full */
+                if (ch->rx_len > 0) mm_move(ch->rx, pxsh_rx_cap(ch), ch->rx + ch->rx_off, ch->rx_len);
                 ch->rx_off = 0;
             }
-            if (ch->rx_len + dlen > PX_SSH_CHAN_BUF) {
+            if (ch->rx_len + dlen > pxsh_rx_cap(ch)) {
                 pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh channel RX overflow");
                 return PX_SSH_ERR_FLOW;
             }
-            mm_copy(ch->rx + ch->rx_len, PX_SSH_CHAN_BUF - ch->rx_len, data, dlen);
+            mm_copy(ch->rx + ch->rx_off + ch->rx_len, pxsh_rx_cap(ch) - ch->rx_off - ch->rx_len, data, dlen);
             ch->rx_len += dlen;
             s->conn_buf_bytes += dlen;
             if (s->conn_buf_bytes >= s->max_conn_buf) s->rx_paused = 1;
@@ -2131,7 +2159,7 @@ int px_ssh_feed(px_ssh_t *s, const unsigned char *wire, long len) {
             long dlen = (long)pxsh_be32(payload + 5);
             px_ssh_chan_t *dst = pxsh_find_chan(s, lcid);
             if (dst && dlen > 0 && dlen <= dst->recv_win &&
-                (s->conn_buf_bytes + dlen > s->max_conn_buf || dst->rx_len + dlen > PX_SSH_CHAN_BUF)) {
+                (s->conn_buf_bytes + dlen > s->max_conn_buf || dst->rx_len + dlen > pxsh_rx_cap(dst))) {
                 s->rx_paused = 1;
                 break;
             }
