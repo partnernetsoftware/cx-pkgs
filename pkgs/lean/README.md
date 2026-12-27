@@ -219,7 +219,7 @@ Stated plainly, because a checker is only worth what it refuses:
    and this checker requires to agree.
    The reference checker accepts the same whole-mathlib export; it needs
    12 minutes and 4.7 GB on one core where this checker, built with cx,
-   needs 25 to 30 minutes and 7.0 GB (12 minutes when the same source is
+   needs 25 to 30 minutes and 6.8 GB (12 minutes when the same source is
    built with gcc -O2: half of the time is the code the cx back end makes).
 5. The public collection leanprover/lean-kernel-arena (files that a checker
    must refuse, among them the known faults of many checkers, and files it
@@ -268,7 +268,7 @@ the cases and comparisons above are for.
 Mathlib (the release for the same toolchain, 9,211 modules, exported whole
 with everything it imports: 6.2 GB, 114.8 million lines) is accepted in
 default mode: 758,648 declarations, 537,346 of them theorems, 7,308 inductive
-groups, in 25 to 30 minutes with a peak of 7.0 GB on the same kind of host
+groups, in 25 to 30 minutes with a peak of 6.8 GB on the same kind of host
 (it was 39 to 43 minutes and 7.8 GB before terms that live for one
 declaration only got a table of their own and the per-declaration notes
 moved out of the term cells). (The
