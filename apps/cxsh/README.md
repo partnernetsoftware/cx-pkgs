@@ -130,6 +130,15 @@ here; the test suite records them only as information.
 
 ## Interactive use
 
+**Windows programs.** A drive path typed bare at the prompt (`C:\dir\file`, also after `=`) keeps its
+backslashes; scripts and `-c` follow the shell rules, so quote it there or use `/`. The one string given
+to `cmd /c` reaches cmd as written. A `.bat` or `.cmd` file runs through cmd, and an argument cmd would
+read as syntax is refused. A `.ps1` file named as a command runs under PowerShell.
+An SSH server passes `--typed` instead of `-c` for a command a person sent: it follows the prompt's rule for
+drive paths. There and at the prompt, `dir del erase copy move ver md rd ren rename start cls` run through
+cmd, as in cmd.exe also when a program of that name is on `PATH` (`/` in their paths becomes `\`; a function,
+an alias or a path such as `./dir` still wins), and `type FILE` shows a file.
+
 - Prompts: `PS1` (default `$ `, `# ` for the superuser) before each command and `PS2` (default
   `> `) before each continuation line, written to standard error. Both are parameter-expanded
   (command substitution and arithmetic expansion are also performed); in `PS1` each `!` becomes

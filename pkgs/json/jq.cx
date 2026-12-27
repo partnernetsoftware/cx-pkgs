@@ -25,21 +25,40 @@
  * and the assignment operators (= |= += -= *= /= %= //=), and the builtins listed in jq_builtins below.
  * Not supported (reported by name, never a wrong answer): def, label/break, import/include, destructuring,
  * ?//, input/inputs, $__loc__, date functions, SQL-style functions, getpath-based streaming (tostream ...).
+ * Stack: no program can run the stack out.  The parser and the evaluator measure the stack they
+ * have used since jq_compile or jq_run was entered (the distance between the address of a local
+ * then and now) and stop with a message over a budget: "program nested too deeply" from
+ * jq_compile, the error "program too deep for the stack budget" from jq_run.  The budget is
+ * JQ_STACK_DEFAULT bytes (384 KB: with the callees below the last check, under 512 KB in all);
+ *   void jq_set_stack_budget(prog, bytes)   sets the budget of jq_run for PROG, for a caller that
+ *                                   knows its stack: a command-line tool on a main thread can allow
+ *                                   several MB, a small thread should give less
+ * so small programs stay safe on small stacks and deep ones still run where there is room.
  * Written from the jq manual's description of the language and observed behaviour, not from jq's source. */
 
-enum { JQ_E_COMPILE = 3, JQ_E_RUNTIME = 5 };
+enum { JQ_E_COMPILE = 3, JQ_E_RUNTIME = 5, JQ_STACK_DEFAULT = 384 * 1024 };
 
 typedef struct jq_buf { char *p; long n; long cap; } jq_buf;
 
 /* ---- small helpers ---- */
+/* A buffer that could not grow gives up what it held and points at jq_oom_mark with cap -1: later puts
+ * do nothing, and whoever turns the buffer into a value sees the mark and reports "out of memory". */
+static char jq_oom_mark[1];
 static void jb_grow(jq_buf *b, long need) {
     long c = b->cap ? b->cap : 256;
+    char *g;
+    if (b->cap < 0) return;
     while (c < b->n + need + 1) c *= 2;
-    if (c != b->cap) { b->p = (char *)mm_grow(b->p, c); b->cap = c; }
+    if (c != b->cap) {
+        g = (char *)mm_grow(b->p, c);
+        if (!g) { if (b->p) mm_free(b->p); b->p = jq_oom_mark; b->n = 0; b->cap = -1; return; }
+        b->p = g; b->cap = c;
+    }
 }
 static void jb_put(jq_buf *b, const char *s, long n) {
     if (n <= 0) return;
     jb_grow(b, n);
+    if (b->cap < 0) return;
     mm_copy(b->p + b->n, n, s, n);
     b->n += n;
     b->p[b->n] = 0;
@@ -47,7 +66,7 @@ static void jb_put(jq_buf *b, const char *s, long n) {
 static void jb_ch(jq_buf *b, int c) { char ch = (char)c; jb_put(b, &ch, 1); }
 static void jb_z(jq_buf *b, const char *s) { jb_put(b, s, (long)strlen(s)); }
 void jq_buf_put(jq_buf *b, const char *s, long n) { jb_put(b, s, n); }
-void jq_buf_free(jq_buf *b) { if (b->p) mm_free(b->p); b->p = 0; b->n = 0; b->cap = 0; }
+void jq_buf_free(jq_buf *b) { if (b->p && b->cap >= 0) mm_free(b->p); b->p = 0; b->n = 0; b->cap = 0; }
 
 /* jq's number text: 17 significant digits shortest, plain up to 1e17, d[.ddd]e+XX beyond. */
 static void jq_fmt_num(jq_buf *b, double d) {
@@ -126,8 +145,20 @@ static int jq_keycmp(const js_val *o, long a, long b) {
     return la < lb ? -1 : (la > lb ? 1 : 0);
 }
 /* indices of the members of object O in key order (stable) */
+/* the member of O that is K-th in key order, found without memory (slow: for when jq_sorted_keys got none) */
+static long jq_kth_key(const js_val *o, long k) {
+    long i, j;
+    for (i = 0; i < o->n; i++) {
+        long before = 0;
+        for (j = 0; j < o->n; j++) if (j != i) { int c = jq_keycmp(o, j, i); if (c < 0 || (c == 0 && j < i)) before++; }
+        if (before == k) return i;
+    }
+    return k;
+}
+#define JQ_KIX(ix, o, i) ((ix) ? (ix)[i] : jq_kth_key((o), (i)))
 static long *jq_sorted_keys(const js_val *o) {
     long n = o->n, i, j, *ix = (long *)mm_alloc((n > 0 ? n : 1) * (long)sizeof(long));
+    if (!ix) return 0;
     for (i = 0; i < n; i++) {
         long t = i;
         for (j = i; j > 0 && jq_keycmp(o, ix[j - 1], t) > 0; j--) ix[j] = ix[j - 1];
@@ -135,38 +166,57 @@ static long *jq_sorted_keys(const js_val *o) {
     }
     return ix;
 }
+static long jq_oom_events;
+/* No recursion: the containers being written are kept in a list on the heap, so any depth prints. */
+typedef struct { const js_val *v; long *ix; long i; } jq_pf;
+static void jq_put_nl(jq_buf *b, int indent, long lvl) {
+    long k;
+    jb_ch(b, '\n');
+    if (indent < 0) for (k = 0; k < lvl; k++) jb_ch(b, '\t');
+    else for (k = 0; k < (long)indent * lvl; k++) jb_ch(b, ' ');
+}
 static void jq_put_val(jq_buf *b, const js_val *v, int indent, int sort, int lvl) {
-    long i;
-    if (!v || v->kind == JS_NULL || v->kind == JS_NONE) { jb_z(b, "null"); return; }
-    if (v->kind == JS_BOOL) { jb_z(b, v->b ? "true" : "false"); return; }
-    if (v->kind == JS_NUM) { jq_put_num(b, v); return; }
-    if (v->kind == JS_STR) { jq_put_str(b, v->s, v->slen); return; }
-    if (v->n == 0) { jb_z(b, v->kind == JS_ARR ? "[]" : "{}"); return; }
-    {
-        int obj = v->kind == JS_OBJ;
-        long *ix = (obj && sort) ? jq_sorted_keys(v) : 0;
-        jb_ch(b, obj ? '{' : '[');
-        for (i = 0; i < v->n; i++) {
-            long j = ix ? ix[i] : i;
-            if (i) jb_ch(b, ',');
-            if (indent) {
-                long k;
-                jb_ch(b, '\n');
-                if (indent < 0) for (k = 0; k <= lvl; k++) jb_ch(b, '\t');
-                else for (k = 0; k < (long)indent * (lvl + 1); k++) jb_ch(b, ' ');
+    jq_pf first[16], *st = first; long n = 0, cap = 16;
+    for (;;) {
+        if (v) {                                        /* a value to write */
+            if (v->kind == JS_NULL || v->kind == JS_NONE) jb_z(b, "null");
+            else if (v->kind == JS_BOOL) jb_z(b, v->b ? "true" : "false");
+            else if (v->kind == JS_NUM) jq_put_num(b, v);
+            else if (v->kind == JS_STR) jq_put_str(b, v->s, v->slen);
+            else if (v->n == 0) jb_z(b, v->kind == JS_ARR ? "[]" : "{}");
+            else {
+                if (n == cap) {
+                    jq_pf *g = (jq_pf *)mm_alloc(cap * 2 * (long)sizeof(jq_pf));
+                    if (!g) { jq_oom_events++; break; }
+                    mm_copy(g, cap * 2 * (long)sizeof(jq_pf), st, cap * (long)sizeof(jq_pf));
+                    if (st != first) mm_free(st);
+                    st = g; cap *= 2;
+                }
+                st[n].v = v; st[n].i = 0; st[n].ix = (v->kind == JS_OBJ && sort) ? jq_sorted_keys(v) : 0; n++;
+                jb_ch(b, v->kind == JS_OBJ ? '{' : '[');
             }
-            if (obj) { jq_put_str(b, v->keys[j], v->klens[j]); jb_ch(b, ':'); if (indent) jb_ch(b, ' '); }
-            jq_put_val(b, v->items[j], indent, sort, lvl + 1);
+        } else jb_z(b, "null");
+        for (v = 0; n && !v; ) {                        /* the next member, closing what is complete */
+            jq_pf *f = &st[n - 1];
+            int obj = f->v->kind == JS_OBJ;
+            if (f->i < f->v->n) {
+                long j = (obj && sort) ? JQ_KIX(f->ix, f->v, f->i) : f->i;
+                if (f->i++) jb_ch(b, ',');
+                if (indent) jq_put_nl(b, indent, (long)lvl + n);
+                if (obj) { jq_put_str(b, f->v->keys[j], f->v->klens[j]); jb_ch(b, ':'); if (indent) jb_ch(b, ' '); }
+                v = f->v->items[j];
+                if (!v) jb_z(b, "null");
+            } else {
+                if (indent) jq_put_nl(b, indent, (long)lvl + n - 1);
+                jb_ch(b, obj ? '}' : ']');
+                if (f->ix) mm_free(f->ix);
+                n--;
+            }
         }
-        if (indent) {
-            long k;
-            jb_ch(b, '\n');
-            if (indent < 0) for (k = 0; k < lvl; k++) jb_ch(b, '\t');
-            else for (k = 0; k < (long)indent * lvl; k++) jb_ch(b, ' ');
-        }
-        jb_ch(b, obj ? '}' : ']');
-        if (ix) mm_free(ix);
+        if (!v) break;
     }
+    while (n) if (st[--n].ix) mm_free(st[n].ix);
+    if (st != first) mm_free(st);
 }
 /* Append V in jq's output format: INDENT 0 compact, N spaces, -1 tab; SORT orders object keys. */
 void jq_dump(jq_buf *b, const js_val *v, int indent, int sort) { jq_put_val(b, v, indent, sort, 0); }
@@ -185,7 +235,7 @@ typedef struct jn {
     struct jn *chain;
 } jn;
 typedef struct jq_env { const char *name; js_val *val; struct jq_env *next; } jq_env;
-typedef struct jq_prog { jn *root; jn *nodes; jq_env *globals; } jq_prog;
+typedef struct jq_prog { jn *root; jn *nodes; jq_env *globals; long stack_budget; } jq_prog;
 typedef struct jq_rt {
     jq_prog *prog;
     js_val **arena; long an, acap;
@@ -194,7 +244,9 @@ typedef struct jq_rt {
     js_val *vnull, *vtrue, *vfalse;
     int halted; long halt_code; js_val *halt_msg;
     long steps;
+    const char *stack_base; long stack_budget;   /* a local of jq_run, and the bytes allowed below it */
     void *rx_prog; void *rx_work; long rx_worksz; char *rx_pat; long rx_patlen; int rx_flags;
+    int oom; long oom0; long deep0;                          /* an allocation failed: the run ends with "out of memory" */
 } jq_rt;
 typedef struct jq_k {
     int (*fn)(jq_rt *rt, struct jq_k *k, const js_val *v, js_val *path);
@@ -206,24 +258,43 @@ enum { JQR_OK = 0, JQR_STOP = 1, JQR_ERR = 2 };
 static js_val g_badpath_v;             /* tracking a path, but the value has none */
 #define BADPATH (&g_badpath_v)
 
+/* Register V to be freed at the end of the run.  When V is null (its maker had no memory) or the
+ * list cannot grow, the run is marked and the caller gets the shared null, never a null pointer. */
 static js_val *A(jq_rt *rt, js_val *v) {
-    if (!v) return v;
+    if (!v) { rt->oom = 1; return rt->vnull; }
     if (rt->an >= rt->acap) {
-        rt->acap = rt->acap ? rt->acap * 2 : 1024;
-        rt->arena = (js_val **)mm_grow(rt->arena, rt->acap * (long)sizeof(js_val *));
+        long c = rt->acap ? rt->acap * 2 : 1024;
+        js_val **g = (js_val **)mm_grow(rt->arena, c * (long)sizeof(js_val *));
+        if (!g) { js_free(v); rt->oom = 1; return rt->vnull; }
+        rt->arena = g; rt->acap = c;
     }
     rt->arena[rt->an++] = v;
     return v;
 }
 static js_val *mk_num(jq_rt *rt, double d) { return A(rt, js_mk_num(d)); }
-static js_val *mk_str(jq_rt *rt, const char *s, long n) { return A(rt, js_mk_str(s, n)); }
+static js_val *mk_str(jq_rt *rt, const char *s, long n) { return A(rt, s == jq_oom_mark ? 0 : js_mk_str(s, n)); }
 static js_val *mk_bool(jq_rt *rt, int b) { return b ? rt->vtrue : rt->vfalse; }
 static js_val *mk_arr(jq_rt *rt) { return A(rt, js_mk_arr()); }
 static js_val *mk_obj(jq_rt *rt) { return A(rt, js_mk_obj()); }
-static js_val *own(const js_val *v) { return js_clone(v); }                /* an owned copy for a container */
-static void arr_add(js_val *a, const js_val *v) { js_arr_push(a, own(v)); }
-static void arr_add_new(js_val *a, js_val *v) { js_arr_push(a, v); }
-static void obj_add(js_val *o, const char *k, long kn, const js_val *v) { js_obj_setn(o, k, kn, own(v)); }
+/* Failures in places that have no run at hand (a copy for a container, a container that cannot grow)
+ * are counted here.  The count only goes up; a run that sees it change ends with "out of memory", so
+ * a value with a member missing never goes out.  Another thread's failure can end this run too. */
+/* Comparing, merging and path edits recurse into values; past this depth the run ends with an error.  Shared
+ * members make much deeper values cheap to build, so the limit is what keeps the stack whole. */
+enum { JQ_VAL_DEPTH = 5000 };
+static long jq_deep_events;
+static int jq_failed(const jq_rt *rt) { return rt->oom || jq_oom_events != rt->oom0 || jq_deep_events != rt->deep0; }
+/* One more owner for V, for a container or a root of its own.  Values are never changed in place while shared:
+ * every edit goes through mine() first. */
+static js_val *own(const js_val *v) { return js_share((js_val *)v); }
+static js_val *mine(js_val *v) { js_val *r = js_unshare(v); if (!r && v) jq_oom_events++; return r; }
+static void jq_push(js_val *a, js_val *c) { if (!c) { jq_oom_events++; return; } if (js_arr_push(a, c)) { jq_oom_events++; js_free(c); } }
+static void jq_setn(js_val *o, const char *k, long kn, js_val *c) { if (!c) { jq_oom_events++; return; } if (js_obj_setn(o, k, kn, c)) { jq_oom_events++; js_free(c); } }
+static void jq_putn(js_val *o, const char *k, long kn, js_val *c) { if (!c) { jq_oom_events++; return; } if (js_obj_putn(o, k, kn, c)) { jq_oom_events++; js_free(c); } }
+static void jq_set(js_val *o, const char *k, js_val *c) { jq_setn(o, k, (long)strlen(k), c); }
+static void arr_add(js_val *a, const js_val *v) { jq_push(a, own(v)); }
+static void arr_add_new(js_val *a, js_val *v) { jq_push(a, v); }
+static void obj_add(js_val *o, const char *k, long kn, const js_val *v) { jq_setn(o, k, kn, own(v)); }
 static int truthy(const js_val *v) { return !(v->kind == JS_NULL || v->kind == JS_NONE || (v->kind == JS_BOOL && !v->b)); }
 static const char *tname(const js_val *v) {
     switch (v->kind) {
@@ -266,7 +337,7 @@ static int jq_rank(const js_val *v) {
     case JS_ARR: return 6; case JS_OBJ: return 7; default: return 1;
     }
 }
-static int jq_cmp(const js_val *a, const js_val *b) {
+static int jq_cmp_at(const js_val *a, const js_val *b, int depth) {
     int ra = jq_rank(a), rb = jq_rank(b);
     long i;
     if (ra != rb) return ra < rb ? -1 : 1;
@@ -277,9 +348,11 @@ static int jq_cmp(const js_val *a, const js_val *b) {
         if (r) return r < 0 ? -1 : 1;
         return a->slen < b->slen ? -1 : (a->slen > b->slen ? 1 : 0);
     }
+    if (ra >= 6 && a == b) return 0;
+    if (depth > JQ_VAL_DEPTH) { jq_deep_events++; return 0; }
     if (ra == 6) {
         for (i = 0; i < a->n && i < b->n; i++) {
-            int r = jq_cmp(a->items[i], b->items[i]);
+            int r = jq_cmp_at(a->items[i], b->items[i], depth + 1);
             if (r) return r;
         }
         return a->n < b->n ? -1 : (a->n > b->n ? 1 : 0);
@@ -288,17 +361,19 @@ static int jq_cmp(const js_val *a, const js_val *b) {
         long *ka = jq_sorted_keys(a), *kb = jq_sorted_keys(b);
         int r = 0;
         for (i = 0; i < a->n && i < b->n && !r; i++) {
-            long la = a->klens[ka[i]], lb = b->klens[kb[i]], m = la < lb ? la : lb;
-            int c = m > 0 ? mm_cmp(a->keys[ka[i]], b->keys[kb[i]], m) : 0;
+            long ia = JQ_KIX(ka, a, i), ib = JQ_KIX(kb, b, i);
+            long la = a->klens[ia], lb = b->klens[ib], m = la < lb ? la : lb;
+            int c = m > 0 ? mm_cmp(a->keys[ia], b->keys[ib], m) : 0;
             if (c) r = c < 0 ? -1 : 1; else if (la != lb) r = la < lb ? -1 : 1;
         }
         if (!r && a->n != b->n) r = a->n < b->n ? -1 : 1;
-        for (i = 0; i < a->n && i < b->n && !r; i++) r = jq_cmp(a->items[ka[i]], b->items[kb[i]]);
+        for (i = 0; i < a->n && i < b->n && !r; i++) r = jq_cmp_at(a->items[ka[i]], b->items[kb[i]], depth + 1);
         mm_free(ka); mm_free(kb);
         return r;
     }
     return 0;
 }
+static int jq_cmp(const js_val *a, const js_val *b) { return jq_cmp_at(a, b, 0); }
 /* stable merge sort of the pointers V[0..n) with CMP */
 static void jq_msort(const js_val **v, const js_val **tmp, long n, int (*cmp)(const js_val *, const js_val *)) {
     long m, i, j, k;
@@ -316,6 +391,11 @@ static void jq_sort_ptrs(const js_val **v, long n) {
     const js_val **tmp;
     if (n < 2) return;
     tmp = (const js_val **)mm_alloc(n * (long)sizeof(js_val *));
+    if (!tmp) {                                    /* no memory: stable insertion sort in place */
+        long i, j;
+        for (i = 1; i < n; i++) { const js_val *t = v[i]; for (j = i; j > 0 && jq_cmp(t, v[j - 1]) < 0; j--) v[j] = v[j - 1]; v[j] = t; }
+        return;
+    }
     jq_msort(v, tmp, n, jq_cmp);
     mm_free(tmp);
 }
@@ -326,6 +406,10 @@ static void jq_kvsort(jq_kv *v, long n) {
     jq_kv *tmp; long m, i, j, k;
     if (n < 2) return;
     tmp = (jq_kv *)mm_alloc(n * (long)sizeof(jq_kv));
+    if (!tmp) {                                    /* no memory: stable insertion sort in place */
+        for (i = 1; i < n; i++) { jq_kv t = v[i]; for (j = i; j > 0 && jq_kvcmp(&t, &v[j - 1]) < 0; j--) v[j] = v[j - 1]; v[j] = t; }
+        return;
+    }
     /* bottom-up merge sort */
     {
         long w;
@@ -386,15 +470,21 @@ static long u8get(const char *s, long n, long *i) {
 }
 
 /* ---- arithmetic as in jq ---- */
-static void deep_merge(js_val *dst, const js_val *src) {
+static void deep_merge(js_val *dst, const js_val *src, int depth) {
     long i, j;
+    if (depth > JQ_VAL_DEPTH) { jq_deep_events++; return; }
     for (i = 0; i < src->n; i++) {
         const js_val *sv = src->items[i];
         long at = -1;
         for (j = 0; j < dst->n; j++) if (dst->klens[j] == src->klens[i] && mm_same(dst->keys[j], src->keys[i], src->klens[i])) { at = j; break; }
-        if (at >= 0 && dst->items[at]->kind == JS_OBJ && sv->kind == JS_OBJ) deep_merge(dst->items[at], sv);
+        if (at >= 0 && dst->items[at]->kind == JS_OBJ && sv->kind == JS_OBJ) {
+            js_val *m = mine(dst->items[at]);
+            if (!m) return;
+            dst->items[at] = m;
+            deep_merge(m, sv, depth + 1);
+        }
         else if (at >= 0) { js_free(dst->items[at]); dst->items[at] = own(sv); }
-        else js_obj_setn(dst, src->keys[i], src->klens[i], own(sv));
+        else jq_setn(dst, src->keys[i], src->klens[i], own(sv));
     }
 }
 static js_val *str_split(jq_rt *rt, const char *s, long n, const char *sep, long sn) {
@@ -432,8 +522,10 @@ static int jq_arith(jq_rt *rt, int op, const js_val *a, const js_val *b, const j
             *out = r; return JQR_OK;
         }
         if (a->kind == JS_OBJ && b->kind == JS_OBJ) {
-            js_val *r = A(rt, own(a));
-            for (i = 0; i < b->n; i++) js_obj_putn(r, b->keys[i], b->klens[i], own(b->items[i]));
+            js_val *r = mine(own(a));
+            if (!r) return JQR_ERR;
+            A(rt, r);
+            for (i = 0; i < b->n; i++) jq_putn(r, b->keys[i], b->klens[i], own(b->items[i]));
             *out = r; return JQR_OK;
         }
         return err_binop(rt, a, b, "cannot be added");
@@ -468,8 +560,10 @@ static int jq_arith(jq_rt *rt, int op, const js_val *a, const js_val *b, const j
             return JQR_OK;
         }
         if (a->kind == JS_OBJ && b->kind == JS_OBJ) {
-            js_val *r = A(rt, own(a));
-            deep_merge(r, b);
+            js_val *r = mine(own(a));
+            if (!r) return JQR_ERR;
+            A(rt, r);
+            deep_merge(r, b, 0);
             *out = r; return JQR_OK;
         }
         return err_binop(rt, a, b, "cannot be multiplied");
@@ -576,7 +670,13 @@ static int jq_slice(jq_rt *rt, const js_val *v, const js_val *from, const js_val
 }
 
 /* ---- parser ---- */
-typedef struct { const char *s; long n, i; char *err; long errcap; int failed; jn *nodes; } jq_ps;
+typedef struct { const char *s; long n, i; char *err; long errcap; int failed; jn *nodes; const char *stack_base; jn spare; } jq_ps;
+/* bytes of stack between BASE (the address of a local higher up) and here */
+static long jq_stack_used(const char *base) {
+    char here;
+    const char *p = &here;
+    return p < base ? (long)(base - p) : (long)(p - base);
+}
 static int jq_find_builtin(const char *name, long nargs);
 static int jq_unsupported_name(const char *name);
 
@@ -594,6 +694,11 @@ static void perr_at(jq_ps *ps, const char *what) {
 }
 static jn *nn(jq_ps *ps, int op) {
     jn *n = (jn *)mm_zalloc((long)sizeof(jn));
+    if (!n) {                                      /* no memory: the parse fails; callers get a node they may write */
+        perr(ps, "out of memory");
+        n = &ps->spare; mm_fill(n, (long)sizeof *n, 0, (long)sizeof *n); n->op = op;
+        return n;
+    }
     n->op = op;
     n->chain = ps->nodes;
     ps->nodes = n;
@@ -629,9 +734,43 @@ static int expect(jq_ps *ps, int c, const char *what) {
 }
 static jn *p_pipe(jq_ps *ps);
 static jn *p_alt(jq_ps *ps);
+static jn *p_primary_in(jq_ps *ps);
+static jn *p_alt_in(jq_ps *ps);
+static jn *p_pipe_in(jq_ps *ps);
+/* every nesting passes through p_primary; a|b|c and a//b//c recurse on the right in p_pipe and p_alt */
+static jn *p_primary(jq_ps *ps) {
+    if (jq_stack_used(ps->stack_base) > JQ_STACK_DEFAULT) { perr(ps, "program nested too deeply"); return 0; }
+    return p_primary_in(ps);
+}
+static jn *p_alt(jq_ps *ps) {
+    if (jq_stack_used(ps->stack_base) > JQ_STACK_DEFAULT) { perr(ps, "program nested too deeply"); return 0; }
+    return p_alt_in(ps);
+}
+static jn *p_pipe(jq_ps *ps) {
+    if (jq_stack_used(ps->stack_base) > JQ_STACK_DEFAULT) { perr(ps, "program nested too deeply"); return 0; }
+    return p_pipe_in(ps);
+}
 static jn *p_postfix(jq_ps *ps, int allow_as);
 
-static jn *lit_node(jq_ps *ps, js_val *v) { jn *n = nn(ps, Q_LIT); n->lit = v; return n; }
+static jn *lit_node(jq_ps *ps, js_val *v) {
+    jn *n = nn(ps, Q_LIT);
+    if (!v) perr(ps, "out of memory");
+    if (n == &ps->spare) { if (v) js_free(v); v = 0; }
+    n->lit = v;
+    return n;
+}
+static char *ps_dup(jq_ps *ps, const char *s, long n) {
+    char *d = (char *)mm_alloc(n + 1);
+    if (!d) { perr(ps, "out of memory"); return 0; }
+    if (n > 0) mm_copy(d, n + 1, s, n);
+    d[n] = 0;
+    return d;
+}
+static js_val *ps_str(jq_ps *ps, jq_buf *b) {
+    js_val *v = b->cap < 0 ? 0 : js_mk_str(b->p ? b->p : "", b->n);
+    if (!v) perr(ps, "out of memory");
+    return v;
+}
 static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : (c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1)); }
 static int hex4(jq_ps *ps, long *out) {
     long k, v = 0;
@@ -664,8 +803,8 @@ static jn *p_string(jq_ps *ps, const char *fmt) {
             jn *e = p_pipe(ps), *lit;
             if (ps->failed) { jq_buf_free(&b); return 0; }
             if (!expect(ps, ')', "interpolation")) { jq_buf_free(&b); return 0; }
-            if (np + 2 > cap) { cap = cap ? cap * 2 : 8; parts = (jn **)mm_grow(parts, cap * (long)sizeof(jn *)); }
-            lit = lit_node(ps, js_mk_str(b.p ? b.p : "", b.n));
+            if (np + 2 > cap) { jn **g; cap = cap ? cap * 2 : 8; g = (jn **)mm_grow(parts, cap * (long)sizeof(jn *)); if (!g) { perr(ps, "out of memory"); if (parts) mm_free(parts); jq_buf_free(&b); return 0; } parts = g; }
+            lit = lit_node(ps, ps_str(ps, &b));
             parts[np++] = lit; parts[np++] = e;
             b.n = 0; if (b.p) b.p[0] = 0;
             continue;
@@ -685,8 +824,8 @@ static jn *p_string(jq_ps *ps, const char *fmt) {
             u8put(&b, cp);
         } else { perr(ps, "syntax error, invalid escape in string literal"); jq_buf_free(&b); return 0; }
     }
-    if (np == 0) { res = lit_node(ps, js_mk_str(b.p ? b.p : "", b.n)); jq_buf_free(&b); return res; }
-    parts[np++] = lit_node(ps, js_mk_str(b.p ? b.p : "", b.n));
+    if (np == 0) { res = lit_node(ps, ps_str(ps, &b)); jq_buf_free(&b); return res; }
+    parts[np++] = lit_node(ps, ps_str(ps, &b));
     jq_buf_free(&b);
     res = nn(ps, Q_STR);
     res->list = parts; res->nlist = np;
@@ -721,8 +860,9 @@ static jn *p_args_call(jq_ps *ps, char *name, long nl) {
         if (id < 0) { tx_snprintf(m, sizeof m, "%s/%ld is not defined", nm, na); perr(ps, m); return 0; }
         n->sub = id;
     }
-    n->s = (char *)mm_alloc(nl + 1); mm_copy(n->s, nl + 1, nm, nl + 1);
+    n->s = ps_dup(ps, nm, nl); if (!n->s) return 0;
     n->list = (jn **)mm_alloc((na ? na : 1) * (long)sizeof(jn *));
+    if (!n->list) { perr(ps, "out of memory"); return 0; }
     for (i = 0; i < na; i++) n->list[i] = args[i];
     n->nlist = na;
     return n;
@@ -741,7 +881,7 @@ static jn *p_object(jq_ps *ps) {
             if (ps->i == st) { perr_at(ps, "object key"); return 0; }
             key = lit_node(ps, js_mk_str(ps->s + st, ps->i - st));
             val = nn(ps, Q_VAR);
-            val->s = (char *)mm_alloc(ps->i - st + 1); mm_copy(val->s, ps->i - st + 1, ps->s + st, ps->i - st); val->s[ps->i - st] = 0;
+            val->s = ps_dup(ps, ps->s + st, ps->i - st); if (!val->s) return 0;
         } else if (idstart(c)) {
             long st = ps->i;
             while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
@@ -749,9 +889,10 @@ static jn *p_object(jq_ps *ps) {
             if (pk(ps) != ':') {
                 jn *f = nn(ps, Q_FIELD);
                 f->a = nn(ps, Q_ID);
-                f->s = (char *)mm_alloc(ps->i - st + 1); mm_copy(f->s, ps->i - st + 1, ps->s + st, ps->i - st); f->s[ps->i - st] = 0;
+                f->s = ps_dup(ps, ps->s + st, ps->i - st); if (!f->s) return 0;
                 f->slen = ps->i - st;
                 f->lit = js_mk_str(f->s, f->slen);
+                if (!f->lit) { perr(ps, "out of memory"); return 0; }
                 val = f;
             }
         } else if (c == '"') {
@@ -782,7 +923,7 @@ static jn *p_object(jq_ps *ps) {
                 p->a = val; p->b = r; val = p;
             }
         }
-        if (nl + 2 > cap) { cap = cap ? cap * 2 : 8; l = (jn **)mm_grow(l, cap * (long)sizeof(jn *)); }
+        if (nl + 2 > cap) { jn **g; cap = cap ? cap * 2 : 8; g = (jn **)mm_grow(l, cap * (long)sizeof(jn *)); if (!g) { perr(ps, "out of memory"); if (l) mm_free(l); return 0; } l = g; }
         l[nl++] = key; l[nl++] = val;
         if (pk(ps) == ',') { ps->i++; continue; }
         if (!expect(ps, '}', "object")) return 0;
@@ -849,12 +990,13 @@ static jn *p_field_after_dot(jq_ps *ps, jn *t) {   /* at the first char of a nam
         while (ps->i < ps->n && idchar((unsigned char)ps->s[ps->i])) ps->i++;
         n = nn(ps, Q_FIELD); n->a = t;
         n->slen = ps->i - st;
-        n->s = (char *)mm_alloc(n->slen + 1); mm_copy(n->s, n->slen + 1, ps->s + st, n->slen); n->s[n->slen] = 0;
+        n->s = ps_dup(ps, ps->s + st, n->slen); if (!n->s) return 0;
         n->lit = js_mk_str(n->s, n->slen);
+        if (!n->lit) { perr(ps, "out of memory"); return 0; }
         return n;
     }
 }
-static jn *p_primary(jq_ps *ps) {
+static jn *p_primary_in(jq_ps *ps) {
     int c = pk(ps);
     jn *n;
     if (ps->failed) return 0;
@@ -889,7 +1031,7 @@ static jn *p_primary(jq_ps *ps) {
         if (ps->i == st) { perr_at(ps, "variable"); return 0; }
         if (ps->i - st == 7 && mm_same(ps->s + st, "__loc__", 7)) { perr(ps, "not supported: $__loc__"); return 0; }
         n = nn(ps, Q_VAR);
-        n->s = (char *)mm_alloc(ps->i - st + 1); mm_copy(n->s, ps->i - st + 1, ps->s + st, ps->i - st); n->s[ps->i - st] = 0;
+        n->s = ps_dup(ps, ps->s + st, ps->i - st); if (!n->s) return 0;
         return n;
     }
     if (c == '(') {
@@ -972,7 +1114,7 @@ static jn *p_primary(jq_ps *ps) {
             if (!expect(ps, ')', "reduce/foreach")) return 0;
             n = nn(ps, is_red ? Q_REDUCE : Q_FOREACH);
             n->a = src; n->b = init; n->c = upd; n->d = ext;
-            n->s = (char *)mm_alloc(ve - vs + 1); mm_copy(n->s, ve - vs + 1, ps->s + vs, ve - vs); n->s[ve - vs] = 0;
+            n->s = ps_dup(ps, ps->s + vs, ve - vs); if (!n->s) return 0;
             return n;
         }
         if (KW("def")) { perr(ps, "not supported: def (function definitions)"); return 0; }
@@ -1017,7 +1159,7 @@ static jn *p_postfix(jq_ps *ps, int allow_as) {
         if (!expect(ps, '|', "as")) return 0;
         n = nn(ps, Q_AS);
         n->a = t;
-        n->s = (char *)mm_alloc(ve - vs + 1); mm_copy(n->s, ve - vs + 1, ps->s + vs, ve - vs); n->s[ve - vs] = 0;
+        n->s = ps_dup(ps, ps->s + vs, ve - vs); if (!n->s) return 0;
         n->b = p_pipe(ps);
         if (ps->failed) return 0;
         return n;
@@ -1113,7 +1255,7 @@ static jn *p_assign(jq_ps *ps) {
     }
     return l;
 }
-static jn *p_alt(jq_ps *ps) {
+static jn *p_alt_in(jq_ps *ps) {
     jn *l = p_assign(ps);
     if (ps->failed || !l) return 0;
     if (pk(ps) == '/' && pk2(ps, 1) == '/' && pk2(ps, 2) != '=') {
@@ -1136,7 +1278,7 @@ static jn *p_comma(jq_ps *ps) {
     }
     return l;
 }
-static jn *p_pipe(jq_ps *ps) {
+static jn *p_pipe_in(jq_ps *ps) {
     jn *l;
     if (at_kw(ps, "def")) { perr(ps, "not supported: def (function definitions)"); return 0; }
     l = p_comma(ps);
@@ -1273,6 +1415,7 @@ static js_val *pext(jq_rt *rt, js_val *path, const js_val *key) {
 static int jq_getp(jq_rt *rt, const js_val *v, const js_val *path, long i, const js_val **out) {
     const js_val *c;
     int rc;
+    if (i == 0 && path->n > JQ_VAL_DEPTH) return err_msg(rt, "path too deep");
     if (i >= path->n) { *out = v; return JQR_OK; }
     if (v->kind == JS_NULL) { *out = rt->vnull; return JQR_OK; }
     {
@@ -1297,42 +1440,48 @@ static int jq_getp(jq_rt *rt, const js_val *v, const js_val *path, long i, const
 static js_val *jq_setp(jq_rt *rt, js_val *cur, const js_val *path, long i, js_val *newv, int *rc) {
     const js_val *key;
     long j;
+    if (i == 0 && path->n > JQ_VAL_DEPTH) { *rc = err_msg(rt, "path too deep"); js_free(newv); return cur; }
     if (i >= path->n) { if (cur) js_free(cur); return newv; }
     key = path->items[i];
     if (!cur) cur = js_mk_null();
+    if (!cur) { jq_oom_events++; *rc = JQR_ERR; js_free(newv); return 0; }
     if (key->kind == JS_OBJ) {                           /* a slice of an array */
         const js_val *f = 0, *t = 0; long s, e, jj; js_val *sub, *r, *nc;
         for (jj = 0; jj < key->n; jj++) {
             if (key->klens[jj] == 5 && mm_same(key->keys[jj], "start", 5)) f = key->items[jj];
             if (key->klens[jj] == 3 && mm_same(key->keys[jj], "end", 3)) t = key->items[jj];
         }
-        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_arr(); }
+        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_arr(); if (!cur) { jq_oom_events++; *rc = JQR_ERR; js_free(newv); return 0; } }
         if (cur->kind != JS_ARR) { *rc = err_msg(rt, "Cannot update field at object index of array"); js_free(newv); return cur; }
         if (f && f->kind != JS_NUM) f = 0;
         if (t && t->kind != JS_NUM) t = 0;
+        { js_val *m = mine(cur); if (!m) { *rc = JQR_ERR; js_free(newv); return cur; } cur = m; }
         slice_bounds(cur->n, f, t, &s, &e);
         sub = js_mk_arr();
-        for (jj = s; jj < e; jj++) js_arr_push(sub, own(cur->items[jj]));
+        for (jj = s; jj < e; jj++) jq_push(sub, own(cur->items[jj]));
         r = jq_setp(rt, sub, path, i + 1, newv, rc);
-        if (*rc) { js_free(r); return cur; }
+        if (*rc || !r) { if (r) js_free(r); if (!*rc) *rc = JQR_ERR; return cur; }
         if (r->kind != JS_ARR) { *rc = err_msg(rt, "A slice of an array can only be assigned another array"); js_free(r); return cur; }
+        { js_val *m = mine(r); if (!m) { *rc = JQR_ERR; js_free(r); return cur; } r = m; }   /* its members move below */
         nc = js_mk_arr();
-        for (jj = 0; jj < s; jj++) js_arr_push(nc, cur->items[jj]);
-        for (jj = 0; jj < r->n; jj++) js_arr_push(nc, r->items[jj]);
-        for (jj = e; jj < cur->n; jj++) js_arr_push(nc, cur->items[jj]);
+        for (jj = 0; jj < s; jj++) jq_push(nc, cur->items[jj]);
+        for (jj = 0; jj < r->n; jj++) jq_push(nc, r->items[jj]);
+        for (jj = e; jj < cur->n; jj++) jq_push(nc, cur->items[jj]);
         for (jj = s; jj < e; jj++) js_free(cur->items[jj]);
         cur->n = 0; js_free(cur); r->n = 0; js_free(r);
+        if (!nc) *rc = JQR_ERR;                          /* the members were freed as they failed to move */
         return nc;
     }
     if (key->kind == JS_STR) {
         long at = -1;
         js_val *ch, *r;
-        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_obj(); }
+        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_obj(); if (!cur) { jq_oom_events++; *rc = JQR_ERR; js_free(newv); return 0; } }
         if (cur->kind != JS_OBJ) {
             char m[120];
             tx_snprintf(m, sizeof m, "Cannot index %s with \"%.60s\"", tname(cur), key->s);
             *rc = err_msg(rt, m); js_free(newv); return cur;
         }
+        { js_val *m = mine(cur); if (!m) { *rc = JQR_ERR; js_free(newv); return cur; } cur = m; }
         for (j = 0; j < cur->n; j++) if (cur->klens[j] == key->slen && mm_same(cur->keys[j], key->s, key->slen)) { at = j; break; }
         if (at >= 0) {
             ch = cur->items[at]; cur->items[at] = js_mk_null();
@@ -1340,14 +1489,14 @@ static js_val *jq_setp(jq_rt *rt, js_val *cur, const js_val *path, long i, js_va
             js_free(cur->items[at]); cur->items[at] = r;
         } else {
             r = jq_setp(rt, js_mk_null(), path, i + 1, newv, rc);
-            js_obj_setn(cur, key->s, key->slen, r);
+            jq_setn(cur, key->s, key->slen, r);
         }
         return cur;
     }
     if (key->kind == JS_NUM) {
         long k = key->num > 1e9 ? 1000000000L : (key->num < -1e9 ? -1000000000L : (long)key->num);
         js_val *ch, *r;
-        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_arr(); }
+        if (cur->kind == JS_NULL) { js_free(cur); cur = js_mk_arr(); if (!cur) { jq_oom_events++; *rc = JQR_ERR; js_free(newv); return 0; } }
         if (cur->kind != JS_ARR) {
             char m[120];
             tx_snprintf(m, sizeof m, "Cannot index %s with number", tname(cur));
@@ -1355,7 +1504,8 @@ static js_val *jq_setp(jq_rt *rt, js_val *cur, const js_val *path, long i, js_va
         }
         if (k < 0) { k += cur->n; if (k < 0) { *rc = err_msg(rt, "Out of bounds negative array index"); js_free(newv); return cur; } }
         if (k > 536870911) { *rc = err_msg(rt, "Array index too large"); js_free(newv); return cur; }
-        while (cur->n <= k) js_arr_push(cur, js_mk_null());
+        { js_val *m = mine(cur); if (!m) { *rc = JQR_ERR; js_free(newv); return cur; } cur = m; }
+        while (cur->n <= k) { long was = cur->n; jq_push(cur, js_mk_null()); if (cur->n == was) { *rc = JQR_ERR; js_free(newv); return cur; } }
         ch = cur->items[k]; cur->items[k] = js_mk_null();
         r = jq_setp(rt, ch, path, i + 1, newv, rc);
         js_free(cur->items[k]); cur->items[k] = r;
@@ -1372,8 +1522,14 @@ static js_val *jq_delp(jq_rt *rt, js_val *root, const js_val *path, long i, int 
     const js_val *key;
     long j;
     if (!root || root->kind == JS_NULL) return root;
+    if (i == 0 && path->n > JQ_VAL_DEPTH) { *rc = err_msg(rt, "path too deep"); return root; }
     if (i >= path->n) return root;
     key = path->items[i];
+    if (root->kind == JS_ARR || root->kind == JS_OBJ) {
+        js_val *m = mine(root);
+        if (!m) { *rc = JQR_ERR; return root; }
+        root = m;
+    }
     if (i == path->n - 1) {
         if (root->kind == JS_OBJ && key->kind == JS_STR) {
             for (j = 0; j < root->n; j++) if (root->klens[j] == key->slen && mm_same(root->keys[j], key->s, key->slen)) { js_obj_deln(root, key->s, key->slen); break; }
@@ -1551,6 +1707,7 @@ static int iter_value(jq_rt *rt, const js_val *tv, js_val *tp, jq_k *out) {
 static int cb_iter(jq_rt *rt, jq_k *k, const js_val *tv, js_val *tp) { return iter_value(rt, tv, tp, (jq_k *)k->r); }
 static int rec_walk(jq_rt *rt, const js_val *v, js_val *path, jq_k *out) {
     long i; int rc;
+    if (jq_stack_used(rt->stack_base) > rt->stack_budget) return err_msg(rt, "program too deep for the stack budget");
     rc = EMIT(rt, out, v, path);
     if (rc) return rc;
     if (v->kind == JS_ARR)
@@ -1618,8 +1775,10 @@ typedef struct { jn *n; jq_env *env; const js_val *v; jq_k *out; long flag; } jq
 static int ob_step(jq_rt *rt, jq_obctx *c, long i, const js_val *cur);
 static int cb_ob_val(jq_rt *rt, jq_k *k, const js_val *vv, js_val *vp) {
     jq_obctx *c = (jq_obctx *)k->p; const js_val *key = (const js_val *)k->q; js_val *nc;
-    nc = A(rt, own((const js_val *)k->s));
-    js_obj_putn(nc, key->s, key->slen, own(vv));
+    nc = mine(own((const js_val *)k->s));
+    if (!nc) return JQR_ERR;
+    A(rt, nc);
+    jq_putn(nc, key->s, key->slen, own(vv));
     return ob_step(rt, c, k->n + 2, nc);
 }
 static int cb_ob_key(jq_rt *rt, jq_k *k, const js_val *kv, js_val *kp) {
@@ -1729,15 +1888,17 @@ static js_val *delpaths_clone(jq_rt *rt, const js_val *v, const js_val *paths, i
     js_val *root = own(v);
     const js_val **ps = (const js_val **)mm_alloc((paths->n ? paths->n : 1) * (long)sizeof(js_val *));
     long i;
+    if (!root || !ps) { if (root) js_free(root); if (ps) mm_free(ps); rt->oom = 1; *rc = JQR_ERR; return 0; }
     for (i = 0; i < paths->n; i++) ps[i] = paths->items[i];
     if (paths->n > 1) {
         const js_val **tmp = (const js_val **)mm_alloc(paths->n * (long)sizeof(js_val *));
+        if (!tmp) { js_free(root); mm_free(ps); rt->oom = 1; *rc = JQR_ERR; return 0; }
         jq_msort(ps, tmp, paths->n, path_cmp_desc);
         mm_free(tmp);
     }
     for (i = 0; i < paths->n && !*rc; i++) {
         if (ps[i]->kind != JS_ARR) { *rc = err_msg(rt, "Path must be specified as an array"); break; }
-        if (ps[i]->n == 0) { js_free(root); root = js_mk_null(); continue; }
+        if (ps[i]->n == 0) { js_free(root); root = js_mk_null(); if (!root) { jq_oom_events++; *rc = JQR_ERR; break; } continue; }
         root = jq_delp(rt, root, ps[i], 0, rc);
     }
     mm_free(ps);
@@ -1748,6 +1909,7 @@ typedef struct { jn *n; jq_env *env; const js_val *v; jq_k *out; long flag; js_v
 static int asg_apply(jq_rt *rt, jq_asg *c, const js_val *rv) {
     js_val *root = own(c->v); long i; int rc = JQR_OK; js_val *dels = mk_arr(rt);
     int op = c->n->sub;
+    if (!root) return JQR_ERR;
     for (i = 0; i < c->paths->n && !rc; i++) {
         const js_val *p = c->paths->items[i], *cur, *nv = 0; int got = 1;
         rc = jq_getp(rt, root, p, 0, &cur);
@@ -1757,11 +1919,12 @@ static int asg_apply(jq_rt *rt, jq_asg *c, const js_val *rv) {
         else if (op == '?') nv = truthy(cur) ? cur : rv;
         else { rc = jq_arith(rt, op, cur, rv, &nv); if (rc) break; }
         if (!got) { arr_add(dels, p); continue; }
-        if (p->n == 0) { js_free(root); root = own(nv); continue; }
-        root = jq_setp(rt, root, p, 0, own(nv), &rc);
+        if (p->n == 0) { js_free(root); root = own(nv); if (!root) { rc = JQR_ERR; break; } continue; }
+        { js_val *cp = own(nv); if (!cp) { rc = JQR_ERR; break; } root = jq_setp(rt, root, p, 0, cp, &rc); }
+        if (!root && !rc) rc = JQR_ERR;
     }
     if (!rc && dels->n) { js_val *r2 = delpaths_clone(rt, root, dels, &rc); js_free(root); root = r2; }
-    if (rc) { js_free(root); return rc; }
+    if (rc) { if (root) js_free(root); return rc; }
     return EMIT(rt, c->out, A(rt, root), c->flag ? BADPATH : 0);
 }
 static int cb_asg_rhs(jq_rt *rt, jq_k *k, const js_val *rv, js_val *rp) { return asg_apply(rt, (jq_asg *)k->p, rv); }
@@ -1792,7 +1955,15 @@ static jq_env *env_find(jq_env *e, const char *name) {
     for (; e; e = e->next) if (strcmp(e->name, name) == 0) return e;
     return 0;
 }
+/* Every evaluation step goes through here, also the ones a continuation starts, so the stack is
+   measured whatever shape the program has. */
+static int ev_in(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k);
 static int ev(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k) {
+    if (jq_failed(rt)) return JQR_ERR;
+    if (jq_stack_used(rt->stack_base) > rt->stack_budget) return err_msg(rt, "program too deep for the stack budget");
+    return ev_in(rt, n, env, v, path, k);
+}
+static int ev_in(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path, jq_k *k) {
     jq_k kk; int rc;
     switch (n->op) {
     case Q_ID: return EMIT(rt, k, v, path);
@@ -1998,8 +2169,10 @@ static int rx_load(jq_rt *rt, const js_val *re, int icase, void **prog, void **w
     if (rt->rx_prog) { mm_free(rt->rx_prog); mm_free(rt->rx_work); mm_free(rt->rx_pat); rt->rx_prog = 0; rt->rx_work = 0; rt->rx_pat = 0; }
     pb.p = 0; pb.n = 0; pb.cap = 0;
     rx_prepare(re->s, re->slen, &pb);
+    if (pb.cap < 0) { rt->oom = 1; return JQR_ERR; }
     for (cap = 2048 + 96 * pb.n; cap <= (1L << 26); cap *= 2) {
         rt->rx_prog = mm_alloc(cap);
+        if (!rt->rx_prog) { jq_buf_free(&pb); rt->oom = 1; return JQR_ERR; }
         rc = rx_compile_ere(pb.p ? pb.p : "", pb.n, icase ? RX_ICASE : 0, rt->rx_prog, cap, err, sizeof err);
         if (rc != RX_E_NOMEM) break;
         mm_free(rt->rx_prog); rt->rx_prog = 0;
@@ -2013,7 +2186,12 @@ static int rx_load(jq_rt *rt, const js_val *re, int icase, void **prog, void **w
     }
     rt->rx_worksz = rx_work_size(rt->rx_prog);
     rt->rx_work = mm_alloc(rt->rx_worksz);
-    rt->rx_pat = (char *)mm_alloc(re->slen + 1); mm_copy(rt->rx_pat, re->slen + 1, re->s, re->slen);
+    rt->rx_pat = (char *)mm_alloc(re->slen + 1);
+    if (!rt->rx_work || !rt->rx_pat) {
+        mm_free(rt->rx_prog); mm_free(rt->rx_work); mm_free(rt->rx_pat); rt->rx_prog = 0; rt->rx_work = 0; rt->rx_pat = 0;
+        rt->oom = 1; return JQR_ERR;
+    }
+    mm_copy(rt->rx_pat, re->slen + 1, re->s, re->slen);
     rt->rx_patlen = re->slen; rt->rx_flags = icase;
     *prog = rt->rx_prog; *work = rt->rx_work; *worksz = rt->rx_worksz;
     return JQR_OK;
@@ -2049,15 +2227,15 @@ static int to_entries_val(jq_rt *rt, const js_val *v, const js_val **out) {
     if (v->kind == JS_OBJ) {
         for (i = 0; i < v->n; i++) {
             js_val *e = js_mk_obj();
-            js_obj_set(e, "key", js_mk_str(v->keys[i], v->klens[i]));
-            js_obj_set(e, "value", own(v->items[i]));
+            jq_set(e, "key", js_mk_str(v->keys[i], v->klens[i]));
+            jq_set(e, "value", own(v->items[i]));
             arr_add_new(r, e);
         }
     } else if (v->kind == JS_ARR) {
         for (i = 0; i < v->n; i++) {
             js_val *e = js_mk_obj();
-            js_obj_set(e, "key", js_mk_num((double)i));
-            js_obj_set(e, "value", own(v->items[i]));
+            jq_set(e, "key", js_mk_num((double)i));
+            jq_set(e, "value", own(v->items[i]));
             arr_add_new(r, e);
         }
     } else return err_one(rt, v, "has no keys");
@@ -2091,7 +2269,7 @@ static int from_entries_val(jq_rt *rt, const js_val *v, const js_val **out) {
         if (key->kind == JS_STR) ks = (js_val *)key;
         else if (key->kind == JS_NULL) ks = mk_str(rt, "null", 4);
         else ks = tojson_val(rt, key);
-        js_obj_putn(r, ks->s, ks->slen, own(val));
+        jq_putn(r, ks->s, ks->slen, own(val));
     }
     *out = r;
     return JQR_OK;
@@ -2179,6 +2357,7 @@ static int by_op(jq_rt *rt, jq_call *c, int which) {
     }
     n = v->n;
     kv = (jq_kv *)mm_alloc((n ? n : 1) * (long)sizeof(jq_kv));
+    if (!kv) { rt->oom = 1; return JQR_ERR; }
     for (i = 0; i < n; i++) {
         js_val *ka = mk_arr(rt);
         rc = collect(rt, c->n->list[0], c->env, v->items[i], ka);
@@ -2231,6 +2410,7 @@ typedef struct { jn *f; jq_env *env; jq_k *out; } jq_walk;
 static int cb_walk_collect(jq_rt *rt, jq_k *k, const js_val *v, js_val *p) { arr_add((js_val *)k->p, v); return JQR_OK; }
 static int walk_rec(jq_rt *rt, jn *f, jq_env *env, const js_val *v, jq_k *out) {
     const js_val *nv = v; long i; int rc;
+    if (jq_stack_used(rt->stack_base) > rt->stack_budget) return err_msg(rt, "program too deep for the stack budget");
     if (v->kind == JS_ARR) {
         js_val *r = mk_arr(rt); jq_k kk;
         for (i = 0; i < v->n; i++) {
@@ -2246,7 +2426,7 @@ static int walk_rec(jq_rt *rt, jn *f, jq_env *env, const js_val *v, jq_k *out) {
             kk.fn = cb_walk_collect; kk.p = tmp;
             rc = walk_rec(rt, f, env, v->items[i], &kk);
             if (rc) return rc;
-            if (tmp->n) js_obj_setn(r, v->keys[i], v->klens[i], own(tmp->items[0]));
+            if (tmp->n) jq_setn(r, v->keys[i], v->klens[i], own(tmp->items[0]));
         }
         nv = r;
     }
@@ -2311,7 +2491,7 @@ static int ev_call(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path,
             rc = first_out(rt, n->list[0], env, v->items[i], &o, &got);
             if (rc) return rc;
             if (!got) continue;
-            if (v->kind == JS_ARR) arr_add(r, o); else js_obj_setn(r, v->keys[i], v->klens[i], own(o));
+            if (v->kind == JS_ARR) arr_add(r, o); else jq_setn(r, v->keys[i], v->klens[i], own(o));
         }
         return EMIT(rt, k, r, np(path));
     }
@@ -2395,20 +2575,22 @@ static int ev_call(jq_rt *rt, jn *n, jq_env *env, const js_val *v, js_val *path,
     return call_args(rt, &c, 0);
 }
 
-static int contains_val(const js_val *a, const js_val *b) {
+static int contains_val(const js_val *a, const js_val *b, int depth) {
     long i, j;
+    if (a == b && a->kind >= JS_ARR) return 1;
+    if (depth > JQ_VAL_DEPTH) { jq_deep_events++; return 0; }
     if (a->kind == JS_OBJ && b->kind == JS_OBJ) {
         for (i = 0; i < b->n; i++) {
             int has; const js_val *x = getkey(a, "", &has); (void)x;
             for (j = 0; j < a->n; j++) if (a->klens[j] == b->klens[i] && mm_same(a->keys[j], b->keys[i], b->klens[i])) break;
-            if (j >= a->n || !contains_val(a->items[j], b->items[i])) return 0;
+            if (j >= a->n || !contains_val(a->items[j], b->items[i], depth + 1)) return 0;
         }
         return 1;
     }
     if (a->kind == JS_ARR && b->kind == JS_ARR) {
         for (i = 0; i < b->n; i++) {
             int ok = 0;
-            for (j = 0; j < a->n && !ok; j++) ok = contains_val(a->items[j], b->items[i]);
+            for (j = 0; j < a->n && !ok; j++) ok = contains_val(a->items[j], b->items[i], depth + 1);
             if (!ok) return 0;
         }
         return 1;
@@ -2448,7 +2630,7 @@ static int bval(jq_rt *rt, jq_call *c) {
     case B_keys_0: case B_keys_unsorted_0: {
         js_val *r = mk_arr(rt);
         if (v->kind == JS_OBJ) {
-            if (c->n->sub == B_keys_0) { long *ix = jq_sorted_keys(v); for (i = 0; i < v->n; i++) arr_add_new(r, js_mk_str(v->keys[ix[i]], v->klens[ix[i]])); mm_free(ix); }
+            if (c->n->sub == B_keys_0) { long *ix = jq_sorted_keys(v); for (i = 0; i < v->n; i++) { long kx = JQ_KIX(ix, v, i); arr_add_new(r, js_mk_str(v->keys[kx], v->klens[kx])); } mm_free(ix); }
             else for (i = 0; i < v->n; i++) arr_add_new(r, js_mk_str(v->keys[i], v->klens[i]));
         } else if (v->kind == JS_ARR) { for (i = 0; i < v->n; i++) arr_add_new(r, js_mk_num((double)i)); }
         else return err_one(rt, v, "has no keys");
@@ -2471,6 +2653,7 @@ static int bval(jq_rt *rt, jq_call *c) {
         if (v->kind == JS_STR) {
             jq_buf b; long st; b.p = 0; b.n = 0; b.cap = 0;
             { long *offs = (long *)mm_alloc((v->slen + 1) * (long)sizeof(long)), cnt = 0, p = 0;
+              if (!offs) { rt->oom = 1; return JQR_ERR; }
               while (p < v->slen) { offs[cnt++] = p; u8get(v->s, v->slen, &p); }
               offs[cnt] = v->slen;
               for (i = cnt - 1; i >= 0; i--) { st = offs[i]; jb_put(&b, v->s + st, offs[i + 1] - st); }
@@ -2485,6 +2668,7 @@ static int bval(jq_rt *rt, jq_call *c) {
         js_val *r = mk_arr(rt); const js_val **ps;
         if (v->kind != JS_ARR) return err_one(rt, v, "cannot be sorted, as it is not an array");
         ps = (const js_val **)mm_alloc((v->n ? v->n : 1) * (long)sizeof(js_val *));
+        if (!ps) { rt->oom = 1; return JQR_ERR; }
         for (i = 0; i < v->n; i++) ps[i] = v->items[i];
         jq_sort_ptrs(ps, v->n);
         for (i = 0; i < v->n; i++) if (c->n->sub == B_sort_0 || i == 0 || jq_cmp(ps[i], ps[i - 1]) != 0) arr_add(r, ps[i]);
@@ -2662,7 +2846,7 @@ static int bval(jq_rt *rt, jq_call *c) {
     case B_contains_1: case B_inside_1: {
         const js_val *x = c->n->sub == B_contains_1 ? v : a0, *y = c->n->sub == B_contains_1 ? a0 : v;
         if (jq_rank(x) != jq_rank(y) && !((x->kind == JS_BOOL) && (y->kind == JS_BOOL))) return err_binop(rt, x, y, "cannot have their containment checked");
-        return out1(rt, c, mk_bool(rt, contains_val(x, y)));
+        return out1(rt, c, mk_bool(rt, contains_val(x, y, 0)));
     }
     case B_startswith_1: case B_endswith_1: {
         int sw = c->n->sub == B_startswith_1;
@@ -2755,9 +2939,10 @@ static int bval(jq_rt *rt, jq_call *c) {
         js_val *root; int rc2 = JQR_OK;
         if (a0->kind != JS_ARR) return err_msg(rt, "Path must be specified as an array");
         root = own(v);
+        if (!root) return JQR_ERR;
         if (a0->n == 0) { js_free(root); return out1(rt, c, a1); }
-        root = jq_setp(rt, root, a0, 0, own(a1), &rc2);
-        if (rc2) { js_free(root); return rc2; }
+        { js_val *cp = own(a1); if (!cp) { js_free(root); return JQR_ERR; } root = jq_setp(rt, root, a0, 0, cp, &rc2); }
+        if (rc2) { if (root) js_free(root); return rc2; }
         return out1(rt, c, A(rt, root));
     }
     case B_delpaths_1: {
@@ -2777,9 +2962,10 @@ typedef int (*jq_out_fn)(void *ctx, const js_val *out);
 void jq_free(jq_prog *prog);
 jq_prog *jq_compile(const char *src, long len, char *err, long errcap) {
     jq_ps ps; jq_prog *prog; jn *root;
-    ps.s = src; ps.n = len; ps.i = 0; ps.err = err; ps.errcap = errcap; ps.failed = 0; ps.nodes = 0;
+    ps.s = src; ps.n = len; ps.i = 0; ps.err = err; ps.errcap = errcap; ps.failed = 0; ps.nodes = 0; ps.stack_base = (const char *)&ps;
     if (err && errcap > 0) err[0] = 0;
     prog = (jq_prog *)mm_zalloc((long)sizeof(jq_prog));
+    if (!prog) { if (err && errcap > 0) tx_snprintf(err, (size_t)errcap, "out of memory"); return 0; }
     ws(&ps);
     if (ps.i >= ps.n) root = nn(&ps, Q_ID);
     else {
@@ -2791,6 +2977,7 @@ jq_prog *jq_compile(const char *src, long len, char *err, long errcap) {
     prog->root = root;
     return prog;
 }
+void jq_set_stack_budget(jq_prog *prog, long bytes) { if (prog) prog->stack_budget = bytes; }
 void jq_free(jq_prog *prog) {
     jn *n, *nx; jq_env *e, *en;
     if (!prog) return;
@@ -2807,14 +2994,17 @@ void jq_free(jq_prog *prog) {
 int jq_bind(jq_prog *prog, const char *name, const js_val *val) {
     jq_env *e = (jq_env *)mm_zalloc((long)sizeof(jq_env)); long l = (long)strlen(name);
     char *nm = (char *)mm_alloc(l + 1);
+    js_val *cv = js_clone(val);
+    if (!e || !nm || !cv) { if (e) mm_free(e); if (nm) mm_free(nm); if (cv) js_free(cv); return -ENOMEM; }
     mm_copy(nm, l + 1, name, l + 1);
-    e->name = nm; e->val = js_clone(val); e->next = prog->globals;
+    e->name = nm; e->val = cv; e->next = prog->globals;
     prog->globals = e;
     return 0;
 }
 typedef struct { jq_out_fn fn; void *ctx; } jq_final;
 static int cb_final(jq_rt *rt, jq_k *k, const js_val *v, js_val *path) {
     jq_final *f = (jq_final *)k->p;
+    if (jq_failed(rt)) return JQR_ERR;         /* nothing built after a failed allocation goes out */
     if (f->fn(f->ctx, v)) { rt->stopid = -2; return JQR_STOP; }
     return JQR_OK;
 }
@@ -2822,7 +3012,22 @@ int jq_run(jq_prog *prog, const js_val *input, jq_out_fn fn, void *ctx, char *er
     jq_rt rt; jq_k kk; jq_final f; int rc; long i;
     mm_fill(&rt, (long)sizeof rt, 0, (long)sizeof rt);
     rt.prog = prog;
-    rt.vnull = A(&rt, js_mk_null()); rt.vtrue = A(&rt, js_mk_bool(1)); rt.vfalse = A(&rt, js_mk_bool(0));
+    rt.stack_base = (const char *)&rt;
+    rt.oom0 = jq_oom_events; rt.deep0 = jq_deep_events;
+    rt.stack_budget = prog->stack_budget > 0 ? prog->stack_budget : JQ_STACK_DEFAULT;
+    if (err && errcap > 0) err[0] = 0;
+    if (st) { st->halted = 0; st->code = 0; }
+    {
+        js_val *z = js_mk_null(), *t = js_mk_bool(1), *fl = js_mk_bool(0);
+        js_val **ar = (js_val **)mm_alloc(1024 * (long)sizeof(js_val *));
+        if (!z || !t || !fl || !ar) {
+            if (z) js_free(z); if (t) js_free(t); if (fl) js_free(fl); if (ar) mm_free(ar);
+            if (err && errcap > 0) tx_snprintf(err, (size_t)errcap, "out of memory");
+            return JQ_E_RUNTIME;
+        }
+        rt.arena = ar; rt.acap = 1024;
+        rt.vnull = A(&rt, z); rt.vtrue = A(&rt, t); rt.vfalse = A(&rt, fl);
+    }
     f.fn = fn; f.ctx = ctx;
     kk.fn = cb_final; kk.p = &f;
     if (st) { st->halted = 0; st->code = 0; }
@@ -2846,6 +3051,7 @@ int jq_run(jq_prog *prog, const js_val *input, jq_out_fn fn, void *ctx, char *er
         }
         rc = JQ_E_RUNTIME;
     }
+    if (jq_failed(&rt)) { if (err && errcap > 0) tx_snprintf(err, (size_t)errcap, "%s", jq_deep_events != rt.deep0 ? "value nested too deeply" : "out of memory"); rc = JQ_E_RUNTIME; }
     for (i = 0; i < rt.an; i++) js_free(rt.arena[i]);
     if (rt.arena) mm_free(rt.arena);
     if (rt.rx_prog) { mm_free(rt.rx_prog); mm_free(rt.rx_work); mm_free(rt.rx_pat); }

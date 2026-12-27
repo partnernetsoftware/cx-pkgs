@@ -8,6 +8,7 @@ no third-party code. Written for MiniCon's GUI (icons, screenshots; plan gap G10
 | `png_info(in, n, &img)` | header only: `w`, `h`, `depth`, `ctype`, `interlace`; `img.px` stays 0 |
 | `png_decode(in, n, PNG_RGBA8, &img)` | pixels as 8-bit RGBA, `img.stride = w * 4`; free with `png_free(&img)` |
 | `png_decode(in, n, PNG_RGBA16, &img)` | pixels as 4 `unsigned short` per pixel in host order, `img.stride = w * 8` |
+| `png_decode_max(in, n, fmt, max_pixels, &img)` | as `png_decode`, with the caller's cap on width x height: over it, `-E2BIG` before any buffer is allocated. Use it for pictures from strangers: the built-in cap of 2^28 pixels lets a file of one megabyte ask for gigabytes |
 | `png_encode(rows, w, h, stride, &opts, &out, &outlen)` | rows in PNG sample layout for `opts.ctype`/`opts.depth` (sub-byte packed MSB first, 16-bit big-endian), optional `plte`/`trns`, `interlace` 0 or 1, `filter` 0-4 or `PNG_FILTER_AUTO`; free `out` with `mm_free` |
 | `png_encode_rgba8(px, w, h, stride, &out, &outlen)` | 8-bit RGBA in, color type 6 out, adaptive filters |
 

@@ -2,6 +2,7 @@
 #pragma cx use mem.heap
 #pragma cx use mem.bytes
 #pragma cx use text.num
+#pragma cx use sys.syscall
 /* pkgs/json/json.cx -- the JSON package: strict RFC 8259 parser to a tree, emitter and builders.
    js_parse(text, len, err, errcap): the root value, or 0 with "offset N: reason" in ERR
    (ERR may be 0). Rejects trailing garbage, bad numbers (leading zeros, "1.", ".5", "+1"),
@@ -10,7 +11,9 @@
    gives the byte length, which may include embedded NUL from \u0000).
    Duplicate keys: js_parse folds them like JSON.parse: the later value, the first position
    ({"z":1,"a":2,"z":9} -> z=9, a=2 in that order), at every nesting level, so a parsed tree never holds a
-   repeated key (the fold scans the members already read: linear per key). js_parse_keepdup takes the same
+   repeated key (small objects scan the members already read; from JS_IDX_MIN members on the parser keeps a
+   hash index of the open object, keyed with a random value per parse, so reading stays linear in the input
+   whatever the keys are). js_parse_keepdup takes the same
    arguments and keeps every repeated member in order, for callers that need a lossless round trip.
    Editing (object members; js_obj_* are below next to the builders):
      js_obj_set   DOM construction: always appends, a repeated key is appended, nothing is replaced
@@ -47,11 +50,66 @@ typedef struct js_val {
     struct js_val **items;
     char **keys;
     long *klens;
+    long refs;                        /* owners besides the first (js_share); 0 for a node with one owner */
 } js_val;
 typedef struct {
     const char *p; long n; long i; int depth; char *err; long errcap; int failed; int keepdup;
     int numtext; int max_depth; long max_nodes; long nodes;
+    /* key index of the object open at each depth (fold mode only): slot = member index + 1, 0 = empty */
+    unsigned long seed;
+    int ilong, ireseeds;
+    js_val *iown[JS_MAXDEPTH + 1];
+    long *itab[JS_MAXDEPTH + 1];
+    long icap[JS_MAXDEPTH + 1];
 } js_ps;
+enum { JS_IDX_MIN = 16, JS_IDX_RUN = 96, JS_IDX_RESEEDS = 16 };
+
+static unsigned long js_khash(const char *s, long n, unsigned long seed) {
+    unsigned long h = seed ^ ((unsigned long)n * 0x9E3779B97F4A7C15UL), w = 0;
+    long i;
+    int k = 0;
+    for (i = 0; i < n; i++) {
+        w |= (unsigned long)(unsigned char)s[i] << (8 * k);
+        if (++k == 8) { h = (h ^ w) * 0xFF51AFD7ED558CCDUL; h ^= h >> 29; w = 0; k = 0; }
+    }
+    h = (h ^ w ^ ((unsigned long)k << 56)) * 0xC4CEB9FE1A85EC53UL;
+    h ^= h >> 32;
+    h *= 0xFF51AFD7ED558CCDUL;
+    h ^= h >> 29;
+    return h;
+}
+
+/* The slot of KEY in the index of C at depth D: the slot that holds it, or the empty slot where it goes. */
+static long js_islot(js_ps *ps, int d, js_val *c, const char *key, long klen) {
+    long mask = ps->icap[d] - 1, at = (long)(js_khash(key, klen, ps->seed) & (unsigned long)mask);
+    long probes = 0;
+    for (;;) {
+        long q = ps->itab[d][at] - 1;
+        if (q < 0) return at;
+        if (c->klens[q] == klen && mm_same(c->keys[q], key, klen)) return at;
+        at = (at + 1) & mask;
+        /* a table at most half full does not give such runs by chance: the keys were made for this seed */
+        if (++probes == JS_IDX_RUN) ps->ilong = 1;
+    }
+}
+
+/* Make the index of C (open at depth D) hold all its members with room for more. 0, or -1 without memory:
+   the caller then scans, which is slow and still right. */
+static int js_ibuild(js_ps *ps, int d, js_val *c) {
+    long need = 64, q;
+    while (need < c->n * 4) need *= 2;
+    if (ps->iown[d] == c && ps->icap[d] >= need) return 0;
+    if (ps->icap[d] < need) {
+        long *nt = (long *)mm_grow(ps->itab[d], need * (long)sizeof(long));
+        if (!nt) { ps->iown[d] = 0; return -1; }
+        ps->itab[d] = nt;
+        ps->icap[d] = need;
+    }
+    for (q = 0; q < ps->icap[d]; q++) ps->itab[d][q] = 0;
+    for (q = 0; q < c->n; q++) ps->itab[d][js_islot(ps, d, c, c->keys[q], c->klens[q])] = q + 1;
+    ps->iown[d] = c;
+    return 0;
+}
 
 static void js_seterr(js_ps *ps, long off, const char *msg) {
     char num[24]; int k = 0; long w = 0, v = off; const char *pre = "offset ";
@@ -94,15 +152,34 @@ static js_val *js_node(js_ps *ps, int kind) {
     v->kind = kind;
     return v;
 }
+/* Shared values (opt in).  js_share(v) gives V one more owner and returns it; each owner calls js_free once
+   and the last call frees.  A shared node must not be edited: js_unshare(v) hands the caller's share back for a
+   node only the caller owns (V itself, or a copy of its top level whose members are shared), or returns 0
+   without memory and leaves V as it was.  Edit from the root down, unsharing each node on the way.  The count
+   is not atomic: one thread at a time may use values that share nodes.  js_clone never shares. */
+js_val *js_share(js_val *v) { if (v) v->refs++; return v; }
+/* No recursion, however deep the tree: a node being freed keeps the way back to its parent in its (unused)
+   string field while its members go first. */
 void js_free(js_val *v) {
-    long i;
+    js_val *root = v, *up;
     if (!v) return;
-    for (i = 0; i < v->n; i++) {
-        if (v->items) js_free(v->items[i]);
-        if (v->keys) mm_free(v->keys[i]);
+    if (v->refs > 0) { v->refs--; return; }
+    for (;;) {
+        while (v->n > 0) {
+            long i = --v->n;
+            js_val *c = v->items ? v->items[i] : 0;
+            if (v->keys) mm_free(v->keys[i]);
+            if (!c) continue;
+            if (c->refs > 0) { c->refs--; continue; }
+            if (c->n > 0) { mm_free(c->s); c->s = (char *)v; v = c; continue; }
+            mm_free(c->items); mm_free(c->keys); mm_free(c->klens); mm_free(c->s); mm_free(c);
+        }
+        up = v == root ? 0 : (js_val *)v->s;
+        if (v == root) mm_free(v->s);
+        mm_free(v->items); mm_free(v->keys); mm_free(v->klens); mm_free(v);
+        if (!up) return;
+        v = up;
     }
-    mm_free(v->items); mm_free(v->keys); mm_free(v->klens); mm_free(v->s);
-    mm_free(v);
 }
 static int js_hex4(js_ps *ps, long at, unsigned *out) {
     unsigned u = 0; int k;
@@ -218,14 +295,29 @@ static js_val *js_number(js_ps *ps) {
     return end < 0 ? 0 : js_number_node(ps, end);
 }
 static int js_push(js_ps *ps, js_val *c, js_val *x, char *key, long klen) {
+    long islot = -1;
+    int idepth = 0;
     if (c->kind == JS_OBJ && !ps->keepdup) {
         /* JSON.parse folding: a repeated key keeps its first position and takes the later value */
         long q;
-        for (q = 0; q < c->n; q++)
-            if (c->klens[q] == klen && mm_same(c->keys[q], key, klen)) {
+        int d = ps->depth;
+
+        if (c->n >= JS_IDX_MIN && d >= 0 && d <= JS_MAXDEPTH
+            && (ps->iown[d] == c && c->n * 2 < ps->icap[d] ? 0 : js_ibuild(ps, d, c)) == 0) {
+            islot = js_islot(ps, d, c, key, klen);
+            q = ps->itab[d][islot] - 1;
+            if (q >= 0) {
                 js_free(c->items[q]); c->items[q] = x; mm_free(key);
                 return 0;
             }
+            idepth = d;
+        } else {
+            for (q = 0; q < c->n; q++)
+                if (c->klens[q] == klen && mm_same(c->keys[q], key, klen)) {
+                    js_free(c->items[q]); c->items[q] = x; mm_free(key);
+                    return 0;
+                }
+        }
     }
     if (c->n == c->cap) {
         long nc = c->cap ? c->cap * 2 : 4;
@@ -245,7 +337,19 @@ static int js_push(js_ps *ps, js_val *c, js_val *x, char *key, long klen) {
     }
     c->items[c->n] = x;
     if (c->kind == JS_OBJ) { c->keys[c->n] = key; c->klens[c->n] = klen; }
+    if (islot >= 0) ps->itab[idepth][islot] = c->n + 1;
     c->n++;
+    if (ps->ilong) {
+        /* take another seed and let every open object build its index again; a few times at most, so the
+           work stays bounded even without a random source */
+        ps->ilong = 0;
+        if (ps->ireseeds < JS_IDX_RESEEDS) {
+            int d;
+            ps->ireseeds++;
+            ps->seed = js_khash((const char *)&ps->seed, (long)sizeof ps->seed, ps->seed + 0x9E3779B97F4A7C15UL);
+            for (d = 0; d <= JS_MAXDEPTH; d++) ps->iown[d] = 0;
+        }
+    }
     return 0;
 }
 static int js_lit(js_ps *ps, const char *w) {
@@ -315,7 +419,14 @@ js_val *js_parse_ex(const char *text, long len, int flags, int max_depth, long m
     ps.max_nodes = max_nodes; ps.nodes = 0;
     if (err && errcap > 0) err[0] = 0;
     if (!text || len < 0) { js_seterr(&ps, 0, "bad arguments"); return 0; }
-    v = js_value(&ps);
+    {
+        int d;
+        for (d = 0; d <= JS_MAXDEPTH; d++) { ps.iown[d] = 0; ps.itab[d] = 0; ps.icap[d] = 0; }
+        ps.ilong = 0; ps.ireseeds = 0;
+        if (sy_random(&ps.seed, (long)sizeof ps.seed) != 0) ps.seed = (unsigned long)(void *)&ps ^ 0x2545F4914F6CDD1DUL;
+        v = js_value(&ps);
+        for (d = 0; d <= JS_MAXDEPTH; d++) if (ps.itab[d]) mm_free(ps.itab[d]);
+    }
     if (!v) return 0;
     js_ws(&ps);
     if (ps.i != ps.n) { js_seterr(&ps, ps.i, "trailing garbage"); js_free(v); return 0; }
@@ -630,9 +741,10 @@ int js_arr_push(js_val *a, js_val *child) {
    freed, nothing leaks). Object member order and repeated keys, array order, strings with embedded NUL (slen
    bytes) and number bit patterns (-0, NaN payload) are kept. The clone shares no node and no byte with V:
    free either tree first, then the other. Pair it with js_free. */
-js_val *js_clone(const js_val *v) {
+enum { JS_CLONE_DEPTH = 10000 };     /* deeper trees are refused like a failed allocation, not recursed into */
+static js_val *js_clone_at(const js_val *v, int depth) {
     js_val *r; long i;
-    if (!v) return 0;
+    if (!v || depth > JS_CLONE_DEPTH) return 0;
     r = js_mk(v->kind);
     if (!r) return 0;
     r->b = v->b; r->num = v->num;
@@ -643,11 +755,31 @@ js_val *js_clone(const js_val *v) {
     }
     for (i = 0; i < v->n; i++) {
         js_val *c; int e;
-        c = js_clone(v->items[i]);
+        c = js_clone_at(v->items[i], depth + 1);
         if (!c) { js_free(r); return 0; }
         e = v->kind == JS_OBJ ? js_obj_setn(r, v->keys[i], v->klens[i], c) : js_arr_push(r, c);
         if (e) { js_free(c); js_free(r); return 0; }
     }
+    return r;
+}
+js_val *js_clone(const js_val *v) { return js_clone_at(v, 0); }
+js_val *js_unshare(js_val *v) {
+    js_val *r; long i;
+    if (!v || v->refs == 0) return v;
+    r = js_mk(v->kind);
+    if (!r) return 0;
+    r->b = v->b; r->num = v->num;
+    if (v->s) {
+        r->s = (char *)mm_alloc(v->slen + 1);
+        if (!r->s || (v->slen > 0 && mm_copy(r->s, v->slen + 1, v->s, v->slen))) { js_free(r); return 0; }
+        r->s[v->slen] = 0; r->slen = v->slen;
+    }
+    for (i = 0; i < v->n; i++) {
+        js_val *c = js_share(v->items[i]);
+        int e = v->kind == JS_OBJ ? js_obj_setn(r, v->keys[i], v->klens[i], c) : js_arr_push(r, c);
+        if (e) { js_free(c); js_free(r); return 0; }
+    }
+    v->refs--;
     return r;
 }
 /* ---- editing: js_obj_put / js_obj_del, folding parse, tree sanity check ----
