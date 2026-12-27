@@ -103,7 +103,13 @@ that way as on a fresh start.
 `lk_axioms_of` follows the statement and the proof or value of the name and
 of everything they mention. A number literal counts as a use of `Nat`; a
 use of division, remainder, gcd or shifting right, where those are computed
-on numbers, counts as a use of the theorems that allowed it.
+on numbers, counts as a use of the theorems that allowed it. When the checker
+was opened with strict = 0, a function that was computed on numbers without
+a check of its definition (`Nat.land`, `lor`, `xor`, `log2` always; division,
+remainder and gcd while their theorems are not there) is an assumption of
+every declaration that reaches it: it is listed as
+`Nat.land (computed, taken on trust)` and counted. With strict = 1, the
+default of `lean-check`, nothing is computed that way.
 
 ## What is checked
 
