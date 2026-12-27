@@ -44,6 +44,10 @@ typedef struct {
     unsigned char app_buf[HC_TLS_REC_CAP];
     long app_off;
     long app_len;
+    /* TLS 1.3 messages after the handshake, which may span records */
+    unsigned char ph_hdr[4];
+    int ph_n;           /* header bytes held */
+    long ph_left;       /* body bytes of an ignored message still to come */
 } HcTlsConn;
 
 static void hct_set_err(char *err, long cap, const char *msg) {
@@ -504,6 +508,8 @@ static int hct_handshake(HcTlsConn *tc, int fd, const cs_x509_identity *peer, lo
     if (r != HC_OK) { rc = r; goto cleanup; }
     if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
 
+    tc->ph_n = 0;
+    tc->ph_left = 0;
     tc->connected = 1;
     rc = HC_OK;
     goto cleanup;
@@ -617,6 +623,45 @@ static int hct_open(HcTlsConn *tc, const unsigned char *rec, long rlen, unsigned
     return cs_tls13_record_open(&tc->cl.ap_read, rec, rlen, out, cap, outn, inner);
 }
 
+/* The next generation of the keys of one direction (RFC 8446 7.2). */
+static int hct_rekey(unsigned char *secret, int suite, cs_tls13_keys *k) {
+    unsigned char next[CS_TLS13_HASH];
+    int r = cs_tls13_traffic_secret_update(secret, next);
+    if (!r) r = cs_tls13_traffic_keys(next, suite, k);
+    if (!r) memcpy(secret, next, CS_TLS13_HASH);
+    cs_ct_wipe(next, (long)sizeof next);
+    return r;
+}
+
+/* Handshake bytes P[0..N) that arrived after a TLS 1.3 handshake.  A KeyUpdate changes the keys we
+ * read with; other messages are ignored.  Returns the length of a record put in OUT (CAP at least 64)
+ * to send before anything else (the peer asked us to change our keys too), 0 for none, or -1. */
+static long hct_post_handshake(HcTlsConn *tc, const unsigned char *p, long n, unsigned char *out, long cap) {
+    long i = 0, send = 0;
+    while (i < n) {
+        if (tc->ph_left > 0) {
+            long k = n - i < tc->ph_left ? n - i : tc->ph_left;
+            tc->ph_left -= k;
+            i += k;
+            continue;
+        }
+        tc->ph_hdr[tc->ph_n++] = p[i++];
+        if (tc->ph_n < 4) continue;
+        tc->ph_n = 0;
+        long len = ((long)tc->ph_hdr[1] << 16) | ((long)tc->ph_hdr[2] << 8) | tc->ph_hdr[3];
+        if (tc->ph_hdr[0] != 24) { tc->ph_left = len; continue; }
+        /* KeyUpdate: one byte, and nothing may follow it under the old keys (5.1) */
+        if (len != 1 || i + 1 != n || p[i] > 1) return -1;
+        if (hct_rekey(tc->cl.s_ap, tc->cl.suite, &tc->cl.ap_read)) return -1;
+        if (p[i++] == 1) {
+            static const unsigned char update[5] = {24, 0, 0, 1, 0};
+            send = cs_tls13_record_seal(&tc->cl.ap_write, 22, update, 5, out, cap);
+            if (send < 0 || hct_rekey(tc->cl.c_ap, tc->cl.suite, &tc->cl.ap_write)) return -1;
+        }
+    }
+    return send;
+}
+
 /* The negotiated protocol version: 0x0304 (TLS 1.3), 0x0303 (TLS 1.2), or 0 before a handshake. */
 int hc_tls_version(const HcTlsConn *tc) {
     if (!tc || !tc->connected) return 0;
@@ -723,7 +768,13 @@ long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeou
             if (outn >= 2 && tc->app_buf[1] == 0) { tc->notified = 1; return 0; }
             return HC_ETLS;
         }
-        /* Post-handshake messages (NewSessionTicket, etc.): ignore and read next record. */
+        /* Post-handshake messages: KeyUpdate acted on, the rest (NewSessionTicket) ignored. */
+        if (inner == 22) {
+            unsigned char reply[64];
+            long m = hct_post_handshake(tc, tc->app_buf, outn, reply, (long)sizeof reply);
+            if (m < 0) { mm_free(rec); return HC_ETLS; }
+            if (m > 0 && sy_send_all(tc->fd, reply, m) != 0) { mm_free(rec); return HC_EIO; }
+        }
     }
 }
 
@@ -923,6 +974,12 @@ long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b) {
             cs_tls12_client_post_handshake(tc->app_buf, plain);   /* renegotiation: refused */
             result = HC_ETLS_RENEG;
             break;
+        }
+        if (inner == 22) {
+            unsigned char reply[64];
+            long m = hct_post_handshake(tc, tc->app_buf, plain, reply, (long)sizeof reply);
+            if (m < 0) { result = HC_ETLS; break; }
+            if (m > 0 && (rc = hct_app_send(tc->fd, reply, m, b)) != HC_OK) { result = rc; break; }
         }
         if (inner == 21) {
             result = plain >= 2 && tc->app_buf[1] == 0 ? 0 : HC_ETLS;
