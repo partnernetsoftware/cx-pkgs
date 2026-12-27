@@ -181,13 +181,18 @@ Stated plainly, because a checker is only worth what it refuses:
    allow more where the stack is larger, and `lean-check` takes 6000 KB
    unless told otherwise), universe levels nested 2000 deep, names of 1000
    parts, number literals of 200,000 digits, 256 MB of numbers computed in
-   one declaration, a step budget and a term budget. There is no separate
+   one declaration, a step budget and a term budget (200 million terms
+   alive at once, about 6 GB; all of mathlib needs 116 million). There is no separate
    limit on recursion depth any more: the stack is the limit. Lean's `Init`
    and `Std` need about 0.9 MB of stack with the default back end and
    1.5 MB with the Tape back end, so they cannot be checked on a 1 MB stack
    yet. Proofs whose terms are a million applications deep need hundreds of
    megabytes of stack (`ulimit -s unlimited` and `--stack-kb`); the checker
    would have to run on a stack of its own to do that everywhere.
+   A closed arithmetic term is computed on numbers wherever it is
+   compared; a term with a variable in it is unfolded by the rules, and a
+   short file can make that long. The budgets end it with a refusal;
+   `lk_limits` sets smaller ones for input that is not trusted to be small.
 3. The certificate for division, remainder and gcd is a proof in the file,
    not a comparison of definitions: computing `7 / 2` to `3` is then a
    conversion backed by a proved equation. This keeps every model of the
@@ -212,8 +217,9 @@ Stated plainly, because a checker is only worth what it refuses:
    the type, which the reference does not compare (it counts them itself)
    and this checker requires to agree.
    The reference checker accepts the same whole-mathlib export; it needs
-   12 minutes and 4.7 GB on one core where this checker needs 43 minutes
-   and 7.8 GB.
+   12 minutes and 4.7 GB on one core where this checker, built with cx,
+   needs 25 to 30 minutes and 7.0 GB (12 minutes when the same source is
+   built with gcc -O2: half of the time is the code the cx back end makes).
 5. The public collection leanprover/lean-kernel-arena (files that a checker
    must refuse, among them the known faults of many checkers, and files it
    must accept), used at development time only. 177 of its 184 cases could
@@ -245,10 +251,11 @@ default mode (no arithmetic on trust), `--stack-kb 6000`:
 
 | Library | Export | Declarations | Theorems | Inductive groups | Time | Peak memory |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Init` | 369 MB, 6.9 million lines | 62,454 | 44,311 | 613 | 54 to 90 s | about 0.9 GB |
-| `Std` (contains `Init`) | 606 MB, 10.9 million lines | 103,111 | 71,417 | 1,043 | 84 to 160 s | about 1.0 GB |
+| `Init` | 369 MB, 6.9 million lines | 62,454 | 44,311 | 613 | 36 to 40 s | about 0.75 GB |
+| `Std` (contains `Init`) | 606 MB, 10.9 million lines | 103,111 | 71,417 | 1,043 | 53 to 58 s | about 0.9 GB |
 
-The two times are the same build on two cloud hosts of different speed.
+The two times are two runs on the same cloud host (50 s and 87 to 104 s
+before the change described under mathlib below).
 
 Both are accepted whole, with every inductive group rebuilt and eleven
 arithmetic functions checked before use.
@@ -260,7 +267,10 @@ the cases and comparisons above are for.
 Mathlib (the release for the same toolchain, 9,211 modules, exported whole
 with everything it imports: 6.2 GB, 114.8 million lines) is accepted in
 default mode: 758,648 declarations, 537,346 of them theorems, 7,308 inductive
-groups, in 43 minutes with a peak of 7.8 GB on the same kind of host. (The
+groups, in 25 to 30 minutes with a peak of 7.0 GB on the same kind of host
+(it was 39 to 43 minutes and 7.8 GB before terms that live for one
+declaration only got a table of their own and the per-declaration notes
+moved out of the term cells). (The
 reference checker reports 740,809 for the same file: it counts the records
 of the file, where one inductive record holds its types, constructors and
 recursors; 758,648 counts every constant.) Single
