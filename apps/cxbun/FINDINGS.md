@@ -3066,3 +3066,19 @@ cx 0.5.152 and 0.5.156: the default back end builds it and prints 0; `--via-tape
 gcc says "void value not ignored as it ought to be". The refusal under `--via-tape` names no file or line, only
 "Tape parser stopped near". Found in the transpiler, where the line was wrong and was corrected.
 
+
+## F41. `strtod` on short integers is about 60 times slower than gcc's
+
+```c
+int main(void) {
+    static const char *const in[] = { "1", "42", "122", "999", "0", "7", "10", "654" };
+    double sum = 0;
+    long i;
+    for (i = 0; i < 1000000; i = i + 1) sum = sum + strtod(in[i & 7], 0);
+    printf("%.0f\n", sum);
+    return 0;
+}
+```
+
+cx 0.5.157, x86_64 Linux: 1.10 s; gcc -O2: 0.018 s. In the transpiler, which calls it once for each number
+literal, it is 6.7% of all instructions of the cx build.
