@@ -361,3 +361,22 @@ below 256, `out` does not overlap `in`, and the ghost products fit. Not covered:
 right bytes, and that the loop ends.
 
 A term nested more than 2000 calls deep, as text or during reduction, is refused with `term too deep`.
+
+## New integer model: cs_hex_val and cs_b64_val (`corpus/b64val*.pf`)
+
+For every byte, `cs_hex_val` and `cs_b64_val` of `pkgs/crypto/b64.cx` do no signed operation that leaves `int`, and
+return the value in the table at the top of each value theorem, -1 for every other byte. Trusted: the kernel, the
+translator `proof.ctrans` and the compiler; the byte range of the argument is given by its type `unsigned char`.
+The value theorems are read with 1 <= B. `check-proof-b64val.cx` has the kernel check the proofs (no axioms),
+translates `b64.cx` again and compares the result with the definitions proved about, and holds the compiled
+functions against the alphabets written out, over all 256 bytes.
+
+Constant tables: `ctrans` bounds every index of a `static const` `char` table, but does not read the contents; a
+theorem holds for any contents. A theorem that uses the size of an element (`t[a] + 1` stays in `int`) therefore
+needs the assumption that the elements are bytes. For a table that is a property of the file, not of the caller,
+so the statement has to name it until the contents are read as a definition of their own.
+
+Bit operations: `ctrans` reads `&`, `|` and `^` on operands that are not negative (anything else is refused).
+The model gives `a & b` as a sum over the bits and derives the other two from it (`corpus/cint.pf`). `check-proof-int`
+evaluates these three on small values only, because checking the sum over many bits is expensive for the kernel;
+larger values are covered by the comparison of the underlying C operations with compiled code.

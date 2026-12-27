@@ -34,6 +34,8 @@
 #pragma cx use sys.winbridge
 #pragma cx use sys.env
 #pragma cx use crypto.ct
+#pragma cx use crypto.b64
+#pragma cx use crypto.sha256
 #pragma cx use proxy.ssh
 #pragma cx use sshd.sftp
 
@@ -76,8 +78,12 @@ typedef struct {
     long rekey_bytes;            /* bytes between key exchanges, 0 = 1 GiB (tests use small values) */
     char fwd_rules[512];         /* port forwarding (direct-tcpip) to these targets only: "ADDR:PORT,ADDR:LOW-HIGH,*:PORT"; "" = none (default) */
     long fwd_connect_ms;         /* a forwarded connection that is not made in this time is closed (default 10000) */
-    int verbose;
+    int verbose;                 /* lines on stderr: 0 none, 1 connections, logins, commands and transfers, 2 also every
+                                    file operation and forward, 3 also the loop's own steps. Command lines and paths
+                                    are written as given; keys, passwords and file contents never. */
 } sshd_cfg_t;
+
+typedef struct { unsigned conn; long began, in, out, exited_at, last_out; } sshd_count_t;
 
 typedef struct {
     int used;
@@ -96,8 +102,6 @@ typedef struct {
     sftp_t *sf;                  /* the sftp subsystem, when this session is one */
     int exited;
     sy_exit_t st;
-    long exited_at;
-    long last_out;
     int closing;                 /* exit status sent */
     unsigned char ib[SSHD_BUF];  /* channel -> child */
     long ib_len, ib_off;
@@ -105,6 +109,7 @@ typedef struct {
     long ob_len, ob_off;
     unsigned char eb[SSHD_BUF];  /* child stderr -> channel */
     long eb_len, eb_off;
+    sshd_count_t n;              /* for the lines in the log */
 } sshd_sess_t;
 
 typedef struct {
@@ -136,12 +141,16 @@ typedef struct {
     sshd_fwd_t fwd[SSHD_MAX_FWD];
     unsigned char txb[32768];
     long tx_off, tx_len;
+    int bulk;                    /* the last thing sent was output of a command without a terminal */
     unsigned char rxb[SSHD_BUF];
     unsigned char keys[SSHD_MAX_KEYS * 32];
     int nkeys;
     char peer[64];
     int pfam;
     unsigned char pip[16];       /* the peer's address, to tell who crowds the pre-login room */
+    unsigned no;                 /* numbered in the order accepted: ties log lines together */
+    char from[72];               /* the peer as text, for the log */
+    const char *why;             /* why it is being dropped, when not the peer's own leaving */
 } sshd_conn_t;
 
 enum { SSHD_MAX_LOOSE = 64 };    /* shells starting a detached job whose session ended before they did */
@@ -158,13 +167,67 @@ typedef struct {
     sy_child_t loose[SSHD_MAX_LOOSE];   /* not killed: collected by sshd_step when they end */
     unsigned char loose_used[SSHD_MAX_LOOSE];
     int out_rounds_max;          /* most chunks of output one session got before the next was served, for tests */
+    unsigned conn_no;
 } sshd_t;
 
+/* bytes of the UTF-8 character at S, 0 when S does not start a well-formed one */
+static int utf8_len(const unsigned char *s) {
+    unsigned char a = s[0];
+    int n, i;
+    if (a < 0x80) return 1;
+    n = a >= 0xc2 && a <= 0xdf ? 2 : a >= 0xe0 && a <= 0xef ? 3 : a >= 0xf0 && a <= 0xf4 ? 4 : 0;
+    for (i = 1; i < n; i++) if ((s[i] & 0xc0) != 0x80) return 0;   /* stops at the end of the string */
+    if ((a == 0xe0 && s[1] < 0xa0) || (a == 0xed && s[1] > 0x9f) || (a == 0xf0 && s[1] < 0x90) || (a == 0xf4 && s[1] > 0x8f)) return 0;
+    return n;
+}
+
+/* One line on stderr: UTC time, the connection's number (0: the server itself), the message. What came from a client
+   cannot start a line of its own or move the cursor: control characters
+   (C0, DEL, C1) and bytes that are not UTF-8 are shown as "?". */
+static void sshd_line(unsigned conn, const char *msg) {
+    char line[1400];
+    long n = 0, i;
+    if (sy_utc_fmt(line, 40, "%Y-%m-%d %H:%M:%SZ", sy_wall_s()) > 0) n = tx_len(line, 40);
+    if (conn) tx_fmt(line + n, sizeof line - (size_t)n, " cxsshd[%u]: ", conn);
+    else tx_fmt(line + n, sizeof line - (size_t)n, " cxsshd: ");
+    n = tx_len(line, (long)sizeof line);
+    for (i = 0; msg[i] && n < (long)sizeof line - 4; ) {
+        const unsigned char *s = (const unsigned char *)msg + i;
+        int w = utf8_len(s), k;
+        if (w == 0 || (w == 1 && (s[0] < 32 || s[0] == 127)) || (w == 2 && s[0] == 0xc2 && s[1] < 0xa0)) line[n++] = '?';
+        else for (k = 0; k < w; k++) line[n++] = (char)s[k];
+        i += w ? w : 1;
+    }
+    line[n++] = '\n';
+    sy_write(2, line, n);
+}
+
+/* the loop's own steps: level 3 */
 static void sshd_log(const sshd_t *d, const char *msg) {
-    if (!d->cfg.verbose) return;
-    sy_write(2, "cxsshd: ", 8);
-    sy_write(2, msg, tx_len(msg, 400));
-    sy_write(2, "\n", 1);
+    if (d->cfg.verbose >= 3) sshd_line(0, msg);
+}
+
+static void note(const sshd_t *d, int level, unsigned conn, const char *msg) {
+    if (d->cfg.verbose >= level) sshd_line(conn, msg);
+}
+
+/* bytes and speed, for a line about something that ended */
+static void amount(char *out, long cap, long bytes, long ms) {
+    long kbs = ms > 0 ? bytes / ms : 0;   /* bytes per ms = KB/s */
+    tx_fmt(out, (size_t)cap, "%ld bytes in %ld.%ld s (%ld.%ld MB/s)", bytes, ms / 1000, (ms % 1000) / 100, kbs / 1000, (kbs % 1000) / 100);
+}
+
+/* "SHA256:..." of an Ed25519 public key, as ssh-keygen -l prints it */
+static void key_fp(const unsigned char pub[32], char *out, long cap) {
+    unsigned char blob[51], dg[32];
+    char b[64];
+    long n;
+    px_ssh_build_ed25519_pubblob(pub, blob, 51);
+    cs_sha256(blob, 51, dg);
+    if (cs_b64_encode(dg, 32, b, (long)sizeof b) < 0) b[0] = 0;
+    n = tx_len(b, 63);
+    while (n > 0 && b[n - 1] == '=') b[--n] = 0;
+    tx_fmt(out, (size_t)cap, "SHA256:%s", b);
 }
 
 void sshd_cfg_init(sshd_cfg_t *c) {
@@ -254,7 +317,7 @@ int sshd_open(sshd_t *d, const sshd_cfg_t *cfg) {
     rc = px_ssh_load_or_gen_hostkey(cfg->hostkey_path, d->host_priv, d->host_pub, d->host_fp, &gen);
     if (rc != 0) return rc;
     if (mode_bad(cfg->hostkey_path, 077)) {
-        sshd_log(d, "host key file is readable by others: refusing to start");
+        note(d, 1, 0, "host key file is readable by others: refusing to start");
         return -EACCES;
     }
     ignore_sigpipe();
@@ -267,7 +330,7 @@ int sshd_open(sshd_t *d, const sshd_cfg_t *cfg) {
     sy_fd_nonblock(d->lfd, 1);
     sy_fd_cloexec(d->lfd, 1);
     d->port = sy_tcp_port(d->lfd);
-    if (gen) sshd_log(d, "host key generated");
+    if (gen) note(d, 1, 0, "host key generated");
     return 0;
 }
 
@@ -330,6 +393,12 @@ static void reap_loose(sshd_t *d) {
 }
 
 static void sess_free(sshd_t *d, sshd_sess_t *s) {
+    /* "closing" is set once the command's end has been told to the client */
+    if (d->cfg.verbose >= 1 && s->have_child && !s->closing && !s->detached) {
+        char msg[200];
+        tx_fmt(msg, sizeof msg, "cut off before the command's end was sent: received %ld bytes, sent %ld bytes", s->n.in, s->n.out);
+        note(d, 1, s->n.conn, msg);
+    }
     if (s->sf) { sftp_free(s->sf); s->sf = 0; }
     if (s->detached && s->have_child && !s->exited) {
         sess_close_fds(s);
@@ -367,6 +436,8 @@ static sshd_sess_t *sess_new(sshd_t *d, sshd_conn_t *c, unsigned lid) {
             c->sess[i].lid = lid;
             c->sess[i].master = c->sess[i].in_fd = c->sess[i].out_fd = c->sess[i].err_fd = -1;
             c->sess[i].rows = 24;
+            c->sess[i].n.conn = c->no;
+            c->sess[i].n.began = sy_now_ms();
             c->sess[i].cols = 80;
             return &c->sess[i];
         }
@@ -397,7 +468,7 @@ static const char *g_env_names[] = {
     "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR",
     "SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
     "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "windir", "OS", "PROCESSOR_ARCHITECTURE",
-    "NUMBER_OF_PROCESSORS", 0
+    "NUMBER_OF_PROCESSORS", "USERNAME", "COMPUTERNAME", "PS1", 0
 };
 
 static int build_env(sshd_t *d, sshd_sess_t *s, char **envp, int cap, char *store, long scap) {
@@ -523,7 +594,7 @@ static int sess_spawn(sshd_t *d, sshd_sess_t *s, const char *command) {
     }
     s->have_child = 1;
     s->started = 1;
-    s->last_out = sy_now_ms();
+    s->n.last_out = sy_now_ms();
     d->shells++;
     return 0;
 }
@@ -566,7 +637,7 @@ static int sess_detach(sshd_t *d, sshd_sess_t *s, const char *command) {
     s->detached = 1;
     d->shells++;
     s->started = 1;
-    s->last_out = sy_now_ms();
+    s->n.last_out = sy_now_ms();
     s->out_eof = s->err_eof = 1;
     sshd_log(d, "command started detached");
     return 0;
@@ -579,7 +650,7 @@ static int sess_detach(sshd_t *d, sshd_sess_t *s, const char *command) {
     s->exited = 1;
     mm_fill(&s->st, (long)sizeof s->st, 0, (long)sizeof s->st);
     s->st.exited = 1;
-    s->exited_at = sy_now_ms();
+    s->n.exited_at = sy_now_ms();
     s->out_eof = s->err_eof = 1;
     sshd_log(d, "command started detached");
     return 0;
@@ -625,6 +696,12 @@ static void handle_request(sshd_t *d, sshd_conn_t *c, unsigned lid, const char *
         }
     } else if (tx_eqz(type, "shell") && !s->started) {
         ok = sess_spawn(d, s, 0) == 0;
+        if (d->cfg.verbose >= 1) {
+            char msg[160];
+            if (s->pty) tx_fmt(msg, sizeof msg, "shell%s on a terminal %dx%d", ok ? "" : " (could not start)", s->cols, s->rows);
+            else tx_fmt(msg, sizeof msg, "shell%s", ok ? "" : " (could not start)");
+            note(d, 1, s->n.conn, msg);
+        }
     } else if (tx_eqz(type, "exec") && !s->started) {
         long pos = 0;
         const unsigned char *t;
@@ -644,6 +721,11 @@ static void handle_request(sshd_t *d, sshd_conn_t *c, unsigned lid, const char *
                 if (w > 0 && q == w && tl > w + 1 && cmd[w] == ' ') ok = !quoted && sess_detach(d, s, cmd + w + 1) == 0;
                 else ok = !quoted && sess_spawn(d, s, cmd) == 0;
             }
+            if (d->cfg.verbose >= 1) {
+                char msg[1100];
+                tx_fmt(msg, sizeof msg, "command%s: %.1000s", ok ? "" : " (refused)", cmd);
+                note(d, 1, s->n.conn, msg);
+            }
         }
     } else if (tx_eqz(type, "subsystem") && !s->started && !d->cfg.no_sftp) {
         long pos = 0;
@@ -651,7 +733,11 @@ static void handle_request(sshd_t *d, sshd_conn_t *c, unsigned lid, const char *
         long tl;
         if (get_str(data, dlen, &pos, &t, &tl) && tl == 4 && mm_same(t, "sftp", 4)) {
             s->sf = sftp_new(d->cfg.sftp_dir[0] ? d->cfg.sftp_dir : d->cfg.cwd);
-            if (s->sf) { s->started = 1; d->shells++; ok = 1; }
+            if (s->sf) {
+                s->started = 1; d->shells++; ok = 1;
+                sftp_watch(s->sf, d->cfg.verbose, s->n.conn, sshd_line);
+                note(d, 1, s->n.conn, "sftp");
+            }
         }
     } else if (tx_eqz(type, "window-change") && s->pty && dlen >= 8) {
         unsigned cols = be32(data), rows = be32(data + 4);
@@ -790,7 +876,7 @@ static int fwd_open(sshd_t *d, sshd_conn_t *c, px_ssh_chan_t *ch) {
     if (!f) return -1;
     if (fwd_canon(ch->target_host, &a) != 0) {
         tx_fmt(msg, sizeof msg, "forward to %s:%d refused: not an address (give an IP address in the rules and in -L)", ch->target_host, ch->target_port);
-        sshd_log(d, msg);
+        note(d, 1, c->no, msg);
         return -1;
     }
     a.port = ch->target_port;
@@ -800,7 +886,7 @@ static int fwd_open(sshd_t *d, sshd_conn_t *c, px_ssh_chan_t *ch) {
     mm_fill(f, (long)sizeof *f, 0, (long)sizeof *f);
     f->used = 1; f->lid = ch->local_id; f->fd = fd; f->connecting = inprog; f->born = sy_now_ms();
     tx_fmt(msg, sizeof msg, "forward %s:%d opened", ch->target_host, ch->target_port);
-    sshd_log(d, msg);
+    note(d, 2, c->no, msg);
     return 0;
 }
 
@@ -856,6 +942,13 @@ static void fwd_pump(sshd_t *d, sshd_conn_t *c, sshd_fwd_t *f) {
 }
 
 static void conn_flush(sshd_conn_t *c);
+/* Small answers (an echo, a window update, an sftp reply) go out at once; pieces of a command's output without a
+   terminal are left to the stack to join. Turning the option on also sends what the stack still holds. */
+static void conn_bulk(sshd_conn_t *c, int bulk) {
+    if (c->bulk == bulk) return;
+    c->bulk = bulk;
+    (void)sy_sockopt_set(c->fd, SY_SO_NODELAY, !bulk);
+}
 
 /* One pass over a session: bytes in both directions, exit. */
 static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
@@ -875,6 +968,7 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
         while ((want = sftp_want(s->sf)) > 0) {
             long n = px_ssh_chan_read(&c->ssh, s->lid, s->ib, want < SSHD_BUF ? want : SSHD_BUF);
             if (n <= 0) break;
+            conn_bulk(c, 0);
             sftp_feed(s->sf, s->ib, n);
         }
         for (;;) {
@@ -907,7 +1001,7 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
                 long n;
                 s->ib_len = s->ib_off = 0;
                 n = px_ssh_chan_read(&c->ssh, s->lid, s->ib, SSHD_STDIN_CHUNK);
-                if (n > 0) { s->ib_len = n; s->ib_off = 0; }
+                if (n > 0) { s->ib_len = n; s->ib_off = 0; s->n.in += n; conn_bulk(c, 0); }
                 else {
                     if (n == 0 && !s->pty) { sshd_log(d, "stdin: end of input, closing the pipe"); sy_close(s->in_fd); s->in_fd = -1; s->child.in_fd = -1; sshd_log(d, "stdin: closed"); }
                     break;
@@ -939,26 +1033,26 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
                     sshd_log(d, "stdout: reading");
                     n = sy_read(s->out_fd, s->ob, room < SSHD_BUF ? room : SSHD_BUF);
                     sshd_log(d, "stdout: read");
-                    if (n > 0) { s->ob_len = n; s->ob_off = 0; s->last_out = now; got = 1; }
+                    if (n > 0) { s->ob_len = n; s->ob_off = 0; s->n.last_out = now; got = 1; if (!s->pty) conn_bulk(c, 1); }
                     else if (n == 0 || (n < 0 && n != -EAGAIN && n != -EINTR)) s->out_eof = 1;
                 }
             }
             if (s->ob_off < s->ob_len) {
                 long w = px_ssh_chan_write(&c->ssh, s->lid, s->ob + s->ob_off, s->ob_len - s->ob_off);
-                if (w > 0) s->ob_off += w;
+                if (w > 0) { s->ob_off += w; s->n.out += w; }
                 if (s->ob_off >= s->ob_len) s->ob_len = s->ob_off = 0;
             }
             if (s->eb_len == 0 && !s->err_eof && s->err_fd >= 0 && readable(s->err_fd)) {
                 long room = px_ssh_chan_send_room(&c->ssh, s->lid);
                 if (room > 0) {
                     long n = sy_read(s->err_fd, s->eb, room < SSHD_BUF ? room : SSHD_BUF);
-                    if (n > 0) { s->eb_len = n; s->eb_off = 0; s->last_out = now; got = 1; }
+                    if (n > 0) { s->eb_len = n; s->eb_off = 0; s->n.last_out = now; got = 1; }
                     else if (n == 0 || (n < 0 && n != -EAGAIN && n != -EINTR)) s->err_eof = 1;
                 }
             }
             if (s->eb_off < s->eb_len) {
                 long w = px_ssh_chan_write_ext(&c->ssh, s->lid, s->eb + s->eb_off, s->eb_len - s->eb_off);
-                if (w > 0) s->eb_off += w;
+                if (w > 0) { s->eb_off += w; s->n.out += w; }
                 if (s->eb_off >= s->eb_len) s->eb_len = s->eb_off = 0;
             }
             if (!got) break;
@@ -970,13 +1064,23 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
     /* exit */
     if (!s->exited && s->have_child) {
         sy_exit_t st;
-        if (sy_proc_try_wait(&s->child, &st) == 1) { s->exited = 1; s->st = st; s->exited_at = now; sshd_log(d, "command exited"); }
+        if (sy_proc_try_wait(&s->child, &st) == 1) { s->exited = 1; s->st = st; s->n.exited_at = now; sshd_log(d, "command exited"); }
     }
     if (s->exited) {
         int pipes_done = s->out_eof && s->err_eof && s->ob_len == 0 && s->eb_len == 0;
-        int quiet = (now - s->last_out) > SSHD_DRAIN_MS && (now - s->exited_at) > SSHD_DRAIN_MS &&
+        int quiet = (now - s->n.last_out) > SSHD_DRAIN_MS && (now - s->n.exited_at) > SSHD_DRAIN_MS &&
                     s->ob_len == 0 && s->eb_len == 0;
         if (pipes_done || quiet) {
+            conn_bulk(c, 0);   /* the end of the output does not wait */
+            if (d->cfg.verbose >= 1) {
+                char msg[300], in[100], out[100];
+                long ms = sy_now_ms() - s->n.began;
+                amount(in, (long)sizeof in, s->n.in, ms);
+                amount(out, (long)sizeof out, s->n.out, ms);
+                tx_fmt(msg, sizeof msg, "done, %s %d; received %s, sent %s", s->st.sig > 0 ? "signal" : "status",
+                       s->st.sig > 0 ? s->st.sig : s->st.code, in, out);
+                note(d, 1, s->n.conn, msg);
+            }
             px_ssh_chan_eof(&c->ssh, s->lid);
             if (s->st.sig > 0) {
                 const char *nm = "KILL";
@@ -1000,7 +1104,13 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
 
 static void conn_drop(sshd_t *d, sshd_conn_t *c) {
     int i;
-    (void)d;
+    if (c->used && d->cfg.verbose >= 1) {
+        char msg[400];
+        const char *why = c->why ? c->why : (c->ssh_up && !c->ssh.authed ? c->ssh.err_msg : "");   /* a logged-in client leaving needs no reason */
+        if (c->ssh_up && c->ssh.authed) tx_fmt(msg, sizeof msg, "%s disconnected after %ld s%s%s", c->from, (sy_now_ms() - c->born) / 1000, why[0] ? ": " : "", why);
+        else tx_fmt(msg, sizeof msg, "%s closed without a login (%d refused attempts)%s%s", c->from, c->ssh_up ? c->ssh.auth_fails : 0, why[0] ? ": " : "", why);
+        sshd_line(c->no, msg);
+    }
     for (i = 0; i < c->nsess; i++) if (c->sess[i].used) sess_free(d, &c->sess[i]);
     if (c->sess) { cs_ct_wipe(c->sess, (long)sizeof(sshd_sess_t) * c->nsess); mm_free(c->sess); }
     for (i = 0; i < SSHD_MAX_FWD; i++) if (c->fwd[i].used && c->fwd[i].fd >= 0) sy_close(c->fwd[i].fd);
@@ -1032,7 +1142,7 @@ static int keepalive(sshd_t *d, sshd_conn_t *c, long now) {
     if (!px_ssh_can_read_wire(&c->ssh)) { c->last_rx = now; return 0; }   /* its bytes wait for us: not quiet */
     if (now - c->last_rx < d->cfg.keepalive_ms) return 0;
     if (c->unanswered >= (d->cfg.keepalive_count > 0 ? d->cfg.keepalive_count : 3)) {
-        sshd_log(d, "no answer to keepalives: connection dropped");
+        c->why = "no answer to keepalives";
         conn_drop(d, c);
         return 1;
     }
@@ -1090,6 +1200,7 @@ static void accept_conn(sshd_t *d) {
     sshd_conn_t *oldest = 0;
     fd = sy_tcp_accept_from(d->lfd, 0, &peer);
     if (fd < 0) return;
+    (void)sy_sockopt_set(fd, SY_SO_NODELAY, 1);   /* a keystroke and its echo do not wait for a full segment */
     /* Connections that have not logged in have a small room of their own: silent clients cannot keep
        logged-in sessions or new logins out. One address holds at most SSHD_MAX_PENDING_PER_ADDR places in
        it (its own oldest one goes when it asks for another), and when the room is full the oldest
@@ -1119,8 +1230,8 @@ static void accept_conn(sshd_t *d) {
             }
             if (n > most || (n == most && victim && x->born < victim->born)) { most = n; victim = x; }
         }
-        if (same >= (d->cfg.max_pending_addr > 0 ? d->cfg.max_pending_addr : SSHD_MAX_PENDING_PER_ADDR) && oldest) { conn_drop(d, oldest); if (!c) c = oldest; }
-        else if ((!c || pending >= (d->cfg.max_pending > 0 ? d->cfg.max_pending : SSHD_MAX_PENDING)) && victim) { conn_drop(d, victim); if (!c) c = victim; }
+        if (same >= (d->cfg.max_pending_addr > 0 ? d->cfg.max_pending_addr : SSHD_MAX_PENDING_PER_ADDR) && oldest) { oldest->why = "too many connections waiting for a login"; conn_drop(d, oldest); if (!c) c = oldest; }
+        else if ((!c || pending >= (d->cfg.max_pending > 0 ? d->cfg.max_pending : SSHD_MAX_PENDING)) && victim) { victim->why = "too many connections waiting for a login"; conn_drop(d, victim); if (!c) c = victim; }
     }
     if (!c) { sy_close(fd); return; }
     mm_fill(c, (long)sizeof *c, 0, (long)sizeof *c);
@@ -1129,6 +1240,9 @@ static void accept_conn(sshd_t *d) {
     c->born = sy_now_ms();
     c->pfam = peer.family;
     mm_copy(c->pip, 16, peer.ip, 16);
+    c->no = ++d->conn_no;
+    if (sy_addr_fmt(&peer, c->from, (int)sizeof c->from) < 0) tx_fmt(c->from, sizeof c->from, "?");
+    if (d->cfg.verbose >= 1) { char msg[120]; tx_fmt(msg, sizeof msg, "%s connected", c->from); sshd_line(c->no, msg); }
     sy_fd_nonblock(fd, 1);
     sy_fd_cloexec(fd, 1);
     for (i = 0; i < SSHD_MAX_FWD; i++) c->fwd[i].fd = -1;
@@ -1141,11 +1255,11 @@ static void accept_conn(sshd_t *d) {
             tx_fmt(msg, sizeof msg, "authorized_keys is writable by group or others (mode %d%d%d): connection refused", (m >> 6) & 7, (m >> 3) & 7, m & 7);
         } else if (c->nkeys < 0) tx_fmt(msg, sizeof msg, "authorized_keys cannot be read (error %d): connection refused", c->nkeys);
         else tx_fmt(msg, sizeof msg, "authorized_keys has no ssh-ed25519 key line that can be read: connection refused");
-        sshd_log(d, msg);
+        note(d, 1, c->no, msg);
         conn_drop(d, c);
         return;
     }
-    if (c->nkeys >= SSHD_MAX_KEYS) sshd_log(d, "authorized_keys: only the first 64 keys are used");
+    if (c->nkeys >= SSHD_MAX_KEYS) note(d, 1, c->no, "authorized_keys: only the first 64 keys are used");
     px_ssh_cfg_init(&cfg);
     cfg.is_server = 1;
     cfg.allow_session = 1;
@@ -1200,6 +1314,7 @@ int sshd_step(sshd_t *d, long ms) {
     int idx[SSHD_MAX_CONNS + 1];
     int n = 0, i, live = 0, active = 0, np;
     long now;
+    if (!d->conns) return -EINVAL;   /* never opened, or already closed */
     reap_loose(d);
     pf[n].fd = d->lfd; pf[n].events = SY_POLLIN; pf[n].revents = 0; idx[n] = -1; n++;
     for (i = 0; i < SSHD_MAX_CONNS; i++) {
@@ -1240,8 +1355,14 @@ int sshd_step(sshd_t *d, long ms) {
                 if (!was && c->ssh.authed) {
                     int k, in = 0;   /* several may have been waiting: the limit holds at login too */
                     for (k = 0; k < SSHD_MAX_CONNS; k++) if (d->conns[k].used && d->conns[k].ssh_up && d->conns[k].ssh.authed) in++;
-                    if (in > (d->cfg.max_conns > 0 ? d->cfg.max_conns : 8)) { conn_drop(d, c); continue; }
+                    if (in > (d->cfg.max_conns > 0 ? d->cfg.max_conns : 8)) { c->why = "too many connections logged in"; conn_drop(d, c); continue; }
                     d->logins++;
+                    if (d->cfg.verbose >= 1) {
+                        char msg[300], fp[80];
+                        key_fp(c->ssh.authed_pub, fp, (long)sizeof fp);
+                        tx_fmt(msg, sizeof msg, "%s logged in as %s with key %s", c->from, c->ssh.authed_user, fp);
+                        sshd_line(c->no, msg);
+                    }
                 }
                 if (fr < 0 && c->ssh.closed) { conn_flush(c); conn_drop(d, c); continue; }
             }
@@ -1250,7 +1371,7 @@ int sshd_step(sshd_t *d, long ms) {
     for (i = 0; i < SSHD_MAX_CONNS; i++) {
         sshd_conn_t *c = &d->conns[i];
         if (!c->used) continue;
-        if (!c->ssh.authed && now - c->born > SSHD_GRACE_MS) { conn_drop(d, c); continue; }
+        if (!c->ssh.authed && now - c->born > SSHD_GRACE_MS) { c->why = "no login in time"; conn_drop(d, c); continue; }
         if (c->ssh.closed) { conn_flush(c); conn_drop(d, c); continue; }
         if (d->cfg.keepalive_ms > 0 && c->ssh.authed && keepalive(d, c, now)) continue;
         conn_service(d, c);
@@ -1273,7 +1394,7 @@ int sshd_live_sessions(const sshd_t *d) {
 void sshd_close(sshd_t *d) {
     int i;
     if (d->conns) {
-        for (i = 0; i < SSHD_MAX_CONNS; i++) if (d->conns[i].used) conn_drop(d, &d->conns[i]);
+        for (i = 0; i < SSHD_MAX_CONNS; i++) if (d->conns[i].used) { d->conns[i].why = "the server stops"; conn_drop(d, &d->conns[i]); }
         mm_free(d->conns);
         d->conns = 0;
     }

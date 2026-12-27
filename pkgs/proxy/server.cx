@@ -231,6 +231,7 @@ typedef struct {
     int rtcp_slot;              /* reverse tunnel HA pool slot index (0..PX_RTCP_MAX_POOL-1), or -1 */
     int ing_rule_idx;           /* active ingress rule index (-1 if N/A) */
     int ing_node_idx;           /* active ingress node index (-1 if N/A) */
+    int operator_target;        /* the address came from an ingress rule or the hosts table */
     int dns_proto;              /* PX_DP_* continuation after async DNS */
     char dns_host[256];
     int dns_port;
@@ -286,6 +287,7 @@ typedef struct {
     px_vmess_auth_t *vmess_auth;    /* VMess listener: every configured UUID */
     px_vmess_replay_t *vmess_replay;
     px_svc_cfg_t cfg;
+    int public_hint_logged; /* the log named public_targets_only for this listener */
 } px_svc_rt_t;
 
 typedef struct {
@@ -976,17 +978,22 @@ static int pxs_udp_replayed(px_srv_t *s, int svc_idx, unsigned long long sid, un
  * sends it on.  <0: drop it. */
 static int pxs_udp_name(px_srv_t *s, int kind, int cid, int svc_idx, const char *host, int port,
                         const sy_addr_t *from, unsigned long long cli_sid,
-                        unsigned long long cli_pid, const unsigned char *pl, long plen, sy_addr_t *out) {
+                        unsigned long long cli_pid, const unsigned char *pl, long plen, sy_addr_t *out,
+                        int *from_hosts) {
     px_svc_rt_t *svc = &s->svcs[svc_idx];
     px_dns_res_t imm;
     int i, e = -1, mine = 0, rc;
+    *from_hosts = 0;          /* 1: the operator wrote the address (the hosts table) */
     if (host == s->udp_named_host) {
         *out = s->udp_named_addr;
         return 0;
     }
     if (sy_addr_parse(out, host, port) == 0) return 0;
     if (svc->cfg.hosts && svc->cfg.hosts->count > 0 &&
-        px_hosts_lookup(svc->cfg.hosts, host, port, out, 1) > 0) return 0;
+        px_hosts_lookup(svc->cfg.hosts, host, port, out, 1) > 0) {
+        *from_hosts = 1;
+        return 0;
+    }
     if (!svc->cfg.resolver.enabled || s->dns_mux.udp_fd < 0) return pxs_bind_addr(host, port, out);
     for (i = 0; i < PX_UDP_NAME_WAIT; i++) {
         if (!s->udp_wait[i].used) {
@@ -1280,6 +1287,15 @@ static int pxs_start(px_srv_t *s) {
             if (u->allow_private) {
                 pxs_log_svc(s, LOG_WARN, "allow_private_targets_enabled", rt->cfg.name, 0, -1);
             }
+        }
+        if (pxs_client_picks_target(u->handler) && u->listener != PX_L_UNIX && !px_host_is_loopback(u->host) &&
+            !u->public_targets_set && !u->public_targets_only &&
+            !(u->allow_private && (u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS || u->handler == PX_H_VMESS))) {
+            rt->cfg.listener.public_targets_only = 1;
+            pxs_log_svc(s, LOG_WARN, rt->cfg.chain.nhops > 0
+                        ? "private targets are refused where this px connects directly (the last hop judges the rest); set public_targets_only = false to allow them"
+                        : "private targets are refused on this listener; set public_targets_only = false to allow them",
+                        rt->cfg.name, u->host, u->port);
         }
         if (pxs_client_picks_target(u->handler) && !u->public_targets_only && !px_host_is_loopback(u->host)) {
             pxs_log_svc(s, LOG_WARN, "private_network_targets_reachable", rt->cfg.name, u->host, u->port);
@@ -2180,7 +2196,7 @@ static int pxs_connect_upstream_addr(px_srv_t *s, int cid, const sy_addr_t *addr
 static void pxs_udps_send(px_srv_t *s, int cid, const char *host, int port,
                           const unsigned char *pl, long plen);
 static void pxs_s5udp_direct(px_srv_t *s, int cid, const sy_addr_t *from, sy_addr_t dst,
-                             const unsigned char *pl, long plen);
+                             const unsigned char *pl, long plen, int from_hosts);
 static void pxs_ssu_deliver(px_srv_t *s, int svc_idx, const sy_addr_t *from, const char *dhost, int dport,
                             const unsigned char *pl, long plen,
                             unsigned long long cli_sid, unsigned long long cli_pid);
@@ -2437,22 +2453,33 @@ static int pxs_svc_guards_private(const px_svc_rt_t *svc) {
 
 /* Post-DNS checks shared by TCP dials and UDP sends: Bypass block, Router CIDR rules and the
  * Trojan/VLESS private-target guard, all on the address actually dialed. 0 or -EACCES. */
-static int pxs_addr_refusal(const px_svc_rt_t *svc, const sy_addr_t *addr, int net) {
+static int pxs_addr_refusal(const px_svc_rt_t *svc, const sy_addr_t *addr, int net, int named) {
     if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
         svc->cfg.bypass->action == PX_BYPASS_BLOCK &&
         px_bypass_match_resolved_addr(svc->cfg.bypass, addr, addr->port)) return 1;
     if (svc->cfg.router && px_router_post_dns_check(svc->cfg.router, addr, addr->port, net)) return 2;
     if ((pxs_svc_guards_private(svc) && pxs_addr_is_private(addr)) ||
-        (svc->cfg.listener.public_targets_only && px_addr_class(addr) != PX_ADDR_PUBLIC)) return 3;
+        (svc->cfg.listener.public_targets_only && !named && px_addr_class(addr) != PX_ADDR_PUBLIC)) return 3;
     return 0;
+}
+
+/* One line per listener that says which option refused a target and how to allow it. */
+static void pxs_hint_public(px_srv_t *s, int svc_idx, const sy_addr_t *addr) {
+    px_svc_rt_t *svc = &s->svcs[svc_idx];
+    if (svc->public_hint_logged || !svc->cfg.listener.public_targets_only ||
+        px_addr_class(addr) == PX_ADDR_PUBLIC) return;
+    svc->public_hint_logged = 1;
+    pxs_log_svc(s, LOG_WARN, "public_targets_only refused a private target; set public_targets_only = false to allow it", svc->cfg.name,
+                svc->cfg.listener.host, svc->cfg.listener.port);
 }
 
 /* The same rules for a datagram that does not go through a connection's resolver (SOCKS5 UDP
  * ASSOCIATE, a Shadowsocks UDP listener), asked before a session slot is taken.  1 when the
  * destination is refused; logged at most once in 10 s. */
-static int pxs_udp_dst_refused(px_srv_t *s, int svc_idx, const sy_addr_t *dst) {
+static int pxs_udp_dst_refused(px_srv_t *s, int svc_idx, const sy_addr_t *dst, int from_hosts) {
     long now;
-    if (!pxs_addr_refusal(&s->svcs[svc_idx], dst, PX_NET_UDP)) return 0;
+    if (!pxs_addr_refusal(&s->svcs[svc_idx], dst, PX_NET_UDP, from_hosts)) return 0;
+    pxs_hint_public(s, svc_idx, dst);
     px_metrics_on_reject(&s->metrics, PX_REJ_BYPASS);
     now = sy_now_ms();
     if (!s->udp_refused_log_ms || now - s->udp_refused_log_ms >= 10000) {
@@ -2462,9 +2489,9 @@ static int pxs_udp_dst_refused(px_srv_t *s, int svc_idx, const sy_addr_t *dst) {
     return 1;
 }
 
-static int pxs_check_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int net) {
+static int pxs_check_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int net, int named) {
     px_conn_t *c = &s->conns[cid];
-    int why = pxs_addr_refusal(&s->svcs[c->svc_idx], addr, net);
+    int why = pxs_addr_refusal(&s->svcs[c->svc_idx], addr, net, named);
     if (why == 1) {
         pxs_log_conn(s, LOG_WARN, "bypass_dns_rebind_blocked", cid, c->dns_host, c->dns_port, -EACCES);
         return -EACCES;
@@ -2475,6 +2502,7 @@ static int pxs_check_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int n
         return -EACCES;
     }
     if (why == 3) {
+        pxs_hint_public(s, c->svc_idx, addr);
         px_metrics_on_reject(&s->metrics, PX_REJ_BYPASS);
         pxs_log_conn(s, LOG_WARN, "private_target_refused", cid, c->dns_host, c->dns_port, -EACCES);
         return -EACCES;
@@ -2500,7 +2528,7 @@ static int pxs_dial_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int ha
 
     /* Security invariant (DNS Rebinding / SSRF guard): after resolving any domain to an IP,
      * re-check Bypass block, Router CIDR rules and the private-target guard before connecting. */
-    if (pxs_check_resolved(s, cid, addr, PX_NET_TCP) != 0) {
+    if (pxs_check_resolved(s, cid, addr, PX_NET_TCP, s->conns[cid].operator_target) != 0) {
         if (handle_err) pxs_fail_proto(s, cid, c->dns_proto, -EACCES, 1);
         return -EACCES;
     }
@@ -2539,7 +2567,7 @@ static int pxs_dial_any(px_srv_t *s, int cid, const sy_addr_t *addrs, int n, int
         px_svc_rt_t *svc = &s->svcs[c->svc_idx];
         const px_url_t *u = &svc->cfg.listener;
         for (i = 0; i < n && nok < 8; i++) {
-            if (pxs_check_resolved(s, cid, &addrs[i], PX_NET_TCP) != 0) blocked = 1;
+            if (pxs_check_resolved(s, cid, &addrs[i], PX_NET_TCP, c->operator_target) != 0) blocked = 1;
             else ok[nok++] = addrs[i];
         }
         if (nok == 0) {
@@ -2599,6 +2627,7 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
     c->dns_port = port;
     c->dns_http_hdr_end = http_hdr_end;
     c->dns_bypass_direct = 0;
+    c->operator_target = 0;
     if (s4_ip) mm_copy(c->dns_s4_ip, 4, s4_ip, 4);
     else pxs_zero(c->dns_s4_ip, 4);
 
@@ -2655,6 +2684,7 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
     if (svc->cfg.ingress && svc->cfg.ingress->enabled) {
         int ri = px_ingress_match(svc->cfg.ingress, host);
         if (ri >= 0) {
+            c->operator_target = 1;
             int nt = svc->cfg.ingress->rules[ri].ntargets;
             int tries, ni = -1, rc = -EHOSTUNREACH;
             long now = sy_now_ms();
@@ -2724,6 +2754,7 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
         sy_addr_t ha;
         if (px_hosts_lookup(svc->cfg.hosts, host, port, &ha, 1) > 0) {
             pxs_log_conn(s, LOG_DEBUG, "hosts_hit", cid, host, port, 0);
+            c->operator_target = 1;
             return pxs_dial_one(s, cid, &ha, handle_err);
         }
     }
@@ -2847,7 +2878,7 @@ static void pxs_udp_named(px_srv_t *s, int e, const px_dns_res_t *res) {
         pxs_ssu_deliver(s, svc_idx, &from, host, port, pl, plen, sid, pid);
     } else if (cid >= 0 && kind == PX_UDPN_S5) {
         if (s->conns[cid].state == PX_ST_S5_UDP_CTRL)
-            pxs_s5udp_direct(s, cid, &from, s->udp_named_addr, pl, plen);
+            pxs_s5udp_direct(s, cid, &from, s->udp_named_addr, pl, plen, 0);
     } else if (cid >= 0 && s->conns[cid].udps) {
         pxs_udps_send(s, cid, host, port, pl, plen);
     }
@@ -3720,18 +3751,20 @@ static int pxs_udps_resolve(px_srv_t *s, int cid, const char *host, int port,
         }
         return -EAFNOSUPPORT;
     }
+    int from_hosts = 0;
     {
         sy_addr_t none;
         int rc;
         sy_addr_any(&none, SY_AF_INET4, 0);
-        rc = pxs_udp_name(s, PX_UDPN_STREAM, cid, c->svc_idx, host, port, &none, 0, 0, pl, plen, out);
+        rc = pxs_udp_name(s, PX_UDPN_STREAM, cid, c->svc_idx, host, port, &none, 0, 0, pl, plen, out,
+                          &from_hosts);
         if (rc > 0) return -EAGAIN;
         if (rc < 0) {
             pxs_log_conn(s, LOG_DEBUG, "udp_resolve_failed", cid, host, port, -EHOSTUNREACH);
             return -EHOSTUNREACH;
         }
     }
-    return pxs_check_resolved(s, cid, out, PX_NET_UDP);
+    return pxs_check_resolved(s, cid, out, PX_NET_UDP, from_hosts);
 }
 
 /* Send one datagram of a server-side UDP-over-stream connection to HOST:PORT through the
@@ -5976,22 +6009,31 @@ static void pxs_ssu_deliver(px_srv_t *s, int svc_idx, const sy_addr_t *from, con
                             unsigned long long cli_sid, unsigned long long cli_pid) {
     px_svc_rt_t *svc = &s->svcs[svc_idx];
     sy_addr_t dst;
+    int from_hosts = 0;
     if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
         px_bypass_match_host(svc->cfg.bypass, dhost, dport) == 1) return;
     if (pxs_udp_name(s, PX_UDPN_SSU, -1, svc_idx, dhost, dport, from, cli_sid, cli_pid,
-                     pl, plen, &dst) != 0) return;
+                     pl, plen, &dst, &from_hosts) != 0) return;
     if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
         px_bypass_match_resolved_addr(svc->cfg.bypass, &dst, dport) == 1) return;
-    if (pxs_udp_dst_refused(s, svc_idx, &dst)) return;
+    if (pxs_udp_dst_refused(s, svc_idx, &dst, from_hosts)) return;
     pxs_udpl_deliver(s, svc_idx, from, dst, pl, plen, cli_sid, cli_pid);
 }
+
+/* datagrams one UDP socket gives in one round of the loop */
+#define PX_UDP_BURST 128
 
 static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
     px_svc_rt_t *svc = &s->svcs[svc_idx];
     const px_url_t *u = &svc->cfg.listener;
     long now = sy_now_ms();
 
-    for (;;) {
+    int burst;
+
+    /* A sender that is fast enough keeps this socket readable for as long as it likes: take a
+       bounded number and go back to the loop, which reads the targets and runs the timers. The
+       socket is still readable afterwards and comes round again. */
+    for (burst = 0; burst < PX_UDP_BURST; burst++) {
         sy_addr_t from, dst;
         long r = px_udp_recv_nb(svc->listen_fd, s->udp_pkt, 65536, &from);
         int is_new = 0, evfd = -1, slot;
@@ -6151,13 +6193,14 @@ static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
 }
 
 static void pxs_on_udp_up(px_srv_t *s, int slot) {
+    int burst;
     px_udp_sess_t *sess;
     long now = sy_now_ms();
     if (slot < 0 || slot >= PX_UDP_MAX_SESS) return;
     sess = &s->udp_tbl.slots[slot];
     if (!sess->used || sess->upstream_fd < 0) return;
 
-    for (;;) {
+    for (burst = 0; burst < PX_UDP_BURST; burst++) {   /* bounded: see PX_UDP_BURST */
         sy_addr_t from;
         long r = px_udp_recv_nb(sess->upstream_fd, s->udp_pkt, 65536, &from);
         if (r == -EAGAIN || r == -EWOULDBLOCK) break;
@@ -6225,11 +6268,11 @@ static void pxs_on_udp_up(px_srv_t *s, int slot) {
 
 /* Send one SOCKS5 UDP datagram of association CID on to DST. */
 static void pxs_s5udp_direct(px_srv_t *s, int cid, const sy_addr_t *from, sy_addr_t dst,
-                             const unsigned char *pl, long plen) {
+                             const unsigned char *pl, long plen, int from_hosts) {
     px_conn_t *c = &s->conns[cid];
     long now = sy_now_ms();
     int is_new = 0, evfd = -1, slot;
-    if (pxs_udp_dst_refused(s, c->svc_idx, &dst)) return;
+    if (pxs_udp_dst_refused(s, c->svc_idx, &dst, from_hosts)) return;
     c->s5_udp_cli = *from;
     c->s5_udp_has_cli = 1;
     c->last_ms = now;
@@ -6261,11 +6304,12 @@ static void pxs_s5udp_direct(px_srv_t *s, int cid, const sy_addr_t *from, sy_add
 }
 
 static void pxs_on_s5_udp(px_srv_t *s, int cid) {
+    int burst;
     px_conn_t *c = &s->conns[cid];
     long now = sy_now_ms();
     if (c->state != PX_ST_S5_UDP_CTRL || c->s5_udp_fd < 0) return;
 
-    for (;;) {
+    for (burst = 0; burst < PX_UDP_BURST; burst++) {   /* bounded: see PX_UDP_BURST */
         sy_addr_t from, dst;
         px_s5_addr_t s5dst;
         const unsigned char *pl = 0;
@@ -6285,11 +6329,12 @@ static void pxs_on_s5_udp(px_srv_t *s, int cid) {
             if (c->state != PX_ST_S5_UDP_CTRL) return;
             continue;
         }
+        int from_hosts = 0;
         if (px_s5_addr_to_sy(&s5dst, &dst) != 0) {
             if (pxs_udp_name(s, PX_UDPN_S5, cid, c->svc_idx, s5dst.host, s5dst.port, &from, 0, 0,
-                             pl, plen, &dst) != 0) continue;
+                             pl, plen, &dst, &from_hosts) != 0) continue;
         }
-        pxs_s5udp_direct(s, cid, &from, dst, pl, plen);
+        pxs_s5udp_direct(s, cid, &from, dst, pl, plen, from_hosts);
     }
 }
 
