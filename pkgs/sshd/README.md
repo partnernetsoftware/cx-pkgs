@@ -45,6 +45,9 @@ exit codes and stderr pass.
   RekeyLimit) and by the server after 1 GiB or 2^30 packets (`rekey_bytes` in the config). Checked
   with OpenSSH at RekeyLimit 32K. The tunnel server proxy.ssh keeps refusing a rekey (opt-in).
 
+Times set on an open sftp handle (`scp -p`) are set through the file's name, and are refused when that name no longer
+means the opened file (renamed or replaced meanwhile).
+
 ## Long-running use
 
 - `cfg.keepalive_ms` / `keepalive_count` (off / 3): a client that has sent nothing for that long is asked for an answer;
