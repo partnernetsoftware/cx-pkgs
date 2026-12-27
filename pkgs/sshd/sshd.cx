@@ -88,6 +88,7 @@ typedef struct {
     char term[64];
     sy_child_t child;
     int have_child;
+    int detached;                /* the child only starts a detached job: the end of the session leaves it running */
     int in_fd, out_fd, err_fd;   /* pipes or the master, -1 when closed */
     int out_eof, err_eof;
     sftp_t *sf;                  /* the sftp subsystem, when this session is one */
@@ -141,6 +142,8 @@ typedef struct {
     unsigned char pip[16];       /* the peer's address, to tell who crowds the pre-login room */
 } sshd_conn_t;
 
+enum { SSHD_MAX_LOOSE = 64 };    /* shells starting a detached job whose session ended before they did */
+
 typedef struct {
     sshd_cfg_t cfg;
     int lfd;
@@ -150,6 +153,8 @@ typedef struct {
     sshd_conn_t *conns;          /* SSHD_MAX_CONNS */
     int logins;                  /* completed logins, for tests */
     int shells;                  /* sessions started */
+    sy_child_t loose[SSHD_MAX_LOOSE];   /* not killed: collected by sshd_step when they end */
+    unsigned char loose_used[SSHD_MAX_LOOSE];
 } sshd_t;
 
 static void sshd_log(const sshd_t *d, const char *msg) {
@@ -296,8 +301,37 @@ static void sess_kill(sshd_sess_t *s) {
     }
 }
 
-static void sess_free(sshd_sess_t *s) {
+/* The shell of a detached start has not ended and its session does: killing it could take the job it has yet to
+   start. It runs on and is collected later (with the table full it stays uncollected, which only leaves a zombie). */
+static void sess_let_go(sshd_t *d, sshd_sess_t *s) {
+    int i;
+    for (i = 0; i < SSHD_MAX_LOOSE && d->loose_used[i]; i++) {}
+    if (i < SSHD_MAX_LOOSE) {
+        d->loose[i] = s->child;
+        d->loose_used[i] = 1;
+    } else {
+        sy_proc_close(&s->child);
+    }
+    s->have_child = 0;
+}
+
+static void reap_loose(sshd_t *d) {
+    int i;
+    for (i = 0; i < SSHD_MAX_LOOSE; i++) {
+        sy_exit_t st;
+        if (d->loose_used[i] && sy_proc_try_wait(&d->loose[i], &st) != 0) {
+            sy_proc_close(&d->loose[i]);
+            d->loose_used[i] = 0;
+        }
+    }
+}
+
+static void sess_free(sshd_t *d, sshd_sess_t *s) {
     if (s->sf) { sftp_free(s->sf); s->sf = 0; }
+    if (s->detached && s->have_child && !s->exited) {
+        sess_close_fds(s);
+        sess_let_go(d, s);
+    }
     sess_kill(s);
     sess_close_fds(s);
     if (s->have_child) sy_proc_close(&s->child);
@@ -496,7 +530,9 @@ static int sess_spawn(sshd_t *d, sshd_sess_t *s, const char *command) {
    ends a command's whole process tree; on POSIX the shell puts it in the background and returns. */
 static int sess_detach(sshd_t *d, sshd_sess_t *s, const char *command) {
     sy_spawn_t o;
+#if defined(_WIN32)
     sy_child_t ch;
+#endif
     char *argv[4];
     char cmdbuf[8300];
     char *envp[40];
@@ -518,11 +554,22 @@ static int sess_detach(sshd_t *d, sshd_sess_t *s, const char *command) {
     if (d->cfg.cwd[0]) o.cwd = d->cfg.cwd;
     o.in_fd = o.out_fd = o.err_fd = SY_STDIO_NULL;
     o.pgroup = -1;
+#if !defined(_WIN32)
+    /* the shell only starts the job and returns: wait for it like for any command (the server has one loop), so that
+       what it says (a line it cannot read) reaches the client */
+    rc = spawn_child(&o, &s->child);
+    if (rc != 0) return rc;
+    s->have_child = 1;
+    s->detached = 1;
+    d->shells++;
+    s->started = 1;
+    s->last_out = sy_now_ms();
+    s->out_eof = s->err_eof = 1;
+    sshd_log(d, "command started detached");
+    return 0;
+#else
     rc = spawn_child(&o, &ch);
     if (rc != 0) return rc;
-#if !defined(_WIN32)
-    { sy_exit_t st; sy_proc_wait(&ch, &st); }
-#endif
     sy_proc_close(&ch);
     d->shells++;
     s->started = 1;
@@ -533,6 +580,7 @@ static int sess_detach(sshd_t *d, sshd_sess_t *s, const char *command) {
     s->out_eof = s->err_eof = 1;
     sshd_log(d, "command started detached");
     return 0;
+#endif
 }
 
 static void handle_request(sshd_t *d, sshd_conn_t *c, unsigned lid, const char *type, int want,
@@ -810,7 +858,7 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
     long now = sy_now_ms();
     if (!ch || ch->state == PX_SSH_CH_CLOSED || ch->peer_closed) {
         unsigned lid = s->lid;
-        sess_free(s);
+        sess_free(d, s);
         if (ch) px_ssh_chan_free(&c->ssh, lid);   /* the slot is free for the next session */
         return;
     }
@@ -938,7 +986,7 @@ static void pump_session(sshd_t *d, sshd_conn_t *c, sshd_sess_t *s) {
 static void conn_drop(sshd_t *d, sshd_conn_t *c) {
     int i;
     (void)d;
-    for (i = 0; i < c->nsess; i++) if (c->sess[i].used) sess_free(&c->sess[i]);
+    for (i = 0; i < c->nsess; i++) if (c->sess[i].used) sess_free(d, &c->sess[i]);
     if (c->sess) { cs_ct_wipe(c->sess, (long)sizeof(sshd_sess_t) * c->nsess); mm_free(c->sess); }
     for (i = 0; i < SSHD_MAX_FWD; i++) if (c->fwd[i].used && c->fwd[i].fd >= 0) sy_close(c->fwd[i].fd);
     if (c->ssh_up) px_ssh_free(&c->ssh);
@@ -1110,6 +1158,7 @@ int sshd_step(sshd_t *d, long ms) {
     int idx[SSHD_MAX_CONNS + 1];
     int n = 0, i, live = 0, active = 0;
     long now;
+    reap_loose(d);
     pf[n].fd = d->lfd; pf[n].events = SY_POLLIN; pf[n].revents = 0; idx[n] = -1; n++;
     for (i = 0; i < SSHD_MAX_CONNS; i++) {
         sshd_conn_t *c = &d->conns[i];
@@ -1184,6 +1233,7 @@ void sshd_close(sshd_t *d) {
         mm_free(d->conns);
         d->conns = 0;
     }
+    reap_loose(d);
     if (d->lfd >= 0) sy_close(d->lfd);
     d->lfd = -1;
     cs_ct_wipe(d->host_priv, 32);
