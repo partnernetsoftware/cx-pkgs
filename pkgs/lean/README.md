@@ -22,6 +22,9 @@ library written for Lean can be used as it is, without rewriting its proofs.
 | `fixtures/basics.lean.txt` | the Lean source that export was made from |
 | `fixtures/core.txt`, `fixtures/core-arith.txt` | two small worlds cut out of that export (`Nat`, `Eq`, `Bool`, `True`, `False`; the second with real addition, multiplication and order) for cases that declare a special name wrongly |
 | `fixtures/review-cases.txt` | 46 small whole files from a review, each with the verdict it must get |
+| `fixtures/shape-cases.txt` | 5 cases for shapes found by comparing verdicts with other checkers: nested types in containers that are indexed or that come in a mutual group, a nested type whose container index ranges over the type being defined (refused), and declarations under the anonymous name |
+| `fixtures/shapes.lean.txt` | the Lean source of the nested types in those cases |
+| `fixtures/arena-verdicts.txt` | verdicts on a public collection of test files, see below; a record, no check reads it |
 
 ## Use
 
@@ -116,27 +119,59 @@ Stated plainly, because a checker is only worth what it refuses:
 
 1. The universe ordering test is sound but not complete: it can refuse a
    valid file, never accept a wrong one.
-2. Limits, all of which refuse and never accept: recursion depth 20000 and
-   640 KB of stack per line (so a 1 MB stack is never used up;
-   `lk_stack_limit` and `--stack-kb` allow more where the stack is larger),
-   universe levels nested 2000 deep, names of 1000 parts, number literals of
-   200,000 digits, a step budget and a term budget. Lean's `Init` and `Std`
-   need about 0.9 MB of stack with the default back end and 1.5 MB with the
-   Tape back end, so they are checked with `--stack-kb 6000` on a system
-   with an 8 MB stack and cannot be checked on a 1 MB stack yet: the checker
-   would have to run on a stack of its own.
+2. Limits, all of which refuse and never accept: 640 KB of stack per line
+   (so a 1 MB stack is never used up; `lk_stack_limit` and `--stack-kb`
+   allow more where the stack is larger, and `lean-check` takes 6000 KB
+   unless told otherwise), universe levels nested 2000 deep, names of 1000
+   parts, number literals of 200,000 digits, 256 MB of numbers computed in
+   one declaration, a step budget and a term budget. There is no separate
+   limit on recursion depth any more: the stack is the limit. Lean's `Init`
+   and `Std` need about 0.9 MB of stack with the default back end and
+   1.5 MB with the Tape back end, so they cannot be checked on a 1 MB stack
+   yet. Proofs whose terms are a million applications deep need hundreds of
+   megabytes of stack (`ulimit -s unlimited` and `--stack-kb`); the checker
+   would have to run on a stack of its own to do that everywhere.
 3. The certificate for division, remainder and gcd is a proof in the file,
    not a comparison of definitions: computing `7 / 2` to `3` is then a
    conversion backed by a proved equation. This keeps every model of the
    file's axioms, but it is a wider conversion rule than Lean's own kernel
    states for a file with other definitions under these names.
-4. Comparison with another checker (development time only) covers the
-   review files and about 2,000 random one-place changes of the fixture so
-   far: no change was accepted here and refused there for a reason that
-   holds here. 4,500 damaged copies of a small export (cut, bytes changed,
-   pieces inserted, lines swapped or repeated) under a build with memory
-   checks: no crash. Larger runs and published collections of known kernel
-   faults are still to do.
+4. Comparison with another checker (development time only): the review
+   files; about 9,500 random one-place changes of the fixture, none
+   accepted here and refused there for a reason that holds here; of 5,412
+   changes counted by kind, 4,197 were refused (1,734 at the changed line,
+   2,270 at the first declaration that uses it, 193 later), 1,212 were
+   accepted by both (binder names, hints, the `all` list of a definition),
+   22 refused only here. 4,500 damaged copies of a small export (cut, bytes
+   changed, pieces inserted, lines swapped or repeated) under a build with
+   memory checks: no crash. On mathlib: 55 inductive types and 60 theorems
+   drawn at random, exported with what they depend on; 783 random changes
+   to the two files with the inductive types, half of them inside
+   inductive declarations (types, counts, universe levels, recursor rules):
+   672 refused, 111 accepted by both checkers, none accepted only here, no
+   crash; 32 refused only here (30 of them an `isUnsafe` flag set).
+   The reference checker accepts the same whole-mathlib export; it needs
+   12 minutes and 4.7 GB on one core where this checker needs 43 minutes
+   and 7.8 GB.
+5. The public collection leanprover/lean-kernel-arena (files that a checker
+   must refuse, among them the known faults of many checkers, and files it
+   must accept), used at development time only. 177 of its 184 cases could
+   be run (7 need a newer Lean to export). Every case that must be refused
+   is refused (107; 6 more cases allow either verdict, 5 of them refused
+   here and 1 accepted, which leaves 64 that must be accepted), after one
+   fault this collection found here was
+   repaired: a nested type whose container index ranges over the type being
+   defined was accepted. Valid files refused: 9 of 64 with the default
+   stack allowance, 4 with a 4 GB stack. The four: two use `Nat.mod` on
+   large literals in files that do not prove the division theorems, so the
+   shortcut stays off (`--trust-arithmetic` accepts one of them); one needs
+   closed arithmetic to wait while a `let` body is checked; one needs eta
+   for structures whose fields all have one element, a rule newer than the
+   Lean used here. These numbers are the measure to bring down.
+   `fixtures/arena-verdicts.txt` has every case with its verdict.
+6. The reduction order follows no published strategy in full. It decides
+   `Init` and `Std`, but a valid proof can exist that it cannot decide
+   within its budgets. It then refuses.
 
 Axioms are accepted as axioms and listed; whether a result may rest on an
 axiom is the reader's decision. `sorryAx` appears in the list when the
@@ -157,6 +192,17 @@ The two times are the same build on two cloud hosts of different speed.
 Both are accepted whole, with every inductive group rebuilt and eleven
 arithmetic functions checked before use.
 
+Mathlib (the release for the same toolchain, 9,211 modules, exported whole
+with everything it imports: 6.2 GB, 114.8 million lines) is accepted in
+default mode: 758,648 declarations, 537,346 of them theorems, 7,308 inductive
+groups, in 43 minutes with a peak of 7.8 GB on the same kind of host. Single
+modules with their imports take one to three minutes (for example
+`Mathlib.Analysis.Asymptotics.Defs`: 259,150 declarations, 155 s, 1.9 GB).
+
+On Windows (native arm64, one processor, 4 GB; tool built for win/arm64 with
+the default back end, `--stack-kb 6000`): `Init` accepted in 142 s with a
+peak of 863 MB, `Std` in 94 s with 958 MB, and two wrong files refused.
+
 The fixture (195 theorems, 654 declarations, two nested groups) checks in
 under a second. The check also builds about 35 wrong inputs and requires each to
 be refused: a proof of `False`, `Type : Type`, `0 = 1` and `2 + 2 = 5` by
@@ -168,11 +214,12 @@ fifteen arithmetic names as another definition, as an axiom, as an opaque
 constant and not at all, and requires that a true statement about the real
 function is then refused (60 cases); the same for `Nat`, `String`, `Eq`
 and the quotient names (13 cases) and for division whose statements are
-only axioms or say something else. Last, the 34 review files: fake
+only axioms or say something else. Then the review files: fake
 quotients, a fake `Nat` or `String` behind literals, numbered names that
 used to collide, counts that used to be cut to 32 bits, recursors with
 ill-typed types, axioms hidden behind look-alike names, and constructor
-types that mention a constructor of their own group. Chains 300,000 deep of
+types that mention a constructor of their own group; and the five shape
+cases. Chains 300,000 deep of
 applications, `let`, projections, universe levels and name parts, and a
 literal of a million digits, must be refused without a crash. The
 special-name cases and the review files then run once more with every table
