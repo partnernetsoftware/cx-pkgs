@@ -370,3 +370,8 @@ translator `proof.ctrans` and the compiler; the byte range of the argument is gi
 The value theorems are read with 1 <= B. `check-proof-b64val.cx` has the kernel check the proofs (no axioms),
 translates `b64.cx` again and compares the result with the definitions proved about, and holds the compiled
 functions against the alphabets written out, over all 256 bytes.
+
+Constant tables: `ctrans` bounds every index of a `static const` `char` table, but does not read the contents; a
+theorem holds for any contents. A theorem that uses the size of an element (`t[a] + 1` stays in `int`) therefore
+needs the assumption that the elements are bytes. For a table that is a property of the file, not of the caller,
+so the statement has to name it until the contents are read as a definition of their own.
