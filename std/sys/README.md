@@ -45,7 +45,7 @@
 - 平台差异收在本层：`sy_*_os` 这类 static 助手里写 `#ifdef`（如 fs.cx 的 `sy_symlink_os`/`sy_exists_os`），公开接口无平台分支，上层不看 `_WIN32`/`__linux__`（主人范式「优雅简约」：平台差异进 L0 或表）。
 - 这是 L0（`cx/sys/` 在 cxraw 白名单），可直接用 libc；上层经 use 消费。
 
-`sys.ffi` 的 Linux GCC/Clang 路径需要目标平台的 libffi 开发包，包括编译时 `<ffi.h>` 与运行时同一套安装提供的 `libffi.so`。缺少动态库或所需符号时返回 `-2`，不猜测其他主版本的 ABI。`unisacc.com` 仍走自身原生桥；macOS 和 Windows 的 GCC/Clang 路径暂不提供 FFI。直接合同见 `std/sys/tests/check-ffi.cx`。
+`sys.ffi` 在 macOS（arm64、x86_64）支持整数、指针、`float`/`double` 参数与返回值以及可变参数调用（可变部分的浮点传 `double`），经 `.text` 里的常量调用桩完成；Windows 仅整数与指针；Linux 静态映像没有动态加载器，调用一律拒绝。直接合同见 `std/sys/tests/check-ffi.cx` 与 `check-ffi-float.cx`。
 
 ## 检查
 
