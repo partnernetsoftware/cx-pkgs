@@ -180,10 +180,10 @@ Rules:
 ## Short Linux jobs on the TH host pool
 
 The hosted limit (about 20 jobs at once, shared with cx) is what pull requests wait for. Repository
-variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates`, `Windows user mode` and `ci-ok` jobs of same-repository
-events to `[self-hosted, cxq-runner, cxq-fast]`; fork pull requests stay hosted. Unset or any other
+variable `CX_PKGS_FAST_RUNNER=cxq` sends the `static gates` and `Windows user mode` jobs of same-repository
+events to `[self-hosted, cxq-runner, cxq-fast]` and the `ci-ok` job (seconds long) to `[self-hosted, cxq-runner, cxq-ci-ok]`, a slot of its own so it never waits behind jobs of minutes; fork pull requests stay hosted. Unset or any other
 value keeps the hosted runners, so setting the variable back is the whole way out if the pool is down. The
-pool has three slots: slots 1 and 2 carry both labels `cxq-fast` and `cxq-lnx-x64`, slot 3 carries `cxq-fast`
+pool has five slots: slot 5 carries `cxq-ci-ok` only; slots 1 and 2 carry both labels `cxq-fast` and `cxq-lnx-x64`, slots 3 and 4 carry `cxq-fast`
 only, so two long `lnx/x86_64` cells can never hold the slot that the short jobs use. The pool shares a CPU limit
 of 960 % of the host (about 9.6 of 16 cores).
 If the pool on the TH host is stopped, clear `CX_PKGS_FAST_RUNNER` first (delete the variable or set it to anything but `cxq`): `ci-ok` and the short jobs wait for these runners, and with no runner online every pull request would hang.
