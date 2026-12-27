@@ -11,7 +11,7 @@
    keep registers) as the first argument on Windows and as the fourth elsewhere, so it arrives in rcx.
    The routine keeps rbx, rdi, rsi and, on Windows, xmm6-xmm15 in the frame and puts them back.  The
    listing beside the bytes is the source. */
-#if defined(__x86_64__) && !defined(__CX_LINUX_TAPE__)
+#if defined(__x86_64__)
 __attribute__((section(".text"))) static const unsigned char cs_sha256_ni_code[] = {
     0x48,0x89,0x59,0x30,                             /* mov QWORD PTR [rcx+0x30],rbx */
     0x48,0x89,0xcb,                                  /* mov rbx,rcx */

@@ -8,7 +8,7 @@
    independent, calls nothing, holds no data, never moves rsp; no branch or address depends on the data.  One entry
    serves both x86_64 conventions: a frame (arguments, Windows flag, room to keep rbx, rdi, rsi and
    xmm6-xmm15) arrives in rcx, as the first argument on Windows and the fourth elsewhere. */
-#if defined(__x86_64__) && !defined(__CX_LINUX_TAPE__)
+#if defined(__x86_64__)
 __attribute__((section(".text"))) static const unsigned char cs_gcm_clmul_code[] = {
     0x48,0x89,0x59,0x30,                             /* mov QWORD PTR [rcx+0x30],rbx */
     0x48,0x89,0xcb,                                  /* mov rbx,rcx */
