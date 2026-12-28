@@ -58,6 +58,9 @@ on two lines prints "before" in bash and then fails at the bad substitution with
 refuses the whole script before running any of it, with status 2. `printf %a` writes the C form of a
 double (`0x1p+0`) on every system; bash on x86_64 spells the same value `0x8p-3`.
 
+`declare -f NAME` prints a function in the words it was defined with, not reformatted as bash does; the text defines
+the same function.
+
 ## Built-in utilities
 
 - **Special:** `:` `.` `break` `continue` `eval` `exec` `exit` `export` `readonly` `return` `set`
