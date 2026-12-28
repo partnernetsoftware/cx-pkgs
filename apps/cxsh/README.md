@@ -52,6 +52,12 @@ the cxsh suites have not yet run natively there.
 | Patterns | `* ? [...]` with `!`/`^` negation, ranges and `[:class:]`; quoted characters match themselves; a leading `.` is matched only explicitly in pathnames |
 | Redirections | `< > >> >| <& >& <>` with optional descriptor numbers, `n>&-` closes; noclobber (`-C`) refuses to overwrite a regular file |
 
+A script whose first line names `bash` is read as a whole before anything runs, and a form cxsh does
+not have stops it there. This differs from bash on purpose: with `x` set, `echo before; echo ${x@Z}`
+on two lines prints "before" in bash and then fails at the bad substitution with status 1, while cxsh
+refuses the whole script before running any of it, with status 2. `printf %a` writes the C form of a
+double (`0x1p+0`) on every system; bash on x86_64 spells the same value `0x8p-3`.
+
 ## Built-in utilities
 
 - **Special:** `:` `.` `break` `continue` `eval` `exec` `exit` `export` `readonly` `return` `set`
