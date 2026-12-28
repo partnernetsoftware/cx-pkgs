@@ -1,0 +1,418 @@
+/* Bad-input check of two signed records under pkgs/p2p: the IPNS record (p2p.ipns: ipns_info, ipns_validate,
+   ipns_select) and the pubsub message (p2p.gsub: gs_verify_message).
+     cx run pkgs/p2p/check-badinput-rec.cx -- [ROUNDS] [SEED] [1 ipns only | 2 pubsub only]
+   The check writes every record with its own writer and signs it with its own key, so it plays both an honest
+   publisher and one that holds a key and breaks one rule. Every record ends at a page which may not be read,
+   and the room for a value ends at a page which may not be written. What is checked:
+     - an honest record is taken, and what comes back is what was put in (value, sequence, end of life, TTL)
+     - a record with one broken rule is refused: a length past the end or of 2^63 and more, a second form of a
+       head, a wrong kind of value, an unknown or missing key, a wrong count, a date that is no date, a wrong
+       or missing signature, another signer, a field of the wrong length
+     - what the rules allow is still taken: any order of the keys and fields, unknown fields beside the known
+     - the newer of two records is chosen by sequence, then by end of life */
+#pragma cx use sys.io
+#pragma cx use sys.mem
+#pragma cx use testx.check
+#pragma cx use crypto.ed25519sign
+#pragma cx use p2p.peerid
+#pragma cx use p2p.ipns
+#pragma cx use p2p.gsub
+
+enum { FZ_REGIONS = 4, FZ_PAGE = 16384, FZ_SPAN = 8 * FZ_PAGE };
+static unsigned long long fz_s;
+static unsigned long fz_seed;
+static long fz_round;
+static int fz_bad;
+static unsigned char *fz_region[FZ_REGIONS], *fz_wroom[2];
+static int fz_turn, fz_wturn;
+
+static unsigned long long fz_next(void) { fz_s ^= fz_s << 13; fz_s ^= fz_s >> 7; fz_s ^= fz_s << 17; return fz_s; }
+static long fz_upto(long n) { return n <= 0 ? 0 : (long)(fz_next() % (unsigned long long)(n + 1)); }
+static void fz_bytes(unsigned char *p, long n) { long i; for (i = 0; i < n; i++) p[i] = (unsigned char)fz_next(); }
+static void fz_fail(const char *what, long a, long b) {
+    if (!fz_bad) sy_printf("FUZZ_FAIL %s seed=%lu round=%ld a=%ld b=%ld\n", what, fz_seed, fz_round, a, b);
+    fz_bad = 1;
+}
+static unsigned char *fz_guarded(long span) {
+    void *p = 0;
+    if (sy_map_none(&p, span + FZ_PAGE) < 0 || sy_protect_rw(p, span) < 0) { p = malloc((size_t)span); if (!p) exit(2); }   /* no guard page here: the run still compares every result */
+    return (unsigned char *)p;
+}
+static unsigned char *fz_exact(const void *src, long n) {
+    unsigned char *r = fz_region[fz_turn++ % FZ_REGIONS] + FZ_SPAN - n;
+    if (n) memcpy(r, src, (size_t)n);
+    return r;
+}
+static unsigned char *fz_out(long cap) { return fz_wroom[fz_wturn++ % 2] + FZ_SPAN - cap; }
+
+static unsigned char g_seed[2][32], g_pub[2][32], g_key[2][64];
+static int g_kl;
+static long g_now;
+static long clock_fn(void) { return g_now; }
+
+/* ---------- writers of the check's own ---------- */
+static long uv(unsigned char *o, unsigned long long v) { long n = 0; while (v >= 0x80) { o[n++] = (unsigned char)(v | 0x80); v >>= 7; } o[n++] = (unsigned char)v; return n; }
+static long pbf(unsigned char *o, int field, const unsigned char *p, long n) {
+    long k = uv(o, (unsigned long long)(field << 3 | 2));
+    k += uv(o + k, (unsigned long long)n);
+    if (n) memcpy(o + k, p, (size_t)n);
+    return k + n;
+}
+static long pbv(unsigned char *o, int field, unsigned long long v) { long k = uv(o, (unsigned long long)(field << 3)); return k + uv(o + k, v); }
+
+/* one CBOR head. width 0: the shortest form; 1, 2, 4, 8: that many bytes after the first; 9: a form that is not allowed */
+static long hd(unsigned char *o, int major, unsigned long long v, int width) {
+    int w = width, i;
+    if (!w) w = v < 24 ? -1 : v < 256 ? 1 : v < 65536 ? 2 : v < 4294967296ULL ? 4 : 8;
+    if (w == -1) { o[0] = (unsigned char)(major << 5 | (int)v); return 1; }
+    if (w == 9) { o[0] = (unsigned char)(major << 5 | (28 + (int)(v & 3))); return 1; }
+    o[0] = (unsigned char)(major << 5 | (w == 1 ? 24 : w == 2 ? 25 : w == 4 ? 26 : 27));
+    for (i = 0; i < w; i++) o[1 + i] = (unsigned char)(v >> (8 * (w - 1 - i)));
+    return 1 + w;
+}
+/* a width that is longer than v needs */
+static int wider(unsigned long long v) { return v < 24 ? 1 << fz_upto(3) : v < 256 ? 2 << fz_upto(2) : v < 65536 ? 4 << fz_upto(1) : 8; }
+
+static int leap(long y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+static long my_secs(long Y, long M, long D, long h, long mi, long s) {
+    static const int cum[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+    long days = 0, y;
+    if (Y >= 1970) for (y = 1970; y < Y; y++) days += 365 + leap(y);
+    else for (y = Y; y < 1970; y++) days -= 365 + leap(y);
+    days += cum[M - 1] + (M > 2 && leap(Y)) + D - 1;
+    return days * 86400 + h * 3600 + mi * 60 + s;
+}
+
+/* ---------- IPNS ---------- */
+enum { B_NONE, B_LEN_PAST, B_LEN_HUGE, B_NONSHORT, B_RESERVED, B_MAJOR, B_UNKNOWN, B_LONGKEY, B_COUNT17, B_COUNT_OFF, B_TRAIL,
+       B_MISSING, B_DATE, B_KEYMAJOR, B_MAPMAJOR, B_CUT, B_COUNT };
+enum { K_VALUE, K_VALIDITY, K_SEQ, K_TTL, K_VTYPE, K_N };
+static const char *g_kname[K_N] = { "Value", "Validity", "Sequence", "TTL", "ValidityType" };
+typedef struct { unsigned char b[4400]; long n; } ent_t;
+static ent_t g_ent[24];
+static unsigned char g_data[90000], g_rec[100000], g_sigin[90100], g_prev[100000], g_val[4200], g_big[12000];
+static long g_prevn; static int g_prev_ok; static unsigned long long g_prev_seq; static long g_prev_eol;
+static long g_i_ok, g_i_refused, g_i_soft, g_i_sel, g_i_brk[B_COUNT], g_i_huge_back;
+
+static long ent_key(ent_t *e, const char *key, long kl, int major, int width) {
+    e->n = hd(e->b, major, (unsigned long long)kl, width);
+    memcpy(e->b + e->n, key, (size_t)kl); e->n += kl;
+    return e->n;
+}
+
+static void ipns_round(void) {
+    int brk = fz_upto(3) ? B_NONE : 1 + (int)fz_upto(B_COUNT - 2), i, ne = 0, order[24], count;
+    int soft = brk == B_NONE && !fz_upto(2) ? 1 + (int)fz_upto(4) : 0;      /* 1 no ValidityType, 2 another ValidityType, 3 no TTL, 4 TTL more than once, 5 already ended */
+    int reck = !fz_upto(3) ? 1 + (int)fz_upto(11) : 0;                      /* a change at the level of the outer record */
+    long vl = fz_upto(9) ? fz_upto(300) : fz_upto(4096), Y, M, D, h, mi, s, t, dn = 0, rn = 0, tl, vcap, r, x;
+    unsigned long long seq = fz_next() >> fz_upto(63), ttl = fz_next() >> fz_upto(63), vtype = 0, seq2 = 0, ttl2 = 99;
+    char text[64]; int date_bad = 0, target, signer = 0, keyi = 0, info_ok, val_ok, kl = g_kl, sig_len = 64, has_sig = 1, pubk = 0, flip = 0, legacy = 0, big = 0, swap = 0;
+    unsigned char sig[80], pubpb[40], key[64];
+    int have[K_N] = { 1, 1, 1, 1, 1 }, ei[K_N];
+    long eol = 0;
+    if (g_prev_ok && !fz_upto(5)) seq = g_prev_seq;                          /* a tie on the sequence */
+    fz_bytes(g_val, vl);
+    Y = fz_upto(7) ? 1971 + fz_upto(130) : 1970 + fz_upto(8029); M = 1 + fz_upto(11); D = 1 + fz_upto(27); h = fz_upto(23); mi = fz_upto(59); s = fz_upto(59);
+    if (!fz_upto(15)) D = 29 + fz_upto(2);                                   /* the reader does not know the months: day 31 of any month is counted on */
+    if (!fz_upto(30)) s = 60;
+    tl = snprintf(text, sizeof text, "%04ld-%02ld-%02ldT%02ld:%02ld:%02ld", Y, M, D, h, mi, s);
+    if (brk == B_DATE) {
+        int w = (int)fz_upto(11);
+        date_bad = 1;
+        if (w == 0) tl -= 1 + fz_upto(5);                                    /* too short */
+        else if (w == 1) { static const int dp[14] = { 0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18 }; text[dp[fz_upto(13)]] = "/:a- +"[fz_upto(5)]; }
+        else if (w == 2) { static const int sp[5] = { 4, 7, 10, 13, 16 }; int q = sp[fz_upto(4)]; text[q] = text[q] == ':' ? '-' : text[q] == 'T' ? 't' : ':'; }
+        else if (w == 3) tl = snprintf(text, sizeof text, "%04ld-%02ld-%02ldT%02ld:%02ld:%02ld", Y, fz_upto(1) ? 0L : 13L + fz_upto(80), D, h, mi, s);
+        else if (w == 4) tl = snprintf(text, sizeof text, "%04ld-%02ld-%02ldT%02ld:%02ld:%02ld", Y, M, fz_upto(1) ? 0L : 32L + fz_upto(60), h, mi, s);
+        else if (w == 5) tl = snprintf(text, sizeof text, "%04ld-%02ld-%02ldT%02ld:%02ld:%02ld", Y, M, D, 24L + fz_upto(70), mi, s);
+        else if (w == 6) tl = snprintf(text, sizeof text, "%04ld-%02ld-%02ldT%02ld:%02ld:%02ld", Y, M, D, h, 60L + fz_upto(39), s);
+        else if (w == 7) tl = snprintf(text, sizeof text, "%04ld-%02ld-%02ldT%02ld:%02ld:%02ld", Y, M, D, h, mi, 61L + fz_upto(38));
+        else if (w == 8) { Y = fz_upto(1969); tl = snprintf(text, sizeof text, "%04ld-%02ld-%02ldT%02ld:%02ld:%02ld", Y, M, 1L + fz_upto(27), h, mi, fz_upto(58)); if (Y == 1969 && M == 12) text[5] = '0'; }
+        /* 9, 10, 11: the end is wrong, below */
+        if (w == 0) { }
+        else if (w == 9) { text[tl++] = "z+-0 "[fz_upto(4)]; }
+        else if (w == 10) { text[tl++] = 'Z'; text[tl++] = (char)(fz_upto(1) ? 'Z' : '0' + fz_upto(9)); }
+        else if (w == 11) { tl += snprintf(text + tl, sizeof text - (size_t)tl, ".%ldx%ldZ", fz_upto(99), fz_upto(9)); }
+        else text[tl++] = 'Z';
+    } else {
+        int f = (int)fz_upto(3);
+        if (f == 1) tl += snprintf(text + tl, sizeof text - (size_t)tl, ".%09ld", fz_upto(999999999));
+        else if (f == 2) tl += snprintf(text + tl, sizeof text - (size_t)tl, ".%ld", fz_upto(999));
+        text[tl++] = 'Z';
+    }
+    t = my_secs(Y, M, D, h, mi, s); eol = t;
+    g_now = t - 1 - fz_upto(1000000);
+    if (soft == 1) have[K_VTYPE] = 0;
+    if (soft == 2) vtype = 1 + (unsigned long long)fz_upto(5);
+    if (soft == 3) { have[K_TTL] = 0; ttl = 0; }
+    if (soft == 5) g_now = t + fz_upto(1000);
+    if (brk == B_MISSING) have[fz_upto(2)] = 0;                              /* Value, Validity or Sequence */
+
+    /* the entries */
+    for (i = 0; i < K_N; i++) {
+        ent_t *e = &g_ent[ne];
+        ei[i] = -1;
+        if (!have[i]) continue;
+        ei[i] = ne++;
+        ent_key(e, g_kname[i], (long)strlen(g_kname[i]), 3, 0);
+        if (i == K_VALUE) { e->n += hd(e->b + e->n, 2, (unsigned long long)vl, 0); memcpy(e->b + e->n, g_val, (size_t)vl); e->n += vl; }
+        else if (i == K_VALIDITY) { e->n += hd(e->b + e->n, 2, (unsigned long long)tl, 0); memcpy(e->b + e->n, text, (size_t)tl); e->n += tl; }
+        else e->n += hd(e->b + e->n, 0, i == K_SEQ ? seq : i == K_TTL ? ttl : vtype, 0);
+    }
+    if (soft == 4) { int k = 1 + (int)fz_upto(10); while (k-- > 0) { ent_t *e = &g_ent[ne++]; ent_key(e, "TTL", 3, 3, 0); e->n += hd(e->b + e->n, 0, ttl, 0); } }
+    count = ne;
+    target = (int)fz_upto(K_N - 1); if (ei[target] < 0) target = K_SEQ; if (ei[target] < 0) target = K_TTL;
+    if (brk == B_NONSHORT || brk == B_RESERVED || brk == B_MAJOR || brk == B_KEYMAJOR) {
+        ent_t *e = &g_ent[ei[target]];
+        const char *kn = g_kname[target]; long kn_l = (long)strlen(kn);
+        unsigned long long v = target == K_SEQ ? seq : target == K_TTL ? ttl : target == K_VTYPE ? vtype : target == K_VALUE ? (unsigned long long)vl : (unsigned long long)tl;
+        int vm = target == K_VALUE || target == K_VALIDITY ? 2 : 0, on_key = brk == B_KEYMAJOR || (brk != B_MAJOR && !fz_upto(2));
+        int kw = 0, vw = 0, km = 3;
+        if (brk == B_KEYMAJOR) km = fz_upto(1) ? 2 : 0;
+        else if (brk == B_MAJOR) vm = vm == 2 ? (fz_upto(1) ? 3 : 4) : (fz_upto(1) ? 1 : 7);
+        else if (on_key) kw = brk == B_RESERVED ? 9 : wider((unsigned long long)kn_l);
+        else if (brk == B_RESERVED) vw = 9;
+        else if (v >> 32) { brk = B_MAJOR; vm = vm == 2 ? 3 : 1; }           /* nothing wider than eight bytes exists */
+        else vw = wider(v);
+        if (km == 0) { e->n = hd(e->b, 0, (unsigned long long)kn_l, 0); }    /* a number where the key should be */
+        else ent_key(e, kn, kn_l, km, kw);
+        e->n += hd(e->b + e->n, vm, v, vw);
+        if (target == K_VALUE && vw != 9) { memcpy(e->b + e->n, g_val, (size_t)vl); e->n += vl; }
+        if (target == K_VALIDITY && vw != 9) { memcpy(e->b + e->n, text, (size_t)tl); e->n += tl; }
+    }
+    if (brk == B_UNKNOWN) {
+        ent_t *e = &g_ent[ne++]; char k[16]; long kn = 1 + fz_upto(14), j;
+        static const char *near[6] = { "value", "Valu", "Values", "ttl", "Seq", "validity" };
+        for (j = 0; j < kn; j++) k[j] = (char)('a' + fz_upto(25));
+        if (fz_upto(1)) { const char *z = near[fz_upto(5)]; kn = (long)strlen(z); memcpy(k, z, (size_t)kn); }
+        ent_key(e, k, kn, 3, 0); e->n += hd(e->b + e->n, 0, (unsigned long long)fz_upto(1000), 0);
+        count = ne;
+    }
+    if (brk == B_LONGKEY) {
+        ent_t *e = &g_ent[ne++]; char k[48]; long kn = 16 + fz_upto(24), j;
+        for (j = 0; j < kn; j++) k[j] = "ValueTTL"[j % 8];
+        ent_key(e, k, kn, 3, 0); e->n += hd(e->b + e->n, 0, 1, 0);
+        count = ne;
+    }
+    if (brk == B_COUNT17) { while (ne < 17) { ent_t *e = &g_ent[ne++]; ent_key(e, "TTL", 3, 3, 0); e->n += hd(e->b + e->n, 0, ttl, 0); } count = ne; }
+    if (brk == B_COUNT_OFF) count += fz_upto(1) ? 1 : -1;
+    for (i = 0; i < ne; i++) order[i] = i;
+    for (i = ne - 1; i > 0; i--) { int j = (int)fz_upto(i), o = order[i]; order[i] = order[j]; order[j] = o; }
+    if (brk == B_LEN_PAST || brk == B_LEN_HUGE) {
+        int which = have[K_VALUE] && fz_upto(1) ? K_VALUE : K_VALIDITY, at = 0, j;
+        for (j = 0; j < ne; j++) if (order[j] == ei[which]) at = j;
+        if (brk == B_LEN_PAST) { j = order[ne - 1]; order[ne - 1] = order[at]; order[at] = j; }      /* last: the length passes the end */
+        else if (at == ne - 1) { j = order[0]; order[0] = order[at]; order[at] = j; }                 /* not last: the reader goes on after it */
+    }
+
+    /* the data map */
+    dn = hd(g_data, brk == B_MAPMAJOR ? 4 : 5, (unsigned long long)count, brk == B_NONSHORT && !fz_upto(5) ? wider((unsigned long long)count) : 0);
+    if (brk == B_NONSHORT && dn > 1) { ent_t *e = &g_ent[ei[target]]; (void)e; }
+    for (i = 0; i < ne; i++) {
+        ent_t *e = &g_ent[order[i]];
+        if ((brk == B_LEN_PAST || brk == B_LEN_HUGE) && (order[i] == ei[K_VALUE] || order[i] == ei[K_VALIDITY])
+            && ((brk == B_LEN_PAST && i == ne - 1) || (brk == B_LEN_HUGE && i < ne - 1 && !(g_i_huge_back & 1 << 30)))) {
+            int isv = order[i] == ei[K_VALUE];
+            const char *kn = g_kname[isv ? K_VALUE : K_VALIDITY]; long kn_l = (long)strlen(kn), bl = isv ? vl : tl;
+            unsigned long long L;
+            long k0 = dn;
+            dn += hd(g_data + dn, 3, (unsigned long long)kn_l, 0); memcpy(g_data + dn, kn, (size_t)kn_l); dn += kn_l;
+            if (brk == B_LEN_PAST) L = (unsigned long long)(bl + 1 + (fz_upto(1) ? fz_upto(3) : fz_upto(100000)));
+            else {
+                int w = (int)fz_upto(6);
+                long after = dn + 9;                                          /* where the reader stands after this head */
+                L = w == 0 ? 0x8000000000000000ULL : w == 1 ? 0xc000000000000000ULL : w == 2 ? ~0ULL : w == 3 ? 0x8000000000000000ULL + (unsigned long long)fz_upto(4096)
+                  : w == 4 ? (unsigned long long)0 - (unsigned long long)after          /* back to the start of the map */
+                  : w == 5 ? (unsigned long long)0 - (unsigned long long)(after - k0)   /* back to this key: the same entry again */
+                  : (unsigned long long)0 - (unsigned long long)(1 + fz_upto(60000));
+                g_i_huge_back |= 1 << 30;                                     /* one such head a record */
+            }
+            dn += hd(g_data + dn, 2, L, brk == B_LEN_HUGE ? 8 : 0);
+            memcpy(g_data + dn, isv ? (const void *)g_val : (const void *)text, (size_t)bl); dn += bl;
+            continue;
+        }
+        memcpy(g_data + dn, e->b, (size_t)e->n); dn += e->n;
+    }
+    g_i_huge_back &= ~(1 << 30);
+    if (brk == B_TRAIL) { long k = 1 + fz_upto(2); fz_bytes(g_data + dn, k); dn += k; }
+    if (brk == B_CUT) dn -= 1 + fz_upto(dn - 1 > 40 ? 40 : dn - 1);
+    info_ok = brk == B_NONE;
+    if (date_bad || t < 0) info_ok = 0;
+
+    /* the outer record */
+    if (reck == 1) flip = 1;
+    else if (reck == 2) sig_len = fz_upto(1) ? 63 : 65;
+    else if (reck == 3) has_sig = 0;
+    else if (reck == 4) signer = 1;
+    else if (reck == 5) pubk = 1;
+    else if (reck == 6) pubk = 2;
+    else if (reck == 7) pubk = 3;
+    else if (reck == 8) legacy = 1;
+    else if (reck == 9) swap = 1;
+    else if (reck == 10) big = 1;
+    else if (reck == 11) keyi = 1 + (int)fz_upto(2);
+    memcpy(g_sigin, "ipns-signature:", 15); memcpy(g_sigin + 15, g_data, (size_t)dn);
+    memset(sig, 0, sizeof sig);
+    cs_ed25519_sign(g_seed[signer], g_sigin, 15 + dn, sig);
+    if (sig_len == 65) sig[64] = (unsigned char)fz_next();
+    rn = 0;
+    if (legacy) { rn += pbf(g_rec + rn, 1, g_val, vl > 50 ? 50 : vl); rn += pbv(g_rec + rn, 5, seq); rn += pbf(g_rec + rn, 3, (const unsigned char *)text, tl); }
+    if (swap) rn += pbf(g_rec + rn, 9, g_data, dn);
+    if (pubk) {
+        long pl = 36;
+        pid_pub_pb(g_pub[pubk == 2 ? 1 : 0], pubpb);
+        if (pubk == 3) { if (fz_upto(1)) pubpb[1] = 0; else { fz_bytes(pubpb, 36); pl = fz_upto(36); } }
+        rn += pbf(g_rec + rn, 7, pubpb, pl);
+    }
+    if (has_sig) rn += pbf(g_rec + rn, 8, sig, sig_len);
+    if (!swap) rn += pbf(g_rec + rn, 9, g_data, dn);
+    if (big) { long pad = 10241 - rn; if (pad < 4) pad = 4; memset(g_big, 0, sizeof g_big); rn += pbf(g_rec + rn, 20, g_big, pad); info_ok = 0; }
+    if (legacy && fz_upto(1)) rn += pbv(g_rec + rn, 6, ttl);
+    if (flip) { long at = fz_upto(rn - 1); g_rec[at] ^= (unsigned char)(1 << fz_upto(7)); }
+    memcpy(key, g_key[0], (size_t)g_kl);
+    if (keyi == 1) kl--; else if (keyi == 2) key[fz_upto(5)] ^= 0x20; else if (keyi == 3) key[6 + fz_upto(1)] ^= 1;
+    val_ok = info_ok && have[K_VTYPE] && vtype == 0 && g_now < t && sig_len == 64 && has_sig && signer == 0 && pubk < 2 && !keyi && !flip;
+
+    /* ipns_info */
+    {
+        unsigned long long gs = 0x1111, gt = 0x2222; long ge = -7;
+        unsigned char *room;
+        vcap = fz_upto(3) ? vl + fz_upto(8) : fz_upto(vl);
+        room = fz_out(vcap);
+        memset(room, 0x5a, (size_t)vcap);
+        r = ipns_info(fz_exact(g_rec, rn), rn, &gs, &ge, room, vcap, &gt);
+        if (flip) info_ok = r >= 0;                                           /* a changed bit may sit in the signature: the reader of the data decides */
+        else if (info_ok) {
+            if (r != vl) { fz_fail("ipns: an honest record was not read", r, brk * 100 + soft); return; }
+            if (gs != seq || gt != ttl || ge != t) { fz_fail("ipns: sequence, TTL or end of life came back changed", ge, t); return; }
+            if (vl <= vcap && memcmp(room, g_val, (size_t)vl)) { fz_fail("ipns: the value came back changed", vl, vcap); return; }
+            if (vl > vcap) for (x = 0; x < vcap; x++) if (room[x] != 0x5a) { fz_fail("ipns: a value that does not fit was written", vl, vcap); return; }
+        } else if (r >= 0) { fz_fail("ipns: a record with a broken rule was read", brk, reck * 100 + date_bad); return; }
+        if (flip && r >= 0) { seq2 = gs; ttl2 = gt; eol = ge; } else { seq2 = seq; }
+        (void)ttl2;
+    }
+    /* ipns_validate */
+    r = ipns_validate(fz_exact(key, kl), kl, fz_exact(g_rec, rn), (int)rn);
+    if (val_ok && r != 0) { fz_fail("ipns: an honest signed record was refused", r, soft * 100 + reck); return; }
+    if (!val_ok && r == 0) { fz_fail("ipns: a record that must not pass was accepted", brk * 100 + soft, reck); return; }
+    if (info_ok && !reck && soft == 2 && r != -ENOTSUP) { fz_fail("ipns: another validity type, result", r, 0); return; }
+    if (info_ok && !reck && soft == 5 && r != -ETIMEDOUT) { fz_fail("ipns: an ended record, result", r, 0); return; }
+    if (info_ok && !reck && soft == 1 && r != -EBADMSG) { fz_fail("ipns: no validity type, result", r, 0); return; }
+    /* ipns_select against the record of the round before */
+    if (g_prevn) {
+        int want = !g_prev_ok ? 1 : !info_ok ? 0 : seq2 != g_prev_seq ? seq2 > g_prev_seq : eol > g_prev_eol;
+        r = ipns_select(g_key[0], g_kl, fz_exact(g_prev, g_prevn), (int)g_prevn, fz_exact(g_rec, rn), (int)rn);
+        if (r != want) { fz_fail("ipns: the wrong one of two records was chosen", r, want); return; }
+        g_i_sel++;
+    }
+    memcpy(g_prev, g_rec, (size_t)rn); g_prevn = rn; g_prev_ok = info_ok; g_prev_seq = seq2; g_prev_eol = eol;
+    if (val_ok) g_i_ok++; else g_i_refused++;
+    if (soft) g_i_soft++;
+    g_i_brk[brk]++;
+}
+
+/* ---------- pubsub message ---------- */
+enum { G_NONE, G_FROM_LEN, G_FROM_PFX, G_KEYTYPE, G_KEYPB, G_SEQ_LEN, G_SIG_LEN, G_NO_FIELD, G_TOPIC_LONG, G_DATA_BIG, G_FLIP, G_OTHER_SIGNER, G_CUT, G_DUP_FIRST, G_WIRE, G_TRAIL, G_COUNT };
+static unsigned char g_msg[70000], g_sgn[70000], g_dat[66000], g_dat2[300];
+static long g_g_ok, g_g_refused, g_g_brk[G_COUNT], g_g_nul_tail_taken, g_g_nul_tail, g_g_nodata_taken, g_g_nodata;
+
+static void gs_round(void) {
+    int brk = fz_upto(2) ? G_NONE : 1 + (int)fz_upto(G_COUNT - 2), i, order[8], nf = 0, signer = 0, drop = 0, special = brk == G_NONE && !fz_upto(9) ? 1 + (int)fz_upto(1) : 0;
+    unsigned char from[48], seq[12], sig[80], topic[120], extra[40];
+    long fl = 38, sl = 8, gl = 64, tl = 1 + fz_upto(62), dl = fz_upto(39) ? fz_upto(200) : fz_upto(1) ? 65536 : fz_upto(65536), sn, n = 0, r, j, d2 = 0, tl_wire;
+    long fl_sign, sl_sign;
+    int want, wire_f = 0, also = brk == G_NONE && !fz_upto(5) ? 1 + (int)fz_upto(4) : 0;      /* also: a known field number once more, as a number: no such field, so it is passed over */
+    from[0] = 0; from[1] = 36; pid_pub_pb(g_pub[0], from + 2);
+    fz_bytes(seq, 12); fz_bytes(g_dat, dl > 300 ? 300 : dl);
+    if (dl > 300) for (j = 300; j < dl; j++) g_dat[j] = (unsigned char)(j * 7);
+    for (j = 0; j < 120; j++) topic[j] = (unsigned char)(1 + fz_upto(254));
+    if (brk == G_FROM_LEN) { fl = fz_upto(1) ? 37 : 39; from[38] = 0; }
+    if (brk == G_FROM_PFX) { if (fz_upto(1)) from[0] = (unsigned char)(1 + fz_upto(200)); else from[1] = (unsigned char)(fz_upto(1) ? 35 : 37); }
+    if (brk == G_KEYTYPE) from[3] = (unsigned char)(fz_upto(1) ? 0 : 2 + fz_upto(1));
+    if (brk == G_KEYPB) { if (fz_upto(1)) { from[5] = 0x1f; from[37] = 0; } else from[2] = 0x10; }
+    if (brk == G_SEQ_LEN) sl = fz_upto(1) ? 7 : fz_upto(1) ? 9 : 0;
+    if (brk == G_SIG_LEN) gl = fz_upto(1) ? 63 : 65;
+    if (brk == G_NO_FIELD) { static const int f[4] = { 1, 3, 4, 5 }; drop = f[fz_upto(3)]; }
+    if (brk == G_TOPIC_LONG) tl = 64 + fz_upto(40);
+    if (brk == G_DATA_BIG) { dl = 65537 + (fz_upto(1) ? 0 : fz_upto(60)); for (j = 300; j < dl; j++) g_dat[j] = (unsigned char)(j * 7); }
+    if (brk == G_OTHER_SIGNER) signer = 1;
+    if (brk == G_DUP_FIRST) { d2 = 1 + fz_upto(200); fz_bytes(g_dat2, d2); if (d2 == dl) g_dat2[0] = (unsigned char)~g_dat[0]; }
+    tl_wire = tl;
+    fl_sign = fl; sl_sign = sl;
+    if (brk == G_FROM_LEN && fl == 39 && fz_upto(1)) fl_sign = 38;                                  /* signed over the right 38 bytes, sent with one more */
+    if (brk == G_SEQ_LEN && sl == 9 && fz_upto(1)) sl_sign = 8;
+    if (brk == G_WIRE) wire_f = 1 + (int)fz_upto(4);
+    if (special == 1) { tl = 1 + fz_upto(40); tl_wire = tl + 1 + fz_upto(20); topic[tl] = 0; }       /* signed over the topic up to a NUL, sent with the NUL and more behind it */
+    /* what is signed: the prefix, then from, data, seqno, topic */
+    memcpy(g_sgn, "libp2p-pubsub:", 14); sn = 14;
+    sn += pbf(g_sgn + sn, 1, from, fl_sign);
+    if (special != 2) sn += pbf(g_sgn + sn, 2, g_dat, dl);                                           /* special 2: no data field at all, signed and sent */
+    sn += pbf(g_sgn + sn, 3, seq, sl_sign);
+    sn += pbf(g_sgn + sn, 4, topic, drop == 4 && fz_upto(1) ? 0 : tl);                               /* a missing topic is not an empty one */
+    memset(sig, 0, sizeof sig);
+    cs_ed25519_sign(g_seed[signer], g_sgn, sn, sig);
+    if (brk == G_FLIP) {
+        int w = (int)fz_upto(4);
+        if (w == 1 && !dl) w = 0;
+        if (w == 0) from[6 + fz_upto(31)] ^= (unsigned char)(1 << fz_upto(7));
+        else if (w == 1) g_dat[fz_upto(dl - 1)] ^= (unsigned char)(1 << fz_upto(7));
+        else if (w == 2) seq[fz_upto(7)] ^= (unsigned char)(1 << fz_upto(7));
+        else if (w == 3) { long at = fz_upto(tl - 1); unsigned char o = topic[at]; do topic[at] = (unsigned char)(1 + fz_upto(254)); while (topic[at] == o); }
+        else sig[fz_upto(63)] ^= (unsigned char)(1 << fz_upto(7));
+    }
+    /* the wire form: the fields in any order, unknown ones between (p2p.pb reads varints up to 2^63 - 1, so the unknown number stays below) */
+    for (i = 1; i <= 5; i++) if (i != drop && !(i == 2 && special == 2)) order[nf++] = i;
+    if (brk != G_CUT) { if (fz_upto(1)) order[nf++] = 6; if (!fz_upto(2)) order[nf++] = 7; }
+    for (i = nf - 1; i > 0; i--) { int k = (int)fz_upto(i), o = order[i]; order[i] = order[k]; order[k] = o; }
+    for (i = 0; i < nf; i++) {
+        int f = order[i];
+        if (f == wire_f) {                                                                       /* the field's number, but as a number or as eight fixed bytes */
+            if (fz_upto(1)) n += pbv(g_msg + n, f, fz_next() >> 1);
+            else { n += uv(g_msg + n, (unsigned long long)(f << 3 | 1)); fz_bytes(g_msg + n, 8); n += 8; }
+            continue;
+        }
+        if (f == also) n += pbv(g_msg + n, f, fz_next() >> 1);
+        if (f == 1) n += pbf(g_msg + n, 1, from, fl);
+        else if (f == 2) { n += pbf(g_msg + n, 2, g_dat, dl); if (brk == G_DUP_FIRST) n += pbf(g_msg + n, 2, g_dat2, d2); }
+        else if (f == 3) n += pbf(g_msg + n, 3, seq, sl);
+        else if (f == 4) n += pbf(g_msg + n, 4, topic, tl_wire);
+        else if (f == 5) n += pbf(g_msg + n, 5, sig, gl);
+        else if (f == 6) { long el = fz_upto(40); fz_bytes(extra, el); n += pbf(g_msg + n, 6, extra, el); }
+        else n += fz_upto(1) ? pbv(g_msg + n, 9, fz_next() >> 1) : pbf(g_msg + n, 12, seq, fz_upto(8));
+    }
+    if (brk == G_CUT) n -= 1 + fz_upto(n > 60 ? 59 : n - 1);
+    if (brk == G_TRAIL) { long k = 1 + fz_upto(3); memset(g_msg + n, 0xff, (size_t)k); n += k; }      /* bytes after the last field that are no field */
+    r = gs_verify_message(fz_exact(g_msg, n), n);
+    if (special == 1) { g_g_nul_tail++; if (r == 0) g_g_nul_tail_taken++; return; }                  /* counted, not judged here */
+    if (special == 2) { g_g_nodata++; if (r == 0) g_g_nodata_taken++; return; }
+    want = brk == G_NONE;
+    if (want && r != 0) { fz_fail("pubsub: an honest signed message was refused", r, dl); return; }
+    if (!want && r == 0) { fz_fail("pubsub: a message with a broken rule passed", brk, n); return; }
+    if (!want && r != -EBADMSG) { fz_fail("pubsub: result of a refusal", r, brk); return; }
+    if (want) g_g_ok++; else g_g_refused++;
+    g_g_brk[brk]++;
+}
+
+int main(int argc, char **argv) {
+    long rounds = argc > 1 ? atol(argv[1]) : 100, i;
+    int which = argc > 3 ? atoi(argv[3]) : 0;
+    fz_seed = argc > 2 ? strtoull(argv[2], 0, 10) : 1;
+    tk_begin("p2p.badinput-rec.");
+    fz_s = fz_seed * 0x9E3779B97F4A7C15ULL + 0x1234567;
+    for (i = 0; i < FZ_REGIONS; i++) fz_region[i] = fz_guarded(FZ_SPAN);
+    fz_wroom[0] = fz_guarded(FZ_SPAN); fz_wroom[1] = fz_guarded(FZ_SPAN);
+    for (i = 0; i < 2; i++) { fz_bytes(g_seed[i], 32); cs_ed25519_pubkey(g_seed[i], g_pub[i]); g_kl = ipns_key(g_pub[i], g_key[i]); }
+    ipns_set_clock(clock_fn);
+    for (fz_round = 0; fz_round < rounds && !fz_bad; fz_round++) {
+        if (!which || which == 1) ipns_round();
+        if (!fz_bad && (!which || which == 2)) gs_round();
+    }
+    sy_printf("FUZZ_P2PREC %s rounds=%ld seed=%lu ipns_passed=%ld ipns_refused=%ld ipns_allowed_variants=%ld ipns_chosen=%ld pubsub_passed=%ld pubsub_refused=%ld"
+              " topic_with_nul_and_tail=%ld/%ld message_without_data_field=%ld/%ld\n", fz_bad ? "FAIL" : "PASS", rounds, fz_seed, g_i_ok, g_i_refused, g_i_soft, g_i_sel, g_g_ok, g_g_refused,
+              g_g_nul_tail_taken, g_g_nul_tail, g_g_nodata_taken, g_g_nodata);
+    tk_ok(!fz_bad && (which == 2 || g_i_ok + g_i_refused == rounds), "ipns-records");
+    tk_ok(!fz_bad && (which == 2 || rounds < 100 || (g_i_ok > rounds / 5 && g_i_refused > rounds / 5)), "ipns-both-kinds-seen");
+    tk_ok(!fz_bad && (which == 1 || g_g_ok + g_g_refused + g_g_nul_tail + g_g_nodata == rounds), "pubsub-messages");
+    tk_ok(!fz_bad && (which == 1 || rounds < 100 || (g_g_ok > rounds / 5 && g_g_refused > rounds / 10)), "pubsub-both-kinds-seen");
+    return tk_end("P2P-BADINPUT-REC", 0);
+}
