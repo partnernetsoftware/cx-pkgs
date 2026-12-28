@@ -219,6 +219,7 @@ typedef struct {
     unsigned stream_sid;        /* logical stream ID inside parent carrier */
     int is_virtual;             /* 1 for a stream of a carrier (stays 1 when the carrier lets go of it) */
     int cut;                    /* 1 when the client side ended, but inside a message: not a complete upload */
+    int up_cut;                 /* 1 when the upstream side ended by reset/error/cut: not a clean download end */
     int is_grpc_stream;         /* 1 for gRPC virtual child stream (5B + protobuf field-1) */
     unsigned char *grpc_rx;     /* inbound gRPC chunk reassembly buffer */
     long grpc_rx_len;
@@ -663,11 +664,21 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
     if (c->parent_cid >= 0 && c->parent_cid < PX_SRV_MAX_CONNS) {
         px_conn_t *p = &s->conns[c->parent_cid];
         if (p->state == PX_ST_MUX_CARRIER && p->srv_mux && !p->srv_mux->closed) {
-            if (!c->cli_shut_wr) px_mux_stream_close_wr(p->srv_mux, c->stream_sid, sy_now_ms());
+            if (!c->cli_shut_wr) {
+                int up_abrupt = c->state == PX_ST_RELAY &&
+                    (c->up_cut || !c->up_eof || c->u2c.len > 0 ||
+                     (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0));
+                if (up_abrupt) px_mux_stream_reset(p->srv_mux, c->stream_sid);
+                else px_mux_stream_close_wr(p->srv_mux, c->stream_sid, sy_now_ms());
+            }
             px_mux_stream_free(p->srv_mux, c->stream_sid);
         } else if (p->state == PX_ST_H2_CARRIER && p->srv_h2 && !p->srv_h2->closed) {
             if (!c->cli_shut_wr) {
-                if (c->is_grpc_stream) px_h2_send_grpc_trailers(p->srv_h2, c->stream_sid, "0");
+                int up_abrupt = c->state == PX_ST_RELAY &&
+                    (c->up_cut || !c->up_eof || c->u2c.len > 0 ||
+                     (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0));
+                if (up_abrupt) px_h2_stream_reset(p->srv_h2, c->stream_sid, PX_H2_EC_CANCEL);
+                else if (c->is_grpc_stream) px_h2_send_grpc_trailers(p->srv_h2, c->stream_sid, "0");
                 else px_h2_stream_write(p->srv_h2, c->stream_sid, 0, 0, 1);
             }
             px_h2_stream_free(p->srv_h2, c->stream_sid);
@@ -715,6 +726,14 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
     if (c->udps) {
         mm_free(c->udps);
         c->udps = 0;
+    }
+    /* A relay whose upstream side was cut (target reset, mux RST, or hop gone before stream EOF):
+       the client must not see a clean end of an incomplete download, so its socket is closed with
+       a reset. */
+    if (c->cli_fd >= 0 && c->state == PX_ST_RELAY && !c->cli_shut_wr &&
+        (c->up_cut || !c->up_eof || c->u2c.len > 0 ||
+         (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0))) {
+        (void)sy_sockopt_set(c->cli_fd, SY_SO_LINGER_S, 0);
     }
     if (c->cli_fd >= 0) {
         px_ev_del(&s->ev, c->cli_fd);
@@ -1574,17 +1593,18 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
                come on this connection, and so does the end that a finished relay waits for.
                A KCP hop is one of them: the acknowledgements of what this side still
                sends, its own end mark too, come there */
-            if (allow_up_rd && !c->up_stream->wire_eof && (!c->up_eof || px_stream_has_window(c->up_stream)) &&
+            if (allow_up_rd && !c->up_cut && !c->up_stream->wire_eof && (!c->up_eof || px_stream_has_window(c->up_stream)) &&
                 pxs_up_rd_room(c) && px_stream_wire_rx_space(c->up_stream) > 0)
                 uev |= PX_EV_READ;
             /* bytes that wait for the hop's send window are not a reason for write events: the
                window opens by a read (px_stream_tx_blocked) */
-            if ((pxs_c2u_sendable(c) && !px_stream_tx_blocked(c->up_stream) && !c->up_shut_wr) ||
-                (px_stream_wire_tx_ready(c->up_stream) > 0 && (!c->up_shut_wr || px_stream_has_window(c->up_stream))))
+            if (!c->up_cut &&
+                ((pxs_c2u_sendable(c) && !px_stream_tx_blocked(c->up_stream) && !c->up_shut_wr) ||
+                 (px_stream_wire_tx_ready(c->up_stream) > 0 && (!c->up_shut_wr || px_stream_has_window(c->up_stream)))))
                 uev |= PX_EV_WRITE;
         } else {
-            if (allow_up_rd && !c->up_eof && pxs_up_rd_room(c)) uev |= PX_EV_READ;
-            if (pxs_c2u_sendable(c) && !c->up_shut_wr) uev |= PX_EV_WRITE;
+            if (allow_up_rd && !c->up_cut && !c->up_eof && pxs_up_rd_room(c)) uev |= PX_EV_READ;
+            if (!c->up_cut && pxs_c2u_sendable(c) && !c->up_shut_wr) uev |= PX_EV_WRITE;
         }
     }
 
@@ -2033,7 +2053,7 @@ static int pxs_drain_cli_app(px_conn_t *c) {
 static int pxs_drain_stream_app(px_conn_t *c) {
     px_up_stream_t *st = c->up_stream;
     int progress = 1;
-    if (!st) return 0;
+    if (!st || c->up_cut) return 0;
     while (progress) {
         long before_u2c = c->u2c.len;
         progress = 0;
@@ -2045,6 +2065,8 @@ static int pxs_drain_stream_app(px_conn_t *c) {
                                  "ss2022_clock_skew: peer response timestamp skew exceeds 30s (possible clock skew; check local/peer NTP time)",
                                  0, 0, 0, prc);
                 }
+                c->up_cut = 1;
+                if (prc == -ECONNRESET && c->u2c.len > 0) return 0;
                 return prc;
             }
         }
@@ -2060,6 +2082,23 @@ static int pxs_drain_stream_app(px_conn_t *c) {
             }
         }
         if (c->u2c.len > before_u2c) progress = 1;
+    }
+    /* Underlying transport ended without stream-level FIN/END_STREAM: once every complete frame
+       has been drained (u2c still has room, so decoding did not stall on backpressure), mark
+       unfinished inner streams cut so the client gets an error instead of a clean end. */
+    if (st->wire_eof && !st->peer_eof && px_stream_has_frame_eof(st) &&
+        (c->vm ? pxs_vm_up_take(c) : buf_space(&c->u2c)) > 0) {
+        int prc;
+        px_stream_peer_gone(st);
+        prc = px_stream_pump_decode(st);
+        if (prc < 0) {
+            c->up_cut = 1;
+            return c->u2c.len > 0 ? 0 : prc;
+        }
+        if (!st->peer_eof && px_stream_app_avail(st) == 0) {
+            c->up_cut = 1;
+            return c->u2c.len > 0 ? 0 : -ECONNRESET;
+        }
     }
     if (st->peer_eof && !px_stream_has_buffered_rx(st)) c->up_eof = 1;
     return 0;
@@ -2096,22 +2135,22 @@ static int pxs_pump_cli_to_up(px_conn_t *c) {
 static int pxs_pump_up_to_cli(px_conn_t *c) {
     for (;;) {
         long after_drain;
-        if (c->up_stream && px_stream_has_buffered_rx(c->up_stream)) {
+        if (!c->up_cut && c->up_stream && px_stream_has_buffered_rx(c->up_stream)) {
             if (pxs_drain_stream_app(c) < 0) return -EPROTO;
-            if (px_stream_wire_tx_len(c->up_stream) > 0 && pxs_flush_stream_tx(c) < 0) return -EPIPE;
+            if (!c->up_cut && px_stream_wire_tx_len(c->up_stream) > 0 && pxs_flush_stream_tx(c) < 0) return -EPIPE;
         }
         after_drain = c->u2c.len;
         if (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) {
             if (pxs_flush_cli_tx(c) < 0) return -EPIPE;
         }
         if (after_drain > 0 && c->u2c.len == after_drain) break; /* client write hit EAGAIN */
-        if (!c->up_stream || !px_stream_has_buffered_rx(c->up_stream)) break;
+        if (c->up_cut || !c->up_stream || !px_stream_has_buffered_rx(c->up_stream)) break;
         if (buf_space(&c->u2c) <= 0) break;
         {
             long probe_before = c->u2c.len;
             if (pxs_drain_stream_app(c) < 0) return -EPROTO;
-            if (px_stream_wire_tx_len(c->up_stream) > 0 && pxs_flush_stream_tx(c) < 0) return -EPIPE;
-            if (c->u2c.len == probe_before) break; /* only an incomplete record remains */
+            if (!c->up_cut && px_stream_wire_tx_len(c->up_stream) > 0 && pxs_flush_stream_tx(c) < 0) return -EPIPE;
+            if (c->up_cut || c->u2c.len == probe_before) break; /* cut or only an incomplete record remains */
         }
     }
     return 0;
@@ -4925,11 +4964,17 @@ static int pxs_stream_has_ssh(const px_up_stream_t *st) {
 static void pxs_check_relay_done(px_srv_t *s, int cid) {
     px_conn_t *c = &s->conns[cid];
     if (c->state != PX_ST_RELAY) return;
+    /* upstream was cut (reset/error/hop gone): once already-buffered bytes have flushed, close
+       with a reset so the client never sees a clean end */
+    if (c->up_cut && c->u2c.len == 0 && (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0)) {
+        pxs_close_conn(s, cid);
+        return;
+    }
     /* the hop's connection ended inside a frame or before the stream's end: what can be read has
        been, the rest never comes, and no event would end this relay */
     if (c->up_stream && c->up_stream->wire_eof && !c->up_eof && c->u2c.len == 0 &&
         (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0)) {
-        if (pxs_pump_up_to_cli(c) < 0 || (!c->up_eof && c->u2c.len == 0)) { pxs_close_conn(s, cid); return; }
+        if (pxs_pump_up_to_cli(c) < 0 || (!c->up_eof && c->u2c.len == 0)) { c->up_cut = 1; pxs_close_conn(s, cid); return; }
     }
     if (c->cli_eof && !pxs_c2u_pending(c) && !c->up_shut_wr && c->up_fd >= 0) {
         if (c->up_stream && c->up_stream->is_udp) {
@@ -5912,19 +5957,8 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
         return;
     }
     if (revents & PX_EV_ERR) {
-        if (c->up_stream) {
-            c->up_stream->peer_eof = 1;
-            c->up_stream->wire_eof = 1;
-        } else {
-            c->up_eof = 1;
-        }
-        pxs_pump_up_to_cli(c);
-        if (c->u2c.len == 0 && (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0) &&
-            (!c->up_stream || !px_stream_has_buffered_rx(c->up_stream))) {
-            pxs_close_conn(s, cid);
-            return;
-        }
-        pxs_check_relay_done(s, cid);
+        if (!c->up_eof) c->up_cut = 1;
+        pxs_close_conn(s, cid);
         return;
     }
 
@@ -5972,9 +6006,10 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
                         if (lim) px_lim_charge(lim, &c->peer_addr, 1, r, c->last_ms);
                         if (c->svc_idx >= 0) px_metrics_on_bytes(&s->metrics, c->svc_idx, 0, r);
                     } else if (r == 0) {
-                        st->peer_eof = 1;
                         st->wire_eof = 1;
+                        if (!px_stream_has_frame_eof(st)) st->peer_eof = 1;
                     } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
+                        c->up_cut = 1;
                         pxs_close_conn(s, cid);
                         return;
                     }
@@ -5984,7 +6019,7 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
                 pxs_close_conn(s, cid);
                 return;
             }
-            if ((pxs_c2u_pending(c) || px_stream_wire_tx_len(st) > 0) && pxs_flush_stream_tx(c) < 0) {
+            if (!c->up_cut && (pxs_c2u_pending(c) || px_stream_wire_tx_len(st) > 0) && pxs_flush_stream_tx(c) < 0) {
                 pxs_close_conn(s, cid);
                 return;
             }
@@ -6013,7 +6048,7 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
             return;
         }
         /* what was read may have opened the hop's send window: bytes that waited for it go now */
-        if (c->up_stream && pxs_c2u_sendable(c) && !c->up_shut_wr && pxs_flush_stream_tx(c) < 0) {
+        if (c->up_stream && !c->up_cut && pxs_c2u_sendable(c) && !c->up_shut_wr && pxs_flush_stream_tx(c) < 0) {
             pxs_close_conn(s, cid);
             return;
         }
@@ -6725,7 +6760,7 @@ static void pxs_idle_check(px_srv_t *s) {
             if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream) && c->c2u.len == 0 && !c->cli_eof &&
                 px_stream_wire_rx_space(c->cli_stream) == 0)
                 pxs_idle_say(s, i, "held-client-stream-full", 0, 0);
-            if (c->up_stream && px_stream_has_buffered_rx(c->up_stream) && c->u2c.len == 0 && !c->up_eof &&
+            if (c->up_stream && px_stream_has_buffered_rx(c->up_stream) && c->u2c.len == 0 && !c->up_eof && !c->up_cut &&
                 px_stream_wire_rx_space(c->up_stream) == 0)
                 pxs_idle_say(s, i, "held-upstream-stream-full", 0, 0);
         }
