@@ -201,7 +201,7 @@ static int read_file(const char *path, sb_t *out) {
 
 /* ---------------------------------------------------------------- shell state */
 
-enum { V_EXPORT = 1, V_READONLY = 2, V_SET = 4 };
+enum { V_EXPORT = 1, V_READONLY = 2, V_SET = 4, V_NAMEREF = 8, V_INTEGER = 16 };   /* NAMEREF (bash): val names another variable */
 
 /* Indexed array (bash): elements kept sorted by index, gaps allowed. */
 typedef struct arr { long n, cap; long *k; char **v; char **s; int assoc; } arr_t;   /* assoc: s[] keys, sorted */
@@ -282,18 +282,36 @@ static unsigned var_hash(const char *s, long n) {
     return h % VAR_BUCKETS;
 }
 
-static var_t *var_findn(const char *name, long n) {
+/* The variable of that very name; var_findn follows a name reference. */
+static var_t *var_raw(const char *name, long n) {
     var_t *v;
     for (v = g_vars[var_hash(name, n)]; v; v = v->next)
         if (zlen(v->name) == n && mm_same(v->name, name, n)) return v;
     return 0;
 }
 
+static var_t *var_findn(const char *name, long n) {
+    var_t *v = var_raw(name, n);
+    int d;
+    for (d = 0; v && (v->flags & V_NAMEREF) && v->val && v->val[0] && d < 8; d++) {
+        var_t *t = var_raw(v->val, zlen(v->val));
+        if (t == v) break;
+        v = t;
+    }
+    return v;
+}
+
 static var_t *var_find(const char *name) { return var_findn(name, zlen(name)); }
 
 static var_t *var_make(const char *name, long n) {
-    var_t *v = var_findn(name, n);
+    var_t *v = var_raw(name, n);
     unsigned h;
+    int d;
+    for (d = 0; v && (v->flags & V_NAMEREF) && v->val && v->val[0] && d < 8; d++) {
+        name = v->val; n = zlen(name);      /* the target, made below when it is not there yet */
+        if (var_raw(name, n) == v) return v;
+        v = var_raw(name, n);
+    }
     if (v) return v;
     v = (var_t *)xzalloc((long)sizeof(var_t));
     v->name = xstrndup(name, n);
@@ -553,6 +571,19 @@ static long rd_byte(int blocked, unsigned char *blk, long *bn, long *bp, char *c
 static int g_optchar = 1;             /* getopts: index in the current argument */
 static int g_optind_by_getopts;       /* getopts itself is storing OPTIND */
 
+static int is_integer_var(const char *name, long n) {
+    var_t *v = var_findn(name, n);
+    return v && (v->flags & V_INTEGER);
+}
+
+/* += on an integer variable adds: the expression OLD+(MORE), which var_set evaluates. */
+static void integer_sum(sb_t *b, const char *old, const char *more) {
+    sb_adds(b, old && *old ? old : "0");
+    sb_adds(b, "+(");
+    sb_adds(b, *more ? more : "0");
+    sb_addc(b, ')');
+}
+
 /* Assign; returns 0, or 1 when NAME is readonly (diagnosed). */
 static int var_set(const char *name, const char *val, int extra_flags) {
     {
@@ -571,6 +602,14 @@ static int var_set(const char *name, const char *val, int extra_flags) {
     var_t *v = var_make(name, bn ? bn : zlen(name));
     if (name[0] == 'P' && name[1] == 'A' && name[2] == 'T' && name[3] == 'H' && !name[4]) hash_clear();
     if (v->flags & V_READONLY) { sh_error("%s: is read only", name, 0); return 1; }
+    char num[32];
+    if (v->flags & V_INTEGER) {             /* declare -i: the value is an arithmetic expression */
+        long x = val && *val ? arith_eval(val) : 0;
+        if (g_abort) return 1;
+        tx_fmt(num, sizeof num, "%ld", x);
+        val = num;
+        v = var_make(name, bn ? bn : zlen(name));   /* the expression may have assigned variables */
+    }
     /* the application set OPTIND (for example back to 1): getopts starts a new argument */
     if (!g_optind_by_getopts && eq(name, "OPTIND")) g_optchar = 1;
     if (bn || v->a) {
@@ -1000,12 +1039,28 @@ static void scan_cmdsubst(sb_t *b) {
     g_ncap--;
 }
 
+static int g_precheck;       /* reading a bash script whole, before anything runs */
+
 /* Scan $..., appending raw text to B.  IN_DQ: inside double quotes ($'...' is then literal). */
 static int scan_dollar(sb_t *b, int in_dq) {
     int c;
     stack_check();
     sb_addc(b, lx_get());          /* '$' */
     c = lx_peek();
+    if (c == '[' && (g_precheck || bash_mode())) {      /* $[ x ] of bash is $(( x )) */
+        int depth = 0;
+        lx_get();
+        sb_adds(b, "((");
+        for (;;) {
+            c = lx_peek();
+            if (c < 0) { syntax_error("unterminated arithmetic expansion", "$["); return 0; }
+            if (c == ']' && !depth) { lx_get(); sb_adds(b, "))"); return 0; }
+            if (c == '[') depth++;
+            else if (c == ']') depth--;
+            if (c == '$') { scan_dollar(b, in_dq); continue; }
+            sb_addc(b, lx_get());
+        }
+    }
     if (c == '(') {
         if (lx_peek2() == '(') {
             int depth = 0;
@@ -1085,6 +1140,37 @@ static int escape_in_path(int next, int last) {
     if (next < 0 || next == '\n') return 0;
     if (is_blank(next)) return last != ':';
     return next == '\'' || next == '"' || next == '$' || next == '`' || next == '\\' || next == '*' || next == '?' || next == '[' || is_opchar(next);
+}
+
+static int g_extlex;         /* the script being read before it runs turns extglob on */
+static int g_incond;         /* inside [[ ]] */
+
+/* "(" after one of ?*+@! starts a group of an extended pattern and belongs to the word. */
+static int group_starts(const sb_t *b) {
+    char c;
+    if (!b->n || lx_peek2() == ')') return 0;
+    c = b->p[b->n - 1];
+    if (c != '?' && c != '*' && c != '+' && c != '@' && c != '!') return 0;
+    if (b->n > 1 && b->p[b->n - 2] == '\\') return 0;
+    if (g_incond) return c != '!' || b->n > 1 || g_incond == 2;   /* 2: right of == */
+    return g_precheck ? g_extlex : bash_mode() && var_get("__cxsh_extglob") != 0;
+}
+
+/* Appends "( ... )" to B, quotes and expansions as they are written. */
+static void scan_group(sb_t *b) {
+    int depth = 0, c;
+    for (;;) {
+        c = lx_peek();
+        if (c < 0) { syntax_error("unterminated pattern group", "("); return; }
+        if (c == '\\') { sb_addc(b, lx_get()); if (lx_peek() >= 0) sb_addc(b, lx_get()); continue; }
+        if (c == '\'') { scan_squote(b); continue; }
+        if (c == '"') { scan_dquote(b); continue; }
+        if (c == '$') { scan_dollar(b, 0); continue; }
+        if (c == '`') { scan_backquote(b); continue; }
+        sb_addc(b, lx_get());
+        if (c == '(') depth++;
+        else if (c == ')' && !--depth) return;
+    }
 }
 
 /* Read the next token from the input into T. */
@@ -1215,6 +1301,7 @@ static void tk_read(tok_t *t) {
                 continue;
             }
             if (c == '(' && !t->quoted && array_prefix(b.p, b.n)) { alldigit = 0; scan_array(&b); continue; }
+            if (c == '(' && group_starts(&b)) { alldigit = 0; scan_group(&b); continue; }
             if (c < 0 || is_blank(c) || c == '\n' || is_opchar(c)) break;
             if (c == '\\') {
                 lx_get();
@@ -1634,6 +1721,14 @@ static node_t *p_do_group(void) {
     node_t *b;
     P->cmdpos = 1;
     skip_newlines();
+    if ((g_precheck || bash_mode()) && tk_is("{")) {    /* for ... { list; } of bash */
+        tk_drop();
+        P->cmdpos = 1;
+        b = need_list("{");
+        P->cmdpos = 1;
+        expect_word("}");
+        return b;
+    }
     expect_word("do");
     b = need_list("do");
     expect_word("done");
@@ -1696,9 +1791,15 @@ static int read_arith(sb_t *out) {
 static void scan_regex(sb_t *b) {
     long depth = 0;
     int c;
-    while ((c = lx_peek()) >= 0 && is_blank(c)) lx_get();
     for (;;) {
         c = lx_peek();
+        if (c >= 0 && is_blank(c)) { lx_get(); continue; }
+        if (c == '\\' && lx_peek2() == '\n') { lx_get(); lx_get(); continue; }
+        break;
+    }
+    for (;;) {
+        c = lx_peek();
+        if (c == '\\' && lx_peek2() == '\n') { lx_get(); lx_get(); continue; }
         if (c < 0 || c == '\n' || (!depth && is_blank(c))) break;
         if (c == '\'') { scan_squote(b); continue; }
         if (c == '"') { scan_dquote(b); continue; }
@@ -1711,6 +1812,14 @@ static void scan_regex(sb_t *b) {
     }
 }
 
+/* A function name bash takes beyond the POSIX one: log.e, my-func, a:b. */
+static int is_bash_func_name(const char *w) {
+    long i;
+    for (i = 0; w[i]; i++)
+        if (w[i] == '\'' || w[i] == '"' || w[i] == '\\' || w[i] == '$' || w[i] == '`' || w[i] == '=') return 0;
+    return i > 0 && !has_byte("?*+@!", w[i - 1]) && w[0] != '-';
+}
+
 /* [[ expression ]] (bash): a command whose words are the operands, unexpanded, and the operators. */
 static void not_supported(const char *what, const char *arg);
 static void precheck_word(const char *w);
@@ -1718,6 +1827,7 @@ static int g_precheck;
 static node_t *p_cond(void) {
     node_t *n = node_new(N_CMD);
     sv_push(&n->words, xstrdup("[["));
+    g_incond = 1;
     tk_drop();
     for (;;) {
         const char *op = 0;
@@ -1733,6 +1843,7 @@ static node_t *p_cond(void) {
             if (end) { mm_free(t.w); break; }
             if (g_precheck && !rx && n->words.n > 1 && !eq(n->words.v[n->words.n - 1], "=~")) precheck_word(t.w);
             sv_push(&n->words, t.w);
+            g_incond = eq(t.w, "==") || eq(t.w, "!=") || eq(t.w, "=") ? 2 : 1;
             if (rx) {
                 sb_t b = {0, 0, 0};
                 scan_regex(&b);
@@ -1756,6 +1867,7 @@ static node_t *p_cond(void) {
         tk_drop();
         if (op) sv_push(&n->words, xstrdup(op));
     }
+    g_incond = 0;
     return n;
 }
 
@@ -1926,7 +2038,6 @@ static void precheck_word(const char *w) {
     for (i = 0; i + 2 < n; i++) {
         if (w[i] == '\'') { for (i++; i < n && w[i] != '\''; i++) {} continue; }
         if (w[i] == '\\') { i++; continue; }
-        if (w[i] == '$' && w[i + 1] == '[') not_supported("$[ ] in", w);
         if (w[i] == '$' && w[i + 1] == '{') {
             long j = i + 2;
             int bang = w[j] == '!';
@@ -1956,8 +2067,16 @@ static int is_braced(const char *w) {
     return 0;
 }
 
+/* Standard output of N goes to /dev/null. */
+static int to_null(const node_t *n) {
+    const redir_t *r;
+    for (r = n->rd; r; r = r->next)
+        if (r->op == R_OUT && r->fd <= 1 && r->word && eq(r->word, "/dev/null")) return 1;
+    return 0;
+}
+
 static void precheck_command(const node_t *n) {
-    static const char *const never[] = { "coproc", "compgen", "complete", "compopt", "enable", "caller", "bind", 0 };
+    static const char *const never[] = { "coproc", "complete", "compopt", "caller", "bind", 0 };
     const char *c;
     long i;
     const redir_t *r;
@@ -1967,6 +2086,8 @@ static void precheck_command(const node_t *n) {
     c = n->words.v[0];
     for (i = 0; i < n->words.n; i++) precheck_word(n->words.v[i]);
     for (i = 0; never[i]; i++) if (eq(c, never[i])) not_supported("the command", c);
+    if (eq(c, "enable") && !(n->words.n > 2 && eq(n->words.v[1], "-f"))) not_supported("the command", c);
+    if (eq(c, "compgen") && !(n->words.n == 3 && eq(n->words.v[1], "-G"))) not_supported("compgen other than -G PATTERN:", n->words.n > 1 ? n->words.v[1] : c);
     if (n->rd && n->words.n > 1) {
         const char *w = n->words.v[n->words.n - 1];
         long wn = zlen(w);
@@ -1975,18 +2096,21 @@ static void precheck_command(const node_t *n) {
     for (i = 1; i < n->words.n; i++) {
         const char *a = n->words.v[i];
         const char *o = a[0] == '-' ? a + 1 : 0;
-        if (eq(c, "shopt") && !o && !eq(a, "nullglob") && a[0] != '$' && a[0] != '"') not_supported("shopt", a);
+        if (eq(c, "shopt") && !o && !eq(a, "nullglob") && !eq(a, "dotglob") && !eq(a, "checkwinsize") && !eq(a, "nocasematch") && !eq(a, "globstar") && !eq(a, "extglob") && a[0] != '$' && a[0] != '"') not_supported("shopt", a);
         else if ((eq(c, "declare") || eq(c, "typeset") || eq(c, "local")) && o && *o && *o != '-')
-            { for (; *o; o++) if (!has_byte("aAgrx", *o)) not_supported(c, a); }
+            {
+                if ((eq(c, "declare") || eq(c, "typeset")) && i == 1 && n->words.n > 2 && (eq(a, "-F") || (eq(a, "-f") && to_null(n)))) continue;
+                for (; *o; o++) if (!has_byte("aAginrx", *o)) not_supported(c, a);
+            }
         else if ((eq(c, "declare") || eq(c, "local") || eq(c, "export") || eq(c, "readonly") || eq(c, "typeset")) && is_braced(a)) not_supported("braces in the value of", a);
-        else if (eq(c, "trap") && (eq(a, "ERR") || eq(a, "DEBUG") || eq(a, "RETURN"))) not_supported("trap", a);
-        else if (eq(c, "set") && (eq(a, "-E") || eq(a, "-T") || eq(a, "errtrace") || eq(a, "functrace"))) not_supported("set", a);
+        else if (eq(c, "trap") && (eq(a, "DEBUG") || eq(a, "RETURN"))) not_supported("trap", a);
+        else if (eq(c, "set") && (eq(a, "-T") || eq(a, "functrace"))) not_supported("set", a);
+        else if (eq(c, "unset") && o && has_byte(o, 'n')) not_supported("unset", a);
         else if (eq(c, "read") && o && *o && *o != '-') {
-            for (; *o; o++) { if (!has_byte("radpn", *o)) not_supported("read", a); if (*o != 'r') break; }
+            for (; *o; o++) { if (!has_byte("radepns", *o)) not_supported("read", a); if (*o != 'r' && *o != 's' && *o != 'e') break; }
         }
-        else if (eq(c, "mapfile") && o && *o && !eq(a, "-t") && !eq(a, "--")) not_supported("mapfile", a);
-        else if (eq(c, "printf") && i == 1) {
-            for (o = a; *o; o++) if (o[0] == '%' && o[1] == '(') not_supported("printf", "%(...)T");
+        else if (eq(c, "mapfile") && o && *o && !eq(a, "--")) {
+            for (; *o; o++) { if (!has_byte("td", *o)) not_supported("mapfile", a); if (*o == 'd') break; }
         }
     }
 }
@@ -2022,7 +2146,7 @@ static node_t *p_command(void) {
         P->cmdpos = 0;
         tk_take(&w);
         /* function definition: NAME ( ) linebreak compound_command [redirect_list] */
-        if (!n->assigns.n && !n->rd && !w.quoted && tk_type() == T_LP && is_name(w.w, zlen(w.w))) {
+        if (!n->assigns.n && !n->rd && !w.quoted && tk_type() == T_LP && (is_name(w.w, zlen(w.w)) || ((g_precheck || bash_mode()) && is_bash_func_name(w.w)))) {
             node_t *f = node_new(N_FUNC), *body;
             tk_drop();
             if (tk_type() != T_RP) unexpected();
@@ -2266,9 +2390,53 @@ static int class_match(const char *cls, long n, int c) {
     return 0;
 }
 
+/* A bash script under a UTF-8 locale counts characters, not bytes: ${#x}, ${x:o:n}, "?" and "[...]". */
+static int utf8_on(void) {
+    const char *l;
+    long i;
+    if (!bash_mode()) return 0;
+    l = var_get("LC_ALL");
+    if (!l || !*l) l = var_get("LC_CTYPE");
+    if (!l || !*l) l = var_get("LANG");
+    if (!l) return 0;
+    for (i = 0; l[i]; i++)
+        if ((l[i] == 'U' || l[i] == 'u') && (l[i + 1] == 'T' || l[i + 1] == 't') && (l[i + 2] == 'F' || l[i + 2] == 'f')
+            && (l[i + 3] == '8' || (l[i + 3] == '-' && l[i + 4] == '8'))) return 1;
+    return 0;
+}
+
+/* The bytes of the character at S (N left, at least 1) and its code in *C; a byte that is no UTF-8 is one of its own. */
+static long u8_char(const char *s, long n, int *c) {
+    unsigned char b = (unsigned char)s[0];
+    long len = b >= 0xC2 && b <= 0xDF ? 2 : b >= 0xE0 && b <= 0xEF ? 3 : b >= 0xF0 && b <= 0xF4 ? 4 : 1, i;
+    int v = len == 1 ? b : b & (0x7F >> len);
+    if (len > n) len = 1;
+    for (i = 1; i < len; i++) {
+        unsigned char t = (unsigned char)s[i];
+        if ((t & 0xC0) != 0x80) { if (c) *c = b; return 1; }
+        v = (v << 6) | (t & 0x3F);
+    }
+    if (c) *c = len == 1 ? b : v;
+    return len;
+}
+
+/* The number of characters in S[0..N). */
+static long u8_count(const char *s, long n) {
+    long i, k = 0;
+    for (i = 0; i < n; k++) i += u8_char(s + i, n - i, 0);
+    return k;
+}
+
+/* The byte at which character K of S[0..N) begins (N when there are no more). */
+static long u8_offset(const char *s, long n, long k) {
+    long i = 0;
+    for (; i < n && k > 0; k--) i += u8_char(s + i, n - i, 0);
+    return i;
+}
+
 /* Bracket expression at P[*i] ('[' already at *i).  Returns 1 match, 0 no match, -1 not a
  * bracket expression (then '[' is an ordinary character).  On success *I is past ']'. */
-static int bracket(const char *p, const char *pm, long pn, long *i, int c) {
+static int bracket(const char *p, const char *pm, long pn, long *i, int c, int u8) {
     long k = *i + 1;
     int neg = 0, ok = 0, first = 1;
     if (k < pn && (p[k] == '!' || p[k] == '^') && pm[k] != M_Q) { neg = 1; k++; }
@@ -2281,15 +2449,16 @@ static int bracket(const char *p, const char *pm, long pn, long *i, int c) {
             long e = k + 2;
             while (e + 1 < pn && !(p[e] == ':' && p[e + 1] == ']')) e++;
             if (e + 1 >= pn) return -1;
-            if (class_match(p + k + 2, e - (k + 2), c)) ok = 1;
+            if (c < 256 && class_match(p + k + 2, e - (k + 2), c)) ok = 1;
             k = e + 2;
             continue;
         }
-        lo = (unsigned char)p[k++];
+        if (u8) k += u8_char(p + k, pn - k, &lo);
+        else lo = (unsigned char)p[k++];
         hi = lo;
         if (k + 1 < pn && p[k] == '-' && pm[k] != M_Q && !(p[k + 1] == ']' && pm[k + 1] != M_Q)) {
-            hi = (unsigned char)p[k + 1];
-            k += 2;
+            if (u8) k += 1 + u8_char(p + k + 1, pn - k - 1, &hi);
+            else { hi = (unsigned char)p[k + 1]; k += 2; }
         }
         if (c >= lo && c <= hi) ok = 1;
     }
@@ -2297,27 +2466,149 @@ static int bracket(const char *p, const char *pm, long pn, long *i, int c) {
     return neg ? !ok : ok;
 }
 
+static int g_nocase;       /* shopt -s nocasematch, set around the matches it covers: ==, case and ${x/pat/y} */
+static int fold(int c) { return g_nocase && c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static void nocase_begin(void) { g_nocase = bash_mode() && var_get("__cxsh_nocasematch") != 0; }
+
+static int pmatch_plain(const char *p, const char *pm, long pn, const char *s, long sn);
+static int g_extcond;        /* a pattern of [[ ]] is matched: extended groups work there without shopt */
+
+/* Extended patterns of bash: ?( *( +( @( !( with alternatives divided by "|". */
+static int group_at(const char *p, const char *pm, long pn, long i) {
+    return i + 1 < pn && p[i + 1] == '(' && pm[i] != M_Q && pm[i + 1] != M_Q && (p[i] == '?' || p[i] == '*' || p[i] == '+' || p[i] == '@' || p[i] == '!');
+}
+
+/* The index after the bracket expression at I, or I + 1 when "[" stands for itself. */
+static long bracket_end(const char *p, const char *pm, long pn, long i) {
+    long k = i + 1;
+    if (k < pn && (p[k] == '!' || p[k] == '^')) k++;
+    if (k < pn && p[k] == ']') k++;
+    for (; k < pn; k++) {
+        if (p[k] == '[' && k + 1 < pn && (p[k + 1] == ':' || p[k + 1] == '=' || p[k + 1] == '.')) {     /* [:space:] inside */
+            long e = k + 2;
+            while (e + 1 < pn && !(p[e] == p[k + 1] && p[e + 1] == ']')) e++;
+            if (e + 1 < pn) { k = e + 1; continue; }
+        }
+        if (p[k] == ']' && pm[k] != M_Q) return k + 1;
+    }
+    return i + 1;
+}
+
+/* The first unquoted "|" (BAR set) or the closing ")" of a group whose body starts at I; -1 if there is none. */
+static long group_stop(const char *p, const char *pm, long pn, long i, int bar) {
+    long depth = 0;
+    while (i < pn) {
+        if (pm[i] != M_Q) {
+            if (p[i] == '[') { i = bracket_end(p, pm, pn, i); continue; }
+            if (p[i] == '(') depth++;
+            else if (p[i] == ')') { if (!depth) return i; depth--; }
+            else if (p[i] == '|' && bar && !depth) return i;
+        }
+        i++;
+    }
+    return -1;
+}
+
+static int has_group(const char *p, const char *pm, long pn) {
+    long i;
+    for (i = 0; i + 1 < pn; i++)
+        if (group_at(p, pm, pn, i) && group_stop(p, pm, pn, i + 2, 0) >= 0) return 1;
+    return 0;
+}
+
+static int ext_on(const char *p, const char *pm, long pn) {
+    return has_group(p, pm, pn) && (g_extcond || (bash_mode() && var_get("__cxsh_extglob") != 0));
+}
+
+static long g_xsteps;        /* bounds the backtracking of one match */
+
+static int xmatch(const char *p, const char *pm, long pi, long pn, const char *s, long si, long sn);
+
+/* Does one alternative of the group body P[B..E) match S[SI..J)? */
+static int any_alt(const char *p, const char *pm, long b, long e, const char *s, long si, long j) {
+    while (b <= e) {
+        long bar = group_stop(p, pm, e, b, 1);
+        if (bar < 0) bar = e;
+        if (xmatch(p, pm, b, bar, s, si, j)) return 1;
+        b = bar + 1;
+    }
+    return 0;
+}
+
+/* The group at PI (body B..E), taken at least MIN more times, then the rest of the pattern. */
+static int xrepeat(const char *p, const char *pm, long b, long e, long pn, const char *s, long si, long sn, int min) {
+    long j;
+    stack_check();
+    if (!min && xmatch(p, pm, e + 1, pn, s, si, sn)) return 1;
+    for (j = si + 1; j <= sn; j++)
+        if (any_alt(p, pm, b, e, s, si, j) && xrepeat(p, pm, b, e, pn, s, j, sn, 0)) return 1;
+    return min && any_alt(p, pm, b, e, s, si, si) && xmatch(p, pm, e + 1, pn, s, si, sn);
+}
+
+static int xmatch(const char *p, const char *pm, long pi, long pn, const char *s, long si, long sn) {
+    stack_check();
+    if (++g_xsteps > 20000000L) return 0;
+    while (pi < pn) {
+        long e, j, w;
+        if (group_at(p, pm, pn, pi) && (e = group_stop(p, pm, pn, pi + 2, 0)) >= 0) {
+            int op = p[pi];
+            long b = pi + 2;
+            if (op == '*' || op == '+') return xrepeat(p, pm, b, e, pn, s, si, sn, op == '+');
+            for (j = si; j <= sn; j++) {
+                int hit = any_alt(p, pm, b, e, s, si, j);
+                if ((op == '!' ? !hit : hit) && xmatch(p, pm, e + 1, pn, s, j, sn)) return 1;
+            }
+            return op == '?' && xmatch(p, pm, e + 1, pn, s, si, sn);
+        }
+        if (p[pi] == '*' && pm[pi] != M_Q) {
+            for (j = si; j <= sn; j++) if (xmatch(p, pm, pi + 1, pn, s, j, sn)) return 1;
+            return 0;
+        }
+        if (si >= sn) return 0;
+        e = p[pi] == '[' && pm[pi] != M_Q ? bracket_end(p, pm, pn, pi) : pi + 1;
+        w = 1;
+        if (pm[pi] != M_Q && (p[pi] == '?' || p[pi] == '[') && utf8_on()) w = u8_char(s + si, sn - si, 0);
+        if (!pmatch_plain(p + pi, pm + pi, e - pi, s + si, w)) return 0;
+        pi = e; si += w;
+    }
+    return si == sn;
+}
+
 /* Does pattern P (mask PM) match all of S? */
 static int pmatch(const char *p, const char *pm, long pn, const char *s, long sn) {
+    if (ext_on(p, pm, pn)) { g_xsteps = 0; return xmatch(p, pm, 0, pn, s, 0, sn); }
+    return pmatch_plain(p, pm, pn, s, sn);
+}
+
+static int pmatch_plain(const char *p, const char *pm, long pn, const char *s, long sn) {
     long pi = 0, si = 0, star_p = -1, star_s = 0;
+    int u8 = -1;                                /* asked for only when "?" or "[" needs it */
     while (si < sn || pi < pn) {
         if (pi < pn) {
             int c = (unsigned char)p[pi];
             int q = pm[pi] == M_Q;
             if (!q && c == '*') { star_p = ++pi; star_s = si; continue; }
             if (si < sn) {
-                if (!q && c == '?') { pi++; si++; continue; }
+                if (!q && (c == '?' || c == '[') && u8 < 0) u8 = utf8_on();
+                if (!q && c == '?') { pi++; si += u8 ? u8_char(s + si, sn - si, 0) : 1; continue; }
                 if (!q && c == '[') {
-                    long k = pi;
-                    int r = bracket(p, pm, pn, &k, (unsigned char)s[si]);
-                    if (r == 1) { pi = k; si++; continue; }
+                    long k = pi, len = 1;
+                    int cp = (unsigned char)s[si], r;
+                    if (u8) len = u8_char(s + si, sn - si, &cp);
+                    r = bracket(p, pm, pn, &k, cp, u8);
+                    if (r == 0 && g_nocase && cp < 128 && ((cp | 32) >= 'a' && (cp | 32) <= 'z')) { k = pi; r = bracket(p, pm, pn, &k, cp ^ 32, u8); }
+                    if (r == 1) { pi = k; si += len; continue; }
                     if (r == 0) goto fail;
                 }
-                if ((unsigned char)s[si] == c) { pi++; si++; continue; }
+                if (fold((unsigned char)s[si]) == fold(c)) { pi++; si++; continue; }
             }
         }
     fail:
-        if (star_p >= 0 && star_s < sn) { pi = star_p; si = ++star_s; continue; }
+        if (star_p >= 0 && star_s < sn) {      /* "*" takes one more: a whole character when counting them */
+            if (u8 < 0) u8 = utf8_on();
+            star_s += u8 ? u8_char(s + star_s, sn - star_s, 0) : 1;
+            pi = star_p; si = star_s; continue;
+        }
         return 0;
     }
     return 1;
@@ -2328,7 +2619,7 @@ static int pmatch(const char *p, const char *pm, long pn, const char *s, long sn
 static int pat_edge(const char *p, const char *pm, long pn, int end) {
     long i = end ? pn - 1 : 0;
     char c;
-    if (pn <= 0) return -1;
+    if (pn <= 0 || has_group(p, pm, pn)) return -1;
     c = p[i];
     if (pm[i] != M_Q && (c == '*' || c == '?' || c == '[' || c == ']')) return -1;
     return (unsigned char)c;
@@ -2338,7 +2629,7 @@ static int has_glob(const char *p, const char *pm, long n) {
     long i;
     for (i = 0; i < n; i++)
         if (pm[i] != M_Q && (p[i] == '*' || p[i] == '?' || p[i] == '[')) return 1;
-    return 0;
+    return ext_on(p, pm, n);
 }
 
 /* ---------------------------------------------------------------- pathname expansion (XCU 2.6.6) */
@@ -2358,10 +2649,52 @@ static void sort_strings(char **v, long n) {
     }
 }
 
+static void glob_rec(const char *p, const char *pm, long pn, long pos, sb_t *base, sv_t *out);
+
+/* "**" (shopt -s globstar) at POS: no directory or any number of them; as the last component, everything below
+ * BASE, and BASE itself.  Symbolic links are listed, not entered. */
+static void glob_star(const char *p, const char *pm, long pn, long pos, sb_t *base, sv_t *out, int top) {
+    long save = base->n, k, next = pos + 3;
+    int last = pos + 2 >= pn, dot = var_get("__cxsh_dotglob") != 0;
+    sy_dir_t d;
+    sv_t names = {0, 0, 0};
+    stack_check();
+    while (next + 2 <= pn && p[next] == '*' && p[next + 1] == '*' && (next + 2 == pn || p[next + 2] == '/')) next += 3;   /* ** / ** is one */
+    if (next > pn) last = 1;
+    if (last) { if (save && top) sv_push(out, xstrndup(base->p, save)); }      /* below, the parent lists it */
+    else if (next < pn) glob_rec(p, pm, pn, next, base, out);
+    else if (save) sv_push(out, xstrndup(base->p, save));       /* "a/ ** /": the directories */
+    if (sy_dir_open(&d, save ? base->p : ".") != 0) return;
+    while (sy_dir_next(&d) == 1) {
+        if (d.name[0] == '.' && (!dot || d.name_n == 1 || (d.name_n == 2 && d.name[1] == '.'))) continue;
+        sv_push(&names, xstrndup(d.name, d.name_n));
+    }
+    sy_dir_close(&d);
+    for (k = 0; k < names.n; k++) {
+        sy_stat_t st;
+        int isdir;
+        sb_adds(base, names.v[k]);
+        isdir = sy_lstat(base->p, &st) == 0 && st.kind == 'd';
+        if (!last && next == pn && !isdir && sy_stat(base->p, &st) == 0 && st.kind == 'd') {   /* "** /" also names a link to a directory */
+            sb_addc(base, '/');
+            sv_push(out, xstrndup(base->p, base->n));
+        }
+        if (last) sv_push(out, xstrndup(base->p, base->n));
+        if (isdir) { sb_addc(base, '/'); glob_star(p, pm, pn, pos, base, out, 0); }
+        base->n = save;
+        if (base->p) base->p[save] = 0;
+    }
+    sv_free(&names, 1);
+}
+
 /* Expand pattern P/PM (one field) starting at component offset POS, under directory prefix BASE. */
 static void glob_rec(const char *p, const char *pm, long pn, long pos, sb_t *base, sv_t *out) {
     long e = pos, save = base->n;
     while (e < pn && p[e] != '/') e++;
+    if (e - pos == 2 && p[pos] == '*' && p[pos + 1] == '*' && pm[pos] != M_Q && pm[pos + 1] != M_Q && bash_mode() && var_get("__cxsh_globstar")) {
+        glob_star(p, pm, pn, pos, base, out, 1);
+        return;
+    }
     if (!has_glob(p + pos, pm + pos, e - pos)) {
         long k;
         for (k = pos; k < e; k++) sb_addc(base, p[k]);
@@ -2384,7 +2717,10 @@ static void glob_rec(const char *p, const char *pm, long pn, long pos, sb_t *bas
         int dot = p[pos] == '.';
         if (sy_dir_open(&d, dir) != 0) return;
         while (sy_dir_next(&d) == 1) {
-            if (d.name[0] == '.' && !dot) continue;
+            if (d.name[0] == '.' && !dot) {
+                if (!(bash_mode() && var_get("__cxsh_dotglob"))) continue;
+                if (d.name_n == 1 || (d.name_n == 2 && d.name[1] == '.')) continue;
+            }
             if (pmatch(p + pos, pm + pos, e - pos, d.name, d.name_n)) sv_push(&names, xstrndup(d.name, d.name_n));
         }
         sy_dir_close(&d);
@@ -2439,6 +2775,7 @@ static void field_end(fs_t *f) {
         if (x->b.p[0] == '/') { sb_addc(&base, '/'); }
         glob_rec(x->b.p, x->m.p, x->b.n, x->b.p[0] == '/' ? 1 : 0, &base, &got);
         sb_free(&base);
+        if (got.n > 1 && var_find("__cxsh_globstar")) sort_strings(got.v, got.n);
         if (got.n) {
             for (i = 0; i < got.n; i++) sv_push(f->out, got.v[i]);
             sv_free(&got, 0);
@@ -2618,8 +2955,13 @@ static char *substitute(const char *s, const xb_t *patp, const xb_t *rep, int ho
     xb_t pat = *patp;
     long n = zlen(s), m = pat.b.n, i = 0, j;
     int glob = m && has_glob(pat.b.p, pat.m.p, m);
-    int first = m ? pat_edge(pat.b.p, pat.m.p, m, 0) : -1, last = m ? pat_edge(pat.b.p, pat.m.p, m, 1) : -1;
+    int first, last;
+    nocase_begin();
+    first = m && !g_nocase ? pat_edge(pat.b.p, pat.m.p, m, 0) : -1;
+    last = m && !g_nocase ? pat_edge(pat.b.p, pat.m.p, m, 1) : -1;
     sb_t out = {0, 0, 0};
+    int u8 = utf8_on();
+    int empties = m && ext_on(pat.b.p, pat.m.p, m), hit = 0;
     while (i < n && (m || how == '#' || how == '%')) {
         long end = -1;
         if (!m) break;
@@ -2627,22 +2969,36 @@ static char *substitute(const char *s, const xb_t *patp, const xb_t *rep, int ho
             if (i + m <= n && pmatch(pat.b.p, pat.m.p, m, s + i, m) && (how != '%' || i + m == n)) end = i + m;
         } else if (first < 0 || (unsigned char)s[i] == first) {
             for (j = n; j > i; j--) {
+                if (u8 && j < n && ((unsigned char)s[j] & 0xC0) == 0x80) continue;
                 if ((last < 0 || (unsigned char)s[j - 1] == last) && pmatch(pat.b.p, pat.m.p, m, s + i, j - i)) { end = j; break; }
                 if (how == '%') break;
             }
         }
         if (end > i) {
+            hit = 1;
             add_replacement(&out, rep, s + i, end - i);
             i = end;
             if (how != 'g') break;
             continue;
         }
+        if (empties && how != '%' && end < 0 && pmatch(pat.b.p, pat.m.p, m, s + i, 0)) {   /* a group that takes nothing */
+            add_replacement(&out, rep, "", 0);
+            if (how != 'g') break;
+        }
         if (how == '#') break;
-        sb_addc(&out, s[i++]);
+        {
+            long len = u8 ? u8_char(s + i, n - i, 0) : 1;
+            sb_add(&out, s + i, len);
+            i += len;
+        }
     }
     if (!m && how == '#') add_replacement(&out, rep, "", 0);
+    if (empties && how == '%' && i == n && !hit && (n || pat.b.p[0] == '?') && pmatch(pat.b.p, pat.m.p, m, s + n, 0))
+        add_replacement(&out, rep, "", 0);                        /* nothing at the end */
+    if (!n && m && bash_mode() && pat.b.p[0] == '*' && pmatch(pat.b.p, pat.m.p, m, s, 0)) add_replacement(&out, rep, "", 0);   /* a "*" pattern matches the empty value once */
     sb_add(&out, s + i, n - i);
     if (!m && how == '%') add_replacement(&out, rep, "", 0);
+    g_nocase = 0;
     sb_room(&out, 0);
     return sb_take(&out);
 }
@@ -2666,14 +3022,17 @@ static long trim_cut(const xb_t *patp, int op, const char *s, long sn) {
                 {
                     int first = pat_edge(pat.b.p, pat.m.p, pat.b.n, 0), last = pat_edge(pat.b.p, pat.m.p, pat.b.n, 1);
                     /* a prefix of length AT ends at s[at-1]; a suffix from AT begins at s[at] */
-                    #define PRE_CAN(at) (last < 0 || ((at) > 0 && (unsigned char)s[(at) - 1] == last))
-                    #define SUF_CAN(at) (first < 0 || ((at) < sn && (unsigned char)s[at] == first))
+                    int u8 = utf8_on();
+                    #define AT_CHAR(at) (!u8 || (at) >= sn || ((unsigned char)s[at] & 0xC0) != 0x80)
+                    #define PRE_CAN(at) (AT_CHAR(at) && (last < 0 || ((at) > 0 && (unsigned char)s[(at) - 1] == last)))
+                    #define SUF_CAN(at) (AT_CHAR(at) && (first < 0 || ((at) < sn && (unsigned char)s[at] == first)))
                     if (op == '#') { for (at = 0; at <= sn; at++) if (PRE_CAN(at) && pmatch(pat.b.p, pat.m.p, pat.b.n, s, at)) { cut = at; break; } }
                     else if (op == 'H') { for (at = sn; at >= 0; at--) if (PRE_CAN(at) && pmatch(pat.b.p, pat.m.p, pat.b.n, s, at)) { cut = at; break; } }
                     else if (op == '%') { for (at = sn; at >= 0; at--) if (SUF_CAN(at) && pmatch(pat.b.p, pat.m.p, pat.b.n, s + at, sn - at)) { cut = at; break; } }
                     else { for (at = 0; at <= sn; at++) if (SUF_CAN(at) && pmatch(pat.b.p, pat.m.p, pat.b.n, s + at, sn - at)) { cut = at; break; } }
                     #undef PRE_CAN
                     #undef SUF_CAN
+                    #undef AT_CHAR
                 }
     return cut;
 }
@@ -2756,6 +3115,8 @@ static void param_expand_in(const char *w, long *ip, long n, int ctx, xb_t *o, s
             int has;
             char *to = param_value(name, namen, &has);
             long tn = zlen(to);
+            var_t *r = var_raw(name, namen);
+            if (r && (r->flags & V_NAMEREF)) { mm_free(to); expansion_error("${!REF} of a name reference is not supported", 0); *ip = n; return; }
             if (!has || !is_name(to, tn) || tn >= 200) { mm_free(to); expansion_error("bad indirect expansion", 0); *ip = n; return; }
             mm_copy(ename, sizeof ename, to, tn);
             ename[tn] = 0;
@@ -2785,14 +3146,17 @@ static void param_expand_in(const char *w, long *ip, long n, int ctx, xb_t *o, s
                 emit_list(o, &part, star, ctx);
                 sv_free(&part, 1);
             } else {
-                long end;
+                long end, bytes;
+                int u8 = utf8_on();
                 val = param_value(name, namen, &set);
-                total = zlen(val);
+                bytes = zlen(val);
+                total = u8 ? u8_count(val, bytes) : bytes;
                 if (off < 0) { off += total; if (off < 0) off = total; }
                 if (off > total) off = total;
                 end = total;
                 if (have) end = cnt < 0 ? total + cnt : (cnt < total - off ? off + cnt : total);
                 if (end < off) { mm_free(val); expansion_error("substring length is negative", 0); *ip = n; return; }
+                if (u8) { end = u8_offset(val, bytes, end); off = u8_offset(val, bytes, off); }
                 val[end] = 0;
                 emit_value(o, val + off, ctx);
                 mm_free(val);
@@ -2866,7 +3230,7 @@ static void param_expand_in(const char *w, long *ip, long n, int ctx, xb_t *o, s
             if (all) tx_fmt(t, sizeof t, "%ld", list->n);
             else {
                 if (!set && g_opt[O_NOUNSET]) { char nmz[256]; long q = namen < 255 ? namen : 255; mm_copy(nmz, sizeof nmz, name, q); nmz[q] = 0; { expansion_error("%s: parameter not set", nmz); *ip = n; return; } }
-                tx_fmt(t, sizeof t, "%ld", zlen(val));
+                tx_fmt(t, sizeof t, "%ld", utf8_on() ? u8_count(val, zlen(val)) : zlen(val));
             }
             emit_value(o, t, ctx);
             if (val) mm_free(val);
@@ -3842,6 +4206,10 @@ static int g_trap_ignored_at_entry[NSIG_MAX];
 static volatile int g_pending[NSIG_MAX];
 static volatile int g_any_pending;
 static int g_in_trap;
+/* bash's ERR trap: run for every failure that -e would act on.  Without -E (errtrace) it is not run in a
+ * function or subshell deeper than the one that set it. */
+static char *g_err_trap;
+static int g_errtrace, g_err_depth, g_err_sub, g_in_err_trap;
 static int g_trap_status;        /* $? immediately before the running trap action (XCU exit) */
 static int g_trap_interrupted;   /* a trapped signal arrived (wait returns > 128) */
 
@@ -5175,7 +5543,26 @@ static void exec_job_body(node_t *n);
 
 static int flow_pending(void) { return g_breaks || g_conts || g_returning || g_exiting || g_discard || g_abort; }
 
+static void run_err_trap(int st) {
+    int saved, was_in_trap;
+    char *act;
+    if (!g_err_trap || !g_err_trap[0] || g_in_err_trap) return;
+    if (!g_errtrace && (g_funcdepth > g_err_depth || g_subshell > g_err_sub)) return;
+    act = xstrdup(g_err_trap);          /* the action may set another one */
+    saved = g_status; was_in_trap = g_in_trap;
+    g_status = st; g_trap_status = st;
+    g_in_err_trap = 1; g_in_trap = 1;
+    run_string(act, zlen(act), "trap");
+    g_in_err_trap = 0; g_in_trap = was_in_trap;
+    if (!g_exiting) g_status = saved;
+    mm_free(act);
+}
+
 static void check_errexit(int st) {
+    /* "return 1" is not itself a failed command: the call that gets the status is (as bash) */
+    if (g_returning && g_err_trap) return;
+    if (st != 0 && !g_errexit_off) run_err_trap(st);
+    if (g_exiting) return;
     if (st != 0 && g_opt[O_ERREXIT] && !g_errexit_off) sh_exit(st);
 }
 
@@ -6161,10 +6548,17 @@ static const char *const g_state_items[] = {
     "g_cmdname", "g_lineno", "g_optchar", "g_optind_by_getopts", "g_funcs", "g_fhash", "g_aliases",
     "g_trap", "g_trap_ignored_at_entry", "g_jobs", "g_jobseq", "g_h", "g_hn", "g_hnext",
     "g_hist_on", "g_hcur", "g_typed", "g_winrules", "g_posixexec", "g_wl", "g_wl_init",
-    "g_hnames", "g_hpaths", "g_nhash", 0
+    "g_hnames", "g_hpaths", "g_nhash", "g_err_trap", "g_errtrace", "g_err_depth", "g_err_sub", 0
 };
 /* Not written, with the reason. */
 static const char *const g_state_transient[] = {
+    "g_nocase", "set only around one match",
+    "g_started", "when this process started, for printf %(...)T -2",
+    "g_extcond", "set only around one match",
+    "g_xsteps", "counts inside one match",
+    "g_extlex", "set only while a script is read before it runs",
+    "g_incond", "set only while [[ ]] is read",
+    "g_in_err_trap", "only while the action runs",
     "g_optletter", "constant",
     "g_optname", "constant",
     "g_precheck", "set only while a script is read before it runs",
@@ -6314,7 +6708,7 @@ static const st_int_t g_st_ints[] = {
     { "status", &g_status }, { "lastbg", &g_lastbg }, { "rootpid", &g_rootpid },
     { "subshell", &g_subshell }, { "is_c", &g_is_c }, { "interactive", &g_interactive },
     { "loops", &g_loops }, { "funcdepth", &g_funcdepth }, { "dotdepth", &g_dotdepth },
-    { "errexit_off", &g_errexit_off }, { "optchar", &g_optchar },
+    { "errexit_off", &g_errexit_off }, { "errtrace", &g_errtrace }, { "errdepth", &g_err_depth }, { "errsub", &g_err_sub }, { "optchar", &g_optchar },
     { "optind_by_getopts", &g_optind_by_getopts }, { "hnext", &g_hnext }, { "hist_on", &g_hist_on },
     { "hcur", &g_hcur }, { "typed", &g_typed }, { "winrules", &g_winrules }, { "posixexec", &g_posixexec }, { 0, 0 }
 };
@@ -6362,6 +6756,7 @@ static void st_write(sb_t *b, int kind, const node_t *n) {
         if (!lab || (!g_trap[s] && !g_trap_ignored_at_entry[s])) continue;
         sb_adds(b, "trap"); st_fs(b, lab); st_fs(b, g_trap[s]); st_fn(b, g_trap_ignored_at_entry[s]); sb_addc(b, '\n');
     }
+    if (g_err_trap) { sb_adds(b, "errtrap"); st_fs(b, g_err_trap); sb_addc(b, '\n'); }
     for (i = 0; i < g_hn; i++) { sb_adds(b, "hist"); st_fn(b, g_h[i].num); st_fs(b, g_h[i].text); sb_addc(b, '\n'); }
     sb_adds(b, "jobseq"); st_fn(b, g_jobseq); sb_addc(b, '\n');
     {
@@ -6632,6 +7027,10 @@ static const char *st_read(const char *text, long len, int *kind, node_t **run) 
             if (s0 < 0) { st_fail(&r, "unknown signal"); if (act) mm_free(act); }
             else { g_trap[s0] = act; g_trap_ignored_at_entry[s0] = ign != 0; }
             if (lab) mm_free(lab);
+        } else if (eq(tag, "errtrap")) {
+            char *act = 0;
+            st_get(&r, &act);
+            g_err_trap = act;
         } else if (eq(tag, "hist")) {
             long num = st_num(&r);
             char *t = 0;
@@ -6823,11 +7222,12 @@ static int subshell_main(const char *path) {
 typedef struct { char *name; char *val; int flags; int existed; arr_t *a; } tmpvar_t;
 typedef struct { tmpvar_t *v; long n; } tmpvars_t;
 
-static void tmp_save(tmpvars_t *tmp, const char *name) {
+static void tmp_save(tmpvars_t *tmp, const char *name, int own) {
     long idx, bn = elem_name(name, &idx);
     char *nm = bn ? xstrndup(name, bn) : xstrdup(name);
-    var_t *v = var_find(nm);
+    var_t *v = own ? var_raw(nm, zlen(nm)) : var_find(nm);
     tmpvar_t *t;
+    if (!own && v && !eq(v->name, nm)) { mm_free(nm); nm = xstrdup(v->name); }
     tmp->v = (tmpvar_t *)mm_grow(tmp->v, (tmp->n + 1) * (long)sizeof(tmpvar_t));
     t = &tmp->v[tmp->n++];
     t->name = nm;
@@ -6990,7 +7390,7 @@ static int do_assign(const char *raw, int extra, tmpvars_t *tmp) {
         mm_copy(name, sizeof name, raw, nk);
         name[nk] = 0;
         if (is_array_value(raw + k + 1)) {
-            if (tmp) tmp_save(tmp, name);
+            if (tmp) tmp_save(tmp, name, 0);
             return assign_array(name, raw + k + 1, append);
         }
     }
@@ -7000,8 +7400,13 @@ static int do_assign(const char *raw, int extra, tmpvars_t *tmp) {
     if (append) {
         const char *old = var_get(nm);
         sb_t both = {0, 0, 0};
+        long bk = 0;
+        while (nm[bk] && nm[bk] != '[') bk++;
+        if (is_integer_var(nm, bk)) integer_sum(&both, old, val);
+        else {
         sb_adds(&both, old ? old : "");
         sb_adds(&both, val);
+        }
         mm_free(val);
         val = sb_take(&both);
     }
@@ -7016,7 +7421,7 @@ static int do_assign(const char *raw, int extra, tmpvars_t *tmp) {
         put_fd(2, b.p, b.n);
         sb_free(&b);
     }
-    if (tmp) tmp_save(tmp, nm);
+    if (tmp) tmp_save(tmp, nm, 0);
     r = var_set(nm, val, extra);
     mm_free(val);
     mm_free(full);
@@ -7026,7 +7431,7 @@ static int do_assign(const char *raw, int extra, tmpvars_t *tmp) {
 static void restore_tmp(tmpvars_t *tmp) {
     while (tmp->n > 0) {
         tmpvar_t *t = &tmp->v[--tmp->n];
-        var_t *v = var_find(t->name);
+        var_t *v = var_raw(t->name, zlen(t->name));
         /* unset meanwhile: the saved variable comes back */
         if (!v && t->existed) v = var_make(t->name, zlen(t->name));
         if (v && !(v->flags & V_READONLY)) {
@@ -7174,7 +7579,7 @@ static int cond_regex(cond_t *c, const char *str, const char *raw) {
     for (cap = 1024 + 96 * re.n; cap <= (1L << 24); cap *= 2) {
         prog = (unsigned char *)mm_alloc(cap);
         if (!prog) break;
-        rc = rx_compile_ere(re.p ? re.p : "", re.n, 0, prog, cap, err, sizeof err);
+        rc = rx_compile_ere(re.p ? re.p : "", re.n, bash_mode() && var_get("__cxsh_nocasematch") ? RX_ICASE : 0, prog, cap, err, sizeof err);
         if (rc != RX_E_NOMEM) break;
         mm_free(prog);
         prog = 0;
@@ -7233,7 +7638,7 @@ static int cond_primary(cond_t *c, int live) {
         if (!live) return 0;
         a = expand_nosplit(w, zlen(w), 0);
         if (eq(op, "=~")) r = cond_regex(c, a, rhs);
-        else if (eq(op, "==") || eq(op, "=") || eq(op, "!=")) r = case_matches(a, rhs) == (op[0] != '!');
+        else if (eq(op, "==") || eq(op, "=") || eq(op, "!=")) { g_extcond = 1; r = case_matches(a, rhs) == (op[0] != '!'); g_extcond = 0; }
         else {
             b = expand_nosplit(rhs, zlen(rhs), 0);
             if (eq(op, "<") || eq(op, ">")) {
@@ -7349,7 +7754,7 @@ static int exec_simple(node_t *n) {
             sv_free(&args, 1);
             return st;
         }
-        if (!skip_func && !is_pathname(argv[0])) f = func_find(argv[0]);
+        if (!skip_func && !has_byte(argv[0], '/') && !has_byte(argv[0], '\\')) f = func_find(argv[0]);
         if (f || bi) {
             tmpvars_t tmp = {0, 0};
             fdsaves_t sv;
@@ -7553,7 +7958,9 @@ static int case_matches(const char *word, const char *rawpat) {
     int r;
     mm_fill(&pat, (long)sizeof pat, 0, (long)sizeof pat);
     expand_pattern(rawpat, zlen(rawpat), &pat, 1);
+    nocase_begin();
     r = pmatch(pat.b.p ? pat.b.p : "", pat.m.p ? pat.m.p : "", pat.b.n, word, zlen(word));
+    g_nocase = 0;
     xb_free(&pat);
     return r;
 }
@@ -7613,6 +8020,10 @@ static int exec_compound(node_t *n) {
         else for (i = 0; i < g_pos.n; i++) sv_push(&items, xstrdup(g_pos.v[i]));
         g_loops++;
         for (i = 0; i < items.n; i++) {
+            {   /* bash rebinds a reference at each turn of "for"; refused rather than done otherwise */
+                var_t *r = var_raw(n->name, zlen(n->name));
+                if (r && (r->flags & V_NAMEREF)) { sh_error("%s: a name reference as the \"for\" variable is not supported", n->name, 0); sh_fatal(2); st = 2; break; }
+            }
             if (var_set(n->name, items.v[i], 0)) { st = 1; break; }
             st = exec_node(n->b);
             if (g_breaks) { g_breaks--; break; }
@@ -8258,6 +8669,7 @@ static void precheck_text(const char *text, long n) {
     long line = g_lineno;
     if (!bash_mode() || g_precheck) return;
     g_precheck = 1;
+    g_extlex = strstr(text, "extglob") != 0;
     g_opt[O_NOEXEC]++;
     g_lineno = 1;
     run_string(text, n, "check");
@@ -8609,7 +9021,7 @@ static int bi_readonly(int argc, char **argv) { return set_attr(argc, argv, V_RE
  * declare and typeset (bash) share this: -a makes an array, -r and -x set the attributes, -g
  * assigns globally from inside a function. */
 static int declare_names(const char *cmd, int argc, char **argv, int local, int allow_opts) {
-    int i = 1, st = 0, array = 0, assoc = 0, flags = 0;
+    int i = 1, st = 0, array = 0, assoc = 0, flags = 0, nameref = 0, integer = 0;
     for (; allow_opts && i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
         const char *o = argv[i] + 1;
         if (eq(argv[i], "--")) { i++; break; }
@@ -8619,6 +9031,8 @@ static int declare_names(const char *cmd, int argc, char **argv, int local, int 
             else if (*o == 'r') flags |= V_READONLY;
             else if (*o == 'x') flags |= V_EXPORT;
             else if (*o == 'g') local = 0;
+            else if (*o == 'n') nameref = 1;
+            else if (*o == 'i' && bash_mode()) integer = 1;
             else { bi_error(cmd, "unsupported option", argv[i]); sh_fatal(2); return 2; }
         }
     }
@@ -8637,9 +9051,29 @@ static int declare_names(const char *cmd, int argc, char **argv, int local, int 
         }
         {
             char *nm = xstrndup(a, nk);
-            var_t *v = var_find(nm);
+            var_t *v = local || nameref ? var_raw(nm, nk) : var_find(nm);
             if (v && (v->flags & V_READONLY)) { bi_error(cmd, "is read only", nm); mm_free(nm); st = 1; if (bash_mode()) sh_fatal(1); continue; }
-            if (local && !seen) tmp_save(g_frame, nm);
+            if (local && !seen) tmp_save(g_frame, nm, 1);
+            if (local && !nameref) {        /* "local x" declares a plain variable, whatever x referred to */
+                v = var_raw(nm, nk);
+                if (v && (v->flags & V_NAMEREF)) { v->flags &= ~(V_NAMEREF | V_SET); if (v->val) mm_free(v->val); v->val = 0; }
+                if (v && !seen) v->flags &= ~V_INTEGER;
+            }
+            if (integer && !nameref) var_make(nm, nk)->flags |= V_INTEGER;
+            if (nameref) {
+                const char *to = a[k] == '=' ? a + k + 1 : "";
+                if (array || assoc || append || (flags & V_EXPORT) || (*to && !is_name(to, zlen(to)))) {
+                    bi_error(cmd, "a name reference here is a plain name", a); mm_free(nm); sh_fatal(2); return 2;
+                }
+                if (eq(to, nm)) { bi_error(cmd, "a name cannot refer to itself", nm); mm_free(nm); sh_fatal(1); return 1; }
+                v = var_raw(nm, nk);
+                if (!v) { v = var_make(nm, nk); }
+                arr_free(v->a); v->a = 0;
+                if (a[k] == '=') { if (v->val) mm_free(v->val); v->val = xstrdup(to); v->flags |= V_SET; }
+                v->flags |= V_NAMEREF | flags;
+                mm_free(nm);
+                continue;
+            }
             if (assoc) {
                 v = var_make(nm, nk);
                 if (local && !seen) { arr_free(v->a); v->a = 0; v->flags &= ~V_SET; }
@@ -8653,8 +9087,11 @@ static int declare_names(const char *cmd, int argc, char **argv, int local, int 
                 if (a[k] == '=') {
                     const char *old = append ? var_get(nm) : 0;
                     sb_t both = {0, 0, 0};
-                    sb_adds(&both, old ? old : "");
-                    sb_adds(&both, a + k + 1);
+                    if (append && is_integer_var(nm, nk)) integer_sum(&both, old, a + k + 1);
+                    else {
+                        sb_adds(&both, old ? old : "");
+                        sb_adds(&both, a + k + 1);
+                    }
                     if (var_set(nm, both.p, 0)) st = 1;
                     sb_free(&both);
                 }
@@ -8674,7 +9111,9 @@ static int bi_local(int argc, char **argv) {
 /* shopt -s|-u|-q NAME (bash): nullglob is the option cxsh has; any other stops the script, because
  * going on without it would expand or match differently. */
 static int bi_shopt(int argc, char **argv) {
-    int i = 1, set = -1, quiet = 0, st = 0;
+    static const char *const names[] = { "nullglob", "dotglob", "checkwinsize", "nocasematch", "globstar", "extglob", 0 };
+    static const char *const flags[] = { "__cxsh_nullglob", "__cxsh_dotglob", "__cxsh_checkwinsize", "__cxsh_nocasematch", "__cxsh_globstar", "__cxsh_extglob" };
+    int i = 1, set = -1, quiet = 0, st = 0, k;
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
         if (eq(argv[i], "-s")) set = 1;
         else if (eq(argv[i], "-u")) set = 0;
@@ -8682,13 +9121,19 @@ static int bi_shopt(int argc, char **argv) {
         else { bi_error("shopt", "not supported", argv[i]); sh_fatal(2); return 2; }
     }
     for (; i < argc; i++) {
-        if (!eq(argv[i], "nullglob")) { bi_error("shopt", "not supported", argv[i]); sh_fatal(2); return 2; }
-        if (set == 1) var_set("__cxsh_nullglob", "1", 0);
-        else if (set == 0) var_unset("__cxsh_nullglob");
+        for (k = 0; names[k] && !eq(argv[i], names[k]); k++) {}
+        if (!names[k]) { bi_error("shopt", "not supported", argv[i]); sh_fatal(2); return 2; }
+        if (set == 1) var_set(flags[k], "1", 0);
+        else if (set == 0) var_unset(flags[k]);
         else {
-            int on = var_get("__cxsh_nullglob") != 0;
+            int on = var_get(flags[k]) != 0;
             if (!on) st = 1;
-            if (!quiet) out_str(on ? "nullglob       \ton\n" : "nullglob       \toff\n");
+            if (!quiet) {
+                long w = zlen(names[k]);
+                out_str(names[k]);
+                for (; w < 15; w++) out_str(" ");
+                out_str(on ? "\ton\n" : "\toff\n");
+            }
         }
     }
     return st;
@@ -8736,11 +9181,49 @@ static int bi_pushd(int argc, char **argv) {
     return r;
 }
 
-static int bi_declare(int argc, char **argv) { return declare_names(argv[0], argc, argv, g_frame != 0, 1); }
+/* declare -F NAME... prints the names that are functions; declare -f NAME... is taken only with its output
+ * thrown away (the precheck asks for >/dev/null): the status says whether each is a function. */
+static int bi_declare(int argc, char **argv) {
+    if (bash_mode() && argc > 2 && (eq(argv[1], "-F") || eq(argv[1], "-f"))) {
+        int i, st = 0;
+        for (i = 2; i < argc; i++) {
+            if (!func_find(argv[i])) st = 1;
+            else if (argv[1][1] == 'F') { out_str(argv[i]); out_str("\n"); }
+        }
+        return st;
+    }
+    return declare_names(argv[0], argc, argv, g_frame != 0, 1);
+}
+
+/* compgen -G PATTERN (bash): the file names that match, one a line; status 1 when there are none. */
+static int bi_compgen(int argc, char **argv) {
+    sv_t got = {0, 0, 0};
+    sb_t base = {0, 0, 0};
+    xb_t pat = {0};
+    const char *p;
+    long i;
+    int st;
+    if (argc != 3 || !eq(argv[1], "-G")) { bi_error("compgen", "not supported", argc > 1 ? argv[1] : 0); sh_fatal(2); return 2; }
+    for (p = argv[2]; *p; p++) {
+        if (*p == '\\' && p[1]) xb_addc(&pat, (unsigned char)*++p, M_Q);
+        else xb_addc(&pat, (unsigned char)*p, 0);
+    }
+    if (pat.b.n) {
+        if (pat.b.p[0] == '/') sb_addc(&base, '/');
+        glob_rec(pat.b.p, pat.m.p, pat.b.n, pat.b.p[0] == '/' ? 1 : 0, &base, &got);
+    }
+    for (i = 0; i < got.n; i++) { out_str(got.v[i]); out_str("\n"); }
+    st = got.n ? 0 : 1;
+    sv_free(&got, 1);
+    sb_free(&base);
+    sb_free(&pat.b);
+    sb_free(&pat.m);
+    return st;
+}
 
 /* mapfile [-t] [NAME] (bash; also readarray): the lines of standard input into an array. */
 static int bi_mapfile(int argc, char **argv) {
-    int i = 1, trim = 0, blocked = 0;
+    int i = 1, trim = 0, blocked = 0, delim = '\n';
     const char *name = "MAPFILE";
     unsigned char blk[4096];
     long bn = 0, bp = 0, at = 0;
@@ -8748,8 +9231,12 @@ static int bi_mapfile(int argc, char **argv) {
     var_t *v;
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
         if (eq(argv[i], "--")) { i++; break; }
-        if (eq(argv[i], "-t")) trim = 1;
-        else { bi_error(argv[0], "unsupported option", argv[i]); sh_fatal(2); return 2; }
+        {
+            const char *o = argv[i] + 1;
+            for (; *o == 't'; o++) trim = 1;
+            if (*o == 'd' && (o[1] || i + 1 < argc)) delim = (unsigned char)(o[1] ? o[1] : argv[++i][0]);
+            else if (*o) { bi_error(argv[0], "unsupported option", argv[i]); sh_fatal(2); return 2; }
+        }
     }
     if (i < argc) name = argv[i];
     if (!is_name(name, zlen(name))) { bi_error(argv[0], "bad variable name", name); return 2; }
@@ -8766,8 +9253,8 @@ static int bi_mapfile(int argc, char **argv) {
         long r = rd_byte(blocked, blk, &bn, &bp, &c);
         if (r == -EINTR) { run_traps(); continue; }
         if (r <= 0) break;
-        if (c != '\n' || !trim) sb_addc(&line, c);
-        if (c == '\n') {
+        if ((unsigned char)c != delim || (!trim && delim)) sb_addc(&line, c);
+        if ((unsigned char)c == delim) {
             sb_room(&line, 0);
             line.p[line.n] = 0;
             arr_put(v->a, at++, line.p);
@@ -8793,6 +9280,7 @@ static int bi_return(int argc, char **argv) {
 
 static int set_option_name(const char *name, int on) {
     int i;
+    if (bash_mode() && eq(name, "errtrace")) { g_errtrace = on; return 0; }
     for (i = 0; i < O_COUNT; i++) if (eq(g_optname[i], name)) {
         if (i == O_VI && on) return 1;    /* no line editing modes */
         g_opt[i] = on;
@@ -8804,6 +9292,7 @@ static int set_option_name(const char *name, int on) {
 
 static int set_option_letter(int c, int on) {
     int i;
+    if (bash_mode() && c == 'E') { g_errtrace = on; return 0; }
     for (i = 0; i < O_COUNT; i++) if (g_optletter[i] == c) { g_opt[i] = on; if (i == O_MONITOR) g_suspendable = on; return 0; }
     return 1;
 }
@@ -8915,6 +9404,7 @@ static int bi_trap(int argc, char **argv) {
             sb_adds(&b, nm);
             sb_addc(&b, '\n');
         }
+        if (g_err_trap) { sb_adds(&b, "trap -- "); sb_quote(&b, g_err_trap); sb_adds(&b, " ERR\n"); }
         put_fd(1, b.p, b.n);
         sb_free(&b);
         return 0;
@@ -8925,6 +9415,12 @@ static int bi_trap(int argc, char **argv) {
     else i++;
     if (i >= argc) { bi_error("trap", "condition required", 0); return 2; }
     for (; i < argc; i++) {
+        if (bash_mode() && eq(argv[i], "ERR")) {
+            if (g_err_trap) mm_free(g_err_trap);
+            g_err_trap = eq(act, "-") ? 0 : xstrdup(act);
+            g_err_depth = g_funcdepth; g_err_sub = g_subshell;
+            continue;
+        }
         s = sig_parse(argv[i]);
         if (s < 0) {
             bi_error("trap", "bad trap", argv[i]);
@@ -9078,6 +9574,39 @@ static void quote_word(sb_t *b, const char *s) {
     if (control) sb_addc(b, '\'');
 }
 
+static long g_started;
+
+/* The time FMT[0..N) makes of ARG: seconds since 1970; absent or -1 is now, -2 the start of the shell. */
+static void pf_time(sb_t *out, const char *fmt, long n, const char *arg, long width, long prec, int left, int *err) {
+    long secs = arg ? pf_num(arg, err) : -1, i, len;
+    long t;
+    sb_t f = {0, 0, 0};
+    char text[512];
+    t = secs == -1 ? (long)sy_wall_s() : secs == -2 ? g_started : secs;
+    for (i = 0; i < n; i++) {                  /* "%s" is not in every strftime */
+        if (fmt[i] == '%' && i + 1 < n) {
+            if (fmt[i + 1] == 's') { char d[32]; tx_fmt(d, sizeof d, "%ld", t); sb_adds(&f, d); }
+            else { sb_addc(&f, '%'); sb_addc(&f, fmt[i + 1]); }
+            i++;
+        } else sb_addc(&f, fmt[i]);
+    }
+    if (!f.n) sb_adds(&f, "%H:%M:%S");
+    sb_room(&f, 0);
+    {   /* a TZ the script exported counts here, as in bash */
+        var_t *z = var_find("TZ");
+        const char *had = sy_env("TZ");
+        char *old = had ? xstrdup(had) : 0;
+        if (z && (z->flags & V_EXPORT) && (z->flags & V_SET)) sy_setenv("TZ", var_get("TZ"), 1);
+        else sy_unsetenv("TZ");
+        len = sy_local_fmt(text, sizeof text, f.p, t);
+        if (old) { sy_setenv("TZ", old, 1); mm_free(old); } else sy_unsetenv("TZ");
+    }
+    if (len < 0) len = 0;
+    if (prec >= 0 && len > prec) len = prec;
+    pf_pad(out, text, len, width, left, 0);
+    sb_free(&f);
+}
+
 static int bi_printf(int argc, char **argv) {
     sb_t b = {0, 0, 0};
     const char *fmt;
@@ -9124,6 +9653,16 @@ static int bi_printf(int argc, char **argv) {
                     prec = 0;
                     if (*f == '*') { f++; prec = pf_num(ai < argc ? argv[ai++] : 0, &err); used = 1; }
                     else while (is_digit((unsigned char)*f)) prec = prec * 10 + (*f++ - '0');
+                }
+                if (*f == '(') {                       /* %(FMT)T of bash: a time, given as seconds */
+                    const char *end = strstr(f + 1, ")T");
+                    if (end) {
+                        arg = ai < argc ? argv[ai++] : 0;
+                        used = 1;
+                        pf_time(&b, f + 1, (long)(end - f - 1), arg, width, prec, left, &err);
+                        f = end + 2;
+                        continue;
+                    }
                 }
                 conv = (unsigned char)*f;
                 if (!conv) { bi_error("printf", "missing format character", 0); err = 1; break; }
@@ -9405,12 +9944,17 @@ static int bi_read(int argc, char **argv) {
     long bn = 0, bp = 0;
     sb_t line = {0, 0, 0}, mask = {0, 0, 0};
     const char *ifs;
+    int silent = 0, key = 0, u8 = 0, more = 0;
+    long chars = 0;
+    le_mode_t mode;
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
         const char *o = argv[i] + 1;
         if (eq(argv[i], "--")) { i++; break; }
         for (; *o; o++) {
             const char *val = 0;
             if (*o == 'r') { raw = 1; continue; }
+            if (*o == 's') { silent = 1; continue; }
+            if (*o == 'e') continue;          /* readline editing: the terminal's own line editing serves */
             if (*o == 'a' || *o == 'd' || *o == 'p' || *o == 'n') {
                 val = o[1] ? o + 1 : i + 1 < argc ? argv[++i] : 0;
             }
@@ -9430,14 +9974,42 @@ static int bi_read(int argc, char **argv) {
         sy_stat_t st;
         if (sy_fstat(0, &st) == 0 && st.kind == 'f' && sy_lseek(0, 0, 1) >= 0) blocked = 1;
     }
+    u8 = utf8_on();
+    mode.set = 0;
+    /* -s and -n on a terminal: take the keys as they come, without the terminal's echo and line editing */
+    if ((silent || most >= 0) && sy_isatty(0)) { le_raw_on(&mode); key = mode.set; }
     for (;;) {
         char c;
         long r;
-        if (most >= 0 && line.n >= most) break;
+        if (most >= 0 && chars >= most && !more) break;
         r = rd_byte(blocked, blk, &bn, &bp, &c);
         if (r == -EINTR) { run_traps(); continue; }
         if (r <= 0) { eof = 1; break; }
+        if (key) {
+            if (c == '\r') c = '\n';
+            if (c == 3) {                       /* Ctrl-C: the terminal back first, then the interrupt */
+                le_raw_off(&mode);
+                sy_raise(2);                        /* SIGINT */
+                run_traps();
+                if (g_exiting || g_abort) { key = 0; eof = 1; break; }
+                le_raw_on(&mode);                   /* trapped or ignored: the read goes on, as in bash */
+                continue;
+            }
+            if (c == 4 && most < 0 && !line.n) { eof = 1; break; }
+            if ((c == 127 || c == 8) && most < 0) {
+                if (line.n) {
+                    do { line.n--; mask.n--; } while (u8 && line.n && ((unsigned char)line.p[line.n] & 0xC0) == 0x80);
+                    chars--;
+                    if (!silent) put_fd(0, "\b \b", 3);
+                }
+                continue;
+            }
+            if (!silent) put_fd(0, c == '\n' ? "\r\n" : &c, c == '\n' ? 2 : 1);
+        }
         if ((unsigned char)c == delim) break;
+        /* -n counts characters, so a UTF-8 one is taken whole */
+        if (u8 && ((unsigned char)c & 0xC0) == 0x80 && more) more--;
+        else { chars++; more = !u8 ? 0 : (unsigned char)c >= 0xF0 ? 3 : (unsigned char)c >= 0xE0 ? 2 : (unsigned char)c >= 0xC0 ? 1 : 0; }
         if (c == '\\' && !raw) {
             r = rd_byte(blocked, blk, &bn, &bp, &c);
             if (r <= 0) { eof = 1; break; }
@@ -9449,7 +10021,9 @@ static int bi_read(int argc, char **argv) {
         sb_addc(&line, c);
         sb_addc(&mask, 0);
     }
+    if (key) le_raw_off(&mode);
     if (blocked && bp < bn) sy_lseek(0, -(bn - bp), 1);
+    sb_room(&line, 0);
     ifs = ifs_value();
     {
         long p = 0, n = line.n;
@@ -10534,7 +11108,7 @@ static const builtin_t g_builtins[] = {
     { "mkfifo", 38, 0 },
     { "hash", 39, 0 },
     { "times", 40, 1 },
-    { "((", 43, 0 }, { "let", 43, 0 }, { "shopt", 44, 0 }, { "pushd", 45, 0 }, { "popd", 45, 0 },   /* bash */
+    { "((", 43, 0 }, { "let", 43, 0 }, { "compgen", 46, 0 }, { "enable", 47, 0 }, { "shopt", 44, 0 }, { "pushd", 45, 0 }, { "popd", 45, 0 },   /* bash */
     { "declare", 41, 0 }, { "typeset", 41, 0 }, { "mapfile", 42, 0 }, { "readarray", 42, 0 },   /* bash */
     { 0, 0, 0 }
 };
@@ -10584,6 +11158,10 @@ static int bi_call(const builtin_t *bi, int argc, char **argv) {
     case 41: return bi_declare(argc, argv);
     case 44: return bi_shopt(argc, argv);
     case 45: return bi_pushd(argc, argv);
+    case 46: return bi_compgen(argc, argv);
+    case 47:
+        if (argc > 2 && eq(argv[1], "-f")) { bi_error("enable", "cannot load built-ins from", argv[2]); return 1; }
+        bi_error("enable", "not supported", argc > 1 ? argv[1] : 0); sh_fatal(2); return 2;
     case 43: {
         long v = 0;
         int k;
@@ -11001,6 +11579,7 @@ int cxsh_run(int argc, char **argv) {
     if (!var_get("PS4")) var_set("PS4", "+ ", 0);
     var_set("OPTIND", "1", 0);
     var_set("SECONDS", "0", 0);
+    g_started = (long)sy_wall_s();
     var_set("RANDOM", "0", 0);
     {   /* bash's names for who and where this is, unless the environment has them */
         char t[260];
