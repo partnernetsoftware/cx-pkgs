@@ -30,6 +30,9 @@
  *        with SEED != 0 each of them survives the cut with even odds, the same ones for the same seed.
  *   int  vbk_fault_hit(const vbk_dev *b)                         the cut has happened
  *   void vbk_fault_cut(vbk_dev *b)                               cut this disk now (another disk of the machine was cut)
+ *   int  vbk_log(vbk_dev *b, const char *path)                   record every guest write and flush in PATH; 0 or -errno
+ *   int  vbk_log_replay(vbk_dev *b, const char *path, long *writes, long *flushes)  apply a record to B (with B's
+ *        faults, so one run gives the disk after a cut at any write, the same every time); 0 or -errno
  * vbk_io / vbk_flush let another disk controller (vm.nvme) use the same images and overlays.
  */
 #pragma cx use vm.virtio
@@ -65,12 +68,19 @@ typedef struct vbk_dev {
     uint64_t f_seed;
     unsigned char *f_q;            /* the drive cache: records of 8 bytes offset, 8 bytes length, then the data */
     long f_len, f_cap;
+    int log_fd;                    /* vbk_log: the open record, when log_on */
+    int log_on;
 } vbk_dev;
 
 #define VBK_CLUSTER 4096L
 #define VBK_CT_L2 4096L
 #define VBK_MAP_MAGIC "CXOVL2\n\0"
 #define VBK_CACHE (64L << 20) /* the drive cache of a volatile disk: written back when full */
+
+/* The write record: a magic, then 16-byte heads (offset, length, kind), a write's data after its head. */
+#define VBK_LOG_MAGIC "CXDLOG1\n"
+enum { VBK_L_WRITE = 0, VBK_L_FUA = 1, VBK_L_FLUSH = 2, VBK_L_ZERO = 3 };
+#define VBK_LOG_MAX (16L << 20) /* the longest write in one record */
 
 static int vbk_rw(int fd, uint64_t off, unsigned char *p, long n, int wr) {
     long r = sy_lseek(fd, (long)off, SEEK_SET);
@@ -231,11 +241,35 @@ static int vbk_fault_write(vbk_dev *b, uint64_t off, unsigned char *p, long n) {
     return 0;
 }
 
+static int vbk_log_put(vbk_dev *b, int kind, uint64_t off, const unsigned char *p, long n) {
+    unsigned char h[16];
+    uint32_t len = (uint32_t)n, k = (uint32_t)kind;
+    memcpy(h, &off, 8);
+    memcpy(h + 8, &len, 4);
+    memcpy(h + 12, &k, 4);
+    if (sy_write_all(b->log_fd, h, 16) < 0) return -EIO;
+    if (p && n > 0 && sy_write_all(b->log_fd, p, n) < 0) return -EIO;
+    return 0;
+}
+
+static int vbk_log_write(vbk_dev *b, uint64_t off, const unsigned char *p, long n) {
+    while (n > 0) {
+        long len = n < VBK_LOG_MAX ? n : VBK_LOG_MAX;
+        int r = vbk_log_put(b, b->f_fua ? VBK_L_FUA : VBK_L_WRITE, off, p, len);
+        if (r < 0) return r;
+        off += (uint64_t)len;
+        p += len;
+        n -= len;
+    }
+    return 0;
+}
+
 /* Every guest write and read of the image: through the faults when they are on. */
 static int vbk_pio(vbk_dev *b, uint64_t off, unsigned char *p, long n, int wr) {
     long at = 0, len;
     uint64_t o;
     int r;
+    if (wr && b->log_on && (r = vbk_log_write(b, off, p, n)) < 0) return r;
     if (!b->f_on) return vbk_media(b, off, p, n, wr);
     if (wr) return vbk_fault_write(b, off, p, n);
     r = vbk_media(b, off, p, n, 0);
@@ -302,6 +336,18 @@ int vbk_zero(vbk_dev *b, uint64_t off, uint64_t len) {
     static unsigned char z[65536];
     int r;
     if (!b || b->fd < 0 || b->readonly) return -EBADF;
+    if (b->log_on) { /* one record for the whole range; the pieces below are not recorded again */
+        uint64_t at = 0;
+        while (at < len) {
+            long n = len - at < (1UL << 30) ? (long)(len - at) : (1L << 30);
+            if ((r = vbk_log_put(b, VBK_L_ZERO, off + at, 0, n)) < 0) return r;
+            at += (uint64_t)n;
+        }
+        b->log_on = 0;
+        r = vbk_zero(b, off, len);
+        b->log_on = 1;
+        return r;
+    }
     while (len) {
         uint64_t k = off / (uint64_t)VBK_CLUSTER;
         long at = (long)(off % (uint64_t)VBK_CLUSTER);
@@ -325,9 +371,72 @@ int vbk_flush(vbk_dev *b) {
     int r;
     if (!b || b->fd < 0) return -EBADF;
     if (b->readonly || b->f_hit) return 0;
+    if (b->log_on && (r = vbk_log_put(b, VBK_L_FLUSH, 0, 0, 0)) < 0) return r;
     if ((r = vbk_drain(b, 0)) < 0) return r;
     r = vbk_sync_fd(b->fd);
     return r < 0 ? r : vbk_cow_sync(b);
+}
+
+int vbk_log(vbk_dev *b, const char *path) {
+    int fd;
+    if (!b || b->fd < 0 || b->readonly) return -EBADF;
+    fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return fd;
+    if (sy_write_all(fd, VBK_LOG_MAGIC, 8) < 0) {
+        sy_close(fd);
+        return -EIO;
+    }
+    b->log_fd = fd;
+    b->log_on = 1;
+    return 0;
+}
+
+/* A record cut off at the end (the recording run was killed) ends the replay without an error. */
+int vbk_log_replay(vbk_dev *b, const char *path, long *writes, long *flushes) {
+    unsigned char h[16], magic[8], *buf;
+    int fd, r = 0;
+    long w = 0, f = 0;
+    if (!b || b->fd < 0 || b->readonly) return -EBADF;
+    fd = sy_open(path, O_RDONLY, 0);
+    if (fd < 0) return fd;
+    if (sy_read_full(fd, magic, 8) != 0 || memcmp(magic, VBK_LOG_MAGIC, 8)) {
+        sy_close(fd);
+        return -EPROTO;
+    }
+    buf = (unsigned char *)mm_zalloc(VBK_LOG_MAX);
+    if (!buf) {
+        sy_close(fd);
+        return -ENOMEM;
+    }
+    while (r >= 0 && !b->f_hit && sy_read_full(fd, h, 16) == 0) {
+        uint64_t off, end = b->sectors * 512;
+        uint32_t len, kind;
+        memcpy(&off, h, 8);
+        memcpy(&len, h + 8, 4);
+        memcpy(&kind, h + 12, 4);
+        if (kind == VBK_L_FLUSH) {
+            f++;
+            r = vbk_flush(b);
+            continue;
+        }
+        if (kind > VBK_L_ZERO || off > end || len > end - off || (kind != VBK_L_ZERO && len > VBK_LOG_MAX)) {
+            r = -EPROTO;
+            break;
+        }
+        if (kind == VBK_L_ZERO) r = vbk_zero(b, off, len);
+        else {
+            if (sy_read_full(fd, buf, len) != 0) break;
+            b->f_fua = kind == VBK_L_FUA;
+            r = vbk_pio(b, off, buf, len, 1);
+            b->f_fua = 0;
+        }
+        w++;
+    }
+    mm_free(buf);
+    sy_close(fd);
+    if (writes) *writes = w;
+    if (flushes) *flushes = f;
+    return r < 0 ? r : 0;
 }
 
 static unsigned char vbk_status(vbk_dev *b, const vio_chain *c, uint32_t *written) {
@@ -547,6 +656,8 @@ void vbk_close(vbk_dev *b) {
     b->f_q = 0;
     b->f_len = b->f_cap = 0;
     b->f_on = 0;
+    if (b->log_on) sy_close(b->log_fd);
+    b->log_on = 0;
     vbk_cow_sync(b);
     if (b->fd >= 0) sy_close(b->fd);
     b->fd = -1;
