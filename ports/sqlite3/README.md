@@ -4,7 +4,7 @@ Read-only SQLite 3 database file reader and single-table query tool. This is a
 native engine port (B-tree and record decoding), not an FFI wrapper.
 
 ```
-sqlite3 [--wal] [--keep-journal] FILE ".tables"
+sqlite3 [--wal] [--keep-journal] [--synchronous=off|normal|full|extra] FILE ".tables"
 sqlite3 FILE ".indexes TABLE"
 sqlite3 FILE "SELECT <col,...|*> FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT n [OFFSET m]]"
 sqlite3 FILE "INSERT INTO <table> VALUES (<lit>, ...)"
@@ -47,7 +47,7 @@ Slice 15 supports:
   a full root interior page is replaced by two new children and one promoted
   separator, so the tree grows another level.  The tree may therefore have any
   depth, and SELECT still returns rows in rowid order.
-  A non-rollback header, a WAL database, a hot journal, a leaf with a freeblock,
+  A non-rollback header, a WAL database, a hot journal written by another program, a leaf with a freeblock,
   and a parent interior page without room for the divider are refused instead
   of risking a torn write;
 - `DELETE FROM table [WHERE ...]`: matching cells are removed, each changed
@@ -159,6 +159,20 @@ Not supported in slice 3 (rejected by name or out of grammar):
 
 The parser rejects unknown file format versions, bad page sizes, truncated
 files, malformed records and overflow cycles with exit 2.
+
+## Durability
+
+A write is reported done only when it is on the disk. `--synchronous` takes SQLite's levels; the default is
+`extra`. `off` syncs nothing. `normal` syncs the journal and the database. `full` also syncs the journal header
+before the page count, the directory after the database is renamed into place, and the WAL at commit; in
+rollback mode a power cut may still undo the last commit, as in SQLite. `extra` also syncs the directory after
+the journal is removed. On macOS the sync is `F_FULLFSYNC`. A sync that fails fails the command.
+
+A journal left by a command of this program that did not finish is rolled back by the next command. So a
+journal kept with `--keep-journal` is rolled back too. A journal of another program is still refused. A journal
+with a page number out of place is refused and both files are kept (SQLite applies such a record). A record with a
+bad checksum, or a missing one, ends the rollback there, as in SQLite. As in
+SQLite, a WAL frame with a bad checksum ends the log.
 
 ## Build and check
 
