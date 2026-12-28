@@ -189,6 +189,9 @@ static HLOCAL cxw_LocalFree(HLOCAL a0) { return LocalFree(a0); }
 extern BOOL LockFileEx(HANDLE, DWORD, DWORD, DWORD, DWORD, LPOVERLAPPED);
 static BOOL cxw_LockFileEx(HANDLE a0, DWORD a1, DWORD a2, DWORD a3, DWORD a4, LPOVERLAPPED a5) { return LockFileEx(a0, a1, a2, a3, a4, a5); }
 #define LockFileEx cxw_LockFileEx
+extern BOOL GetOverlappedResult(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+static BOOL cxw_GetOverlappedResult(HANDLE a0, LPOVERLAPPED a1, LPDWORD a2, BOOL a3) { return GetOverlappedResult(a0, a1, a2, a3); }
+#define GetOverlappedResult cxw_GetOverlappedResult
 extern int MultiByteToWideChar(UINT, DWORD, LPCSTR, int, LPWSTR, int);
 static int cxw_MultiByteToWideChar(UINT a0, DWORD a1, LPCSTR a2, int a3, LPWSTR a4, int a5) { return MultiByteToWideChar(a0, a1, a2, a3, a4, a5); }
 #define MultiByteToWideChar cxw_MultiByteToWideChar
