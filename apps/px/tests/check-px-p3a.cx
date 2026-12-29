@@ -306,6 +306,72 @@ typedef struct {
     long len;
 } delayed_tcp_dns_t;
 
+/* The socket API returns -errno; keep the native number for the bind failures whose
+   Windows causes differ (an existing endpoint versus an excluded/reserved range). */
+static int dns_wsa_error(int rc) {
+#if defined(_WIN32)
+    if (rc == -EACCES) return 10013;       /* WSAEACCES */
+    if (rc == -EADDRINUSE) return 10048;   /* WSAEADDRINUSE */
+    if (rc == -EADDRNOTAVAIL) return 10049;/* WSAEADDRNOTAVAIL */
+#else
+    (void)rc;
+#endif
+    return 0;
+}
+
+#if defined(_WIN32)
+/* Run while the failed child still owns its sockets: after it exits, a collision with its own
+   blackhole UDP socket would be invisible. The parent drains this output after the ERR line. */
+static void dns_diag_port(int port) {
+    char ps[4096];
+    char *out = (char *)mm_alloc(32768);
+    char *av[] = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps, 0};
+    int cut = 0, rc;
+    long n;
+    if (!out) return;
+    tx_fmt(ps, (unsigned long)sizeof ps,
+           "$ErrorActionPreference='SilentlyContinue';"
+           "$p=%d;"
+           "'PX_P3A_NETSTAT_BEGIN';"
+           "$rows=@(netstat -ano -p UDP | Select-String -Pattern (':{0}\\s' -f $p));"
+           "$rows+=@(netstat -ano -p TCP | Select-String -Pattern (':{0}\\s' -f $p));"
+           "$rows | ForEach-Object { $_.Line };"
+           "'PX_P3A_PORT_OWNERS_BEGIN';"
+           "$ownerIds=@($rows | ForEach-Object { if ($_.Line -match '\\s+(\\d+)\\s*$') { [int]$Matches[1] } } | Sort-Object -Unique);"
+           "foreach ($owner in $ownerIds) { Get-CimInstance Win32_Process -Filter \"ProcessId=$owner\" | Format-List ProcessId,Name };"
+           "'PX_P3A_PORT_CONFIG_BEGIN';"
+           "netsh interface ipv4 show dynamicport udp;"
+           "netsh interface ipv4 show excludedportrange protocol=udp;"
+           "netsh interface ipv4 show excludedportrange protocol=tcp;"
+           "'PX_P3A_PROBE_END'", port);
+    out[0] = 0;
+    rc = sy_run(av, out, 32768, &cut);
+    n = tx_fmt(ps, (unsigned long)sizeof ps, "PX_P3A_DIAG probe_rc=%d cut=%d\n", rc, cut);
+    sy_write_all(1, ps, n);
+    sy_write_all(1, out, tx_len(out, 32768));
+    mm_free(out);
+}
+#endif
+
+static void start_diag(const char *name, int pid, int fd, const char *line,
+                       long read_rc, int parsed, long wait_ms) {
+    int signal0_rc = pid > 0 ? sy_signal(pid, 0) : -EINVAL;
+    sy_printf("PX_P3A_DIAG child=%s pid=%d read_rc=%ld parsed=%d wait_ms=%ld signal0_rc=%d line=%s\n",
+              name, pid, read_rc, parsed, wait_ms, signal0_rc,
+              read_rc > 0 && line[0] ? line : "<none>");
+    if (fd >= 0 && read_rc > 0 && tx_len(line, 256) >= 4 && mm_same(line, "ERR ", 4)) {
+        char buf[4096];
+        long n;
+        for (;;) {
+            n = sy_read(fd, buf, (long)sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            sy_write_all(1, buf, n);
+        }
+        sy_printf("PX_P3A_DIAG child=%s drain_rc=%ld\n", name, n);
+    }
+}
+
 static int dns_child(void *arg) {
     (void)arg;
     sy_addr_t ba, la_u, la_d;
@@ -322,7 +388,13 @@ static int dns_child(void *arg) {
     ufd = sy_udp_bind(&ba);
     dead_ufd = sy_udp_bind(&ba); /* bound but never replies -> blackhole */
     tfd = sy_tcp_listen(0, 16);
-    if (ufd < 0 || dead_ufd < 0 || tfd < 0) return 1;
+    if (ufd < 0 || dead_ufd < 0 || tfd < 0) {
+        n = tx_fmt(line, (unsigned long)sizeof line,
+                   "ERR DNS stage=initial-bind udp_rc=%d dead_udp_rc=%d tcp_rc=%d\n",
+                   ufd, dead_ufd, tfd);
+        sy_write_all(1, line, n);
+        return 1;
+    }
     sy_sock_local(ufd, &la_u);
     sy_sock_local(dead_ufd, &la_d);
     px_set_nonblock(tfd);
@@ -335,7 +407,16 @@ static int dns_child(void *arg) {
         sy_addr_t same;
         sy_addr_loopback(&same, SY_AF_INET4, sy_tcp_port(tfd));
         ufd = sy_udp_bind(&same);
-        if (ufd < 0) return 2;
+        if (ufd < 0) {
+            n = tx_fmt(line, (unsigned long)sizeof line,
+                       "ERR DNS stage=udp-match-tcp bind_rc=%d wsa=%d port=%d first_udp=%d dead_udp=%d pid=%d\n",
+                       ufd, dns_wsa_error(ufd), same.port, la_u.port, la_d.port, sy_pid());
+            sy_write_all(1, line, n);
+#if defined(_WIN32)
+            dns_diag_port(same.port);
+#endif
+            return 2;
+        }
         la_u = same;
     }
 
@@ -568,6 +649,8 @@ int main(void) {
     int bports[4] = {0, 0, 0, 0};
     int dports[2] = {0, 0};
     int pxports[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int dns_parsed = -1, srv_parsed = -1, dns_ok, srv_ok;
+    long dns_read_rc = -1, srv_read_rc = -1, dns_wait_ms = 0, srv_wait_ms = 0, start_ms;
     char line[256];
     char *toml = (char *)mm_zalloc(16384);
     px_child_args_t pargs;
@@ -581,10 +664,14 @@ int main(void) {
           parse_ports_line(line, bports, 4) == 4 && bports[0] > 0 && bports[1] > 0 && bports[2] > 0,
           "start-mock-backends");
 
+    start_ms = sy_now_ms();
     dpid = sy_fork_session(dns_child, 0, dp);
-    tk_ok(dpid > 0 && read_line_fd(dp[0], line, (long)sizeof line, 3000) > 0 &&
-          parse_ports_line(line, dports, 2) == 2 && dports[0] > 0 && dports[1] > 0,
-          "start-mock-dns");
+    if (dpid > 0) dns_read_rc = read_line_fd(dp[0], line, (long)sizeof line, 3000);
+    dns_wait_ms = sy_now_ms() - start_ms;
+    if (dns_read_rc > 0) dns_parsed = parse_ports_line(line, dports, 2);
+    dns_ok = dpid > 0 && dns_read_rc > 0 && dns_parsed == 2 && dports[0] > 0 && dports[1] > 0;
+    tk_ok(dns_ok, "start-mock-dns");
+    if (!dns_ok) start_diag("dns", dpid, dp[0], line, dns_read_rc, dns_parsed, dns_wait_ms);
 
     /* 2. Build TOML covering all 8 P3a control-plane services (including async tcp:// DNS) */
     {
@@ -617,10 +704,14 @@ int main(void) {
         pargs.toml_len = n;
     }
 
+    start_ms = sy_now_ms();
     ppid = sy_fork_session(px_srv_child, &pargs, pp);
-    tk_ok(ppid > 0 && read_line_fd(pp[0], line, (long)sizeof line, 4000) > 0 &&
-          parse_ports_line(line, pxports, 8) == 8 && pxports[7] > 0,
-          "start-px-p3a-services");
+    if (ppid > 0) srv_read_rc = read_line_fd(pp[0], line, (long)sizeof line, 4000);
+    srv_wait_ms = sy_now_ms() - start_ms;
+    if (srv_read_rc > 0) srv_parsed = parse_ports_line(line, pxports, 8);
+    srv_ok = ppid > 0 && srv_read_rc > 0 && srv_parsed == 8 && pxports[7] > 0;
+    tk_ok(srv_ok, "start-px-p3a-services");
+    if (!srv_ok) start_diag("px", ppid, pp[0], line, srv_read_rc, srv_parsed, srv_wait_ms);
 
     /* 3. Admission denies untrusted 127.0.0.1 socket peer */
     {
