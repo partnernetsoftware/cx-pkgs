@@ -1,0 +1,290 @@
+/* Self-test for vm.vpci (virtio over PCI), no accelerator needed. From the repository root:
+ *   cx run pkgs/vm/check-vpci.cx     prints FAIL lines and a CHECK_VPCI summary, exit 0 when green
+ * A driver written here does over PCI configuration space and BAR0 what firmware and Linux do with
+ * a virtio disk: finds the vendor capabilities, sizes and maps the BAR, negotiates features, sets
+ * a queue up, reads and writes sectors through it; interrupts through INTx (the ISR register
+ * clears on reading) and through MSI-X (per-queue and configuration vectors, mask and unmask);
+ * a second function (virtio-gpu) reports a configuration change; reset; a bus snapshot taken in
+ * the middle restores into new devices and the queue goes on. */
+#pragma cx use vm.pci
+#pragma cx use vm.virtio
+#pragma cx use vm.vblk
+#pragma cx use vm.vgpu
+#pragma cx use vm.vpci
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+
+static int cp_pass, cp_fail;
+
+static void cp_ok(int cond, const char *what) {
+    if (cond) {
+        cp_pass++;
+    } else {
+        cp_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+#define CP_BAR 0x10000000ULL
+#define CP_BAR2 0x10010000ULL
+enum { CP_DESC = 0x1000, CP_AVAIL = 0x2000, CP_USED = 0x3000, CP_HDR = 0x4000, CP_DATA = 0x5000, CP_ST = 0x6000, CP_QN = 8 };
+
+static unsigned char cp_gm[1 << 20];
+static pci_bus cp_bus;
+static vbk_dev cp_disk;
+static vgpu_dev cp_gpu;
+static vpc_dev cp_p, cp_g;
+static int cp_level, cp_nmsg;
+static uint64_t cp_maddr;
+static uint32_t cp_mdata;
+static uint16_t cp_ai; /* the driver's available index */
+
+static unsigned char *cp_mem(void *ud, uint64_t gpa, uint64_t n) {
+    (void)ud;
+    if (gpa + n > sizeof cp_gm || gpa + n < gpa) return 0;
+    return cp_gm + gpa;
+}
+static void cp_intx(void *ud, int level) {
+    (void)ud;
+    cp_level = level;
+}
+static void cp_msi(void *ud, uint64_t a, uint32_t d) {
+    (void)ud;
+    cp_nmsg++;
+    cp_maddr = a;
+    cp_mdata = d;
+}
+
+static uint64_t cp_rd(uint64_t a, int len) {
+    unsigned char d[8];
+    uint64_t v = 0;
+    int i;
+    memset(d, 0xee, sizeof d);
+    if (!pci_mmio(&cp_bus, a, len, 0, d)) return ~0ULL;
+    for (i = 0; i < len; i++) v |= (uint64_t)d[i] << (8 * i);
+    return v;
+}
+static void cp_wr(uint64_t a, int len, uint64_t v) {
+    unsigned char d[8];
+    int i;
+    for (i = 0; i < 8; i++) d[i] = (unsigned char)(v >> (8 * i));
+    pci_mmio(&cp_bus, a, len, 1, d);
+}
+static uint32_t cp_cr(int slot, int off, int len) { return pci_cfg_read(&cp_bus, (uint32_t)slot << 11, off, len); }
+static void cp_cw(int slot, int off, int len, uint32_t v) { pci_cfg_write(&cp_bus, (uint32_t)slot << 11, off, len, v); }
+
+static void cp_put(uint32_t at, int len, uint64_t v) {
+    int i;
+    for (i = 0; i < len; i++) cp_gm[at + (uint32_t)i] = (unsigned char)(v >> (8 * i));
+}
+static uint32_t cp_get16(uint32_t at) { return (uint32_t)cp_gm[at] | ((uint32_t)cp_gm[at + 1] << 8); }
+
+/* the offset of vendor capability TYPE of the function in SLOT, 0 = none */
+static int cp_find(int slot, int type) {
+    int at = (int)cp_cr(slot, 0x34, 1), hops = 0;
+    while (at && hops++ < 16) {
+        if (cp_cr(slot, at, 1) == 0x09 && (int)cp_cr(slot, at + 3, 1) == type) return at;
+        at = (int)cp_cr(slot, at + 1, 1);
+    }
+    return 0;
+}
+
+static void cp_wire(void) {
+    cp_disk.vio.mem = cp_mem;
+    cp_gpu.vio.mem = cp_mem;
+    cp_ok(vpc_init(&cp_p, &cp_disk.vio) == 0, "init disk function");
+    cp_ok(vpc_init(&cp_g, &cp_gpu.vio) == 0, "init display function");
+    cp_p.intx = cp_intx;
+    cp_p.msi = cp_msi;
+    cp_g.msi = cp_msi;
+    pci_bus_init(&cp_bus);
+    cp_ok(pci_bus_add(&cp_bus, &cp_p.pci, 8, 0) == 0 && pci_bus_add(&cp_bus, &cp_g.pci, 9, 0) == 0, "on the bus");
+}
+
+static void cp_queue_up(void) {
+    uint64_t c = CP_BAR;
+    cp_wr(c + 0x14, 1, 0);
+    cp_ok(cp_rd(c + 0x14, 1) == 0, "status 0 after reset");
+    cp_wr(c + 0x14, 1, 1);
+    cp_wr(c + 0x14, 1, 3);
+    cp_wr(c + 0x00, 4, 1);
+    cp_ok((cp_rd(c + 0x04, 4) & 1) == 1, "VERSION_1 offered");
+    cp_wr(c + 0x00, 4, 0);
+    cp_wr(c + 0x08, 4, 0);
+    cp_wr(c + 0x0c, 4, 1u << 9); /* FLUSH */
+    cp_wr(c + 0x08, 4, 1);
+    cp_wr(c + 0x0c, 4, 1);
+    cp_ok(cp_rd(c + 0x0c, 4) == 1, "driver features read back");
+    cp_wr(c + 0x14, 1, 11);
+    cp_ok(cp_rd(c + 0x14, 1) == 11, "FEATURES_OK kept");
+    cp_ok(cp_rd(c + 0x12, 2) == 1, "one queue");
+    cp_wr(c + 0x16, 2, 1);
+    cp_ok(cp_rd(c + 0x18, 2) == 0, "queue 1 does not exist");
+    cp_wr(c + 0x16, 2, 0);
+    cp_ok(cp_rd(c + 0x18, 2) == VIO_QMAX, "queue 0 size is the largest");
+    cp_wr(c + 0x18, 2, CP_QN);
+    cp_ok(cp_rd(c + 0x18, 2) == CP_QN, "queue size kept");
+    cp_wr(c + 0x20, 4, CP_DESC);
+    cp_wr(c + 0x24, 4, 0);
+    cp_wr(c + 0x28, 8, CP_AVAIL);
+    cp_wr(c + 0x30, 8, CP_USED);
+    cp_ok(cp_rd(c + 0x20, 8) == CP_DESC && cp_rd(c + 0x28, 8) == CP_AVAIL && cp_rd(c + 0x30, 4) == CP_USED, "ring addresses");
+    memset(cp_gm + CP_AVAIL, 0, 64);
+    memset(cp_gm + CP_USED, 0, 128);
+    cp_ai = 0;
+    cp_wr(c + 0x1c, 2, 1);
+    cp_ok(cp_rd(c + 0x1c, 2) == 1, "queue enabled");
+    cp_wr(c + 0x14, 1, 15);
+}
+
+/* one disk request; 1 when it completed with status 0 */
+static int cp_req(int write, uint64_t sector) {
+    cp_put(CP_HDR, 4, write ? 1 : 0);
+    cp_put(CP_HDR + 4, 4, 0);
+    cp_put(CP_HDR + 8, 8, sector);
+    cp_gm[CP_ST] = 0xff;
+    cp_put(CP_DESC, 8, CP_HDR); cp_put(CP_DESC + 8, 4, 16); cp_put(CP_DESC + 12, 2, 1); cp_put(CP_DESC + 14, 2, 1);
+    cp_put(CP_DESC + 16, 8, CP_DATA); cp_put(CP_DESC + 24, 4, 512); cp_put(CP_DESC + 28, 2, write ? 1 : 3); cp_put(CP_DESC + 30, 2, 2);
+    cp_put(CP_DESC + 32, 8, CP_ST); cp_put(CP_DESC + 40, 4, 1); cp_put(CP_DESC + 44, 2, 2); cp_put(CP_DESC + 46, 2, 0);
+    cp_put(CP_AVAIL + 4 + 2 * (uint32_t)(cp_ai % CP_QN), 2, 0);
+    cp_ai++;
+    cp_put(CP_AVAIL + 2, 2, cp_ai);
+    cp_wr(CP_BAR + 0x3000, 2, 0);
+    return cp_get16(CP_USED + 2) == cp_ai && cp_gm[CP_ST] == 0;
+}
+
+int main(void) {
+    static unsigned char cp_img[64 * 512];
+    static vbk_dev cp_disk2;
+    char path[512];
+    unsigned char *snap;
+    long n;
+    int fd, i, at, msix;
+    for (i = 0; i < (int)sizeof cp_img; i++) cp_img[i] = (unsigned char)(i / 512 + i);
+    snprintf(path, sizeof path, "%s/check-vpci-%ld.img", sy_tmpdir(), (long)sy_pid());
+    fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    cp_ok(fd >= 0 && sy_write_all(fd, cp_img, sizeof cp_img) == 0, "make the image");
+    sy_close(fd);
+    cp_ok(vbk_open(&cp_disk, path, 0) == 0, "open the image");
+    vgp_init(&cp_gpu, 1, 640, 480);
+    cp_wire();
+
+    /* what a driver binds to */
+    cp_ok(cp_cr(8, 0, 4) == 0x10421af4, "disk is 1af4:1042");
+    cp_ok(cp_cr(9, 0, 4) == 0x10501af4, "display is 1af4:1050");
+    cp_ok(cp_cr(8, 8, 1) == 1, "revision 1 (not transitional)");
+    cp_ok(cp_cr(8, 0x0a, 2) == 0x0100 && cp_cr(9, 0x0a, 2) == 0x0380, "classes");
+    for (i = 1; i <= 4; i++) cp_ok(cp_find(8, i) > 0, "vendor capability present");
+    at = cp_find(8, 1);
+    cp_ok(cp_cr(8, at + 4, 1) == 0 && cp_cr(8, at + 8, 4) == 0 && cp_cr(8, at + 12, 4) >= 0x38, "common structure in BAR0");
+    at = cp_find(8, 2);
+    cp_ok(cp_cr(8, at + 2, 1) == 20 && cp_cr(8, at + 8, 4) == 0x3000 && cp_cr(8, at + 16, 4) == 4, "notify structure, multiplier 4");
+    at = cp_find(8, 3);
+    cp_ok(cp_cr(8, at + 8, 4) == 0x1000, "ISR structure");
+    at = cp_find(8, 4);
+    cp_ok(cp_cr(8, at + 8, 4) == 0x2000, "device structure");
+
+    /* BAR */
+    cp_cw(8, 0x10, 4, 0xffffffffu);
+    cp_ok((cp_cr(8, 0x10, 4) & ~15u) == (uint32_t)~(0x8000u - 1), "BAR0 is 32 KiB");
+    cp_cw(8, 0x10, 4, (uint32_t)CP_BAR);
+    cp_cw(8, 0x14, 4, 0);
+    cp_ok(cp_rd(CP_BAR, 4) == ~0ULL, "not decoded before the command bit");
+    cp_cw(8, 4, 2, 0x0006);
+    cp_cw(9, 0x10, 4, (uint32_t)CP_BAR2);
+    cp_cw(9, 0x14, 4, 0);
+    cp_cw(9, 4, 2, 0x0006);
+    cp_ok(cp_rd(CP_BAR + 0x2000, 8) == 64, "capacity: 64 sectors, one 8-byte read");
+    cp_ok(cp_rd(CP_BAR + 0x2000, 1) == 64 && cp_rd(CP_BAR + 0x2004, 4) == 0, "capacity in parts");
+
+    /* INTx */
+    cp_queue_up();
+    memset(cp_gm + CP_DATA, 0, 512);
+    cp_ok(cp_req(0, 3) && !memcmp(cp_gm + CP_DATA, cp_img + 3 * 512, 512), "read sector 3");
+    cp_ok(cp_level == 1, "INTx raised");
+    cp_ok(cp_rd(CP_BAR + 0x1000, 1) == 1 && cp_level == 0, "reading the ISR gives 1 and lowers INTx");
+    cp_ok(cp_rd(CP_BAR + 0x1000, 1) == 0, "the ISR was cleared");
+    memset(cp_gm + CP_DATA, 0x5a, 512);
+    cp_ok(cp_req(1, 9), "write sector 9");
+    cp_cw(8, 4, 2, 0x0406);
+    cp_ok(cp_level == 0, "INTx disable bit lowers the pin");
+    cp_cw(8, 4, 2, 0x0006);
+    cp_ok(cp_level == 1, "and it comes back");
+    cp_rd(CP_BAR + 0x1000, 1);
+    memset(cp_gm + CP_DATA, 0, 512);
+    cp_ok(cp_req(0, 9) && cp_gm[CP_DATA] == 0x5a && cp_gm[CP_DATA + 511] == 0x5a, "read sector 9 back");
+    cp_rd(CP_BAR + 0x1000, 1);
+    cp_ok(!cp_req(0, 64), "a read past the end fails");
+    cp_ok(cp_gm[CP_ST] == 1, "with the I/O error status");
+
+    /* MSI-X */
+    msix = cp_p.pci.msix_cap;
+    cp_ok(msix && (cp_cr(8, msix + 2, 2) & 0x7ff) == VPC_NVEC - 1, "MSI-X table size");
+    cp_wr(CP_BAR + 0x4000 + 16, 4, 0x08020040);
+    cp_wr(CP_BAR + 0x4000 + 20, 4, 0);
+    cp_wr(CP_BAR + 0x4000 + 24, 4, 77);
+    cp_wr(CP_BAR + 0x4000 + 28, 4, 0);
+    cp_cw(8, msix + 2, 2, 0x8000);
+    cp_ok(cp_level == 0, "MSI-X on: INTx is low");
+    cp_queue_up();
+    cp_wr(CP_BAR + 0x1a, 2, 1);
+    cp_ok(cp_rd(CP_BAR + 0x1a, 2) == 1, "queue vector kept");
+    cp_wr(CP_BAR + 0x10, 2, 99);
+    cp_ok(cp_rd(CP_BAR + 0x10, 2) == 0xffff, "a vector past the table reads back as none");
+    cp_nmsg = 0;
+    cp_ok(cp_req(0, 1) && cp_nmsg == 1 && cp_maddr == 0x08020040 && cp_mdata == 77 && cp_level == 0, "a completion sends vector 1");
+    cp_wr(CP_BAR + 0x4000 + 28, 4, 1);
+    cp_ok(cp_req(0, 2) && cp_nmsg == 1, "masked vector: nothing sent");
+    cp_ok(cp_rd(CP_BAR + 0x5000, 4) == 2, "it is pending");
+    cp_wr(CP_BAR + 0x4000 + 28, 4, 0);
+    cp_ok(cp_nmsg == 2 && cp_rd(CP_BAR + 0x5000, 4) == 0, "unmask sends it");
+
+    /* configuration change of the display */
+    cp_wr(CP_BAR2 + 0x4000, 4, 0x08020040);
+    cp_wr(CP_BAR2 + 0x4000 + 8, 4, 80);
+    cp_wr(CP_BAR2 + 0x4000 + 12, 4, 0);
+    cp_cw(9, cp_g.pci.msix_cap + 2, 2, 0x8000);
+    cp_wr(CP_BAR2 + 0x14, 1, 15);
+    cp_wr(CP_BAR2 + 0x10, 2, 0);
+    i = (int)cp_rd(CP_BAR2 + 0x15, 1);
+    cp_nmsg = 0;
+    cp_ok(vgp_set_output(&cp_gpu, 0, 800, 600, 1) == 0 && cp_nmsg == 1 && cp_mdata == 80, "display change sends the configuration vector");
+    cp_ok((int)cp_rd(CP_BAR2 + 0x15, 1) == ((i + 1) & 255), "configuration generation moved");
+    cp_ok(cp_rd(CP_BAR2 + 0x2000, 4) == 1, "events_read");
+    cp_wr(CP_BAR2 + 0x2004, 4, 1);
+    cp_ok(cp_rd(CP_BAR2 + 0x2000, 4) == 0, "events_clear");
+
+    /* snapshot into new devices */
+    n = pci_bus_snap(&cp_bus, 0, 0);
+    snap = n > 0 ? (unsigned char *)mm_zalloc(n) : 0;
+    cp_ok(snap && pci_bus_snap(&cp_bus, snap, n) == n, "bus snapshot");
+    vbk_close(&cp_disk);
+    cp_ok(vbk_open(&cp_disk, path, 0) == 0, "open the image again");
+    vgp_init(&cp_gpu, 1, 640, 480);
+    cp_wire();
+    cp_ok(cp_rd(CP_BAR, 4) == ~0ULL, "the new function decodes nothing yet");
+    cp_ok(snap && pci_bus_unsnap(&cp_bus, snap, n) == 0, "restore");
+    cp_nmsg = 0;
+    cp_ok(cp_req(0, 9) && cp_gm[CP_DATA] == 0x5a && cp_nmsg == 1 && cp_mdata == 77, "the queue goes on, with its vector");
+    if (snap) {
+        snap[8 + 8 + 256] ^= 1; /* the first function's state: its magic */
+        cp_ok(pci_bus_unsnap(&cp_bus, snap, n) < 0, "a damaged snapshot is refused");
+        mm_free(snap);
+    }
+
+    /* reset forgets the vectors; bad arguments */
+    cp_wr(CP_BAR + 0x14, 1, 0);
+    cp_wr(CP_BAR + 0x16, 2, 0);
+    cp_ok(cp_rd(CP_BAR + 0x1a, 2) == 0xffff && cp_rd(CP_BAR + 0x1c, 2) == 0, "reset: no vector, queue off");
+    cp_ok(vpc_init(&cp_p, 0) == -EINVAL && vpc_init(0, &cp_disk.vio) == -EINVAL, "null arguments");
+    cp_disk2.vio.device_id = 0;
+    cp_ok(vpc_init(&cp_p, &cp_disk2.vio) == -EINVAL, "a device without an id");
+    vbk_close(&cp_disk);
+    vgp_free(&cp_gpu);
+    sy_unlink(path);
+    printf("CHECK_VPCI pass=%d fail=%d\n", cp_pass, cp_fail);
+    return cp_fail != 0;
+}

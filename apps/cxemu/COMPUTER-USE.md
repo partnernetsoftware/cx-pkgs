@@ -148,6 +148,8 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
   tar image, `--nvme-ro`) and start programs by typing into the guest. `--no-usb` leaves the
   controller out. Unverified on Windows arm64 at the time of writing: whether Windows takes the
   controller on INTx here (the machine has no MSI controller).
+  With `--gpu WxH` the screen is a virtio-gpu output instead (also what `screenshot` shows); `--vblk IMG` and
+  `--virtio-net` give guests without NVMe or USB network drivers virtio disks and a virtio network adapter.
 - macOS guests (`cxemu macos mcp`, AX accessibility in `guest/qax.cx`) follow the same schema;
   their MCP server (`cqmac.cx`) has the same v2 tools. Differences: shortcuts use `cmd`
   (`cmd+v`, `cmd+space`); `type` method unicode posts CGEvent Unicode key events from the agent

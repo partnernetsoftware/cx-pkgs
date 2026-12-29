@@ -23,6 +23,11 @@
  * Network: --net user adds a USB network adapter (CDC NCM, on the xHCI controller's root port 2; needs USB) behind the
  * user-mode NAT of vm.unet (apps/cxemu/cqnic.cx): DHCP (10.0.2.15), DNS, outgoing TCP and UDP, nothing incoming, no
  * access to the host's own addresses unless hostloop. Windows 11 (UsbNcm) and Linux (cdc_ncm) need no added driver.
+ * Virtio over PCI (vm.vpci), for guests whose image has only those drivers (Android images such as LineageOS
+ * virtio_arm64only): --vblk / --vblk-ro / --vblk-cow IMG adds a virtio disk at 00:08.0 onwards (the same choices as
+ * --nvme, up to 4), --virtio-net puts the --net user network behind a virtio adapter at 00:0c.0 instead of the USB
+ * one, --gpu WxH adds a virtio-gpu 2D display at 00:0d.0, which is then the screen of --screenshot, --shots and the
+ * MCP tools (the firmware's ramfb is left out). No snapshots with these devices yet.
  * Input: unless --no-usb, a USB xHCI controller (the first slot after the disks whose interrupt line no disk
  * uses, 00:03.0 with two disks; --xhci-slot N picks the slot) with one HID device, an absolute pointer
  * (report id 1) and a keyboard (report id 2) that Windows and Linux drive with their inbox drivers.
@@ -44,6 +49,9 @@
 #pragma cx use vm.pl011
 #pragma cx use vm.pci
 #pragma cx use vm.nvme
+#pragma cx use vm.vpci
+#pragma cx use vm.vnet
+#pragma cx use vm.vgpu
 #pragma cx use vm.vblk
 #pragma cx use vm.xhci
 #pragma cx use cqnic
@@ -162,6 +170,14 @@ static vfw_fw cqa_fw;
 enum { CQA_MAX_NVME = 4 };
 static nv_dev cqa_nv[CQA_MAX_NVME];
 static int cqa_nnv;
+/* the virtio functions: disks (slots 8..11), network (12), display (13) */
+enum { CQA_MAX_VBLK = 4, CQA_VSLOT = 8, CQA_NETSLOT = 12, CQA_GPUSLOT = 13 };
+static vbk_dev cqa_vb[CQA_MAX_VBLK];
+static vpc_dev cqa_vbp[CQA_MAX_VBLK], cqa_vnp, cqa_vgp;
+static int cqa_nvb, cqa_vnet_on;
+static vnt_dev cqa_vn;
+static vgpu_dev cqa_gpu;
+static uint32_t cqa_gpu_w, cqa_gpu_h; /* --gpu, 0 = none */
 
 typedef struct cqa_watch {
     const char *text;
@@ -201,6 +217,11 @@ static void cqa_intx(void *ud, int level) {
     vfw_pci_irq(&cqa_fw, &n->pci, level);
 }
 
+static void cqa_vp_intx(void *ud, int level) {
+    vpc_dev *p = (vpc_dev *)ud;
+    vfw_pci_irq(&cqa_fw, &p->pci, level);
+}
+
 static void cqa_msi(void *ud, uint64_t addr, uint32_t data) {
     (void)ud;
     vfw_pci_msi(&cqa_fw, addr, data);
@@ -232,16 +253,40 @@ static int cqa_slurp(const char *path, unsigned char **out, long *n, long cap) {
     return 0;
 }
 
+/* put virtio device V on the bus at SLOT through P */
+static int cqa_vp_add(vpc_dev *p, vio_dev *v, int slot) {
+    int r = vpc_init(p, v);
+    if (r < 0) return r;
+    v->ud = v;
+    v->mem = cqa_mem;
+    p->ud = p;
+    p->intx = cqa_vp_intx;
+    p->msi = cqa_msi;
+    return vfw_add_pci(&cqa_fw, &p->pci, slot);
+}
+
+/* the screen: the virtio display's output with --gpu, else the firmware framebuffer. 1 when there is one */
+static int cqa_scr_info(uint32_t *w, uint32_t *h) {
+    int gw = 0, gh = 0;
+    if (!cqa_gpu_w) return vfw_fb_info(&cqa_fw, w, h);
+    if (vgp_output(&cqa_gpu, 0, &gw, &gh) != 1) return 0;
+    *w = (uint32_t)gw;
+    *h = (uint32_t)gh;
+    return 1;
+}
+
+static int cqa_scr_rgba(unsigned char *dst) { return cqa_gpu_w ? vgp_rgba(&cqa_gpu, 0, dst) : vfw_fb_rgba(&cqa_fw, dst); }
+
 static int cqa_screenshot(const char *path) {
     unsigned char *px, *out = 0;
     uint32_t w = 0, h = 0;
     long outn = 0, lit = 0, i, npx;
     int r, fd;
-    if (!vfw_fb_info(&cqa_fw, &w, &h)) return -ENODEV;
+    if (!cqa_scr_info(&w, &h)) return -ENODEV;
     npx = (long)w * h;
     px = (unsigned char *)mm_zalloc(npx * 4);
     if (!px) return -ENOMEM;
-    r = vfw_fb_rgba(&cqa_fw, px);
+    r = cqa_scr_rgba(px);
     for (i = 0; r == 0 && i < npx; i++)
         if (px[i * 4] | px[i * 4 + 1] | px[i * 4 + 2]) lit++;
     if (r == 0) r = (int)png_encode_rgba8(px, w, h, (long)w * 4, &out, &outn);
@@ -270,7 +315,8 @@ static int cqa_usb_on;
 static void (*cqa_prev_tick)(void *ud);
 static void cqa_tick(void *ud) { /* the machine's tick: the firmware platform's, then the USB adapter's frames */
     if (cqa_prev_tick) cqa_prev_tick(ud);
-    if (cqa_usb_on && cqn_wanted()) xh_poll(&cqa_xh);
+    if (cqa_vnet_on) vnt_poll(&cqa_vn);
+    else if (cqa_usb_on && cqn_wanted()) xh_poll(&cqa_xh);
 }
 /* The xHCI's slot. Four interrupt lines carry every slot (slot & 3); Windows connects the controller's and
    the disks' drivers to one shared line unreliably (a controller whose interrupt nobody serves keeps the
@@ -402,6 +448,9 @@ static int cqa_up(int first, int *soft) {
     if (first)
         sy_eprintf("cxemu: arm64 fw machine, accel %s, %ld MiB, firmware %ld KiB, %d nvme disk%s%s\n", cqa_ax.name, cqa_c.mem,
                    cqa_c.rom_n / 1024, cqa_nnv, cqa_nnv == 1 ? "" : "s", cqa_c.usb ? ", usb keyboard and tablet" : "");
+    if (first && (cqa_nvb || cqa_vnet_on || cqa_gpu_w))
+        sy_eprintf("cxemu: virtio over PCI: %d disk%s%s%s\n", cqa_nvb, cqa_nvb == 1 ? "" : "s", cqa_vnet_on ? ", network" : "",
+                   cqa_gpu_w ? ", display" : "");
     if (first && cqa_c.usb) sy_eprintf("cxemu: xhci at 00:%02x.0, interrupt line %d\n", cqa_xhci_slot(), cqa_xhci_slot() & 3);
     cqa_m.out_fd = -1; /* the console is drained here (cqa_console) */
     cqa_m.trace = cqa_c.trace;
@@ -427,6 +476,18 @@ static int cqa_up(int first, int *soft) {
         cqa_nv[k].msi = cqa_msi;
         r = vfw_add_pci(&cqa_fw, &cqa_nv[k].pci, 1 + k);
     }
+    for (k = 0; r >= 0 && k < cqa_nvb; k++) r = cqa_vp_add(&cqa_vbp[k], &cqa_vb[k].vio, CQA_VSLOT + k);
+    if (r >= 0 && cqa_vnet_on) {
+        r = cqn_attach_virtio(&cqa_vn);
+        if (r < 0) sy_eprintf("cxemu: user network: %s\n", strerror(-r));
+        else r = cqa_vp_add(&cqa_vnp, &cqa_vn.vio, CQA_NETSLOT);
+    }
+    if (r >= 0 && cqa_gpu_w) {
+        if (!first) vgp_free(&cqa_gpu);
+        vgp_init(&cqa_gpu, 1, cqa_gpu_w, cqa_gpu_h);
+        cqa_fw.no_ramfb = 1;
+        r = cqa_vp_add(&cqa_vgp, &cqa_gpu.vio, CQA_GPUSLOT);
+    }
     cqa_usb_on = 0;
     if (r >= 0 && cqa_c.usb) {
         xh_power_on(&cqa_xh);
@@ -435,7 +496,7 @@ static int cqa_up(int first, int *soft) {
         cqa_xh.ud = &cqa_xh;
         cqa_xh.mem = cqa_mem;
         cqa_xh.intx = cqa_xh_intx;
-        if (cqn_wanted()) {
+        if (cqn_wanted() && !cqa_vnet_on) {
             r = cqn_attach(&cqa_xh);
             if (r < 0) sy_eprintf("cxemu: user network: %s\n", strerror(-r));
         }
@@ -465,7 +526,7 @@ static void cqa_mc_sync(cqm_mach *mc) {
     uint32_t w = 0, h = 0;
     mc->exits = cqa_m.exits;
     mc->why = cqa_m.why;
-    if (vfw_fb_info(&cqa_fw, &w, &h)) {
+    if (!cqa_gpu_w && vfw_fb_info(&cqa_fw, &w, &h)) {
         mc->fb = vfw_mem(&cqa_fw, cqa_fw.fb_addr, (uint64_t)cqa_fw.fb_stride * h);
         mc->fb_w = w;
         mc->fb_h = h;
@@ -602,6 +663,10 @@ static int cqa_save(const char *dir) {
     struct cqa_appx *a;
     long vn, tot;
     int r, k;
+    if (cqa_nvb || cqa_vnet_on || cqa_gpu_w) {
+        sy_eprintf("cxemu: snapshot: not yet with --vblk, --virtio-net or --gpu\n");
+        return -ENOTSUP;
+    }
     vn = vfw_snap(&cqa_fw, 0, 0);
     if (vn < 0) return (int)vn;
     tot = (long)sizeof *a + vn;
@@ -660,6 +725,7 @@ static int cqa_restore(const char *dir, vma_snapcfg *sc, struct cqa_appx *ap, in
 
 static int cqa_usage(void) {
     sy_eprintf("usage: cxemu fw --arch arm64 --firmware AAVMF_CODE.fd [--vars FILE] [--nvme IMG | --nvme-ro IMG | --nvme-cow IMG]...\n"
+               "                  [--vblk IMG | --vblk-ro IMG | --vblk-cow IMG]... [--virtio-net (with --net user)] [--gpu WxH]\n"
                "                  [--mem MB] [--timeout SEC] [--accel auto|kvm|hvf|soft]\n"
                "                  [--kernel IMAGE [--initrd FILE] [--append CMDLINE]]\n"
                "                  [--screenshot PNG] [--shots PREFIX --shot-every SEC]\n"
@@ -687,6 +753,9 @@ int cqa_run(int argc, char **argv) {
     char cowp[CQA_MAX_NVME][1024];
     int nvme_ro[CQA_MAX_NVME], nnvme = 0, k, accel = 0, i, r, rc = 1, stop = VMA_STOP_ERROR, soft = 0, mcp = 0, usb = 1, msi = -1; /* -1: on with several vCPUs */
     long slice = 250;
+    const char *vblk[CQA_MAX_VBLK];
+    int vblk_ro[CQA_MAX_VBLK], nvblk = 0;
+    char vcowp[CQA_MAX_VBLK][1024];
     const char *slog = 0, *snapdir = 0, *restore = 0, *overlay = 0;
     char snapbase[CQA_MAX_NVME][1024], refbase[CQA_MAX_NVME][1024];
     long refsz = 0;
@@ -695,6 +764,7 @@ int cqa_run(int argc, char **argv) {
     for (i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--mcp")) { mcp = 1; continue; }
         if (!strcmp(argv[i], "--no-usb")) { usb = 0; continue; }
+        if (!strcmp(argv[i], "--virtio-net")) { cqa_vnet_on = 1; continue; }
         if (!strcmp(argv[i], "--msi")) { msi = 1; continue; }
         if (!strcmp(argv[i], "--no-msi")) { msi = 0; continue; }
         if (i + 1 >= argc) return cqa_usage();
@@ -715,6 +785,16 @@ int cqa_run(int argc, char **argv) {
             if (nnvme >= CQA_MAX_NVME) return cqa_usage();
             nvme_ro[nnvme] = argv[i][6] == 0 ? 0 : argv[i][7] == 'c' ? 2 : 1; /* 1 = read only, 2 = writable copy-on-write over a file that is never written */
             nvme[nnvme++] = argv[++i];
+        } else if (!strcmp(argv[i], "--vblk") || !strcmp(argv[i], "--vblk-ro") || !strcmp(argv[i], "--vblk-cow")) {
+            if (nvblk >= CQA_MAX_VBLK) return cqa_usage();
+            vblk_ro[nvblk] = argv[i][6] == 0 ? 0 : argv[i][7] == 'c' ? 2 : 1;
+            vblk[nvblk++] = argv[++i];
+        } else if (!strcmp(argv[i], "--gpu")) {
+            char *e = 0;
+            long w = strtol(argv[++i], &e, 10), h = e && *e == 'x' ? strtol(e + 1, &e, 10) : 0;
+            if (!e || *e || w < 64 || h < 64 || w > 8192 || h > 8192) return cqa_usage();
+            cqa_gpu_w = (uint32_t)w;
+            cqa_gpu_h = (uint32_t)h;
         } else if (!strcmp(argv[i], "--mem")) mem = strtol(argv[++i], 0, 10);
         else if (!strcmp(argv[i], "--smp")) cqa_smp = (int)strtol(argv[++i], 0, 10);
         else if (!strcmp(argv[i], "--timeout")) tmo = strtol(argv[++i], 0, 10);
@@ -748,6 +828,11 @@ int cqa_run(int argc, char **argv) {
     if (mcp && (shots || shot || cqa_agent.text || cqa_serial.text || cqa_agent.fd >= 0 || alog)) return cqa_usage();
     if (slog && !mcp) return cqa_usage();
     if ((snapdir && (!cqa_agent.text || restore || mcp)) || (restore && (nnvme || kpath || ipath || snapdir)) || (overlay && !restore)) return cqa_usage();
+    if (cqa_vnet_on && !cqn_wanted()) return cqa_usage();
+    if ((nvblk || cqa_vnet_on || cqa_gpu_w) && (snapdir || restore || cqa_fault || cqa_dlog)) {
+        sy_eprintf("cxemu: --vblk, --virtio-net and --gpu do not go with --snapshot, --restore, --disk-fault or --disk-log yet\n");
+        return 2;
+    }
     if (cqa_smp < 1 || cqa_smp > 4 || (cqa_smp > 1 && restore)) return cqa_usage();
     if (cqa_diag_every < 0 || (cqa_diag_every && !mcp) || slice < 1 || slice > 1000 || cqa_xslot_arg < 0 || cqa_xslot_arg > 31) return cqa_usage();
     if (cqa_fault) {
@@ -841,6 +926,20 @@ int cqa_run(int argc, char **argv) {
             }
         }
     }
+    for (k = 0; k < nvblk; k++) {
+        if (vblk_ro[k] == 2) {
+            snprintf(vcowp[k], sizeof vcowp[k], "%s/cxq-avb-%d-%d.ovl", sy_tmpdir(), sy_pid(), k);
+            r = vbk_open_cow(&cqa_vb[k], vblk[k], vcowp[k]);
+        } else {
+            r = vbk_open(&cqa_vb[k], vblk[k], vblk_ro[k]);
+        }
+        if (r < 0) {
+            sy_eprintf("cxemu: vblk %s: %s\n", vblk[k], strerror(-r));
+            rc = 2;
+            goto done;
+        }
+        cqa_nvb = k + 1;
+    }
     if (alog) cqa_agent.fd = sy_open(alog, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     end = tmo ? sy_mono_ns() + (int64_t)tmo * 1000000000LL : 0;
     if (shots) next_shot = sy_mono_ns() + (int64_t)shot_every * 1000000000LL;
@@ -896,6 +995,7 @@ int cqa_run(int argc, char **argv) {
         cqa_mc.fb_rgba = cqa_mc_rgba;
         cqa_mc.fb_dirty = cqa_mc_dirty;
         cqa_mc_sync(&cqa_mc);
+        if (cqa_gpu_w) cqm_set_gpu(&cqa_gpu);
         cqm_set_snapshot(cqa_save);
         if (restore) cqm_set_restored(); /* the agent said ready before the snapshot was taken */
         r = cqm_serve_mach(&cqa_mc, sfd, &cqa_kbd, &cqa_tab);
@@ -1020,6 +1120,15 @@ done:
         sy_unlink(cowp[k]);
         sy_unlink(m);
     }
+    for (k = 0; k < cqa_nvb; k++) {
+        char m[1100];
+        vbk_close(&cqa_vb[k]);
+        if (vblk_ro[k] != 2) continue;
+        snprintf(m, sizeof m, "%s.map", vcowp[k]);
+        sy_unlink(vcowp[k]);
+        sy_unlink(m);
+    }
+    if (cqa_gpu_w) vgp_free(&cqa_gpu);
     if (cqa_agent.fd >= 0) sy_close(cqa_agent.fd);
     if (cqa_blob) mm_free(cqa_blob);
     mm_free(rom);

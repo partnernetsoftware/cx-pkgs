@@ -21,6 +21,10 @@
   PL011 (Windows on Arm has no 16550 driver). Linux through AAVMF runs on soft in CI; Windows 11
   arm64 reaches the desktop on HVF. The soft arm64 CPU gained what Windows needs: LSE atomics,
   a PMU cycle counter, first-level tables smaller than a page.
+- **Virtio over PCI** `vm.vpci`: the same device models as PCI functions, for guest images that carry
+  only those drivers (stock Android images). On the arm64 UEFI machine: `cxemu fw --arch arm64 --vblk IMG`
+  (disks), `--virtio-net` (the `--net user` network) and `--gpu WxH` (2D display, replaces ramfb);
+  INTx, or MSI-X with `--msi`. No snapshots with them yet; no 3D, multi-touch or sound.
 - **Devices**: virtio-mmio `vm.virtio`, `vm.vblk` (CoW overlay in [#55]), `vm.vnet`,
   `vm.vinput` (main); `vm.vgpu` virtio-gpu with hot-plug monitors ([#52]); `vm.i8042` PS/2 and
   `vm.xhci` USB tablet for firmware guests ([#58]).
