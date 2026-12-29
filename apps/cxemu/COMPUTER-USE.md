@@ -150,6 +150,8 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
   controller on INTx here (the machine has no MSI controller).
   With `--gpu WxH` the screen is a virtio-gpu output instead (also what `screenshot` shows); `--vblk IMG` and
   `--virtio-net` give guests without NVMe or USB network drivers virtio disks and a virtio network adapter.
+  `--touch` turns the pointer into a one-finger touch screen for Android guests: `click` is a tap and a
+  drag is a swipe; the wheel and the other buttons are not sent.
 - macOS guests (`cxemu macos mcp`, AX accessibility in `guest/qax.cx`) follow the same schema;
   their MCP server (`cqmac.cx`) has the same v2 tools. Differences: shortcuts use `cmd`
   (`cmd+v`, `cmd+space`); `type` method unicode posts CGEvent Unicode key events from the agent
