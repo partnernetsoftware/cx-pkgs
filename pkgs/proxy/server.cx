@@ -303,17 +303,27 @@ typedef struct {
 
 typedef int (*px_abort_unacked_fn)(int fd, long *out, void *ctx);
 typedef void (*px_abort_close_fn)(int fd, void *ctx);
+typedef long (*px_abort_now_fn)(void *ctx);
 
 typedef struct {
     int fd;
+    long parked_ms;
     long deadline_ms;
 } px_abort_park_ent_t;
 
 typedef struct {
     px_abort_park_ent_t ents[PX_ABORT_PARK_CAP];
     int count;
+    long total_parked;
+    long total_drained;
+    long total_expired;
+    long total_clock_fail;
+    long last_parked_ms;
+    long last_deadline_ms;
+    long last_closed_ms;
     px_abort_unacked_fn unacked_fn;
     px_abort_close_fn close_fn;
+    px_abort_now_fn now_fn;
     void *cb_ctx;
 } px_abort_park_t;
 
@@ -403,15 +413,29 @@ static int px_abort_query_unacked(px_abort_park_t *p, int fd, long *out) {
     return sy_sockopt_get(fd, SY_SO_NWRITE, out);
 }
 
+static long px_abort_read_now(const px_abort_park_t *p) {
+    if (p && p->now_fn) return p->now_fn(p->cb_ctx);
+    return sy_now_ms();
+}
+
 void px_abort_park_init(px_abort_park_t *p) {
     int i;
     if (!p) return;
     p->count = 0;
+    p->total_parked = 0;
+    p->total_drained = 0;
+    p->total_expired = 0;
+    p->total_clock_fail = 0;
+    p->last_parked_ms = 0;
+    p->last_deadline_ms = 0;
+    p->last_closed_ms = 0;
     p->unacked_fn = 0;
     p->close_fn = 0;
+    p->now_fn = 0;
     p->cb_ctx = 0;
     for (i = 0; i < PX_ABORT_PARK_CAP; i++) {
         p->ents[i].fd = -1;
+        p->ents[i].parked_ms = 0;
         p->ents[i].deadline_ms = 0;
     }
 }
@@ -423,10 +447,12 @@ void px_abort_park_set_ops(px_abort_park_t *p, px_abort_unacked_fn unacked_fn, p
     p->cb_ctx = ctx;
 }
 
-/* Park an aborting socket when unacknowledged send bytes are > 0 (macOS SO_NWRITE).
-   Returns 1 if parked, 0 if aborted immediately (unsupported OS, unacked == 0, query error, or list full).
-   Pass now_ms < 0 to read sy_now_ms() only when parking. */
-int px_abort_park_add(px_abort_park_t *p, int fd, long now_ms) {
+void px_abort_park_set_clock(px_abort_park_t *p, px_abort_now_fn now_fn) {
+    if (!p) return;
+    p->now_fn = now_fn;
+}
+
+static int px_abort_park_add_impl(px_abort_park_t *p, int fd, int lazy_clock, long now_ms) {
     long unacked = 0;
     int i, rc;
     if (!p || fd < 0) return 0;
@@ -438,34 +464,65 @@ int px_abort_park_add(px_abort_park_t *p, int fd, long now_ms) {
         px_abort_do_close(p, fd);
         return 0;
     }
-    if (now_ms < 0) now_ms = sy_now_ms();
+    if (lazy_clock) now_ms = px_abort_read_now(p);
+    /* Fail closed on clock failure (sy_now_ms() returns -1): abort immediately rather than park unboundedly. */
+    if (now_ms < 0) {
+        p->total_clock_fail++;
+        px_abort_do_close(p, fd);
+        return 0;
+    }
     p->ents[p->count].fd = fd;
+    p->ents[p->count].parked_ms = now_ms;
     p->ents[p->count].deadline_ms = now_ms + PX_ABORT_PARK_MAX_MS;
     p->count++;
+    p->total_parked++;
     return 1;
 }
 
-/* Re-check all parked sockets; abort-close any whose unacked reached 0, errored, or hit deadline.
+/* Park an aborting socket when unacknowledged send bytes are > 0 (macOS SO_NWRITE).
+   Returns 1 if parked, 0 if aborted immediately (unsupported OS, unacked == 0, query error,
+   clock failure now_ms < 0, or list full). */
+int px_abort_park_add(px_abort_park_t *p, int fd, long now_ms) {
+    return px_abort_park_add_impl(p, fd, 0, now_ms);
+}
+
+/* Like px_abort_park_add, reading the clock lazily (only after SO_NWRITE > 0).
+   Fails closed (aborts immediately) if the clock returns < 0. */
+int px_abort_park_add_now(px_abort_park_t *p, int fd) {
+    return px_abort_park_add_impl(p, fd, 1, -1);
+}
+
+/* Re-check all parked sockets; abort-close any whose unacked reached 0, errored, hit deadline,
+   or when the clock cannot be read (now_ms < 0: fail closed and abort all parked entries).
    Returns the number of sockets still parked. */
 int px_abort_park_tick(px_abort_park_t *p, long now_ms) {
     int i = 0;
     if (!p) return 0;
     while (i < p->count) {
-        int fd = p->ents[i].fd;
-        int done = 0;
-        if (now_ms >= p->ents[i].deadline_ms) {
-            done = 1;
+        px_abort_park_ent_t ent = p->ents[i];
+        int reason = 0; /* 1=drained/error, 2=expired, 3=clock_fail */
+        if (now_ms < 0) {
+            reason = 3;
+        } else if (now_ms >= ent.deadline_ms) {
+            reason = 2;
         } else {
             long unacked = 0;
-            int rc = px_abort_query_unacked(p, fd, &unacked);
-            if (rc != 0 || unacked <= 0) done = 1;
+            int rc = px_abort_query_unacked(p, ent.fd, &unacked);
+            if (rc != 0 || unacked <= 0) reason = 1;
         }
-        if (done) {
+        if (reason != 0) {
             p->count--;
             p->ents[i] = p->ents[p->count];
             p->ents[p->count].fd = -1;
+            p->ents[p->count].parked_ms = 0;
             p->ents[p->count].deadline_ms = 0;
-            px_abort_do_close(p, fd);
+            if (reason == 1) p->total_drained++;
+            else if (reason == 2) p->total_expired++;
+            else p->total_clock_fail++;
+            p->last_parked_ms = ent.parked_ms;
+            p->last_deadline_ms = ent.deadline_ms;
+            p->last_closed_ms = now_ms;
+            px_abort_do_close(p, ent.fd);
         } else {
             i++;
         }
@@ -473,11 +530,13 @@ int px_abort_park_tick(px_abort_park_t *p, long now_ms) {
     return p->count;
 }
 
-/* Recommended poll timeout (ms) while sockets are parked, or -1 when the list is empty. */
+/* Recommended poll timeout (ms) while sockets are parked, or -1 when the list is empty.
+   Returns 0 on clock failure (now_ms < 0) so the caller ticks immediately instead of sleeping. */
 long px_abort_park_wait_ms(const px_abort_park_t *p, long now_ms) {
     long min_rem = PX_ABORT_PARK_TICK_MS;
     int i;
     if (!p || p->count <= 0) return -1;
+    if (now_ms < 0) return 0;
     for (i = 0; i < p->count; i++) {
         long rem = p->ents[i].deadline_ms - now_ms;
         if (rem <= 0) return 0;
@@ -494,6 +553,7 @@ void px_abort_park_flush(px_abort_park_t *p) {
         p->count--;
         fd = p->ents[p->count].fd;
         p->ents[p->count].fd = -1;
+        p->ents[p->count].parked_ms = 0;
         p->ents[p->count].deadline_ms = 0;
         px_abort_do_close(p, fd);
     }
@@ -885,7 +945,7 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
             }
             c->cli_fd = -1;
             if (cli_abort) {
-                (void)px_abort_park_add(&s->abort_park, fd, -1);
+                (void)px_abort_park_add_now(&s->abort_park, fd);
             } else {
                 sy_close(fd);
             }
@@ -6970,9 +7030,10 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
     }
     if (pxs_kcp_linger_tick(s, now) && wait_ms > 10) wait_ms = 10;
     if (s->abort_park.count > 0) {
-        px_abort_park_tick(&s->abort_park, now);
+        long anow = s->abort_park.now_fn ? s->abort_park.now_fn(s->abort_park.cb_ctx) : now;
+        px_abort_park_tick(&s->abort_park, anow);
         if (s->abort_park.count > 0) {
-            long aw = px_abort_park_wait_ms(&s->abort_park, now);
+            long aw = px_abort_park_wait_ms(&s->abort_park, anow);
             if (aw >= 0 && (aw < wait_ms || wait_ms < 0)) wait_ms = aw;
         }
     }
@@ -7206,7 +7267,7 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
         }
     }
     if (s->abort_park.count > 0) {
-        px_abort_park_tick(&s->abort_park, sy_now_ms());
+        px_abort_park_tick(&s->abort_park, px_abort_read_now(&s->abort_park));
     }
     if (now >= s->next_reap_ms) {
         pxs_reap_timeouts(s, now);
