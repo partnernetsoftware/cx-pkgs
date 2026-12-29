@@ -121,14 +121,25 @@ static int is_rst_err(long r) {
 }
 
 /* Fill backend -> px -> client until client's recv window, px's cli_fd send buffer, and
- * px's u2c buffer are all full (while client never reads). Returns 1 if full, 0 on timeout. */
-static int fill_full_window(px_srv_t *srv, int back_lfd, int *bfd_out) {
+ * px's u2c buffer are all full (while client never reads).
+ * When cap_sndbuf > 0, sets cli_fd's SO_SNDBUF once accepted so auto-sizing is disabled on both ends.
+ * On macOS (__APPLE__), also requires SY_SO_NWRITE > 0 on cli_fd and non-decreasing for at least
+ * stable_ms (use >= 160 ms for never-reads, past Darwin's 100 ms delayed ACK timer) so transient
+ * in-flight bytes cannot pass for a sealed zero-window queue. Returns 1 if full & stable, 0 on timeout. */
+static int fill_full_window(px_srv_t *srv, int back_lfd, int *bfd_out,
+                            long cap_sndbuf, long stable_ms, long *pushed_out, long *nwrite_out) {
     int bfd = -1;
-    long deadline = sy_now_ms() + 4000;
+    int sndbuf_set = 0;
+    long deadline = sy_now_ms() + 5000;
     long stalled_since = 0;
     long pushed = 0;
+    long last_u = -1;
     while (sy_now_ms() < deadline) {
         (void)px_srv_step(srv, 2);
+        if (cap_sndbuf > 0 && !sndbuf_set && srv->nconns == 1 && srv->conns[0].cli_fd >= 0) {
+            (void)sy_sockopt_set(srv->conns[0].cli_fd, SY_SO_SNDBUF, cap_sndbuf);
+            sndbuf_set = 1;
+        }
         if (bfd < 0) {
             sy_addr_t peer;
             int a = px_tcp_accept_nb(back_lfd, &peer);
@@ -146,17 +157,44 @@ static int fill_full_window(px_srv_t *srv, int back_lfd, int *bfd_out) {
             }
             if (wrote_any) {
                 stalled_since = 0;
+                last_u = -1;
             } else if (pushed > 0 && srv->nconns == 1 && srv->conns[0].u2c.len >= PX_SRV_BUF_CAP) {
                 long now = sy_now_ms();
-                if (!stalled_since) stalled_since = now;
-                else if (now - stalled_since >= 40) {
+                int hold_ok = 1;
+#if defined(__APPLE__)
+                {
+                    long cur_u = -1;
+                    int urc = (srv->conns[0].cli_fd >= 0)
+                        ? sy_sockopt_get(srv->conns[0].cli_fd, SY_SO_NWRITE, &cur_u)
+                        : -EBADF;
+                    if (urc != 0 || cur_u <= 0) {
+                        hold_ok = 0;
+                        last_u = -1;
+                    } else if (last_u > 0 && cur_u < last_u) {
+                        /* Kernel is still draining/ACKing cli_fd's send queue: keep waiting. */
+                        stalled_since = now;
+                        last_u = cur_u;
+                    } else {
+                        last_u = cur_u;
+                    }
+                }
+#endif
+                if (!hold_ok) {
+                    stalled_since = 0;
+                } else if (!stalled_since) {
+                    stalled_since = now;
+                } else if (now - stalled_since >= stable_ms) {
                     *bfd_out = bfd;
+                    if (pushed_out) *pushed_out = pushed;
+                    if (nwrite_out) *nwrite_out = last_u;
                     return 1;
                 }
             }
         }
     }
     *bfd_out = bfd;
+    if (pushed_out) *pushed_out = pushed;
+    if (nwrite_out) *nwrite_out = last_u;
     return 0;
 }
 
@@ -197,7 +235,14 @@ static void case_peer_never_reads(void) {
     log_logger_t *lg = 0;
     px_srv_t *srv = 0;
     int full_ok = 0;
-    long t_abort = 0;
+    long pushed = 0, stable_u = -1;
+    long t_before_trig = 0, t_abort = 0;
+    long rcvbuf = -1, sndbuf = -1;
+#if defined(__APPLE__)
+    long stable_need_ms = 160;
+#else
+    long stable_need_ms = 40;
+#endif
 
     back_lfd = listen_loop(&back_port);
     tk_ok(back_lfd >= 0 && back_port > 0, "never-reads-backend-listen");
@@ -210,22 +255,39 @@ static void case_peer_never_reads(void) {
 
     cfd = px_tcp_dial_nb("127.0.0.1", px_srv_bound_port(srv, 0), 3000, 1, 0);
     tk_ok(cfd >= 0, "never-reads-client-dial");
-    if (cfd >= 0) px_set_nonblock(cfd);
+    if (cfd >= 0) {
+        px_set_nonblock(cfd);
+        /* Pin a small receive buffer so Darwin's SB_AUTOSIZE / doautorcvbuf cannot keep
+           expanding cfd's window up to 4 MiB while the peer is not reading. */
+        (void)sy_sockopt_set(cfd, SY_SO_RCVBUF, 16384);
+        (void)sy_sockopt_set(cfd, SY_SO_NODELAY, 1);
+    }
 
-    if (cfd >= 0) full_ok = fill_full_window(srv, back_lfd, &bfd);
+    if (cfd >= 0) full_ok = fill_full_window(srv, back_lfd, &bfd, 65536, stable_need_ms, &pushed, &stable_u);
     tk_ok(full_ok && bfd >= 0, "never-reads-window-filled");
 
     if (full_ok && bfd >= 0) {
         long t_trig_end, last_poke = 0;
 #if defined(__APPLE__)
-        {
-            long pre_u = -1;
-            int pre_rc = (srv->conns[0].cli_fd >= 0) ? sy_sockopt_get(srv->conns[0].cli_fd, SY_SO_NWRITE, &pre_u) : -EBADF;
-            if (pre_rc != 0 || pre_u <= 0) sy_printf("INFO never-reads pre SO_NWRITE rc=%d val=%ld\n", pre_rc, pre_u);
-            tk_ok(pre_rc == 0 && pre_u > 0, "never-reads-mac-pre-unacked-nonzero");
+        long pre_u = -1;
+        int pre_rc = -EBADF;
+#endif
+        (void)sy_sockopt_get(cfd, SY_SO_RCVBUF, &rcvbuf);
+        if (srv->nconns == 1 && srv->conns[0].cli_fd >= 0) {
+            (void)sy_sockopt_get(srv->conns[0].cli_fd, SY_SO_SNDBUF, &sndbuf);
         }
+#if defined(__APPLE__)
+        pre_rc = (srv->nconns == 1 && srv->conns[0].cli_fd >= 0)
+            ? sy_sockopt_get(srv->conns[0].cli_fd, SY_SO_NWRITE, &pre_u)
+            : -EBADF;
+        sy_printf("INFO never-reads pre SO_NWRITE=%ld rc=%d stable_u=%ld rcvbuf=%ld sndbuf=%ld pushed=%ld\n",
+                  pre_u, pre_rc, stable_u, rcvbuf, sndbuf, pushed);
+        tk_ok(pre_rc == 0 && pre_u > 0, "never-reads-mac-pre-unacked-nonzero");
+#else
+        sy_printf("INFO never-reads pre rcvbuf=%ld sndbuf=%ld pushed=%ld\n", rcvbuf, sndbuf, pushed);
 #endif
         /* Abort upstream side while peer holds a full window and never reads. */
+        t_before_trig = sy_now_ms();
         (void)sy_sockopt_set(bfd, SY_SO_LINGER_S, 0);
         sy_close(bfd);
         bfd = -1;
@@ -234,7 +296,7 @@ static void case_peer_never_reads(void) {
         t_trig_end = sy_now_ms() + 1500;
         while (srv->nconns > 0 && sy_now_ms() < t_trig_end) {
             long now = sy_now_ms();
-            if (now - last_poke >= 10) {
+            if (last_poke == 0 || now - last_poke >= 50) {
                 (void)sy_send(cfd, "!", 1);
                 last_poke = now;
             }
@@ -246,27 +308,51 @@ static void case_peer_never_reads(void) {
 #if defined(__APPLE__)
         {
             int parked_fd = srv->abort_park.count > 0 ? srv->abort_park.ents[0].fd : -1;
+            long park_deadline = srv->abort_park.count > 0 ? srv->abort_park.ents[0].deadline_ms : 0;
+            long park_added_at = park_deadline > 0 ? (park_deadline - PX_ABORT_PARK_MAX_MS) : t_abort;
+            long park_u0 = -1, park_u_mid = -1;
             int stayed_parked = 1;
+            long last_parked_ms = -1;
+            long early_unpark_ms = -1;
             long park_ms = -1;
             long err_after = 0;
             int rc_after = 0;
-            tk_ok(srv->abort_park.count == 1 && parked_fd >= 0, "never-reads-mac-fd-parked");
+            if (parked_fd >= 0) (void)sy_sockopt_get(parked_fd, SY_SO_NWRITE, &park_u0);
+            park_u_mid = park_u0;
+            tk_ok(srv->abort_park.count == 1 && parked_fd >= 0 &&
+                  park_deadline >= t_before_trig + PX_ABORT_PARK_MAX_MS - 5 &&
+                  park_deadline <= t_abort + PX_ABORT_PARK_MAX_MS + 5,
+                  "never-reads-mac-fd-parked");
             /* While peer does not read, fd must stay parked before the 250 ms upper bound. */
-            while (sy_now_ms() - t_abort < 80) {
-                (void)px_srv_step(srv, 10);
-                if (srv->abort_park.count != 1) { stayed_parked = 0; break; }
+            if (srv->abort_park.count != 1) {
+                stayed_parked = 0;
+            } else {
+                while (sy_now_ms() < park_added_at + 120) {
+                    long now_s;
+                    (void)px_srv_step(srv, 10);
+                    now_s = sy_now_ms();
+                    if (srv->abort_park.count == 1) {
+                        last_parked_ms = now_s - park_added_at;
+                        (void)sy_sockopt_get(parked_fd, SY_SO_NWRITE, &park_u_mid);
+                    } else {
+                        if (now_s < park_deadline) {
+                            stayed_parked = 0;
+                            early_unpark_ms = now_s - park_added_at;
+                        }
+                        break;
+                    }
+                }
             }
-            tk_ok(stayed_parked, "never-reads-mac-stays-parked-before-deadline");
+            tk_ok(stayed_parked && last_parked_ms >= 80, "never-reads-mac-stays-parked-before-deadline");
             /* After the upper bound (250 ms), the parked fd must be closed and the table clean. */
-            while (srv->abort_park.count > 0 && sy_now_ms() - t_abort < PX_ABORT_PARK_MAX_MS + 600) {
+            while (srv->abort_park.count > 0 && sy_now_ms() - park_added_at < PX_ABORT_PARK_MAX_MS + 600) {
                 (void)px_srv_step(srv, 10);
             }
-            park_ms = sy_now_ms() - t_abort;
-            if (srv->abort_park.count != 0 || park_ms < PX_ABORT_PARK_MAX_MS - 30 || park_ms > PX_ABORT_PARK_MAX_MS + 500) {
-                sy_printf("INFO never-reads mac park_cnt=%d park_ms=%ld\n", srv->abort_park.count, park_ms);
-            }
+            park_ms = sy_now_ms() - park_added_at;
+            sy_printf("INFO never-reads mac pre_u=%ld park_u0=%ld park_u_mid=%ld last_parked_ms=%ld early_ms=%ld park_ms=%ld park_cnt=%d\n",
+                      pre_u, park_u0, park_u_mid, last_parked_ms, early_unpark_ms, park_ms, srv->abort_park.count);
             tk_ok(srv->abort_park.count == 0 && srv->nconns == 0 &&
-                  park_ms >= PX_ABORT_PARK_MAX_MS - 30 && park_ms <= PX_ABORT_PARK_MAX_MS + 500,
+                  park_ms >= PX_ABORT_PARK_MAX_MS - 10 && park_ms <= PX_ABORT_PARK_MAX_MS + 500,
                   "never-reads-mac-closed-at-upper-bound");
             if (parked_fd >= 0) {
                 rc_after = sy_sockopt_get(parked_fd, SY_SO_ERROR, &err_after);
@@ -274,6 +360,8 @@ static void case_peer_never_reads(void) {
             }
         }
 #else
+        (void)t_before_trig;
+        (void)t_abort;
         tk_ok(srv->abort_park.count == 0, "never-reads-non-darwin-never-parks");
 #endif
 
@@ -281,7 +369,7 @@ static void case_peer_never_reads(void) {
         {
             long got = 0, last_err = 0;
             int end = peer_drain_to_end(srv, cfd, 3000, &got, &last_err);
-            if (end != 2) sy_printf("INFO never-reads peer end=%d got=%ld last_err=%ld\n", end, got, last_err);
+            sy_printf("INFO never-reads peer end=%d got=%ld last_err=%ld\n", end, got, last_err);
             tk_ok(end == 2, "never-reads-peer-finally-sees-rst");
         }
     }
@@ -301,6 +389,7 @@ static void case_peer_active_drain(void) {
     log_logger_t *lg = 0;
     px_srv_t *srv = 0;
     int full_ok = 0;
+    long pushed = 0, pre_u = -1;
 
     back_lfd = listen_loop(&back_port);
     tk_ok(back_lfd >= 0 && back_port > 0, "active-drain-backend-listen");
@@ -315,7 +404,7 @@ static void case_peer_active_drain(void) {
     tk_ok(cfd >= 0, "active-drain-client-dial");
     if (cfd >= 0) px_set_nonblock(cfd);
 
-    if (cfd >= 0) full_ok = fill_full_window(srv, back_lfd, &bfd);
+    if (cfd >= 0) full_ok = fill_full_window(srv, back_lfd, &bfd, 0, 40, &pushed, &pre_u);
     tk_ok(full_ok && bfd >= 0, "active-drain-window-filled");
 
     if (full_ok && bfd >= 0) {
@@ -348,10 +437,8 @@ static void case_peer_active_drain(void) {
             }
             if (end != 0 && srv->abort_park.count == 0 && srv->nconns == 0) break;
         }
-        if (!(conn_freed && srv->abort_park.count == 0 && end == 2 && got > 0)) {
-            sy_printf("INFO active-drain freed=%d park=%d end=%d got=%ld err=%ld dt=%ldms\n",
-                      conn_freed, srv->abort_park.count, end, got, last_err, sy_now_ms() - t0);
-        }
+        sy_printf("INFO active-drain freed=%d park=%d end=%d got=%ld err=%ld dt=%ldms pushed=%ld pre_u=%ld\n",
+                  conn_freed, srv->abort_park.count, end, got, last_err, sy_now_ms() - t0, pushed, pre_u);
         tk_ok(conn_freed && srv->abort_park.count == 0 && end == 2 && got > 0,
               "active-drain-drains-and-sees-rst");
     }
