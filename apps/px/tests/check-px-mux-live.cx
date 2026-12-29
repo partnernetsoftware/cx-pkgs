@@ -31,6 +31,7 @@
 #pragma cx use proxy.server
 #pragma cx use sys.env
 #pragma cx use proxy.mux
+#pragma cx use sys.fdpass
 
 enum {
     LIVE_BLOCK = 4096,
@@ -111,6 +112,20 @@ static int target_conn(int cfd) {
         sy_close(cfd);
         return 0;
     }
+    if (mm_same(cmd, "RST!", 4)) {
+        /* sends 65536 bytes then cuts the connection with a TCP reset: the client must see an
+           error, never a clean end */
+        long off = 0, k;
+        while (off < 65536) {
+            for (k = 0; k < (long)sizeof buf; k++) buf[k] = (unsigned char)(((off + k) * 131L + 17L) & 0xffL);
+            if (send_all(cfd, buf, (long)sizeof buf, 5000) != 0) break;
+            off += (long)sizeof buf;
+        }
+        sy_sleep_ms(50);
+        (void)sy_sockopt_set(cfd, SY_SO_LINGER_S, 0);
+        sy_close(cfd);
+        return 0;
+    }
     if (mm_same(cmd, "DOWN", 4) || mm_same(cmd, "LATE", 4)) {
         /* the client has ended behind its request; the reply comes now (DOWN: DOWN_N bytes) or
            after LATE_MS (LATE: LATE_N bytes), then this side's end */
@@ -122,6 +137,8 @@ static int target_conn(int cfd) {
             if (send_all(cfd, buf, part, 20000) != 0) break;
             off += part;
         }
+        /* tells a cut download made here from one made on the way */
+        if (off < want) sy_eprintf("DIAG target-send off=%ld want=%ld\n", off, want);
         sy_close(cfd);
         return 0;
     }
@@ -144,6 +161,48 @@ static int target_conn(int cfd) {
     return 0;
 }
 
+#if defined(_WIN32)
+/* Windows has no fork.  Each connection is served by a session child (testx tk_session) that gets the
+   accepted socket over a loopback control connection (sys.fdpass); what it prints is passed on. */
+static int w_out[512], w_nout, w_err[512], w_nerr;
+static void w_conn(int cfd) {
+    char msg[32], ack = 0;
+    int ctl = sy_tcp_listen(0, 1), c = -1, pid = -1, fds[2] = {-1, -1};
+    if (ctl < 0) return;
+    if (!cx_fmt(msg, sizeof msg, "%d", sy_tcp_port(ctl)))
+        pid = tk_session_start("conn", msg, (long)strlen(msg), fds);
+    if (pid > 0) c = sy_tcp_accept(ctl, 8000);
+    if (c >= 0) {
+        if (!sy_fd_send(c, cfd, pid) && sy_readable(c, 8000) == 1) (void)sy_recv(c, &ack, 1);
+        sy_close(c);
+    }
+    sy_close(ctl);
+    if (pid > 0) {
+        if (w_nout < (int)(sizeof w_out / sizeof w_out[0])) w_out[w_nout++] = fds[0];
+        else sy_close(fds[0]);
+        if (w_nerr < (int)(sizeof w_err / sizeof w_err[0])) w_err[w_nerr++] = fds[1];
+        else sy_close(fds[1]);
+    }
+}
+static void w_drain(void) {
+    char b[256];
+    for (int i = 0; i < w_nout; i++) {
+        sy_pollfd_t pf = {w_out[i], SY_POLLIN, 0};
+        if (sy_poll(&pf, 1, 0) <= 0) continue;
+        long r = sy_read(w_out[i], b, sizeof b);
+        if (r > 0) sy_write_all(1, b, r);
+        else { sy_close(w_out[i]); w_out[i--] = w_out[--w_nout]; }
+    }
+    for (int i = 0; i < w_nerr; i++) {
+        sy_pollfd_t pf = {w_err[i], SY_POLLIN, 0};
+        if (sy_poll(&pf, 1, 0) <= 0) continue;
+        long r = sy_read(w_err[i], b, sizeof b);
+        if (r > 0) sy_write_all(2, b, r);
+        else { sy_close(w_err[i]); w_err[i--] = w_err[--w_nerr]; }
+    }
+}
+#endif
+
 static int target_child(void *arg) {
     sy_addr_t ba, la;
     int lfd, ln;
@@ -158,16 +217,26 @@ static int target_child(void *arg) {
     ln = tx_fmt(line, (unsigned long)sizeof line, "BACK %d\n", la.port);
     sy_write_all(1, line, ln);
     px_set_nonblock(lfd);
+#if defined(_WIN32)
+    end_ms += 200000;   /* slow cases take longer here: keep the target for the whole run */
+#endif
     while (sy_now_ms() < end_ms) {
         sy_pollfd_t pf;
         sy_addr_t peer;
         int cfd;
         pf.fd = lfd; pf.events = SY_POLLIN; pf.revents = 0;
+#if defined(_WIN32)
+        w_drain();
+#endif
         if (sy_poll(&pf, 1, 100) <= 0) continue;
         cfd = px_tcp_accept_nb(lfd, &peer);
         if (cfd < 0) continue;
         /* the child writes its line to this process's stdout, which the test reads */
+#if defined(_WIN32)
+        w_conn(cfd);
+#else
         if (sy_fork() == 0) { sy_close(lfd); sy_exit(target_conn(cfd)); }
+#endif
         sy_close(cfd);
         { int ex, co, sg; while (sy_wait_any(1, &ex, &co, &sg) > 0) { } }
     }
@@ -277,8 +346,8 @@ static int s5_connect(int proxy_port, const char *dst_host, int dst_port) {
 }
 
 
-/* Reads FD to its end, to WANT bytes at most plus one, within MS.  The bytes that came, -1 if
-   one of them is not the pattern; *END_OUT 1 for a clean end, 2 for an error. */
+/* Reads nonblocking FD to its end, to WANT bytes at most plus one, within MS. The bytes that
+   came, -1 if one of them is not the pattern; *END_OUT 1 for a clean end, 2 for an error. */
 static long read_reply(int fd, long want, long ms, int *end_out) {
     unsigned char rb[8192];
     long got = 0, end_ms = sy_now_ms() + ms, k;
@@ -286,20 +355,59 @@ static long read_reply(int fd, long want, long ms, int *end_out) {
     *end_out = 0;
     while (sy_now_ms() < end_ms) {
         sy_pollfd_t pf;
-        long r;
-        pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
-        if (sy_poll(&pf, 1, 100) <= 0) continue;
-        r = sy_recv(fd, rb, (long)sizeof rb);
+        long r = sy_recv(fd, rb, (long)sizeof rb);
         if (r == 0) { *end_out = 1; break; }
-        if (r < 0) { if (r == -EAGAIN || r == -EWOULDBLOCK) continue; *end_out = 2; break; }
+        if (r < 0) {
+            if (r != -EAGAIN && r != -EWOULDBLOCK) { *end_out = 2; break; }
+            pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+            (void)sy_poll(&pf, 1, 100);
+            continue;
+        }
         for (k = 0; k < r; k++) if (rb[k] != (unsigned char)(((got + k) * 131L + 17L) & 0xffL)) bad = 1;
         got += r;
         if (got > want) break;
     }
+    if (got != want) sy_eprintf("DIAG reader got=%ld want=%ld end=%d\n", got, want, *end_out);
     return bad ? -1 : got;
 }
 
 static char g_idle_path[128];
+
+#if defined(_WIN32)
+static int ent_target(const char *payload, long n) { (void)payload; (void)n; return target_child(0); }
+static int ent_conn(const char *payload, long n) {
+    int c = sy_tcp_connect((int)strtol(payload, 0, 10)), cfd;
+    (void)n;
+    if (c < 0 || (cfd = sy_fd_recv(c)) < 0 || sy_send_all(c, ".", 1)) return 5;
+    sy_close(c);
+    return target_conn(cfd);
+}
+static int ent_srv(const char *payload, long n) {
+    tk_up_t u;
+    px_child_args a;
+    tk_up_init(&u, payload, n);
+    a.toml = tk_up_s(&u, &a.toml_len);
+    a.now_s = tk_up_i(&u);
+    if (!a.toml) return 5;
+    return px_srv_child(&a);
+}
+static const tk_entry_t entries[] = {{"target", ent_target}, {"conn", ent_conn}, {"srv", ent_srv}};
+static int start_srv(const px_child_args *a, int fds[2]) {
+    tk_pk_t k;
+    int pid;
+    memset(&k, 0, sizeof k);
+    tk_pk_s(&k, a->toml, a->toml_len);
+    tk_pk_i(&k, a->now_s);
+    pid = tk_session_start("srv", k.p, k.n, fds);
+    tk_pk_free(&k);
+    return pid;
+}
+/* The fork calls below stay as written; they go through tk_session, and main is wrapped at the end of the file. */
+#define sy_fork_session(fn, ud, fds) PX_START_##fn(ud, fds)
+#define PX_START_target_child(ud, fds) tk_session_start("target", 0, 0, fds)
+#define PX_START_px_srv_child(ud, fds) start_srv(ud, fds)
+#define main px_body
+#endif
 
 int main(void) {
     static const char *const names[LIVE_CARRIERS] = {"smux1", "smux2", "yamux"};
@@ -307,7 +415,7 @@ int main(void) {
     char *srv_toml = (char *)mm_alloc(4096), *cli_toml = (char *)mm_alloc(4096);
     int b_fds[2], s_fds[2], c_fds[2];
     int b_pid, s_pid = -1, c_pid = -1, back_port = 0;
-    int sports[LIVE_CARRIERS], cports[LIVE_CARRIERS], fd[LIVE_CARRIERS];
+    int sports[LIVE_CARRIERS], cports[LIVE_CARRIERS + 1], fd[LIVE_CARRIERS];
     long sent[LIVE_CARRIERS], sn, cn;
     int cut[LIVE_CARRIERS], i, step;
     int late_fd[LIVE_CARRIERS];
@@ -339,15 +447,16 @@ int main(void) {
           parse_ints(line, sports, LIVE_CARRIERS) == LIVE_CARRIERS, "start-server-px");
 
     cn = tx_fmt(cli_toml, 4096,
-                "[px]\nmax_conns = 24\nservices = [\"c0\",\"c1\",\"c2\"]\n"
+                "[px]\nmax_conns = 24\nservices = [\"c0\",\"c1\",\"c2\",\"cut\"]\n"
                 "[hop.h0]\naddr = \"socks5+mtcp://127.0.0.1:%d?mux=smux1\"\n[chain.ch0]\nhops = [\"h0\"]\n[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n"
                 "[hop.h1]\naddr = \"socks5+mtcp://127.0.0.1:%d?mux=smux2\"\n[chain.ch1]\nhops = [\"h1\"]\n[service.c1]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch1\"\n"
-                "[hop.h2]\naddr = \"socks5+mtcp://127.0.0.1:%d?mux=yamux\"\n[chain.ch2]\nhops = [\"h2\"]\n[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\n",
+                "[hop.h2]\naddr = \"socks5+mtcp://127.0.0.1:%d?mux=yamux\"\n[chain.ch2]\nhops = [\"h2\"]\n[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\n"
+                "[service.cut]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\nidle_ms = 4000\n",
                 sports[0], sports[1], sports[2]);
     ca.toml = cli_toml; ca.toml_len = cn; ca.now_s = 0;
     c_pid = sy_fork_session(px_srv_child, &ca, c_fds);
     tk_ok(c_pid > 0 && read_line_fd(c_fds[0], line, (long)sizeof line, 4000) > 0 &&
-          parse_ints(line, cports, LIVE_CARRIERS) == LIVE_CARRIERS, "start-client-px");
+          parse_ints(line, cports, LIVE_CARRIERS + 1) == LIVE_CARRIERS + 1, "start-client-px");
 
     /* a stream that ends in both directions is over at once */
     for (i = 0; i < LIVE_CARRIERS; i++) {
@@ -558,23 +667,57 @@ int main(void) {
             stop_child(c3_pid, c3_fds[0]);
             stop_child(s3_pid, s3_fds[0]);
         }
-        /* The hop dies in the middle of such a download (plain yamux, the first pair): the
-           client has ended and reads nothing for a moment, then the far px is killed.  The
-           client must get an end when it reads on (clean or a reset: a download cut by a dead
-           hop still looks like a clean end, a known limit), and the px that is left must not
-           wake without end on a socket that has nothing more to give. */
+        /* The target resets the connection in the middle of a yamux download: the server px
+           must reset the yamux stream (not send FIN), and the client px must reset the client's
+           socket so the client sees an error (end=2), never a clean end (end=1). */
         {
             int f = s5_connect(cports[2], "127.0.0.1", back_port), e = 0;
             long g = -2;
+            int started = f >= 0 && send_all(f, "RST!", 4, 2000) == 0 && sy_shutdown(f, 1) == 0;
+            if (started) { px_set_nonblock(f); g = read_reply(f, 400000000L, 8000, &e); }
+            if (f >= 0) sy_close(f);
+            if (!(started && e == 2 && g >= 0)) sy_printf("INFO target-reset download got=%ld end=%d\n", g, e);
+            tk_ok(started && e == 2 && g >= 0, "yamux-target-reset-in-a-download-ends-in-error");
+        }
+        /* The client ends its upload, then stalls its download while the far px is killed.
+           Reaping the process does not give a deadline for TCP to report the carrier's end.
+           This listener's idle deadline fits inside the reader's deadline even if the
+           transport goes silent. In either case the unfinished download must reset. */
+        {
+            int f = s5_connect(cports[LIVE_CARRIERS], "127.0.0.1", back_port), e = 0;
+            int killed = 0, sig = 0;
+            long g = -2;
             int started = f >= 0 && send_all(f, "FLOW", 4, 2000) == 0 && sy_shutdown(f, 1) == 0;
+            /* This download has no idle limit, so its end depends on detecting the dead hop. */
+            int plain = s5_connect(cports[2], "127.0.0.1", back_port), plain_end = 0;
+            long plain_got = -2;
+            int plain_started = plain >= 0 && send_all(plain, "FLOW", 4, 2000) == 0 &&
+                                sy_shutdown(plain, 1) == 0;
             sy_sleep_ms(500);
             if (s_fds[0] >= 0) sy_close(s_fds[0]);
-            if (s_pid > 0) { sy_signal(s_pid, 9); sy_wait(s_pid, 0); }
-            s_pid = -1; s_fds[0] = -1;
+            s_fds[0] = -1;
+            if (s_pid > 0 && sy_signal(s_pid, SIGKILL) == 0 &&
+                sy_wait_status(s_pid, 0, 0, 0, &sig) == s_pid) {
+                killed = sig == SIGKILL;
+                s_pid = -1;
+            }
+            tk_ok(killed, "yamux-download-hop-killed");
             sy_sleep_ms(300);
+            if (plain_started) {
+                px_set_nonblock(plain);
+                plain_got = read_reply(plain, 400000000L, 8000, &plain_end);
+            }
+            if (!(plain_started && plain_end != 0 && plain_got > 0))
+                sy_printf("INFO no-idle hop-dies download got=%ld end=%d\n", plain_got, plain_end);
+            tk_ok(plain_started && plain_end != 0 && plain_got > 0,
+                  "yamux-hop-dies-in-a-download-without-an-idle-limit");
+            if (plain >= 0) sy_close(plain);
             if (started) { px_set_nonblock(f); g = read_reply(f, 400000000L, 8000, &e); }
             if (!(started && e != 0 && g > 0)) sy_printf("INFO hop-dies download got=%ld end=%d\n", g, e);
             tk_ok(started && e != 0 && g > 0, "yamux-hop-dies-in-a-download-the-client-gets-an-end");
+            /* A cut download must end in an error at the client (end=2), never a clean end. */
+            if (!(started && e == 2 && g > 0)) sy_printf("INFO hop-dies download want error got=%ld end=%d\n", g, e);
+            tk_ok(started && e == 2 && g > 0, "yamux-hop-dies-in-a-download-ends-in-error");
             sy_sleep_ms(1500);
             if (f >= 0) sy_close(f);
             sy_sleep_ms(300);
@@ -610,3 +753,13 @@ int main(void) {
     mm_free(cli_toml);
     return tk_end("PX_MUXLIVE", 0);
 }
+
+#if defined(_WIN32)
+#undef main
+int main(int argc, char **argv) {
+    int rc = tk_session_child(argc, argv, entries, 3);
+    if (rc >= 0) return rc;
+    (void)sy_mkdir("/tmp", 0755);   /* a native Windows drive has none */
+    return px_body();
+}
+#endif

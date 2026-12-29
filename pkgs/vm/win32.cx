@@ -1532,6 +1532,9 @@ static U c__open(U *a) {
     if (of & 0x100) fl |= 0x40;
     if (of & 0x200) fl |= 0x200;
     if (of & 0x400) fl |= 0x80;
+    /* Let the host choose EOF as part of the write. Parallel _O_APPEND writers
+       can overwrite one another when they seek and write in separate calls. */
+    if (of & 8) fl |= 0x400;                                          /* O_APPEND */
     /* 0x80000 and 0x800 are not UCRT flags: cx passes its O_CLOEXEC and O_NONBLOCK through and the UCRT ignores
        the bits (cxfind's -links cases open this way and pass on Windows) */
     if (of & ~0x8cfebU) w3_die_arg("_open", "flags", of);
@@ -1569,7 +1572,7 @@ static U c__open(U *a) {
     }
     if (fd >= 0 && fd < W3_NFD) {
         g_fdtext[fd] = (of & 0x8000) ? 0 : (of & 0x4000) ? 1 : g_fmode != 0x8000;
-        g_fdappend[fd] = (of & 8) != 0;
+        g_fdappend[fd] = ads && (of & 8);                               /* stream backing files still seek */
         g_fddel[fd] = !ads && (of & 0x40) != 0;
         g_fdov[fd] &= (unsigned char)~(64 | 128);                    /* _O_RDONLY asks for GENERIC_READ only */
         if ((of & 3) == 0) g_fdov[fd] |= 64 | 128;
@@ -1617,7 +1620,21 @@ static U c__get_osfhandle(U *a) {
 static U c__open_osfhandle(U *a) {
     long fd = w3_h2fd(a[0]);
     if (fd < 0 || XS(LX_fcntl, fd, 1, 0, 0, 0) < 0) { g_crt_errno = 9; return (U)-1L; }
-    if (fd < W3_NFD) { g_fdtext[fd] = (a[1] & 0x4000) != 0; g_fdappend[fd] = (a[1] & 8) != 0; }
+    if (fd < W3_NFD) {
+        unsigned char st[144];
+        int append = (a[1] & 8) != 0;
+        /* cx opens through CreateFileW and passes _O_APPEND on adoption. Keep
+           append positioning atomic across separate opens of the same file. */
+        if (append && XS(LX_fstat, fd, st, 0, 0, 0) == 0 && (ST_MODE(st) & 0xf000) == 0x8000) {
+            long flags = XS(LX_fcntl, fd, 3, 0, 0, 0);                 /* F_GETFL */
+            if (flags < 0) return w3_crt(flags);
+            long rc = XS(LX_fcntl, fd, 4, flags | 0x400, 0, 0);       /* F_SETFL, O_APPEND */
+            if (rc < 0) return w3_crt(rc);
+            append = 0;                                              /* the host does the seek */
+        }
+        g_fdtext[fd] = (a[1] & 0x4000) != 0;
+        g_fdappend[fd] = append;
+    }
     return (U)fd;
 }
 
@@ -7331,12 +7348,12 @@ static U s_WSAPoll(U *a) {
         unsigned ev = w3_ld16(w + i * 16 + 8), he = 0;
         long fd = w3_h2fd(w3_ld64(w + i * 16));
         if (ev & ~0x330U) { free(h); w3_seterr(10022); return (U)-1L; }   /* only RDNORM, RDBAND, WRNORM, WRBAND may be asked */
-        if (ev & 0x100) he |= 1 | 0x2000;                             /* POLLIN, POLLRDHUP */
+        if (ev & 0x100) he |= 1;
         if (ev & 0x200) he |= 0x80;
         if (ev & 0x10) he |= 4;
         if (ev & 0x20) he |= 0x200;
         if (!w3_is_sock(fd)) fd = -1;
-        if (fd >= 0) live++;
+        if (fd >= 0) { he |= 0x2000; live++; }                        /* WSAPoll always monitors peer FIN (POLLHUP) */
         w3_st32(h + i * 8, (unsigned)(fd < 0 ? -1 : fd)); w3_st16(h + i * 8 + 4, he);
     }
     long r, ts[2];
@@ -7359,8 +7376,8 @@ static U s_WSAPoll(U *a) {
         if (he & 8) re |= 1;
         if (he & 0x10) re |= 2;
         if (he & 0x20) re |= 4;
-        if ((he & 0x2000) && (ev & 0x100)) re |= 2 | 0x100;           /* peer closed: readable (recv gives 0) and hung up */
-        if (re & 3) re &= ~0x30U;                                     /* a broken connection is not reported writable */
+        if (he & 0x2000) { re |= 2; if (ev & 0x100) re |= 0x100; }    /* peer FIN: POLLHUP always; readable if asked */
+        if (re & 1) re &= ~0x30U;                                     /* POLLERR clears writable; half-close POLLHUP keeps writable when room exists */
         w3_st16(w + i * 16 + 10, re);
         if (re) cnt++;
     }
@@ -7370,26 +7387,31 @@ static U s_WSAPoll(U *a) {
 /* select: three sets of sockets (a count and up to 64 handles each) and a timeout; the sets come back holding the
  * ready ones. Reading covers data, a connection to accept and a closed peer; the third set is a failed connect. */
 static U s_select(U *a) {
-    unsigned char *set[3], h[3 * 64 * 8];
-    unsigned cnt[3], n = 0;
+    unsigned char *set[3], *h;
+    unsigned cnt[3], n = 0, total_in = 0;
     long r, ts[2];
     const unsigned char *tv = (const unsigned char *)a[4];
     static const unsigned short want[3] = { 1 | 0x2000, 4, 2 };       /* POLLIN | POLLRDHUP, POLLOUT, POLLPRI */
     for (int k = 0; k < 3; k++) {
         set[k] = (unsigned char *)a[1 + k];
         cnt[k] = set[k] ? w3_ld32(set[k]) : 0;
-        if (cnt[k] > 64) { w3_seterr(10022); return (U)-1L; }
+        if (cnt[k] > 1024) { w3_seterr(10022); return (U)-1L; }
+        total_in += cnt[k];
+    }
+    if (!total_in) { w3_seterr(10022); return (U)-1L; }               /* no socket in any set: WSAEINVAL */
+    h = (unsigned char *)calloc(total_in, 8);
+    if (!h) { w3_seterr(10055); return (U)-1L; }
+    for (int k = 0; k < 3; k++) {
         for (unsigned i = 0; i < cnt[k]; i++) {
             long fd = w3_h2fd(w3_ld64(set[k] + 8 + 8 * i));
-            if (!w3_is_sock(fd)) { w3_seterr(10038); return (U)-1L; }  /* WSAENOTSOCK */
+            if (!w3_is_sock(fd)) { free(h); w3_seterr(10038); return (U)-1L; }  /* WSAENOTSOCK */
             w3_st32(h + n * 8, (unsigned)fd); w3_st16(h + n * 8 + 4, want[k]); w3_st16(h + n * 8 + 6, 0);
             n++;
         }
     }
-    if (!n) { w3_seterr(10022); return (U)-1L; }                      /* no socket in any set: WSAEINVAL */
-    if (tv) { ts[0] = (long)(int)w3_ld32(tv); ts[1] = (long)(int)w3_ld32(tv + 4) * 1000; if (ts[0] < 0 || ts[1] < 0) { w3_seterr(10022); return (U)-1L; } }
+    if (tv) { ts[0] = (long)(int)w3_ld32(tv); ts[1] = (long)(int)w3_ld32(tv + 4) * 1000; if (ts[0] < 0 || ts[1] < 0) { free(h); w3_seterr(10022); return (U)-1L; } }
     do r = XSW(LX_ppoll, h, n, tv ? (long)ts : (long)0, 0, 0); while (r == -4);
-    if (r < 0) { w3_seterr(10022); return (U)-1L; }
+    if (r < 0) { free(h); w3_seterr(10022); return (U)-1L; }
     {
         unsigned at = 0, total = 0;
         for (int k = 0; k < 3; k++) {
@@ -7402,6 +7424,7 @@ static U s_select(U *a) {
             if (set[k]) w3_st32(set[k], keep);
             total += keep;
         }
+        free(h);
         return total;
     }
 }
