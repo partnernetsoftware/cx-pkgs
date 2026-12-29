@@ -1,0 +1,367 @@
+/* tools/run-checks-native.cx -- the whole check list with a given compiler, without sh or timeout,
+ * so that it also runs natively on Windows (a runner, not a test).
+ *
+ *   cx -run tools/run-checks-native.cx -- COMPILER I/N LOGDIR SECOND [options]
+ *     COMPILER  full path of the compiler under test (on Windows ending in .exe)
+ *     I/N       shard I of N, 1 <= I <= N
+ *     LOGDIR    full path of a folder for logs and results
+ *     SECOND    full path of a second compiler; only a check that fails with COMPILER runs with it
+ *   options:    --limit SECONDS  time limit for one run of one check (default 600)
+ *               --target NAME    lnx/x86_64, osx/arm64, win/arm64, ... (default: this machine)
+ *               --only TEXT      only the checks whose path holds TEXT (for trying the script)
+ *
+ * Run it from the root of the cx-pkgs tree.  It finds every check-*.cx under std, pkgs, apps,
+ * ports, tools, bench and tests, sorted; shard I takes every N-th of them.  CX and CX_DRIVER are
+ * set to the compiler in use.  A port check gets its port, built with the same compiler, as its
+ * argument.  apps/cxas/tests/check-cxas.cx runs first, in shard 1, with both compilers whatever
+ * the first result, and its logs are kept.  A check the std manifest marks known-skip for the
+ * target is listed as NOTRUN with the manifest's reason.
+ *
+ * One line per check:  CHECK <path> <rc> <rc with SECOND, or -> <class> [known-break]
+ * class is green, red-both, red-first-only or timeout.  A timeout in either run makes the check a
+ * timeout.  The last line:
+ *   TOTAL shard=I/N found=F in_shard=S green=G red_both=B red_first_only=O timeout=T notrun=K
+ * The same lines go to LOGDIR/results-I-of-N.txt.  Logs of failed runs stay in LOGDIR.
+ * Exit 0 iff no check in the shard failed or timed out, 1 otherwise, 2 for a bad call.
+ */
+#pragma cx use fsxplus.fsxplus
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.sysinfo
+
+enum { MAX_CHECKS = 4000, MAX_PORTS = 128, PATHN = 1024, RC_TIMEOUT = -1000 };
+
+static char *g_checks[MAX_CHECKS];
+static int g_nchecks;
+static char g_ports[MAX_PORTS][64];
+static int g_nports;
+static const char *g_logdir;
+static const char *g_target;
+static long g_limit_s = 600;
+static FILE *g_results;
+static int g_green, g_red_both, g_red_first, g_timeout, g_notrun, g_in_shard;
+
+#define CXAS_CHECK "apps/cxas/tests/check-cxas.cx"
+
+static void emit(const char *line) {
+    fputs(line, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    if (g_results) {
+        fputs(line, g_results);
+        fputc('\n', g_results);
+        fflush(g_results);
+    }
+}
+
+static int is_full_path(const char *p) {
+    if (p[0] == '/' || p[0] == '\\') return 1;
+    return p[0] && p[1] == ':' && (p[2] == '/' || p[2] == '\\');
+}
+
+static int ends_in(const char *s, const char *suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && strcmp(s + a - b, suf) == 0;
+}
+
+static void collect(const char *root) {
+    int w = 0, kind = 0;
+    const char *rel = 0;
+    if (fp_walk_open(&w, root, FP_WALK_SKIP_GIT, 0) != 0) return;
+    while (fp_walk_next(w, &rel, &kind) == 1) {
+        const char *bn = strrchr(rel, '/');
+        char full[PATHN];
+        bn = bn ? bn + 1 : rel;
+        if (kind != 'f' || strncmp(bn, "check-", 6) != 0 || !ends_in(bn, ".cx")) continue;
+        if (snprintf(full, sizeof full, "%s/%s", root, rel) >= (int)sizeof full || g_nchecks >= MAX_CHECKS) {
+            fprintf(stderr, "run-checks-native: too many checks, or a path too long: %s/%s\n", root, rel);
+            exit(2);
+        }
+        g_checks[g_nchecks++] = strdup(full);
+    }
+    fp_walk_close(w);
+}
+
+static int by_name(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* The ports whose check takes the built binary: the batch lists of the native ports workflow. */
+static void read_ports(void) {
+    FILE *f = fopen(".github/workflows/ports-native.yml", "rb");
+    char line[1024];
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        char *p = strstr(line, "= @('");
+        if (!p || (!strstr(line, "$prior_") && !strstr(line, "$batch"))) continue;
+        p += 4;
+        while ((p = strchr(p, '\'')) != 0) {
+            char *e = strchr(p + 1, '\'');
+            if (!e) break;
+            if (e - p - 1 < 63 && g_nports < MAX_PORTS) {
+                memcpy(g_ports[g_nports], p + 1, (size_t)(e - p - 1));
+                g_ports[g_nports][e - p - 1] = 0;
+                g_nports++;
+            }
+            p = e + 1;
+        }
+    }
+    fclose(f);
+}
+
+/* The name of the port whose check PATH is, when that check takes the binary; else 0. */
+static const char *port_of(const char *path) {
+    int i;
+    for (i = 0; i < g_nports; i++) {
+        char want[256];
+        snprintf(want, sizeof want, "ports/%s/tests/check-%s.cx", g_ports[i], g_ports[i]);
+        if (strcmp(path, want) == 0) return g_ports[i];
+    }
+    return 0;
+}
+
+/* Field N (from 0) of a tab line, copied into OUT. */
+static void field(const char *line, int n, char *out, size_t cap) {
+    size_t k = 0;
+    while (n > 0 && *line) if (*line++ == '\t') n--;
+    while (*line && *line != '\t' && *line != '\r' && *line != '\n' && k + 1 < cap) out[k++] = *line++;
+    out[k] = 0;
+}
+
+/* The row of PATH in a manifest, with TARGET in its second field when TARGET is given. */
+static int manifest_row(const char *file, const char *path, const char *target, char *line, int cap) {
+    FILE *f = fopen(file, "rb");
+    int hit = 0;
+    if (!f) return 0;
+    while (!hit && fgets(line, cap, f)) {
+        char a[PATHN], b[32];
+        field(line, 0, a, sizeof a);
+        field(line, 1, b, sizeof b);
+        hit = strcmp(a, path) == 0 && (!target || strcmp(b, target) == 0);
+    }
+    fclose(f);
+    return hit;
+}
+
+/* 1: not to be run here, REASON says why. */
+static int skipped(const char *path, char *reason, size_t cap) {
+    static const char *const cols[] = {"lnx/x86_64", "win/x86_64", "win/arm64", "osx/x86_64", "osx/arm64"};
+    char line[4096], v[64];
+    int i;
+    if (!manifest_row("facts/std-tests-manifest.tsv", path, 0, line, sizeof line)) return 0;
+    for (i = 0; i < 5; i++) {
+        if (strcmp(cols[i], g_target) != 0) continue;
+        field(line, i + 1, v, sizeof v);
+        if (strcmp(v, "known-skip") != 0) return 0;
+        field(line, 6, reason, cap);
+        return 1;
+    }
+    return 0;
+}
+
+static int known_break(const char *path) {
+    char line[4096], v[64];
+    if (!manifest_row("facts/apps-tests-manifest.tsv", path, g_target, line, sizeof line)) return 0;
+    field(line, 3, v, sizeof v);
+    return strcmp(v, "known-break") == 0;
+}
+
+/* Run ARGV with its output in LOG: its exit code, 128+signal, RC_TIMEOUT, or -errno. */
+static int run_logged(char **argv, const char *log) {
+    sy_spawn_t o;
+    sy_child_t c;
+    sy_exit_t st;
+    int fd, r;
+    sy_unlink(log);
+    fd = sy_open_new(log, 0644);
+    if (fd < 0) return fd;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_NULL;
+    o.out_fd = fd;
+    o.flags = SY_SPAWN_ERR_TO_OUT;
+    o.pgroup = -1;                      /* its own group (Windows: its own job) */
+    o.deadline_ms = g_limit_s * 1000;
+    r = sy_proc_spawn(&o, &c);
+    if (r < 0) {
+        sy_close(fd);
+        return r;
+    }
+#ifndef _WIN32
+    {
+        int pid = c.pid;
+        r = sy_proc_wait(&c, &st);
+        sy_killpg(pid, 9);              /* what it started and left behind */
+    }
+#else
+    r = sy_proc_wait(&c, &st);          /* reaping ends what is left of the job */
+#endif
+    sy_proc_close(&c);
+    sy_close(fd);
+    if (r < 0) return r;
+    if (st.timed_out) return RC_TIMEOUT;
+    return st.exited ? st.code : 128 + st.sig;
+}
+
+static void log_name(char *out, size_t cap, const char *path, const char *which) {
+    char flat[PATHN];
+    size_t i;
+    snprintf(flat, sizeof flat, "%s", path);
+    for (i = 0; flat[i]; i++) if (flat[i] == '/') flat[i] = '_';
+    snprintf(out, cap, "%s/%s.%s.log", g_logdir, flat, which);
+}
+
+/* One check with one compiler. */
+static int run_with(const char *cc, const char *path, const char *log) {
+    char *av[10];
+    char bin[PATHN], src[PATHN], blog[PATHN + 8];
+    const char *port = port_of(path);
+    int n = 0, rc;
+    sy_setenv("CX", cc, 1);
+    sy_setenv("CX_DRIVER", cc, 1);
+    if (port) {
+        char *bv[5];
+        snprintf(src, sizeof src, "ports/%s/%s.cx", port, port);
+#ifdef _WIN32
+        snprintf(bin, sizeof bin, "%s/%s.exe", g_logdir, port);
+#else
+        snprintf(bin, sizeof bin, "%s/%s.bin", g_logdir, port);
+#endif
+        bv[0] = (char *)cc; bv[1] = src; bv[2] = "-o"; bv[3] = bin; bv[4] = 0;
+        snprintf(blog, sizeof blog, "%s", log);
+        rc = run_logged(bv, blog);
+        if (rc != 0) return rc;
+    }
+    av[n++] = (char *)cc;
+    if (strcmp(path, "std/sys/tests/check-crash.cx") == 0) av[n++] = "-DSY_CRASH_TEST_FAULT";
+    av[n++] = "-run";
+    av[n++] = (char *)path;
+    if (port) {
+        av[n++] = "--";
+        av[n++] = bin;
+    }
+#ifndef _WIN32
+    else if (strcmp(path, "pkgs/vm/check-win32.cx") == 0 || strcmp(path, "pkgs/vm/check-xnu.cx") == 0) {
+        av[n++] = "--";                 /* without the compiler these run two probe cases only */
+        av[n++] = (char *)cc;
+    }
+#endif
+    av[n] = 0;
+    rc = run_logged(av, log);
+    if (port) sy_unlink(bin);
+    return rc;
+}
+
+static void rc_text(int rc, char *out, size_t cap) {
+    if (rc == RC_TIMEOUT) snprintf(out, cap, "timeout");
+    else snprintf(out, cap, "%d", rc);
+}
+
+static void one_check(const char *cc, const char *second, const char *path, int both) {
+    char log1[PATHN], log2[PATHN], line[PATHN + 2176], a[24], b[24], reason[2048];
+    const char *cls;
+    int r1, r2 = 0, ran2 = 0;
+    g_in_shard++;
+    if (skipped(path, reason, sizeof reason)) {
+        snprintf(line, sizeof line, "NOTRUN %s %s", path, reason);
+        emit(line);
+        g_notrun++;
+        return;
+    }
+    log_name(log1, sizeof log1, path, "first");
+    log_name(log2, sizeof log2, path, "second");
+    sy_unlink(log2);
+    r1 = run_with(cc, path, log1);
+    if (r1 != 0 || both) {
+        r2 = run_with(second, path, log2);
+        ran2 = 1;
+    }
+    if (r1 == RC_TIMEOUT || (ran2 && r2 == RC_TIMEOUT)) { cls = "timeout"; g_timeout++; }
+    else if (r1 == 0) { cls = "green"; g_green++; }
+    else if (r2 == 0) { cls = "red-first-only"; g_red_first++; }
+    else { cls = "red-both"; g_red_both++; }
+    rc_text(r1, a, sizeof a);
+    if (ran2) rc_text(r2, b, sizeof b);
+    else snprintf(b, sizeof b, "-");
+    snprintf(line, sizeof line, "CHECK %s %s %s %s%s", path, a, b, cls, known_break(path) ? " known-break" : "");
+    emit(line);
+    if (r1 == 0 && !both) sy_unlink(log1);
+}
+
+static const char *this_target(void) {
+    static char t[32];
+    const char *os = sy_os_name(), *arch = sy_arch_name();
+    const char *o = strcmp(os, "windows") == 0 ? "win" : strcmp(os, "linux") == 0 ? "lnx" : "osx";
+    const char *a = strcmp(arch, "aarch64") == 0 || strcmp(arch, "arm64") == 0 ? "arm64" : "x86_64";
+    snprintf(t, sizeof t, "%s/%s", o, a);
+    return t;
+}
+
+static int usage(const char *why) {
+    fprintf(stderr, "run-checks-native: %s\n"
+            "usage: cx -run tools/run-checks-native.cx -- COMPILER I/N LOGDIR SECOND"
+            " [--limit SECONDS] [--target NAME] [--only TEXT]\n", why);
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    static const char *const roots[] = {"std", "pkgs", "apps", "ports", "tools", "bench", "tests"};
+    const char *cc, *second, *only = 0;
+    char results[PATHN], line[512];
+    int shard, shards, i, found, cxas = 0;
+    if (argc < 5) return usage("four arguments are needed");
+    cc = argv[1];
+    g_logdir = argv[3];
+    second = argv[4];
+    if (sscanf(argv[2], "%d/%d", &shard, &shards) != 2 || shard < 1 || shards < 1 || shard > shards)
+        return usage("the shard is I/N with 1 <= I <= N");
+    for (i = 5; i + 1 < argc; i += 2) {
+        if (strcmp(argv[i], "--limit") == 0) g_limit_s = atol(argv[i + 1]);
+        else if (strcmp(argv[i], "--target") == 0) g_target = argv[i + 1];
+        else if (strcmp(argv[i], "--only") == 0) only = argv[i + 1];
+        else return usage("unknown option");
+    }
+    if (i != argc) return usage("an option without its value");
+    if (g_limit_s <= 0) return usage("the time limit is a number of seconds above 0");
+    if (!g_target) g_target = this_target();
+    if (!is_full_path(cc) || !is_full_path(second) || !is_full_path(g_logdir))
+        return usage("COMPILER, LOGDIR and SECOND are full paths");
+#ifdef _WIN32
+    if (!ends_in(cc, ".exe") || !ends_in(second, ".exe"))
+        return usage("on Windows both compilers end in .exe (without it the compiler does not find its data)");
+#endif
+    if (!sy_exists(cc) || !sy_exists(second)) return usage("a compiler is not there");
+    if (sy_mkdir_all(g_logdir, 0755) < 0) return usage("cannot make LOGDIR");
+
+    for (i = 0; i < (int)(sizeof roots / sizeof roots[0]); i++) collect(roots[i]);
+    if (g_nchecks == 0) return usage("no checks here: run from the root of the cx-pkgs tree");
+    qsort(g_checks, (size_t)g_nchecks, sizeof g_checks[0], by_name);
+    found = g_nchecks;
+    read_ports();
+
+    snprintf(results, sizeof results, "%s/results-%d-of-%d.txt", g_logdir, shard, shards);
+    g_results = fopen(results, "wb");
+    if (!g_results) return usage("cannot write the results file");
+    snprintf(line, sizeof line, "RUN target=%s shard=%d/%d found=%d limit=%lds ports_with_binary=%d CX_PKGS=%s",
+             g_target, shard, shards, found, g_limit_s, g_nports, sy_env("CX_PKGS") ? sy_env("CX_PKGS") : "(unset)");
+    emit(line);
+
+    for (i = 0; i < found; i++) if (strcmp(g_checks[i], CXAS_CHECK) == 0) cxas = 1;
+    if (cxas && shard == 1 && (!only || strstr(CXAS_CHECK, only))) one_check(cc, second, CXAS_CHECK, 1);
+    {
+        int k = 0;
+        for (i = 0; i < found; i++) {
+            if (strcmp(g_checks[i], CXAS_CHECK) == 0) continue;
+            if (only && !strstr(g_checks[i], only)) continue;
+            if (k++ % shards == shard - 1) one_check(cc, second, g_checks[i], 0);
+        }
+    }
+    snprintf(line, sizeof line,
+             "TOTAL shard=%d/%d found=%d in_shard=%d green=%d red_both=%d red_first_only=%d timeout=%d notrun=%d",
+             shard, shards, found, g_in_shard, g_green, g_red_both, g_red_first, g_timeout, g_notrun);
+    emit(line);
+    fclose(g_results);
+    return g_red_both || g_red_first || g_timeout ? 1 : 0;
+}
