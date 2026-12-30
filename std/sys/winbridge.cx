@@ -202,16 +202,23 @@ static int sy_win_dup2_os(int fd, int nfd) {
 }
 /* UCRT _pipe, binary, not inherited: 0, or -1 and errno */
 static int sy_win_pipe_os(int *fds) {
-    static void *fn_pipe, *fn_errno;
+    static unsigned long long cached_pipe, cached_errno;
+    unsigned long long fn_pipe, fn_errno;
+    fn_pipe = __sync_val_compare_and_swap(&cached_pipe, 0ULL, 0ULL);
+    fn_errno = __sync_val_compare_and_swap(&cached_errno, 0ULL, 0ULL);
     if (!fn_pipe) {
         void *crt = LoadLibraryA("api-ms-win-crt-stdio-l1-1-0.dll");
+        if (crt) fn_pipe = (unsigned long long)(uintptr_t)GetProcAddress(crt, "_pipe");
+        if (fn_pipe) (void)__sync_val_compare_and_swap(&cached_pipe, 0ULL, fn_pipe);
+    }
+    if (!fn_errno) {
         void *rt = LoadLibraryA("api-ms-win-crt-runtime-l1-1-0.dll");
-        if (crt) fn_pipe = GetProcAddress(crt, "_pipe");
-        if (rt) fn_errno = GetProcAddress(rt, "_errno");
+        if (rt) fn_errno = (unsigned long long)(uintptr_t)GetProcAddress(rt, "_errno");
+        if (fn_errno) (void)__sync_val_compare_and_swap(&cached_errno, 0ULL, fn_errno);
     }
     if (!fn_pipe || !fn_errno) { errno = ENOSYS; return -1; }
-    if ((int)sy_winsym_call4((unsigned long long)(uintptr_t)fn_pipe, (unsigned long long)(uintptr_t)fds, 65536, 0x8080, 0) == 0) return 0;
-    errno = *(int *)(uintptr_t)sy_winsym_call4((unsigned long long)(uintptr_t)fn_errno, 0, 0, 0, 0);
+    if ((int)sy_winsym_call4(fn_pipe, (unsigned long long)(uintptr_t)fds, 65536, 0x8080, 0) == 0) return 0;
+    errno = *(int *)(uintptr_t)sy_winsym_call4(fn_errno, 0, 0, 0, 0);
     return -1;
 }
 static char **sy_win_environ_os(void) {
@@ -262,10 +269,12 @@ static int syw_pty_n;
 /* One lock per slot, for writes to a non-blocking pipe and for close. It is not in the slot: clearing a slot must
    not release it, and a slot whose lock is held is not handed out again. */
 static int syw_slot_lk[SYW_PTY_MAX];
-static int syw_slot_free(int s) { return !syw_pty[s].used && __sync_bool_compare_and_swap(&syw_slot_lk[s], 0, 0); }
 static int syw_slot_try(int s) { return __sync_bool_compare_and_swap(&syw_slot_lk[s], 0, 1); }
 static void syw_slot_unlock(int s) { __sync_bool_compare_and_swap(&syw_slot_lk[s], 1, 0); }
+static int syw_tbl_lk;
 static unsigned syw_pty_seq;
+static U64 syw_fn_nqi;
+static int syw_load_state;   /* 0 unloaded, 1 loading, 2 loaded */
 /* kernel32 entry points, then advapi32 (1) and the UCRT (2) ones: syw_f[] in this order */
 static const char *const syw_fn[] = {"ReadFile", "WriteFile", "GetOverlappedResult", "CancelIoEx", "CloseHandle",
     "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole", "CreateNamedPipeW", "CreateFileW",
@@ -305,17 +314,27 @@ static U64 syw_f[27];
 #define syw_f_queue syw_f[26]
 
 static int syw_pty_load(void) {
-    void *lib[3];
-    int i;
-    if (syw_f[26]) return 1;
+    void *lib[3], *nt;
+    int i, st;
+    for (;;) {
+        st = __sync_val_compare_and_swap(&syw_load_state, 0, 0);
+        if (st == 2) return 1;
+        if (st == 0 && __sync_bool_compare_and_swap(&syw_load_state, 0, 1)) break;
+        while (__sync_val_compare_and_swap(&syw_load_state, 1, 1) == 1) {}
+    }
     lib[0] = sy_win_k32_os();
     lib[1] = LoadLibraryA("advapi32.dll");
     lib[2] = LoadLibraryA("api-ms-win-crt-stdio-l1-1-0.dll");
     for (i = 0; i < 27; i++) {
         const char *n = syw_fn[i];
         int l = *n < 3 ? *n++ : 0;
-        if (!lib[l] || !(syw_f[i] = (U64)(uintptr_t)GetProcAddress(lib[l], n))) return (int)(syw_f[22] = 0);
+        if (!lib[l] || !(syw_f[i] = (U64)(uintptr_t)GetProcAddress(lib[l], n))) {
+            __sync_bool_compare_and_swap(&syw_load_state, 1, 0);
+            return 0;
+        }
     }
+    if ((nt = LoadLibraryA("ntdll.dll"))) syw_fn_nqi = (U64)(uintptr_t)GetProcAddress(nt, "NtQueryInformationFile");
+    __sync_bool_compare_and_swap(&syw_load_state, 1, 2);
     return 1;
 }
 
@@ -327,6 +346,11 @@ static U64 syw_c(U64 fn, int n, U64 a0, U64 a1,
     a[8] = a[9] = a[10] = a[11] = 0;
     return sy_win_hostcall12_os(fn, a, n);
 }
+
+/* Serializes CRT fd allocation/close with slot publish/clear so a reused fd never sees a closing slot
+   and a concurrent writer never bypasses the slot while its fd is still open. */
+static void syw_tbl_lock(void) { while (!__sync_bool_compare_and_swap(&syw_tbl_lk, 0, 1)) syw_c(syw_f_sleep, 1, 0, 0, 0, 0, 0, 0, 0, 0); }
+static void syw_tbl_unlock(void) { __sync_bool_compare_and_swap(&syw_tbl_lk, 1, 0); }
 
 static int syw_err(unsigned int e) {
     if (e == 109 || e == 232) return -EPIPE;   /* broken pipe, pipe closing */
@@ -366,7 +390,20 @@ static int syw_pty_find(int fd) {
     return -1;
 }
 
-static int sy_win_pty_slot_os(int fd) { return syw_pty_n ? syw_pty_find(fd) : -1; }
+static int sy_win_pty_slot_os(int fd) {
+    return __sync_val_compare_and_swap(&syw_pty_n, 0, 0) ? syw_pty_find(fd) : -1;
+}
+
+static int syw_claim_slot(void) {
+    int s;
+    for (s = 0; s < SYW_PTY_MAX; s++) {
+        if (syw_pty[s].used) continue;
+        if (!syw_slot_try(s)) continue;
+        if (!syw_pty[s].used) return s;
+        syw_slot_unlock(s);
+    }
+    return -EMFILE;
+}
 
 static int sy_win_pty_open_os(int *master, char *name, int cap) {
     static const unsigned short sddl[] = {'D', ':', 'P', '(', 'A', ';', ';', 'G', 'A', ';', ';', ';', 'O', 'W', ')', 0};
@@ -380,21 +417,23 @@ static int sy_win_pty_open_os(int *master, char *name, int cap) {
     if (!syw_pty_load()) return -ENOSYS;
     for (s = n = 0; s < SYW_PTY_MAX; s++) if (SP.used && SP.kind == SYW_K_PTY) n++;
     if (n >= SYW_CONPTY_MAX) return -EMFILE;   /* 16 pseudo consoles; pipes take the other slots */
-    for (s = 0; s < SYW_PTY_MAX && !syw_slot_free(s); s++) {}
-    if (s == SYW_PTY_MAX) return -EMFILE;
+    if ((s = syw_claim_slot()) < 0) return s;
     n = 0;
     memcpy(nm, "conpty:", 7); n = 7;
     if (s >= 10) nm[n++] = (char)('0' + s / 10);
     nm[n++] = (char)('0' + s % 10);
     nm[n] = 0;
-    if (n >= cap) return -ERANGE;
-    if (!(syw_c(syw_f_sd, 4, (U64)sddl, 1, (U64)&sd, 0, 0, 0, 0, 0) & 0xFFFFFFFFULL))
-        return syw_err(GetLastError());
+    if (n >= cap) { syw_slot_unlock(s); return -ERANGE; }
+    if (!(syw_c(syw_f_sd, 4, (U64)sddl, 1, (U64)&sd, 0, 0, 0, 0, 0) & 0xFFFFFFFFULL)) {
+        r = syw_err(GetLastError());
+        syw_slot_unlock(s);
+        return r;
+    }
     memset(sa, 0, sizeof sa);
     *(unsigned int *)sa = 24U;
     memcpy(sa + 8, &sd, 8);
     pid = (unsigned)syw_c(syw_f_pid, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    seq = ++syw_pty_seq;
+    seq = __sync_add_and_fetch(&syw_pty_seq, 1);
     syw_pipe_name(wo, pid, seq, 'o');
     syw_pipe_name(wi, pid, seq, 'i');
     /* output: the pseudo console writes, we read (overlapped) */
@@ -417,7 +456,21 @@ static int sy_win_pty_open_os(int *master, char *name, int cap) {
     if (hpc) {
         ev_r = syw_c(syw_f_ce, 4, 0, 1, 0, 0, 0, 0, 0, 0);
         ev_w = syw_c(syw_f_ce, 4, 0, 1, 0, 0, 0, 0, 0, 0);
-        if (ev_r && ev_w) fd = (int)syw_c(syw_f_osf, 2, out_r, 0x8000ULL /* _O_BINARY */, 0, 0, 0, 0, 0, 0);
+        if (ev_r && ev_w) {
+            syw_tbl_lock();
+            fd = (int)syw_c(syw_f_osf, 2, out_r, 0x8000ULL /* _O_BINARY */, 0, 0, 0, 0, 0, 0);
+            if (fd >= 0) {
+                memset(&syw_pty[s], 0, sizeof syw_pty[s]);
+                SP.kind = SYW_K_PTY;
+                SP.fd = fd; SP.rows = 24; SP.cols = 80;
+                SP.hpc = hpc; SP.out_r = out_r; SP.in_w = in_w;
+                memcpy(SP.ov_r + 24, &ev_r, 8);
+                memcpy(SP.ov_w + 24, &ev_w, 8);
+                SP.used = 1;
+                __sync_fetch_and_add(&syw_pty_n, 1);
+            }
+            syw_tbl_unlock();
+        }
         if (fd < 0) r = -EMFILE;
     }
     if (fd < 0) {
@@ -426,15 +479,10 @@ static int sy_win_pty_open_os(int *master, char *name, int cap) {
         if (hpc) syw_c(syw_f_clpc, 1, hpc, 0, 0, 0, 0, 0, 0, 0);
         syw_close_h(ev_r);
         syw_close_h(ev_w);
+        syw_slot_unlock(s);
         return r;
     }
-    memset(&syw_pty[s], 0, sizeof syw_pty[s]);
-    SP.used = 1; SP.kind = SYW_K_PTY;
-    SP.fd = fd; SP.rows = 24; SP.cols = 80;
-    SP.hpc = hpc; SP.out_r = out_r; SP.in_w = in_w;
-    memcpy(SP.ov_r + 24, &ev_r, 8);
-    memcpy(SP.ov_w + 24, &ev_w, 8);
-    syw_pty_n++;
+    syw_slot_unlock(s);
     memcpy(name, nm, (size_t)n + 1);
     *master = fd;
     return 0;
@@ -471,7 +519,6 @@ static int syw_fifo_conv(int s) {
    original handle (a read end in out_r, a write end in in_w), which is not overlapped, so a read first
    asks PeekNamedPipe how much is there (a broken pipe is the end of file) and a write first asks the
    pipe how much room it has (NtQueryInformationFile, FilePipeLocalInformation: WriteQuotaAvailable). */
-static int syw_free_slot(void);
 static long syw_apipe_read(int s, void *buf, long n) {
     unsigned int avail = 0, got = 0, e;
     if (SP.nonblock) {
@@ -490,15 +537,13 @@ static long syw_apipe_read(int s, void *buf, long n) {
 }
 
 static long syw_apipe_write(int s, const void *buf, long n) {
-    static U64 fn_nqi;
     unsigned int put = 0;
     if (SP.nonblock) {
-        unsigned int iosb[4], info[10];
-        void *nt;
-        if (!fn_nqi && (nt = LoadLibraryA("ntdll.dll"))) fn_nqi = (U64)(uintptr_t)GetProcAddress(nt, "NtQueryInformationFile");
+        U64 iosb[2];
+        unsigned int info[10];
         memset(info, 0, sizeof info);
         /* the room left in the pipe; without the call the write blocks like a plain one */
-        if (fn_nqi && (syw_c(fn_nqi, 5, SP.in_w, (U64)iosb, (U64)info, sizeof info, 24ULL, 0, 0, 0) & 0xFFFFFFFFULL) == 0) {
+        if (syw_fn_nqi && (syw_c(syw_fn_nqi, 5, SP.in_w, (U64)iosb, (U64)info, sizeof info, 24ULL, 0, 0, 0) & 0xFFFFFFFFULL) == 0) {
             if (!info[7]) return -EAGAIN;
             if (n > (long)info[7]) n = (long)info[7];
         }
@@ -523,13 +568,15 @@ static int sy_win_apipe_nonblock_os(int fd, int on) {
     if (s == 1) return 0;
     if (s != 3) return -ENOSYS;
     if (!on) return 0;
-    if ((s = syw_free_slot()) < 0) return s;
+    if ((s = syw_claim_slot()) < 0) return s;
     /* only the read end of an anonymous pipe can be peeked (the write end is access denied) */
     rd = (int)(syw_c(syw_f_peek, 6, h, 0, 0, 0, (U64)&avail, 0, 0, 0) & 0xFFFFFFFFULL) || GetLastError() == 109;
     memset(&syw_pty[s], 0, sizeof syw_pty[s]);
-    SP.used = 1; SP.kind = SYW_K_APIPE; SP.fd = fd; SP.nonblock = 1;
+    SP.kind = SYW_K_APIPE; SP.fd = fd; SP.nonblock = 1;
     if (rd) SP.out_r = h; else SP.in_w = h;
-    syw_pty_n++;
+    SP.used = 1;
+    __sync_fetch_and_add(&syw_pty_n, 1);
+    syw_slot_unlock(s);
     return 0;
 }
 
@@ -643,8 +690,12 @@ static void syw_late_exit(void);
 static int syw_exit_state;                        /* 0 not registered, 1 being registered, 2 registered */
 
 static long syw_exit_arm(void) {
-    if (__sync_bool_compare_and_swap(&syw_exit_state, 2, 2)) return 0;
-    if (!__sync_bool_compare_and_swap(&syw_exit_state, 0, 1)) return -EAGAIN;
+    for (;;) {
+        int st = __sync_val_compare_and_swap(&syw_exit_state, 0, 0);
+        if (st == 2) return 0;
+        if (st == 0 && __sync_bool_compare_and_swap(&syw_exit_state, 0, 1)) break;
+        syw_c(syw_f_sleep, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
     if (atexit(syw_late_exit)) { __sync_bool_compare_and_swap(&syw_exit_state, 1, 0); return -ENOMEM; }
     __sync_bool_compare_and_swap(&syw_exit_state, 1, 2);
     return 0;
@@ -662,7 +713,7 @@ static long syw_pipe_write_kept(int s, int fd, const void *buf, long n) {
 static int syw_in_flight(const unsigned char *blk) {
     U64 st;
     memcpy(&st, blk, 8);
-    return st == 0x103;                           /* STATUS_PENDING */
+    return (st & 0xFFFFFFFFULL) == 0x103ULL;      /* STATUS_PENDING (low 32-bit NTSTATUS) */
 }
 
 /* Writes still in flight at close. The pipe stays open through a second handle, so the reader gets every byte and
@@ -783,9 +834,9 @@ static long sy_win_pty_write_os(int s, const void *buf, long n) {
 /* Close order: our input end, our output end (cancelling a read in flight), then
    ClosePseudoConsole, which then cannot block on unread output */
 static int sy_win_pty_close_os(int s) {
-    U64 ev;
+    U64 ev_r = 0, ev_w = 0, hpc = 0;
     unsigned int got = 0;
-    int r, r0 = 0, fd, k;
+    int r, r0 = 0, fd, k, is_pty;
     if (s < 0 || s >= SYW_PTY_MAX || !SP.used) return -EBADF;
     fd = SP.fd;
     for (k = 0; !syw_slot_try(s); k++) {          /* a writer holds it only while its write is started */
@@ -798,13 +849,11 @@ static int sy_win_pty_close_os(int s) {
         /* A reader that has already gone has ended the write, but its completion may not have arrived yet. Wait
            for it: a handed-over handle would keep the pipe's name alive after this close, and a connect made
            right after it would find a busy instance (-ETIMEDOUT) where there is none (-ENOENT). */
-        static U64 fn_nqi;
-        unsigned int iosb[4], info[10];
-        void *nt;
+        U64 iosb[2];
+        unsigned int info[10];
         int gone = 0;
-        if (!fn_nqi && (nt = LoadLibraryA("ntdll.dll"))) fn_nqi = (U64)(uintptr_t)GetProcAddress(nt, "NtQueryInformationFile");
         memset(info, 0, sizeof info);
-        if (fn_nqi && (syw_c(fn_nqi, 5, SP.in_w, (U64)iosb, (U64)info, sizeof info, 24ULL, 0, 0, 0) & 0xFFFFFFFFULL) == 0)
+        if (syw_fn_nqi && (syw_c(syw_fn_nqi, 5, SP.in_w, (U64)iosb, (U64)info, sizeof info, 24ULL, 0, 0, 0) & 0xFFFFFFFFULL) == 0)
             gone = info[8] == 1 || info[8] == 4;   /* NamedPipeState: disconnected, closing */
         if (gone || !syw_late_keep(s)) syw_wdone(s, 1);
     }
@@ -831,12 +880,20 @@ static int sy_win_pty_close_os(int s) {
             syw_c(syw_f_gor, 4, SP.out_r, (U64)SP.ov_r, (U64)&got, 1, 0, 0, 0, 0);
         }
     }
-    r = (int)syw_c(syw_f_close, 1, (U64)(unsigned)SP.fd, 0, 0, 0, 0, 0, 0, 0);
-    if (SP.kind == SYW_K_PTY) syw_c(syw_f_clpc, 1, SP.hpc, 0, 0, 0, 0, 0, 0, 0);
-    memcpy(&ev, SP.ov_r + 24, 8); syw_close_h(ev);
-    memcpy(&ev, SP.ov_w + 24, 8); syw_close_h(ev);
+    /* Close the CRT fd and clear the slot under syw_tbl_lk so no concurrent writer can bypass
+       the slot while fd is still open, and no opener reusing fd can match this closing slot. */
+    is_pty = SP.kind == SYW_K_PTY;
+    hpc = SP.hpc;
+    memcpy(&ev_r, SP.ov_r + 24, 8);
+    memcpy(&ev_w, SP.ov_w + 24, 8);
+    syw_tbl_lock();
+    r = (int)syw_c(syw_f_close, 1, (U64)(unsigned)fd, 0, 0, 0, 0, 0, 0, 0);
     memset(&syw_pty[s], 0, sizeof syw_pty[s]);
-    syw_pty_n--;
+    __sync_fetch_and_sub(&syw_pty_n, 1);
+    syw_tbl_unlock();
+    if (is_pty) syw_c(syw_f_clpc, 1, hpc, 0, 0, 0, 0, 0, 0, 0);
+    syw_close_h(ev_r);
+    syw_close_h(ev_w);
     syw_slot_unlock(s);
     return r != 0 ? -EIO : r0;
 }
@@ -946,27 +1003,29 @@ static int syw_listen_arm(int s) {
     }
 }
 
-static int syw_free_slot(void) {
-    int s;
-    for (s = 0; s < SYW_PTY_MAX && !syw_slot_free(s); s++) {}
-    return s == SYW_PTY_MAX ? -EMFILE : s;
-}
-
 /* A connection slot over pipe handle H (owned from now on): its fd, or -errno (H closed). */
 static int syw_pipe_slot(U64 h) {
-    int s = syw_free_slot(), fd;
+    int s = syw_claim_slot(), fd = -1;
     U64 ev_r, ev_w;
     if (s < 0) { syw_close_h(h); return s; }
     ev_r = syw_c(syw_f_ce, 4, 0, 1, 0, 0, 0, 0, 0, 0);
     ev_w = syw_c(syw_f_ce, 4, 0, 1, 0, 0, 0, 0, 0, 0);
-    fd = ev_r && ev_w ? (int)syw_c(syw_f_osf, 2, h, 0x8000ULL /* _O_BINARY */, 0, 0, 0, 0, 0, 0) : -1;
-    if (fd < 0) { syw_close_h(ev_r); syw_close_h(ev_w); syw_close_h(h); return -EMFILE; }
-    memset(&syw_pty[s], 0, sizeof syw_pty[s]);
-    SP.used = 1; SP.kind = SYW_K_PIPE; SP.fd = fd;
-    SP.out_r = h; SP.in_w = h;
-    memcpy(SP.ov_r + 24, &ev_r, 8);
-    memcpy(SP.ov_w + 24, &ev_w, 8);
-    syw_pty_n++;
+    if (ev_r && ev_w) {
+        syw_tbl_lock();
+        fd = (int)syw_c(syw_f_osf, 2, h, 0x8000ULL /* _O_BINARY */, 0, 0, 0, 0, 0, 0);
+        if (fd >= 0) {
+            memset(&syw_pty[s], 0, sizeof syw_pty[s]);
+            SP.kind = SYW_K_PIPE; SP.fd = fd;
+            SP.out_r = h; SP.in_w = h;
+            memcpy(SP.ov_r + 24, &ev_r, 8);
+            memcpy(SP.ov_w + 24, &ev_w, 8);
+            SP.used = 1;
+            __sync_fetch_and_add(&syw_pty_n, 1);
+        }
+        syw_tbl_unlock();
+    }
+    if (fd < 0) { syw_close_h(ev_r); syw_close_h(ev_w); syw_close_h(h); syw_slot_unlock(s); return -EMFILE; }
+    syw_slot_unlock(s);
     return fd;
 }
 
@@ -976,22 +1035,42 @@ static int syw_listen_new(const char *name, int first) {
     U64 ev, inst;
     if (!syw_pty_load()) return -ENOSYS;
     if (!(w = syw_wide(name, &err))) return err;
-    if ((s = syw_free_slot()) < 0) { free(w); return s; }
+    if ((s = syw_claim_slot()) < 0) { free(w); return s; }
     inst = syw_pipe_instance(w, first);
     if (inst == ~0ULL) {
         unsigned int e = GetLastError();
         free(w);
+        syw_slot_unlock(s);
         return e == 5 || e == 231 ? -EADDRINUSE : syw_err(e);   /* ACCESS_DENIED, PIPE_BUSY: taken */
     }
-    if (sy_win_pipe_os(pf) != 0) { syw_close_h(inst); free(w); return -EMFILE; }
+    ev = syw_c(syw_f_ce, 4, 0, 1, 0, 0, 0, 0, 0, 0);
+    if (!ev) { syw_close_h(inst); free(w); syw_slot_unlock(s); return -ENOMEM; }
+    memset(&syw_pty[s], 0, sizeof syw_pty[s]);
+    SP.kind = SYW_K_LISTEN; SP.inst = inst; SP.wname = w;
+    memcpy(SP.ov_r + 24, &ev, 8);
+    if ((r = syw_listen_arm(s)) < 0) {
+        memset(&syw_pty[s], 0, sizeof syw_pty[s]);
+        syw_close_h(inst); free(w); syw_close_h(ev);
+        syw_slot_unlock(s);
+        return r;
+    }
+    syw_tbl_lock();
+    if (sy_win_pipe_os(pf) != 0) {
+        syw_tbl_unlock();
+        syw_c(syw_f_cio, 2, inst, (U64)SP.ov_r, 0, 0, 0, 0, 0, 0);
+        { unsigned int got = 0; syw_c(syw_f_gor, 4, inst, (U64)SP.ov_r, (U64)&got, 1, 0, 0, 0, 0); }
+        memset(&syw_pty[s], 0, sizeof syw_pty[s]);
+        syw_close_h(inst); free(w); syw_close_h(ev);
+        syw_slot_unlock(s);
+        return -EMFILE;
+    }
     syw_c(syw_f_close, 1, (U64)(unsigned)pf[1], 0, 0, 0, 0, 0, 0, 0);
     fd = pf[0];
-    ev = syw_c(syw_f_ce, 4, 0, 1, 0, 0, 0, 0, 0, 0);
-    memset(&syw_pty[s], 0, sizeof syw_pty[s]);
-    SP.used = 1; SP.kind = SYW_K_LISTEN; SP.fd = fd; SP.inst = inst; SP.wname = w;
-    memcpy(SP.ov_r + 24, &ev, 8);
-    syw_pty_n++;
-    if (!ev || (r = syw_listen_arm(s)) < 0) { sy_win_pty_close_os(s); return ev ? r : -ENOMEM; }
+    SP.fd = fd;
+    SP.used = 1;
+    __sync_fetch_and_add(&syw_pty_n, 1);
+    syw_tbl_unlock();
+    syw_slot_unlock(s);
     return fd;
 }
 
