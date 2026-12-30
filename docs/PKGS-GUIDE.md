@@ -183,12 +183,11 @@ programs that own their socket loop. `pkgs/net/check-ws.cx` has a complete clien
 
 ## sqlite.amalg
 
-SQLite compiled into the program. The engine is a C file named on the command line, and the
-Tape backend is required:
+SQLite compiled into the program. The engine is a C file named on the command line:
 
 ```sh
-cx run --via-tape app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c
-cx build --via-tape app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c -o app
+cx run app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c
+cx build app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c -o app
 ```
 
 ```c
@@ -243,8 +242,8 @@ for the host. A program that drives `crypto.tls13` itself must pass the chain to
 - `col.map`: keys are copied; values are `long`. `col.graph`: `col_graph_topo` returns the node
   count or `-ELOOP`. Both allocate: call `col_map_free` / `col_graph_free`.
 - `cpu.feat`: test `cf_mask()` where a fast path would be called and keep the portable code.
-  `cf_limit(0)` forces the portable path (tests use it), `cf_limit(-1)` lifts the limit. Under
-  `--via-tape` on Linux the mask is 0. Background: [INSTRUCTION-UNITS.md](INSTRUCTION-UNITS.md).
+  `cf_limit(0)` forces the portable path (tests use it), `cf_limit(-1)` lifts the limit.
+  Background: [INSTRUCTION-UNITS.md](INSTRUCTION-UNITS.md).
 - `scan.bytes`: offsets or -1; reads nothing outside the span; the same results on the portable
   and the AVX2 path.
 - `jpeg.jpeg`: encoder only, baseline 4:4:4, pixels as `0x00RRGGBB`. Size the output with
