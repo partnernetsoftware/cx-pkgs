@@ -2,11 +2,21 @@
 
 A checker, written in cx, for the proof terms that Lean 4 exports. It reads
 the text export of a Lean library (one JSON object per line, export format
-3.1.0), rebuilds every declaration and accepts the file only when each
-definition and each theorem type-checks under the rules of Lean's type
-theory. It does not run Lean, does not read `.olean` files and does not use
-any code from Lean or from other checkers: the rules were taken from the
-published descriptions of the theory and written from them.
+3.1.0), or the compiled `.olean` files of Lean 4.37.1 directly, rebuilds every
+declaration and accepts the file only when each definition and each theorem
+type-checks under the rules of Lean's type theory. It does not run Lean and
+does not use any code from Lean or from other checkers: the rules were taken
+from the published descriptions of the theory and written from them.
+
+`.olean` input: `lean-check Init.olean [--lean-path DIR]` (also the
+`LEAN_PATH` environment variable) loads the file and the modules it imports,
+validates the files before using them, and prints the same verdict line as the
+text route. Measured on Linux x86_64 with cx 0.5.160: Init 62,454 declarations
+in 1 min 50 s; Std 103,111 in 2 min 52 s; Mathlib 758,648 declarations
+(537,346 theorems) accepted in about 69 minutes with 11.7 GB peak memory. The
+text route takes about 25 to 30 minutes and 5.4 to 7 GB for Mathlib, so the
+`.olean` route is currently slower and larger. Only Lean 4.37.1 files are
+accepted; any other version is refused with the version found.
 
 The point: a theorem that passes here has been checked by our own code, so a
 library written for Lean can be used as it is, without rewriting its proofs.
@@ -322,7 +332,7 @@ A whole library: `leanexport Init > Init.ndjson`.
 
 Plans only. None of these is implemented yet.
 
-1. Read Lean `.olean` files directly, with the same verdicts as the text export.
+1. (Done, see above.) Find out why the `.olean` route needs more time and memory than the text route.
 2. Build and check a small `.lean` file with cx alone.
 3. Build Lean `Init` and `Std` from source with cx.
 4. Build and check mathlib from source with cx.
