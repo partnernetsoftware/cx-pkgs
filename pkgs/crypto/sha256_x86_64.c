@@ -1,5 +1,7 @@
+#pragma cx module sha256_x86_64
+#pragma cx export cs_sha256_x86
 /* crypto/sha256_x86_64.c -- SHA-256 block compression with the x86 SHA instructions (SHA-NI).
-   Instruction unit: read by crypto/sha256.cx only (docs/INSTRUCTION-UNITS.md).  cs_sha256_x86 does the work
+   Instruction unit: used by crypto/sha256.cx only (docs/INSTRUCTION-UNITS.md).  cs_sha256_x86 does the work
    and returns 1 when cpu.feat's mask has CF_SHANI, CF_SSSE3 and CF_SSE41; otherwise, and on every other
    target, it returns 0 and crypto.sha256 runs its own cs_block.  check-hw-twin.cx compares the two on
    every length and at the edge of inaccessible memory.
@@ -12,6 +14,9 @@
    The routine keeps rbx, rdi, rsi and, on Windows, xmm6-xmm15 in the frame and puts them back.  The
    listing beside the bytes is the source. */
 #if defined(__x86_64__)
+/* cpu.feat feature bits (pkgs/cpu/feat.cx); repeated here so this unit compiles on its own */
+enum { CF_SSSE3 = 2, CF_SSE41 = 4, CF_SHANI = 512 };
+
 __attribute__((section(".text"))) static const unsigned char cs_sha256_ni_code[] = {
     0x48,0x89,0x59,0x30,                             /* mov QWORD PTR [rcx+0x30],rbx */
     0x48,0x89,0xcb,                                  /* mov rbx,rcx */
@@ -246,7 +251,7 @@ __attribute__((section(".text"))) static const unsigned char cs_sha256_ni_code[]
 };
 
 /* 1 when done with the instructions; 0 when FEAT (cpu.feat's mask) lacks them, and the caller runs its own code */
-static int cs_sha256_x86(long feat, unsigned state[8], const unsigned char *data, long nblocks, const unsigned *k) {
+int cs_sha256_x86(long feat, unsigned state[8], const unsigned char *data, long nblocks, const unsigned *k) {
     struct { unsigned *state; const unsigned char *data; long nblocks; const unsigned *k; long a4; long win, rbx, rdi, rsi, pad; unsigned char xmm[160]; } f;
     if ((feat & (CF_SHANI | CF_SSSE3 | CF_SSE41)) != (CF_SHANI | CF_SSSE3 | CF_SSE41)) return 0;
     f.state = state; f.data = data; f.nblocks = nblocks; f.k = k; f.a4 = 0;
@@ -260,7 +265,7 @@ static int cs_sha256_x86(long feat, unsigned state[8], const unsigned char *data
     return 1;
 }
 #else
-static int cs_sha256_x86(long feat, unsigned state[8], const unsigned char *data, long nblocks, const unsigned *k) {
+int cs_sha256_x86(long feat, unsigned state[8], const unsigned char *data, long nblocks, const unsigned *k) {
     (void)feat; (void)state; (void)data; (void)nblocks; (void)k;
     return 0;
 }

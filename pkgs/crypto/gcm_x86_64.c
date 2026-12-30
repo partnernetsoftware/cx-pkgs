@@ -1,5 +1,8 @@
+#pragma cx module gcm_x86_64
+#pragma cx export cs_gcm_clmul_have
+#pragma cx export cs_gcm_clmul
 /* crypto/gcm_x86_64.c -- GHASH with the x86 carry-less multiply (PCLMULQDQ).
-   Instruction unit: read by crypto/gcm.cx only (docs/INSTRUCTION-UNITS.md).  cs_gcm_clmul does the work and
+   Instruction unit: used by crypto/gcm.cx only (docs/INSTRUCTION-UNITS.md).  cs_gcm_clmul does the work and
    returns 1 when cpu.feat's mask has CF_PCLMUL, CF_SSSE3 and CF_SSE41; otherwise, and on every other
    target, it returns 0 and crypto.gcm runs its own bitwise multiply.  check-hw-twin.cx compares the two.
 
@@ -9,6 +12,9 @@
    serves both x86_64 conventions: a frame (arguments, Windows flag, room to keep rbx, rdi, rsi and
    xmm6-xmm15) arrives in rcx, as the first argument on Windows and the fourth elsewhere. */
 #if defined(__x86_64__)
+/* cpu.feat feature bits (pkgs/cpu/feat.cx); repeated here so this unit compiles on its own */
+enum { CF_SSSE3 = 2, CF_SSE41 = 4, CF_PCLMUL = 16 };
+
 __attribute__((section(".text"))) static const unsigned char cs_gcm_clmul_code[] = {
     0x48,0x89,0x59,0x30,                             /* mov QWORD PTR [rcx+0x30],rbx */
     0x48,0x89,0xcb,                                  /* mov rbx,rcx */
@@ -120,11 +126,11 @@ __attribute__((section(".text"))) static const unsigned char cs_gcm_clmul_code[]
 };
 
 /* 1 when FEAT (cpu.feat's mask) has what the routine needs */
-static int cs_gcm_clmul_have(long feat) {
+int cs_gcm_clmul_have(long feat) {
     return (feat & (CF_PCLMUL | CF_SSSE3 | CF_SSE41)) == (CF_PCLMUL | CF_SSSE3 | CF_SSE41);
 }
 
-static int cs_gcm_clmul(long feat, unsigned char *y, const unsigned char *h, const unsigned char *data, long nblocks) {
+int cs_gcm_clmul(long feat, unsigned char *y, const unsigned char *h, const unsigned char *data, long nblocks) {
     struct { unsigned char *y; const unsigned char *h; const unsigned char *data; long nblocks; long a4; long win, rbx, rdi, rsi, pad; unsigned char xmm[160]; } f;
     if (!cs_gcm_clmul_have(feat)) return 0;
     f.y = y; f.h = h; f.data = data; f.nblocks = nblocks; f.a4 = 0;
@@ -138,11 +144,11 @@ static int cs_gcm_clmul(long feat, unsigned char *y, const unsigned char *h, con
     return 1;
 }
 #else
-static int cs_gcm_clmul_have(long feat) {
+int cs_gcm_clmul_have(long feat) {
     (void)feat;
     return 0;
 }
-static int cs_gcm_clmul(long feat, unsigned char *y, const unsigned char *h, const unsigned char *data, long nblocks) {
+int cs_gcm_clmul(long feat, unsigned char *y, const unsigned char *h, const unsigned char *data, long nblocks) {
     (void)feat; (void)y; (void)h; (void)data; (void)nblocks;
     return 0;
 }
