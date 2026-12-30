@@ -135,7 +135,9 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
   also saves the virtio-gpu (monitors, scanouts, cursor, every resource with its pixels);
   restore it with the same `--gpu N` and `--fb WxH` (a different device list is refused).
 - The live picture for people is VNC / the browser viewer (`--vnc`, `--web`). Programs that
-  want every change as it happens use the agent stream (section 8).
+  want every change as it happens use the agent stream (section 8). A viewer started without
+  `--vnc-password` gives full keyboard and pointer control to any local program that can reach
+  the port (a web page cannot: browsers name their Origin, and another site's is refused).
 - Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
 - The arm64 firmware machine (`cxemu fw --arch arm64 --firmware AAVMF_CODE.fd --nvme DISK --mcp
   [--serial-log FILE]`, for Windows 11 arm64 and Linux arm64 on HVF, KVM or the soft CPU) serves
