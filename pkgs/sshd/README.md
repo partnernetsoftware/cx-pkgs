@@ -86,6 +86,7 @@ by `cxsshd passwd` (`sshd.pass`).
   addition to `publickey` (or alone if no keys exist).
 - Guessing defence: non-blocking per-connection delay after each failure (`pass_fail_delay_ms`,
   default 1000 ms), per-connection attempt cap (`pass_max_tries`, default 3), per-source rate limit
-  grouped by IPv4 `/32` and IPv6 `/64` (`pass_rate_max` = 10 failures per 5 min locks password auth
-  for 5 min while leaving public-key login working), constant-time username and hash comparison,
-  scrypt always executed regardless of username or length validity, and no password in logs or errors.
+  keyed on the full canonical 16-byte address (IPv4 `/32` and IPv6 `/128`; `pass_rate_max` = 10
+  failures per 5 min locks password auth for 5 min while leaving public-key login working),
+  constant-time username and hash comparison, scrypt always executed regardless of username or length
+  validity, and no password in logs or errors.
