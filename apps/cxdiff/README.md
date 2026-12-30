@@ -94,7 +94,8 @@ Where the standard leaves a choice:
   - A directory and a regular file: `File X is a directory while file Y is a regular file` (or the reverse), counted as a difference.
   - Block and character special files, FIFOs and sockets are never opened: `File X and file Y are not compared (special file)`. This does not change the exit status.
 - **Symbolic links** in a directory are followed (the standard says nothing about them): a link to a file is compared as that file, and with `-r` a link to a directory is entered. Each directory entered is checked against its ancestors on the same side by device and inode. A directory that is its own ancestor is reported, `PATH: directory loop: an ancestor of itself`, and skipped, and the exit status becomes 2 (the standard asks for a diagnostic and a recovered position).
-- **One operand a directory:** the other operand is compared with the file of the same last name inside it. Standard input cannot be compared with a directory.
+- **One operand a directory:** the other operand is compared with the file of the same last name inside it. When they differ, the output starts with `diff OPTIONS PATH1 PATH2` using the paths compared. Standard input cannot be compared with a directory.
+- **File operands** must be regular files or `-` for standard input. A special file supplied directly or found as the same-named file in a directory is refused with `PATH: not a regular file` and exit status 2.
 - **Paths** are written relative to the operands as given (`d1/` gives `d1/a`).
 
 ## Limits
@@ -118,13 +119,13 @@ is about 40 bytes per line, beside the files' bytes.
 ## Verification
 
 `cx apps/cxdiff/tests/check-cxdiff.cx --` (offline) with `check-cxdiff-random.cx` and
-`check-cxdiff-random2.cx` beside it, 155 checks in all. The two others run the random pairs of
+`check-cxdiff-random2.cx` beside it. The two others run the random pairs of
 that same program (it takes `CXDIFF_CHECK_PART=random`, `random2` or `all`): the pairs start
 `cxdiff` 2,030 times, and where starting a process is slow the three parts need a time limit
 each.
-- **Table:** 107 cases built from the standard's text, covering every format, `-b`, ranges and context merging, missing newlines, lone `.` lines, directories, standard input, errors and option syntax.
+- **Table:** 108 cases built from the standard's text, covering every format, `-b`, ranges and context merging, missing newlines, lone `.` lines, directories, standard input, errors and option syntax.
 - **Replay:** 290 random pairs of files (three generators, fixed seeds). The output in each of seven formats (default, `-u`, `-c`, `-e`, `-f`, `-U0`, `-C1`) is applied to file1 by appliers written in the suite, and must give file2. The default format must change exactly n + m - 2*LCS lines, with the LCS from a quadratic table in the suite.
-- **Links, special files and binary files:** links followed, a link loop reported, a FIFO not opened, NUL files.
+- **Links, special files and binary files:** links followed, a link loop reported, FIFOs skipped in directory pairs and refused as file operands, NUL files.
 - **Limits:** one past each limit is an error; the line and depth limits are also run at the boundary. The 1 GiB file is sparse and the run gets 512 MiB of address space, so the file must be refused by its size, unread.
 - **Exact search past D = 256:** a 600-line block moved in 2000 lines (every third line `}`) must give exactly 1200 changed lines, as GNU `diff --minimal` does; a search that cut at D = 256 gives 2132.
 - **Work budget:** 40000 lines against the same lines reversed (an exact search would take 1.6 * 10^9 diagonal steps).
