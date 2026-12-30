@@ -193,6 +193,8 @@ typedef struct {
     int pass_enabled;
     sshd_rate_t pass_rate;
     int pass_checks;
+    int pass_budget;
+    int pass_rr;
 } sshd_t;
 
 /* bytes of the UTF-8 character at S, 0 when S does not start a well-formed one */
@@ -1218,7 +1220,7 @@ static int conn_on_login(sshd_t *d, sshd_conn_t *c) {
     return 0;
 }
 
-static void conn_service(sshd_t *d, sshd_conn_t *c, int *pass_budget) {
+static void conn_service(sshd_t *d, sshd_conn_t *c) {
     unsigned lid, i;
     char type[32];
     int want;
@@ -1236,20 +1238,17 @@ static void conn_service(sshd_t *d, sshd_conn_t *c, int *pass_budget) {
         if (c->sess[i].used) pump_session(d, c, &c->sess[i]);
     }
     for (i = 0; i < SSHD_MAX_FWD; i++) if (c->fwd[i].used) fwd_pump(d, c, &c->fwd[i]);
-    /* bytes held back while a channel was full or during an auth delay: flush prior replies first */
-    if (c->ssh.rx_len > 0 && !c->ssh.closed && !c->ssh.rx_paused) {
-        int defer = !c->ssh.authed && c->pass_allowed && c->ssh.state == PX_SSH_ST_USERAUTH && *pass_budget <= 0;
-        if (!defer) {
-            int was = c->ssh.authed, before_pc = d->pass_checks;
-            long before_rx = c->ssh.rx_len;
-            if (!was) conn_flush(c);
-            px_ssh_feed(&c->ssh, 0, 0);
-            c->auth_rx_pending = (!c->ssh.authed && c->ssh.rx_len > 0 && c->ssh.rx_len < before_rx);
-            if (d->pass_checks > before_pc && *pass_budget > 0) (*pass_budget)--;
-            if (!was && c->ssh.authed && conn_on_login(d, c)) return;
-            if (!c->ssh.authed && c->auth_hold_until > 0 && sy_now_ms() < c->auth_hold_until) return;
-            logged = c->ssh.authed;
-        }
+    /* bytes held back while a channel was full or during an auth delay/deferral: flush prior replies first */
+    if (c->ssh.rx_len > 0 && !c->ssh.closed && !c->ssh.rx_paused &&
+        !(c->ssh.auth.pass_deferred && d->pass_budget <= 0)) {
+        int was = c->ssh.authed;
+        long before_rx = c->ssh.rx_len;
+        if (!was) conn_flush(c);
+        px_ssh_feed(&c->ssh, 0, 0);
+        c->auth_rx_pending = (!c->ssh.authed && c->ssh.rx_len > 0 && c->ssh.rx_len < before_rx);
+        if (!was && c->ssh.authed && conn_on_login(d, c)) return;
+        if (!c->ssh.authed && c->auth_hold_until > 0 && sy_now_ms() < c->auth_hold_until) return;
+        logged = c->ssh.authed;
     }
     /* a session channel closed by the peer before any request */
     if (logged && !c->ssh.closed) {
@@ -1425,6 +1424,7 @@ static void accept_conn(sshd_t *d) {
         c->owner = d;
         cfg.pass_check = sshd_pass_hook;
         cfg.pass_ctx = c;
+        cfg.pass_budget = &d->pass_budget;
     }
     if (px_ssh_init(&c->ssh, &cfg) != 0) { cs_ct_wipe(&cfg, (long)sizeof cfg); conn_drop(d, c); return; }
     cs_ct_wipe(&cfg, (long)sizeof cfg);
@@ -1464,9 +1464,10 @@ static int poll_outputs(sshd_t *d, sy_pollfd_t *pf, int n) {
 int sshd_step(sshd_t *d, long ms) {
     sy_pollfd_t pf[SSHD_MAX_CONNS + 1 + SSHD_POLL_OUT];
     int idx[SSHD_MAX_CONNS + 1];
-    int n = 0, i, live = 0, active = 0, np, pass_budget = 1;
+    int n = 0, i, k, live = 0, active = 0, np;
     long now;
     if (!d->conns) return -EINVAL;   /* never opened, or already closed */
+    d->pass_budget = 1;
     reap_loose(d);
     now = sy_now_ms();
     pf[n].fd = d->lfd; pf[n].events = SY_POLLIN; pf[n].revents = 0; idx[n] = -1; n++;
@@ -1489,7 +1490,7 @@ int sshd_step(sshd_t *d, long ms) {
             if (rem < ms) ms = rem;
             pf[n].events = 0;
         } else {
-            if (c->auth_rx_pending && !c->ssh.rx_paused) ms = 0;
+            if ((c->auth_rx_pending || c->ssh.auth.pass_deferred) && !c->ssh.rx_paused) ms = 0;
             pf[n].events = px_ssh_can_read_wire(&c->ssh) ? SY_POLLIN : 0;
             if (c->tx_off < c->tx_len || c->ssh.tx_len > 0) pf[n].events |= SY_POLLOUT;
         }
@@ -1504,6 +1505,34 @@ int sshd_step(sshd_t *d, long ms) {
     sy_poll(pf, np, ms);
     now = sy_now_ms();
     if (pf[0].revents & SY_POLLIN) accept_conn(d);
+    /* Serve previously budget-deferred auth packets first in round-robin order so none starve */
+    for (k = 0; k < SSHD_MAX_CONNS && d->pass_budget > 0; k++) {
+        int slot = (d->pass_rr + k) % SSHD_MAX_CONNS;
+        sshd_conn_t *c = &d->conns[slot];
+        if (!c->used || !c->ssh_up || c->ssh.closed || c->ssh.authed) continue;
+        if (!c->ssh.auth.pass_deferred || c->ssh.rx_len <= 0 || c->ssh.rx_paused) continue;
+        if (c->auth_hold_until > 0 && now < c->auth_hold_until) continue;
+        if (c->auth_hold_until > 0 && now >= c->auth_hold_until) {
+            c->auth_hold_until = 0;
+            conn_flush(c);
+            if (c->ssh.closed) { conn_drop(d, c); continue; }
+        }
+        {
+            int was = c->ssh.authed;
+            long before_rx = c->ssh.rx_len;
+            conn_flush(c);
+            {
+                int fr = px_ssh_feed(&c->ssh, 0, 0);
+                c->auth_rx_pending = (!c->ssh.authed && c->ssh.rx_len > 0 && c->ssh.rx_len < before_rx);
+                d->pass_rr = (slot + 1) % SSHD_MAX_CONNS;
+                if (!was && c->ssh.authed && conn_on_login(d, c)) continue;
+                if (fr < 0 && c->ssh.closed) {
+                    if (!c->ssh.authed && c->auth_hold_until > 0 && sy_now_ms() < c->auth_hold_until) continue;
+                    conn_flush(c); conn_drop(d, c); continue;
+                }
+            }
+        }
+    }
     for (i = 1; i < n; i++) {
         sshd_conn_t *c = &d->conns[idx[i]];
         if (!c->used) continue;
@@ -1521,21 +1550,31 @@ int sshd_step(sshd_t *d, long ms) {
             continue;
         }
         if ((pf[i].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) && px_ssh_can_read_wire(&c->ssh)) {
-            if (!c->ssh.authed && c->pass_allowed && c->ssh.state == PX_SSH_ST_USERAUTH && pass_budget <= 0) continue;
-            long r = sy_recv(c->fd, c->rxb, (long)sizeof c->rxb);
-            if (r == 0 || (r < 0 && r != -EAGAIN && r != -EINTR)) { conn_drop(d, c); continue; }
-            if (r > 0) {
-                int was = c->ssh.authed, before_pc = d->pass_checks;
-                long before_rx = c->ssh.rx_len;
-                c->last_rx = sy_now_ms();
-                c->unanswered = 0;
-                int fr = px_ssh_feed(&c->ssh, c->rxb, r);
-                c->auth_rx_pending = (!c->ssh.authed && c->ssh.rx_len > 0 && c->ssh.rx_len < before_rx + r);
-                if (d->pass_checks > before_pc && pass_budget > 0) pass_budget--;
-                if (!was && c->ssh.authed && conn_on_login(d, c)) continue;
-                if (fr < 0 && c->ssh.closed) {
-                    if (!c->ssh.authed && c->auth_hold_until > 0 && sy_now_ms() < c->auth_hold_until) continue;
-                    conn_flush(c); conn_drop(d, c); continue;
+            if (c->ssh.auth.pass_deferred && d->pass_budget <= 0) {
+                if (pf[i].revents & (SY_POLLHUP | SY_POLLERR)) conn_drop(d, c);
+                continue;
+            }
+            {
+                long want = (long)sizeof c->rxb;
+                long room = PX_SSH_RX_CAP - c->ssh.rx_len;
+                long r;
+                if (want > room) want = room;
+                r = sy_recv(c->fd, c->rxb, want);
+                if (r == 0 || (r < 0 && r != -EAGAIN && r != -EINTR)) { conn_drop(d, c); continue; }
+                if (r > 0) {
+                    int was = c->ssh.authed;
+                    long before_rx = c->ssh.rx_len;
+                    c->last_rx = sy_now_ms();
+                    c->unanswered = 0;
+                    {
+                        int fr = px_ssh_feed(&c->ssh, c->rxb, r);
+                        c->auth_rx_pending = (!c->ssh.authed && c->ssh.rx_len > 0 && c->ssh.rx_len < before_rx + r);
+                        if (!was && c->ssh.authed && conn_on_login(d, c)) continue;
+                        if (fr < 0 && c->ssh.closed) {
+                            if (!c->ssh.authed && c->auth_hold_until > 0 && sy_now_ms() < c->auth_hold_until) continue;
+                            conn_flush(c); conn_drop(d, c); continue;
+                        }
+                    }
                 }
             }
         }
@@ -1552,7 +1591,7 @@ int sshd_step(sshd_t *d, long ms) {
         }
         if (c->ssh.closed) { conn_flush(c); conn_drop(d, c); continue; }
         if (d->cfg.keepalive_ms > 0 && c->ssh.authed && keepalive(d, c, now)) continue;
-        conn_service(d, c, &pass_budget);
+        conn_service(d, c);
         if (!c->used) continue;
         if (c->ssh.closed) {
             if (!c->ssh.authed && c->auth_hold_until > 0 && sy_now_ms() < c->auth_hold_until) continue;

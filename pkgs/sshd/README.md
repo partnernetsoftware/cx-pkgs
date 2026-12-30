@@ -88,5 +88,10 @@ by `cxsshd passwd` (`sshd.pass`).
   default 1000 ms), per-connection attempt cap (`pass_max_tries`, default 3), per-source rate limit
   keyed on the full canonical 16-byte address (IPv4 `/32` and IPv6 `/128`; `pass_rate_max` = 10
   failures per 5 min locks password auth for 5 min while leaving public-key login working),
-  constant-time username and hash comparison, scrypt always executed regardless of username or length
-  validity, and no password in logs or errors.
+  authoritative one-scrypt-per-step budget across all connections (deferring excess verifier packets
+  in `rx_wire` without dropping input), constant-time username and hash comparison, scrypt always
+  executed regardless of username or length validity, and no password in logs or errors.
+- Rate-table saturation: the 64-entry rate table evicts unused slots first, then unblocked
+  expired-window slots, then unblocked LRU slots. If all 64 slots hold active live blocks, live
+  blocks are never evicted; instead an aggregate password-auth lockout is applied until the earliest
+  active block expires (public-key login remains unaffected).
