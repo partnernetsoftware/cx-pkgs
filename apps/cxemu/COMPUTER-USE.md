@@ -135,7 +135,9 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
   also saves the virtio-gpu (monitors, scanouts, cursor, every resource with its pixels);
   restore it with the same `--gpu N` and `--fb WxH` (a different device list is refused).
 - The live picture for people is VNC / the browser viewer (`--vnc`, `--web`). Programs that
-  want every change as it happens use the agent stream (section 8).
+  want every change as it happens use the agent stream (section 8). A viewer started without
+  `--vnc-password` gives full keyboard and pointer control to any local program that can reach
+  the port (a web page cannot: browsers name their Origin, and another site's is refused).
 - Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
 - The arm64 firmware machine (`cxemu fw --arch arm64 --firmware AAVMF_CODE.fd --nvme DISK --mcp
   [--serial-log FILE]`, for Windows 11 arm64 and Linux arm64 on HVF, KVM or the soft CPU) serves
@@ -148,6 +150,11 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
   tar image, `--nvme-ro`) and start programs by typing into the guest. `--no-usb` leaves the
   controller out. Unverified on Windows arm64 at the time of writing: whether Windows takes the
   controller on INTx here (the machine has no MSI controller).
+  With `--gpu WxH` the screen is a virtio-gpu output instead (also what `screenshot` shows); `--vblk IMG` and
+  `--virtio-net` give guests without NVMe or USB network drivers virtio disks and a virtio network adapter.
+  `--touch` turns the pointer into a one-finger touch screen for Android guests: `click` is a tap and a
+  drag is a swipe; the wheel and the other buttons are not sent.
+  `--web PORT` shows the live screen in a browser with keyboard and pointer (`--vnc PORT` for a VNC viewer).
 - macOS guests (`cxemu macos mcp`, AX accessibility in `guest/qax.cx`) follow the same schema;
   their MCP server (`cqmac.cx`) has the same v2 tools. Differences: shortcuts use `cmd`
   (`cmd+v`, `cmd+space`); `type` method unicode posts CGEvent Unicode key events from the agent

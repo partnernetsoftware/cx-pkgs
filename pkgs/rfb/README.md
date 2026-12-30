@@ -42,8 +42,15 @@ The server finds changes itself (16x16 tiles against a shadow copy, at most ever
 `min_interval_ms` while a viewer waits); `rfb_damage` hints a region. A viewer gets the next update
 only after the previous one has left the socket, so a slow link gets fewer, larger updates and the
 machine never waits. Bind defaults to 127.0.0.1. VNC Authentication is DES with an 8-byte password:
-for loopback or a trusted LAN; use a tunnel beyond that. Without a password the web port refuses a
-WebSocket from a page whose Origin differs from its Host.
+for loopback or a trusted LAN; use a tunnel beyond that.
+
+The web port refuses a WebSocket from a page whose Origin differs from its Host, so a proxy in front
+must pass Host through unchanged. Against DNS rebinding a browser's Host is checked too: with the
+default loopback bind it must be a loopback address or `localhost`, also with a password; with another
+bind it must be an IP address or `localhost`, or any name when there is a password. After five wrong
+passwords in a row the server looks at one attempt every five seconds until the right one comes. The
+page cannot be put in a frame. A client that stops reading gets no further updates, and is dropped
+when its other replies (acknowledgements, pongs, clipboard) pile up past 4 MiB.
 
 ## Checks
 

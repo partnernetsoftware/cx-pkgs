@@ -1,0 +1,315 @@
+#pragma cx module vpci
+/* pkgs/vm/vpci.cx -- virtio 1.x over PCI: puts a vm.virtio device model on a vm.pci bus (vm.vpci).
+ * Pure .cx.
+ *
+ * The transport stock guest images expect: UEFI firmware (EDK2 Virtio10Dxe), Linux and Android
+ * (virtio_pci) find virtio disks, network adapters and displays as PCI functions. The device
+ * models (vm.vblk, vm.vnet, vm.vgpu, vm.vinput, ...) are the ones the MMIO transport uses; only
+ * the registers in front of them differ.
+ *
+ * Implements OASIS VIRTIO 1.2 section 4.1 (Virtio Over PCI Bus), non-transitional devices only:
+ * vendor 0x1af4, device 0x1040 + the virtio device id, revision 1. BAR0 (64-bit memory, 32 KiB)
+ * holds the common configuration (0x0000), the ISR status (0x1000, cleared by reading), the
+ * device configuration (0x2000), one notification address per queue (0x3000, 4 bytes apart), the
+ * MSI-X table (0x4000) and its pending bits (0x5000); vendor capabilities name the first four.
+ * Interrupts: MSI-X when the guest enables it (one vector per queue plus one for configuration
+ * changes; a masked vector is remembered and sent on unmask), else the INTx pin, held while the
+ * ISR status is not 0. Not implemented: the PCI configuration access capability (4.1.4.9, for
+ * firmware that cannot map a BAR), legacy I/O registers, shared memory regions, queue reset.
+ * Written from the specification and the PCI MSI-X ECN; no QEMU code (cxemu plan 7.5).
+ *
+ *   int  vpc_init(vpc_dev *p, vio_dev *v)    wrap V (already set up by its model): resets V and builds
+ *                                            the PCI function p->pci; 0 or -EINVAL. Also the power-on
+ *                                            state for a machine that is created anew around V
+ * Then set p->ud, p->intx (drive the INTx line), p->msi (send a message; leave it 0 when the
+ * machine has no message frame), optionally p->msi_ok (may this message be sent? < 0 leaves it pending), V's ud and mem (guest
+ * memory), and put p->pci on the bus. V->irq is not used. The function's snapshot (pci_bus_snap)
+ * holds the transport, V and its model (vio_snap).
+ */
+#pragma cx use vm.pci
+#pragma cx use vm.virtio
+
+enum {
+    VPC_NVEC = VIO_MAXQ + 1, VPC_BAR_SIZE = 0x8000,
+    VPC_ISR = 0x1000, VPC_CFG = 0x2000, VPC_NOTIFY = 0x3000, VPC_TABLE = 0x4000, VPC_PBA = 0x5000,
+    VPC_NO_VECTOR = 0xffff
+};
+
+typedef struct vpc_dev {
+    pci_dev pci;
+    vio_dev *v;
+    uint16_t cfg_vec, q_vec[VIO_MAXQ];     /* MSI-X vectors, VPC_NO_VECTOR = none */
+    unsigned char msix[VPC_NVEC * 16];
+    uint32_t msix_pending;                 /* one bit per vector */
+    int intx_level;
+    long msgs;                             /* messages sent */
+    void *ud;
+    void (*intx)(void *ud, int level);
+    void (*msi)(void *ud, uint64_t addr, uint32_t data);
+    int (*msi_ok)(void *ud, uint64_t addr, uint32_t data);
+} vpc_dev;
+
+static uint32_t vpc_r32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void vpc_w32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+/* ---- interrupts ---- */
+
+/* MSI-X is in use: enabled by the guest, and the machine can send messages (else INTx stays) */
+static int vpc_msix_on(const vpc_dev *p) { return p->msi && pci_msix_enabled(&p->pci); }
+
+/* send what is pending and allowed (MSI-X), and bring the INTx pin to its level */
+static void vpc_irq_update(vpc_dev *p) {
+    int level = 0, i;
+    if (vpc_msix_on(p)) {
+        if (!pci_msix_masked(&p->pci)) {
+            for (i = 0; i < VPC_NVEC; i++) {
+                unsigned char *e = p->msix + i * 16;
+                uint64_t at;
+                if (!(p->msix_pending & (1u << i)) || (e[12] & 1)) continue;
+                /* refused (no frame, or an address the guest got wrong): it stays pending for the next try */
+                at = (uint64_t)vpc_r32(e) | ((uint64_t)vpc_r32(e + 4) << 32);
+                if (p->msi_ok && p->msi_ok(p->ud, at, vpc_r32(e + 8)) < 0) continue;
+                p->msix_pending &= ~(1u << i);
+                p->msgs++;
+                p->msi(p->ud, at, vpc_r32(e + 8));
+            }
+        }
+    } else if (!pci_intx_off(&p->pci)) {
+        level = p->v->isr != 0;
+    }
+    if (level != p->intx_level) {
+        p->intx_level = level;
+        if (p->intx) p->intx(p->ud, level);
+    }
+}
+
+/* the device model's interrupt: queue Q used a buffer, VIO_IRQ_CONFIG, or VIO_IRQ_LEVEL (isr changed) */
+static void vpc_event(vio_dev *v, int q) {
+    vpc_dev *p = (vpc_dev *)v->tp;
+    if (vpc_msix_on(p) && q != VIO_IRQ_LEVEL) {
+        int vec = q == VIO_IRQ_CONFIG ? p->cfg_vec : q >= 0 && q < VIO_MAXQ ? p->q_vec[q] : VPC_NO_VECTOR;
+        if (vec < VPC_NVEC) p->msix_pending |= 1u << vec;
+    }
+    vpc_irq_update(p);
+}
+
+/* ---- registers ---- */
+
+/* the common configuration structure (4.1.4.3) as the driver reads it now */
+static void vpc_common(vpc_dev *p, unsigned char *c) {
+    vio_dev *v = p->v;
+    int qi = v->qsel < (uint32_t)v->nq ? (int)v->qsel : -1;
+    memset(c, 0, 0x40);
+    vpc_w32(c, v->dev_sel);
+    vpc_w32(c + 0x04, vio_mmio_read(v, 0x010, 4)); /* device_feature */
+    vpc_w32(c + 0x08, v->drv_sel);
+    vpc_w32(c + 0x0c, v->drv_sel == 0 ? (uint32_t)v->driver_features : v->drv_sel == 1 ? (uint32_t)(v->driver_features >> 32) : 0);
+    vpc_w32(c + 0x10, (uint32_t)p->cfg_vec | ((uint32_t)v->nq << 16)); /* config_msix_vector, num_queues */
+    c[0x14] = (unsigned char)v->status;
+    c[0x15] = (unsigned char)v->cfg_gen;
+    c[0x16] = (unsigned char)v->qsel;
+    c[0x17] = (unsigned char)(v->qsel >> 8);
+    if (qi < 0) {
+        c[0x1a] = c[0x1b] = 0xff; /* no such queue: size 0, no vector */
+        return;
+    }
+    vpc_w32(c + 0x18, (v->q[qi].num ? v->q[qi].num : (uint32_t)VIO_QMAX) | ((uint32_t)p->q_vec[qi] << 16));
+    vpc_w32(c + 0x1c, v->q[qi].ready | ((uint32_t)qi << 16)); /* queue_enable, queue_notify_off */
+    vpc_w32(c + 0x20, (uint32_t)v->q[qi].desc);
+    vpc_w32(c + 0x24, (uint32_t)(v->q[qi].desc >> 32));
+    vpc_w32(c + 0x28, (uint32_t)v->q[qi].avail);
+    vpc_w32(c + 0x2c, (uint32_t)(v->q[qi].avail >> 32));
+    vpc_w32(c + 0x30, (uint32_t)v->q[qi].used);
+    vpc_w32(c + 0x34, (uint32_t)(v->q[qi].used >> 32));
+}
+
+/* one field write of the common configuration: OFF and LEN are a field's (or half a 64-bit field's) */
+static void vpc_common_write(vpc_dev *p, uint32_t off, int len, uint32_t x) {
+    static const unsigned short vpc_qreg[6] = {0x080, 0x084, 0x090, 0x094, 0x0a0, 0x0a4};
+    vio_dev *v = p->v;
+    int qi = v->qsel < (uint32_t)v->nq ? (int)v->qsel : -1, i;
+    if (len == 4) {
+        if (off == 0x00) vio_mmio_write(v, 0x014, x, 4);
+        else if (off == 0x08) vio_mmio_write(v, 0x024, x, 4);
+        else if (off == 0x0c) vio_mmio_write(v, 0x020, x, 4);
+        else if (off >= 0x20 && off < 0x38 && !(off & 3)) vio_mmio_write(v, vpc_qreg[(off - 0x20) / 4], x, 4);
+        return;
+    }
+    if (len == 1 && off == 0x14) {
+        if ((x & 0xff) == 0) { /* reset: the vectors are unmapped too (4.1.5.1.2), before the device signals it */
+            p->cfg_vec = VPC_NO_VECTOR;
+            for (i = 0; i < VIO_MAXQ; i++) p->q_vec[i] = VPC_NO_VECTOR;
+            p->msix_pending = 0;
+        }
+        vio_mmio_write(v, 0x070, x & 0xff, 4);
+        return;
+    }
+    if (len != 2) return;
+    x &= 0xffff;
+    if (off == 0x10) p->cfg_vec = (uint16_t)(x < VPC_NVEC ? x : VPC_NO_VECTOR);
+    else if (off == 0x16) vio_mmio_write(v, 0x030, x, 4);
+    else if (qi < 0) return;
+    else if (off == 0x18) vio_mmio_write(v, 0x038, x, 4);
+    else if (off == 0x1a) p->q_vec[qi] = (uint16_t)(x < VPC_NVEC ? x : VPC_NO_VECTOR);
+    else if (off == 0x1c && x == 1) {
+        if (!v->q[qi].num) v->q[qi].num = VIO_QMAX; /* the driver kept the size it read; a bad size it wrote is VIO_QBAD */
+        vio_mmio_write(v, 0x044, 1, 4);
+    }
+}
+
+static void vpc_bar(void *ud, int bar, uint64_t off, int len, int wr, uint64_t *val) {
+    vpc_dev *p = (vpc_dev *)ud;
+    vio_dev *v = p->v;
+    uint64_t x = *val, out = 0;
+    int i;
+    (void)bar;
+    if (off < 0x40 && off + (uint64_t)len <= 0x40) {
+        if (wr) {
+            vpc_common_write(p, (uint32_t)off, len == 8 ? 4 : len, (uint32_t)x);
+            if (len == 8) vpc_common_write(p, (uint32_t)off + 4, 4, (uint32_t)(x >> 32));
+        } else {
+            unsigned char c[0x40];
+            vpc_common(p, c);
+            for (i = 0; i < len; i++) out |= (uint64_t)c[off + i] << (8 * i);
+        }
+    } else if (off == VPC_ISR) {
+        if (!wr) {
+            out = v->isr;
+            v->isr = 0;
+            vpc_irq_update(p);
+        }
+    } else if (off >= VPC_CFG && off + (uint64_t)len <= VPC_CFG + VIO_CFG_MAX) {
+        for (i = 0; i < len; i += 4) {
+            int n = len - i < 4 ? len - i : 4;
+            uint32_t o = 0x100 + (uint32_t)(off - VPC_CFG) + (uint32_t)i;
+            if (wr) vio_mmio_write(v, o, (uint32_t)(x >> (8 * i)), n);
+            else out |= (uint64_t)vio_mmio_read(v, o, n) << (8 * i);
+        }
+    } else if (off >= VPC_NOTIFY && off < VPC_NOTIFY + VIO_MAXQ * 4) {
+        if (wr) vio_mmio_write(v, 0x050, (uint32_t)(off - VPC_NOTIFY) / 4, 4);
+    } else if (off >= VPC_TABLE && off + (uint64_t)len <= VPC_TABLE + VPC_NVEC * 16) {
+        unsigned char *e = p->msix + (off - VPC_TABLE);
+        if (wr) {
+            for (i = 0; i < len; i++) e[i] = (unsigned char)(x >> (8 * i));
+            vpc_irq_update(p);
+        } else {
+            for (i = 0; i < len; i++) out |= (uint64_t)e[i] << (8 * i);
+        }
+    } else if (off >= VPC_PBA && off + (uint64_t)len <= VPC_PBA + 8) {
+        out = (uint64_t)p->msix_pending >> (8 * (off - VPC_PBA));
+    }
+    if (!wr) *val = out;
+}
+
+static void vpc_cfg_wr(void *ud, int off, int len) {
+    (void)off;
+    (void)len;
+    vpc_irq_update((vpc_dev *)ud); /* MSI-X enable or mask, INTx disable may have changed */
+}
+
+/* ---- snapshots ---- */
+
+/* the transport's bytes: magic, pending vectors, INTx level, the vectors (configuration, then per
+   queue), the MSI-X table; vio_snap's follow */
+enum { VPC_SNAP_N = 12 + 2 * (1 + VIO_MAXQ) + 2 + VPC_NVEC * 16 };
+#define VPC_SNAP_MAGIC 0x53435056u /* "VPCS" */
+
+static long vpc_snap(void *ud, unsigned char *dst, long cap) {
+    vpc_dev *p = (vpc_dev *)ud;
+    long n = vio_snap(p->v, 0, 0);
+    int i;
+    if (n < 0) return n;
+    if (!dst) return VPC_SNAP_N + n;
+    if (cap < VPC_SNAP_N + n) return -ENOSPC;
+    memset(dst, 0, VPC_SNAP_N);
+    vpc_w32(dst, VPC_SNAP_MAGIC);
+    vpc_w32(dst + 4, p->msix_pending);
+    vpc_w32(dst + 8, (uint32_t)p->intx_level);
+    for (i = 0; i <= VIO_MAXQ; i++) {
+        uint32_t vec = i ? p->q_vec[i - 1] : p->cfg_vec;
+        dst[12 + 2 * i] = (unsigned char)vec;
+        dst[13 + 2 * i] = (unsigned char)(vec >> 8);
+    }
+    memcpy(dst + VPC_SNAP_N - VPC_NVEC * 16, p->msix, VPC_NVEC * 16);
+    return vio_snap(p->v, dst + VPC_SNAP_N, n) == n ? VPC_SNAP_N + n : -EIO;
+}
+
+static int vpc_unsnap(void *ud, const unsigned char *s, long n) {
+    vpc_dev *p = (vpc_dev *)ud;
+    int i, r;
+    if (n < VPC_SNAP_N || vpc_r32(s) != VPC_SNAP_MAGIC) return -EINVAL;
+    for (i = 0; i <= VIO_MAXQ; i++) {
+        int vec = s[12 + 2 * i] | (s[13 + 2 * i] << 8);
+        if (vec >= VPC_NVEC && vec != VPC_NO_VECTOR) return -EINVAL;
+    }
+    if ((r = vio_unsnap(p->v, s + VPC_SNAP_N, n - VPC_SNAP_N)) < 0) return r;
+    p->msix_pending = vpc_r32(s + 4) & ((1u << VPC_NVEC) - 1);
+    p->intx_level = vpc_r32(s + 8) != 0;
+    p->cfg_vec = (uint16_t)(s[12] | (s[13] << 8));
+    for (i = 0; i < VIO_MAXQ; i++) p->q_vec[i] = (uint16_t)(s[14 + 2 * i] | (s[15 + 2 * i] << 8));
+    memcpy(p->msix, s + VPC_SNAP_N - VPC_NVEC * 16, VPC_NVEC * 16);
+    return 0;
+}
+
+/* ---- set up ---- */
+
+/* the PCI class of virtio device ID: firmware and some drivers look at it, virtio drivers do not */
+static uint32_t vpc_class(uint32_t id) {
+    switch (id) {
+    case 1: return 0x020000;  /* Ethernet controller */
+    case 2: return 0x010000;  /* SCSI-class storage: what virtio disks report by custom */
+    case 3: return 0x078000;  /* communication device */
+    case 16: return 0x038000; /* display controller, not VGA */
+    case 18: return 0x090000; /* input device */
+    default: return 0x00ff00;
+    }
+}
+
+/* one vendor capability (4.1.4): structure TYPE at [OFF, OFF+LEN) of BAR0 */
+static int vpc_cap(vpc_dev *p, int type, uint32_t off, uint32_t len) {
+    int n = type == 2 ? 20 : 16, at = pci_dev_cap(&p->pci, 0x09, n);
+    if (at < 0) return at;
+    p->pci.cfg[at + 2] = (unsigned char)n;
+    p->pci.cfg[at + 3] = (unsigned char)type;
+    p->pci.cfg[at + 4] = 0; /* BAR 0 */
+    vpc_w32(p->pci.cfg + at + 8, off);
+    vpc_w32(p->pci.cfg + at + 12, len);
+    if (type == 2) vpc_w32(p->pci.cfg + at + 16, 4); /* notify_off_multiplier */
+    return at;
+}
+
+int vpc_init(vpc_dev *p, vio_dev *v) {
+    int i;
+    if (!p || !v || !v->device_id || v->device_id > 0x3f) return -EINVAL;
+    memset(p, 0, sizeof *p);
+    p->v = v;
+    v->tp = p;
+    v->tp_irq = 0;
+    vio_mmio_write(v, 0x070, 0, 4); /* reset */
+    v->dev_sel = v->drv_sel = 0;
+    pci_dev_init(&p->pci, 0x1af4, 0x1040 + (int)v->device_id, vpc_class(v->device_id), 1);
+    pci_dev_bar(&p->pci, 0, VPC_BAR_SIZE, PCI_BAR_MEM64);
+    vpc_cap(p, 1, 0, 0x38);
+    vpc_cap(p, 2, VPC_NOTIFY, VIO_MAXQ * 4);
+    vpc_cap(p, 3, VPC_ISR, 1);
+    vpc_cap(p, 4, VPC_CFG, VIO_CFG_MAX);
+    pci_dev_msix(&p->pci, VPC_NVEC, 0, VPC_TABLE, VPC_PBA);
+    for (i = 0; i < VPC_NVEC; i++) p->msix[i * 16 + 12] = 1; /* every vector starts masked */
+    p->cfg_vec = VPC_NO_VECTOR;
+    for (i = 0; i < VIO_MAXQ; i++) p->q_vec[i] = VPC_NO_VECTOR;
+    p->pci.ud = p;
+    p->pci.io = vpc_bar;
+    p->pci.cfg_wr = vpc_cfg_wr;
+    p->pci.snap = vpc_snap;
+    p->pci.unsnap = vpc_unsnap;
+    v->tp_irq = vpc_event;
+    return 0;
+}
