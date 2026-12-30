@@ -89,17 +89,16 @@ not know fails. So write one instruction to a line, in GNU objdump `-M intel` sp
 llvm-objdump spelling for arm64, with branch targets as offsets into the array; `cxdis --raw` prints
 that spelling.
 A unit reaches a program through `#include`, so the build and run caches follow its bytes: changing
-one byte of a unit changes the next `cx run` (checked on both backends).
+one byte of a unit changes the next `cx run` (checked).
 `tools/check-purity.cx` allows only these file names; `tools/check-no-include.cx` allows an owner exactly
 as many `#include` lines as it has listed units.
 
 ## Where units run today
 
-| Target | Default backend | `--via-tape` |
-|---|---|---|
-| lnx/x86_64, osx/x86_64, win/x86_64 | runs | runs |
-| lnx/arm64, win/arm64 | not possible: the array is placed in a data section | not verified |
-| osx/arm64 | not verified | not verified |
+| Target | State |
+|---|---|
+| lnx/x86_64, osx/x86_64, win/x86_64 | runs |
+| lnx/arm64, win/arm64, osx/arm64 | not verified |
 
 A unit does not test which back end builds it: `pkgs/cpu/check-cpu-feat.cx` refuses that, because a unit
 left out still passes every result check, only slower and, for AES, without constant time. The arm64 units

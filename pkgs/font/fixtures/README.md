@@ -11,8 +11,7 @@ MiniCon's `font_raster.rs` uses) draws for them. The reference program `fontref`
 | `mkfont.cx` | `mk_ttf`, `mk_otf`, `mk_otf_cid`, `mk_ttc`: write a complete font into a caller buffer, return its length (or -7 when the buffer is too small) |
 | `expected.txt` | fontref output for the five faces, 14 code points, px 9, 16, 23 and 40, and 4 kern pairs |
 
-The fonts are deterministic: the same bytes on every call, on both backends (`cx run`,
-`cx run --via-tape`) and in native builds. At the time `expected.txt` was made:
+The fonts are deterministic: the same bytes on every call, with `cx run` and in native builds. At the time `expected.txt` was made:
 
 | Font | Bytes | sha256 |
 | --- | --- | --- |

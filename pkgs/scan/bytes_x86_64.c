@@ -1,7 +1,7 @@
 /* scan/bytes_x86_64.c -- AVX2 routines for scan.bytes.
    Instruction unit: read by scan/bytes.cx only (docs/INSTRUCTION-UNITS.md), which calls these only
    when scn_x86_on says that cpu.feat's mask has CF_AVX2, and has a portable twin of each.  On other
-   targets, and on Linux under --via-tape for now, scn_x86_on is 0 and scan.bytes runs its own code.  One entry for both x86_64 conventions: the wrapper passes a frame
+   targets scn_x86_on is 0 and scan.bytes runs its own code.  One entry for both x86_64 conventions: the wrapper passes a frame
    (arguments at 0, 8, 16; room for rbx, rdi, rsi at 48..64), which arrives in rcx as argument 1 on
    Windows and argument 4 elsewhere; the result comes back in the frame at 0.  The bytes are position
    independent, call nothing, never move the stack pointer, read only s[0..n), write only the frame, use

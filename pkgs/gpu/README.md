@@ -96,8 +96,8 @@ Results are 0 or `-errno`; `gv_open` returns `-ENOENT` when the machine has no V
 | macOS x86_64 | Metal (`gpu.mtl`) | built and run in CI since the floor moved to cx 0.5.151 (0.5.147 left the stack misaligned for the call into the Objective-C runtime); the checks print which device the hosted Intel Mac offers, and it is not counted as a GPU result here |
 | Windows x86_64, arm64 | Direct3D 12 (`gpu.d3d`) | software adapter only (WARP, on CI runners): proves the path, **not yet run on a GPU** |
 | Windows x86_64, arm64 | Vulkan (`gpu.vk`) | second choice on Windows; run only under Wine on a CPU device, **not yet run on a GPU** |
-| Linux x86_64 | Vulkan (`gpu.vk`) | both backends; Mesa lavapipe only (a CPU Vulkan device), **not yet run on a GPU** |
-| Linux arm64 | Vulkan (`gpu.vk`) | `--via-tape` only: the default backend writes no dynamic ELF (`CXM-dynamic-elf-target`); not run |
+| Linux x86_64 | Vulkan (`gpu.vk`) | Mesa lavapipe only (a CPU Vulkan device), **not yet run on a GPU** |
+| Linux arm64 | Vulkan (`gpu.vk`) | not run |
 
 A software device executes the same shader through the same calls on the CPU. It shows that the
 interface is driven correctly; it says nothing about a GPU driver or about speed. The only

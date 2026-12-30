@@ -70,9 +70,7 @@ cases must exit 70 with the right message; malformed and unsupported inputs must
 their code; every truncation and bit flip of one module and 4000 seeded corruptions of another
 must return cleanly.
 
-Measured on Linux x86_64 with cx v0.5.139: all cases pass on the default backend; the fixture
-programs also give the reference results under `--via-tape` (the check program itself cannot run
-there, because `testx.check` does not compile on Tape yet).
+Measured on Linux x86_64 with cx v0.5.160: all cases pass.
 
 ## Known gaps
 
