@@ -1,0 +1,288 @@
+/* Unit tests for px_abort_park_t (deferred abortive close parking logic).
+ * Uses a fake clock, fake unacked-bytes query, and fake abort-close callback so every
+ * invariant is verified deterministically on Linux, macOS, and Windows:
+ *   - unacked == 0 or query error (-ENOPROTOOPT / -EBADF) aborts immediately;
+ *   - unacked > 0 parks the fd and closes it exactly once when unacked reaches 0;
+ *   - when unacked stays > 0, closes exactly once at deadline (PX_ABORT_PARK_MAX_MS = 250 ms);
+ *   - query error mid-wait (e.g. peer already closed) aborts immediately on tick;
+ *   - duplicate fd add is ignored (never closed twice);
+ *   - bounded list (PX_ABORT_PARK_CAP): overflow fd aborts immediately without dropping parked fds;
+ *   - flush on server close/free aborts all parked fds immediately and idempotently.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use log.log
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+enum { FAKE_FD_CAP = 256 };
+
+typedef struct {
+    long unacked[FAKE_FD_CAP];
+    int rc[FAKE_FD_CAP];
+    int close_cnt[FAKE_FD_CAP];
+    long close_at[FAKE_FD_CAP];
+    long now_ms;
+    int total_closes;
+} fake_env_t;
+
+static void fake_reset(fake_env_t *e, long t0) {
+    int i;
+    e->now_ms = t0;
+    e->total_closes = 0;
+    for (i = 0; i < FAKE_FD_CAP; i++) {
+        e->unacked[i] = 0;
+        e->rc[i] = 0;
+        e->close_cnt[i] = 0;
+        e->close_at[i] = -1;
+    }
+}
+
+static int fake_unacked(int fd, long *out, void *ctx) {
+    fake_env_t *e = (fake_env_t *)ctx;
+    if (!e || fd < 0 || fd >= FAKE_FD_CAP) return -EBADF;
+    if (e->rc[fd] != 0) return e->rc[fd];
+    *out = e->unacked[fd];
+    return 0;
+}
+
+static void fake_close(int fd, void *ctx) {
+    fake_env_t *e = (fake_env_t *)ctx;
+    if (!e || fd < 0 || fd >= FAKE_FD_CAP) return;
+    e->close_cnt[fd]++;
+    e->close_at[fd] = e->now_ms;
+    e->total_closes++;
+}
+
+static long fake_now(void *ctx) {
+    fake_env_t *e = (fake_env_t *)ctx;
+    return e ? e->now_ms : -1;
+}
+
+static void noop_sink(const char *d, long n, void *ctx) { (void)d; (void)n; (void)ctx; }
+
+int main(void) {
+    px_abort_park_t p;
+    fake_env_t env;
+
+    tk_begin("abort-park.");
+
+    /* 1. Constants sanity */
+    tk_ok(PX_ABORT_PARK_CAP >= 16 && PX_ABORT_PARK_MAX_MS == 250 && PX_ABORT_PARK_TICK_MS >= 1, "constants-valid");
+
+    /* 2. unacked == 0 aborts immediately (not parked) */
+    fake_reset(&env, 1000);
+    px_abort_park_init(&p);
+    px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+    env.unacked[10] = 0;
+    tk_ok(px_abort_park_add(&p, 10, env.now_ms) == 0 && p.count == 0 &&
+          env.close_cnt[10] == 1 && env.close_at[10] == 1000 &&
+          px_abort_park_wait_ms(&p, env.now_ms) == -1,
+          "unacked-zero-aborts-immediately");
+
+    /* 3. Unsupported OS (-ENOPROTOOPT) or socket error (-EBADF) aborts immediately */
+    fake_reset(&env, 2000);
+    px_abort_park_init(&p);
+    px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+    env.rc[11] = -ENOPROTOOPT;
+    env.rc[12] = -EBADF;
+    tk_ok(px_abort_park_add(&p, 11, env.now_ms) == 0 && env.close_cnt[11] == 1 &&
+          px_abort_park_add(&p, 12, env.now_ms) == 0 && env.close_cnt[12] == 1 &&
+          p.count == 0,
+          "unacked-error-aborts-immediately");
+
+    /* 4. Parks when unacked > 0, closes exactly once when unacked drains to 0 */
+    fake_reset(&env, 3000);
+    px_abort_park_init(&p);
+    px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+    env.unacked[20] = 65536;
+    tk_ok(px_abort_park_add(&p, 20, env.now_ms) == 1 && p.count == 1 &&
+          env.close_cnt[20] == 0 && px_abort_park_wait_ms(&p, env.now_ms) == PX_ABORT_PARK_TICK_MS,
+          "park-on-nonzero-unacked");
+    env.now_ms = 3002;
+    env.unacked[20] = 4096;
+    tk_ok(px_abort_park_tick(&p, env.now_ms) == 1 && env.close_cnt[20] == 0, "still-parked-while-draining");
+    env.now_ms = 3004;
+    env.unacked[20] = 0;
+    tk_ok(px_abort_park_tick(&p, env.now_ms) == 0 && env.close_cnt[20] == 1 && env.close_at[20] == 3004 &&
+          p.total_parked == 1 && p.total_drained == 1 && p.total_expired == 0 &&
+          p.last_parked_ms == 3000 && p.last_closed_ms == 3004,
+          "closes-when-unacked-reaches-zero");
+    env.now_ms = 3500;
+    tk_ok(px_abort_park_tick(&p, env.now_ms) == 0 && env.close_cnt[20] == 1, "no-double-close-after-drain");
+
+    /* 5. Closes exactly once at deadline when unacked never reaches 0 (peer never reads) */
+    fake_reset(&env, 5000);
+    px_abort_park_init(&p);
+    px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+    env.unacked[30] = 131072;
+    tk_ok(px_abort_park_add(&p, 30, env.now_ms) == 1 && p.count == 1, "park-for-deadline");
+    env.now_ms = 5000 + PX_ABORT_PARK_MAX_MS - 1;
+    tk_ok(px_abort_park_tick(&p, env.now_ms) == 1 && env.close_cnt[30] == 0 &&
+          px_abort_park_wait_ms(&p, env.now_ms) == 1,
+          "wait-clamped-just-before-deadline");
+    env.now_ms = 5000 + PX_ABORT_PARK_MAX_MS;
+    tk_ok(px_abort_park_tick(&p, env.now_ms) == 0 && env.close_cnt[30] == 1 &&
+          env.close_at[30] == 5000 + PX_ABORT_PARK_MAX_MS &&
+          p.total_parked == 1 && p.total_expired == 1 && p.total_drained == 0 &&
+          p.last_parked_ms == 5000 && p.last_deadline_ms == 5000 + PX_ABORT_PARK_MAX_MS &&
+          p.last_closed_ms == 5000 + PX_ABORT_PARK_MAX_MS &&
+          px_abort_park_wait_ms(&p, env.now_ms) == -1,
+          "closes-exactly-at-deadline");
+    env.now_ms = 6000;
+    px_abort_park_tick(&p, env.now_ms);
+    px_abort_park_flush(&p);
+    tk_ok(env.close_cnt[30] == 1, "deadline-close-never-repeated");
+
+    /* 6. Query error mid-wait (e.g. peer already closed / socket invalid) aborts at once */
+    fake_reset(&env, 7000);
+    px_abort_park_init(&p);
+    px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+    env.unacked[31] = 8192;
+    tk_ok(px_abort_park_add(&p, 31, env.now_ms) == 1, "park-before-error");
+    env.now_ms = 7010;
+    env.rc[31] = -ECONNRESET;
+    tk_ok(px_abort_park_tick(&p, env.now_ms) == 0 && env.close_cnt[31] == 1 && env.close_at[31] == 7010,
+          "query-error-mid-wait-aborts-immediately");
+
+    /* 7. Duplicate fd guard: adding the same fd twice never double-closes */
+    fake_reset(&env, 8000);
+    px_abort_park_init(&p);
+    px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+    env.unacked[32] = 4096;
+    tk_ok(px_abort_park_add(&p, 32, env.now_ms) == 1 &&
+          px_abort_park_add(&p, 32, env.now_ms) == 1 &&
+          p.count == 1 && env.close_cnt[32] == 0,
+          "duplicate-fd-ignored");
+    env.now_ms = 8000 + PX_ABORT_PARK_MAX_MS;
+    tk_ok(px_abort_park_tick(&p, env.now_ms) == 0 && env.close_cnt[32] == 1, "duplicate-fd-closed-once");
+
+    /* 8. Bounded list: fills to PX_ABORT_PARK_CAP, overflow aborts immediately, all closed once */
+    {
+        int i, all_parked = 1, all_once = 1;
+        fake_reset(&env, 10000);
+        px_abort_park_init(&p);
+        px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+        for (i = 0; i < PX_ABORT_PARK_CAP; i++) {
+            int fd = 50 + i;
+            env.unacked[fd] = 4096;
+            if (px_abort_park_add(&p, fd, env.now_ms + i) != 1) all_parked = 0;
+        }
+        tk_ok(all_parked && p.count == PX_ABORT_PARK_CAP && env.total_closes == 0, "bounded-list-fills-to-cap");
+        /* Next fd exceeds cap -> aborts immediately */
+        env.unacked[50 + PX_ABORT_PARK_CAP] = 4096;
+        tk_ok(px_abort_park_add(&p, 50 + PX_ABORT_PARK_CAP, env.now_ms) == 0 &&
+              p.count == PX_ABORT_PARK_CAP && env.close_cnt[50 + PX_ABORT_PARK_CAP] == 1,
+              "overflow-fd-aborts-immediately");
+        /* Drain first half early, expire second half at deadline */
+        for (i = 0; i < PX_ABORT_PARK_CAP / 2; i++) env.unacked[50 + i] = 0;
+        env.now_ms = 10050;
+        tk_ok(px_abort_park_tick(&p, env.now_ms) == PX_ABORT_PARK_CAP - (PX_ABORT_PARK_CAP / 2),
+              "partial-drain-keeps-rest-parked");
+        env.now_ms = 10000 + PX_ABORT_PARK_CAP + PX_ABORT_PARK_MAX_MS;
+        tk_ok(px_abort_park_tick(&p, env.now_ms) == 0, "remaining-expire-at-deadline");
+        for (i = 0; i <= PX_ABORT_PARK_CAP; i++) {
+            if (env.close_cnt[50 + i] != 1) all_once = 0;
+        }
+        tk_ok(all_once && env.total_closes == PX_ABORT_PARK_CAP + 1, "bounded-list-every-fd-closed-once");
+    }
+
+    /* 9. Flush on free: immediately closes all parked fds and is idempotent */
+    {
+        int i, ok_fl = 1;
+        fake_reset(&env, 20000);
+        px_abort_park_init(&p);
+        px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+        for (i = 0; i < 6; i++) {
+            env.unacked[100 + i] = 16384;
+            px_abort_park_add(&p, 100 + i, env.now_ms);
+        }
+        env.now_ms = 20005;
+        px_abort_park_flush(&p);
+        px_abort_park_flush(&p);
+        for (i = 0; i < 6; i++) {
+            if (env.close_cnt[100 + i] != 1 || env.close_at[100 + i] != 20005) ok_fl = 0;
+        }
+        tk_ok(p.count == 0 && ok_fl && env.total_closes == 6, "flush-closes-all-once");
+    }
+
+    /* 10. px_srv_free flushes srv->abort_park */
+    {
+        px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+        log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+        px_srv_t *srv;
+        fake_reset(&env, 30000);
+        px_cfg_init(cfg);
+        log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+        srv = px_srv_new(cfg, lg);
+        tk_ok(srv != 0, "srv-new-for-flush");
+        if (srv) {
+            px_abort_park_set_ops(&srv->abort_park, fake_unacked, fake_close, &env);
+            env.unacked[150] = 32768;
+            env.unacked[151] = 32768;
+            tk_ok(px_abort_park_add(&srv->abort_park, 150, env.now_ms) == 1 &&
+                  px_abort_park_add(&srv->abort_park, 151, env.now_ms) == 1 &&
+                  srv->abort_park.count == 2,
+                  "srv-parks-two-fds");
+            env.now_ms = 30010;
+            px_srv_free(srv);
+            tk_ok(env.close_cnt[150] == 1 && env.close_cnt[151] == 1 && env.total_closes == 2,
+                  "srv-free-flushes-parked-fds");
+        }
+        px_cfg_free(cfg);
+        mm_free(cfg);
+        mm_free(lg);
+    }
+
+    /* 11. Clock failure (sy_now_ms() == -1) fails closed on add, add_now, wait_ms, and tick */
+    {
+        /* 11a. Direct px_abort_park_add with now_ms == -1 aborts at once (even with unacked > 0). */
+        fake_reset(&env, -1);
+        px_abort_park_init(&p);
+        px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+        px_abort_park_set_clock(&p, fake_now);
+        env.unacked[160] = 65536;
+        tk_ok(px_abort_park_add(&p, 160, env.now_ms) == 0 && p.count == 0 &&
+              p.total_parked == 0 && p.total_clock_fail == 1 &&
+              env.close_cnt[160] == 1 && env.close_at[160] == -1 &&
+              px_abort_park_wait_ms(&p, env.now_ms) == -1,
+              "clock-fail-add-aborts-immediately");
+
+        /* 11b. Lazy-clock px_abort_park_add_now with fake clock returning -1 aborts at once. */
+        env.unacked[161] = 65536;
+        tk_ok(px_abort_park_add_now(&p, 161) == 0 && p.count == 0 &&
+              p.total_parked == 0 && p.total_clock_fail == 2 &&
+              env.close_cnt[161] == 1 && env.close_at[161] == -1,
+              "clock-fail-add-now-aborts-immediately");
+
+        /* 11c. Park succeeds while clock works, then clock fails (-1): wait_ms == 0, tick aborts all. */
+        fake_reset(&env, 40000);
+        px_abort_park_init(&p);
+        px_abort_park_set_ops(&p, fake_unacked, fake_close, &env);
+        px_abort_park_set_clock(&p, fake_now);
+        env.unacked[162] = 65536;
+        env.unacked[163] = 32768;
+        tk_ok(px_abort_park_add_now(&p, 162) == 1 && px_abort_park_add_now(&p, 163) == 1 &&
+              p.count == 2 && p.ents[0].parked_ms == 40000 &&
+              p.ents[0].deadline_ms == 40000 + PX_ABORT_PARK_MAX_MS,
+              "clock-ok-parks-before-clock-fail");
+        env.now_ms = -1;
+        tk_ok(px_abort_park_wait_ms(&p, env.now_ms) == 0, "clock-fail-wait-ms-zero");
+        tk_ok(px_abort_park_tick(&p, env.now_ms) == 0 && p.count == 0 &&
+              p.total_clock_fail == 2 &&
+              env.close_cnt[162] == 1 && env.close_cnt[163] == 1 &&
+              env.close_at[162] == -1 && env.close_at[163] == -1 &&
+              px_abort_park_wait_ms(&p, env.now_ms) == -1,
+              "clock-fail-tick-aborts-all-parked");
+        /* Idempotent after clock-fail abort: no double-close on subsequent tick or flush. */
+        tk_ok(px_abort_park_tick(&p, -1) == 0 && env.close_cnt[162] == 1 && env.close_cnt[163] == 1,
+              "clock-fail-no-double-close");
+        px_abort_park_flush(&p);
+        tk_ok(env.close_cnt[162] == 1 && env.close_cnt[163] == 1 && env.total_closes == 2,
+              "clock-fail-flush-idempotent");
+    }
+
+    return tk_end("PX_ABORT_PARK", 0);
+}

@@ -20,6 +20,7 @@
 #pragma cx use sysx.net
 #pragma cx use sys.poll
 #pragma cx use sys.fs
+#pragma cx use sys.env
 #pragma cx use sys.io
 #pragma cx use sys.proc
 #pragma cx use sys.time
@@ -101,15 +102,65 @@ static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
     long pos = 0, end = sy_now_ms() + timeout_ms;
     while (pos + 1 < cap && sy_now_ms() < end) {
         sy_pollfd_t p;
+        int pr;
+        long rem = end - sy_now_ms();
         p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
-        if (sy_poll(&p, 1, 20) <= 0) continue;
-        long r = sy_read(fd, buf + pos, 1);
-        if (r <= 0) break;
+        if (rem <= 0) break;
+        pr = sy_poll(&p, 1, rem > 20 ? 20 : rem);
+        if (pr == -EINTR) continue;
+        if (pr < 0) { buf[pos] = 0; return (long)pr; }
+        if (pr == 0) continue;
+        {
+            long r = sy_read(fd, buf + pos, 1);
+            if (r == -EINTR) continue;
+            if (r < 0) { buf[pos] = 0; return r; }
+            if (r == 0) { buf[pos] = 0; return -EPIPE; }
+        }
         if (buf[pos] == '\n') { buf[pos] = 0; return pos; }
         pos++;
     }
     buf[pos] = 0;
-    return -1;
+    return pos + 1 >= cap ? -ERANGE : -ETIMEDOUT;
+}
+
+/* Optional test-only port base for runners whose loopback firewall restricts
+   permitted ports (for example 42000-42999). When unset, every listener uses
+   ephemeral port 0 as before. */
+static int p3a_port_base(void) {
+    const char *s = sy_env("CX_PX_P3A_PORT0");
+    int v = 0;
+    long i;
+    if (!s || !s[0]) return 0;
+    for (i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = v * 10 + (s[i] - '0');
+        if (v > 65000) return 0;
+    }
+    return v;
+}
+
+static int p3a_is_port_busy(int rc) {
+    return rc == -EADDRINUSE || rc == -EACCES || rc == -EADDRNOTAVAIL;
+}
+
+static int p3a_tcp_listen_next(int *next, int end, int backlog) {
+    if (!next || *next <= 0) return sy_tcp_listen(0, backlog);
+    while (*next <= end) {
+        int p = (*next)++;
+        int fd = sy_tcp_listen(p, backlog);
+        if (fd >= 0 || !p3a_is_port_busy(fd)) return fd;
+    }
+    return -EADDRINUSE;
+}
+
+static int p3a_pick_free_tcp_port(int *next, int end) {
+    int fd, p;
+    if (!next || *next <= 0) return 0;
+    fd = p3a_tcp_listen_next(next, end, 1);
+    if (fd < 0) return 0;
+    p = sy_tcp_port(fd);
+    sy_close(fd);
+    return p > 0 ? p : 0;
 }
 
 static int parse_ports_line(const char *s, int *out, int max) {
@@ -126,8 +177,9 @@ static int parse_ports_line(const char *s, int *out, int max) {
     return cnt;
 }
 
-static void stop_child(int pid, int fd) {
+static void stop_child(int pid, int fd, int err_fd) {
     if (fd >= 0) sy_close(fd);
+    if (err_fd >= 0) sy_close(err_fd);
     if (pid > 0) {
         sy_signal(pid, SIGTERM);
         sy_wait(pid, 0);
@@ -137,14 +189,22 @@ static void stop_child(int pid, int fd) {
 /* ---------- Mock backend 1: tagged echo servers A, B + PROXY-protocol-inspecting echo P ---------- */
 static int backends_child(void *arg) {
     (void)arg;
-    int lfA = sy_tcp_listen(0, 16);
-    int lfB = sy_tcp_listen(0, 16);
-    int lfP = sy_tcp_listen(0, 16);
-    int lfDead = sy_tcp_listen(0, 4);
+    int base = p3a_port_base();
+    int next = base > 0 ? base : 0;
+    int end = base > 0 ? base + 15 : 0;
+    int lfA = p3a_tcp_listen_next(&next, end, 16);
+    int lfB = p3a_tcp_listen_next(&next, end, 16);
+    int lfP = p3a_tcp_listen_next(&next, end, 16);
+    int lfDead = p3a_tcp_listen_next(&next, end, 4);
     int dead_port;
     char line[128];
     long n;
-    if (lfA < 0 || lfB < 0 || lfP < 0 || lfDead < 0) return 1;
+    if (lfA < 0 || lfB < 0 || lfP < 0 || lfDead < 0) {
+        n = tx_fmt(line, (unsigned long)sizeof line,
+                   "ERR BACKENDS lfA=%d lfB=%d lfP=%d lfDead=%d\n", lfA, lfB, lfP, lfDead);
+        sy_write_all(1, line, n);
+        return 1;
+    }
     dead_port = sy_tcp_port(lfDead);
     sy_close(lfDead); /* guaranteed ECONNREFUSED port */
     /* ... which it is not: the port is free again and the px started below, or any other process,
@@ -306,11 +366,272 @@ typedef struct {
     long len;
 } delayed_tcp_dns_t;
 
+/* The socket API returns -errno; keep the native number for the bind failures whose
+   Windows causes differ (an existing endpoint versus an excluded/reserved range). */
+static int dns_wsa_error(int rc) {
+#if defined(_WIN32)
+    if (rc == -EACCES) return 10013;       /* WSAEACCES */
+    if (rc == -EADDRINUSE) return 10048;   /* WSAEADDRINUSE */
+    if (rc == -EADDRNOTAVAIL) return 10049;/* WSAEADDRNOTAVAIL */
+#else
+    (void)rc;
+#endif
+    return 0;
+}
+
+#if defined(_WIN32)
+/* Run while the failed child still owns its sockets: after it exits, a collision with its own
+   blackhole UDP socket would be invisible. The parent drains this output after the ERR line. */
+static void dns_diag_port(int port) {
+    char ps[4096];
+    char *out = (char *)mm_alloc(32768);
+    char *av[] = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps, 0};
+    int cut = 0, rc;
+    long n;
+    if (!out) return;
+    tx_fmt(ps, (unsigned long)sizeof ps,
+           "$ErrorActionPreference='SilentlyContinue';"
+           "$p=%d;"
+           "'PX_P3A_NETSTAT_BEGIN';"
+           "$rows=@(netstat -ano -p UDP | Select-String -Pattern (':{0}\\s' -f $p));"
+           "$rows+=@(netstat -ano -p TCP | Select-String -Pattern (':{0}\\s' -f $p));"
+           "$rows | ForEach-Object { $_.Line };"
+           "'PX_P3A_PORT_OWNERS_BEGIN';"
+           "$ownerIds=@($rows | ForEach-Object { if ($_.Line -match '\\s+(\\d+)\\s*$') { [int]$Matches[1] } } | Sort-Object -Unique);"
+           "foreach ($owner in $ownerIds) { Get-CimInstance Win32_Process -Filter \"ProcessId=$owner\" | Format-List ProcessId,Name };"
+           "'PX_P3A_PORT_CONFIG_BEGIN';"
+           "netsh interface ipv4 show dynamicport udp;"
+           "netsh interface ipv4 show excludedportrange protocol=udp;"
+           "netsh interface ipv4 show excludedportrange protocol=tcp;"
+           "'PX_P3A_PROBE_END'", port);
+    out[0] = 0;
+    rc = sy_run(av, out, 32768, &cut);
+    n = tx_fmt(ps, (unsigned long)sizeof ps, "PX_P3A_DIAG probe_rc=%d cut=%d\n", rc, cut);
+    sy_write_all(1, ps, n);
+    sy_write_all(1, out, tx_len(out, 32768));
+    mm_free(out);
+}
+#endif
+
+static void dns_log_bind_fail(int fd, const char *stage, int attempt, int port, int rc) {
+    char msg[192];
+    long n = tx_fmt(msg, (unsigned long)sizeof msg,
+                    "PX_P3A_DNS_BIND_FAIL stage=%s attempt=%d port=%d bind_rc=%d wsa=%d pid=%d\n",
+                    stage, attempt, port, rc, dns_wsa_error(rc), sy_pid());
+    sy_write_all(fd, msg, n);
+}
+
+static void drain_fd_nb(int fd) {
+    char buf[4096];
+    int rounds;
+    if (fd < 0) return;
+    for (rounds = 0; rounds < 64; rounds++) {
+        sy_pollfd_t p;
+        long n;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 0) <= 0) break;
+        if (!(p.revents & SY_POLLIN)) break;
+        n = sy_read(fd, buf, (long)sizeof buf);
+        if (n <= 0) break;
+        sy_write_all(1, buf, n);
+    }
+}
+
+static void start_diag(const char *name, int pid, int fd, int err_fd, const char *line,
+                       long read_rc, int parsed, long wait_ms, long deadline_ms) {
+    int signal0_rc = pid > 0 ? sy_signal(pid, 0) : -EINVAL;
+    int timed_out = (read_rc == -ETIMEDOUT) ? 1 : 0;
+    sy_printf("PX_P3A_DIAG child=%s pid=%d read_rc=%ld timed_out=%d parsed=%d wait_ms=%ld deadline_ms=%ld signal0_rc=%d line=%s\n",
+              name, pid, read_rc, timed_out, parsed, wait_ms, deadline_ms, signal0_rc,
+              line[0] ? line : "<none>");
+    drain_fd_nb(err_fd);
+    if (fd >= 0 && read_rc > 0 && tx_len(line, 256) >= 4 && mm_same(line, "ERR ", 4)) {
+        char buf[4096];
+        long n;
+        for (;;) {
+            n = sy_read(fd, buf, (long)sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            sy_write_all(1, buf, n);
+        }
+        sy_printf("PX_P3A_DIAG child=%s drain_rc=%ld\n", name, n);
+    }
+}
+
+typedef struct {
+    int first_port; /* 0 = ephemeral/range default; >0 = try this port first (collision reproducer) */
+    int range_base; /* 0 = ephemeral; >0 = candidate range [range_base, range_end] */
+    int range_end;
+} dns_child_args_t;
+
+enum { DNS_BIND_MAX_TRIES = 64 };
+
+/* Case 13 (dns-tc1-tcp-fallback-ok) queries big.test over UDP and, on TC=1, dials the exact same
+ * server ip:port over TCP (RFC 1035 / pkgs/proxy/dns.cx). Therefore TCP and UDP must share a port.
+ * Bind both on the same port; if the matching UDP bind fails (another UDP owner or an excluded
+ * port range), log the error and port, keep the collided TCP socket held so the OS does not hand
+ * back the same number, and take another pair of ports. */
+static int dns_bind_pair(const dns_child_args_t *cfg, int *tfd_out, int *ufd_out,
+                         int *port_out, int *last_port_out, int *tries_out) {
+    int held[DNS_BIND_MAX_TRIES];
+    int nheld = 0, attempt, i;
+    int next_p = (cfg && cfg->range_base > 0) ? cfg->range_base : 0;
+    int end_p = (cfg && cfg->range_base > 0) ? cfg->range_end : 0;
+    int first_p = cfg ? cfg->first_port : 0;
+    int last_err = -EADDRINUSE, last_port = 0;
+
+    *tfd_out = -1;
+    *ufd_out = -1;
+    *port_out = 0;
+    if (last_port_out) *last_port_out = 0;
+    if (tries_out) *tries_out = 0;
+
+    for (attempt = 0; attempt < DNS_BIND_MAX_TRIES; attempt++) {
+        int cand = 0, tfd, port, ufd;
+        sy_addr_t same, la_u;
+
+        if (attempt == 0 && first_p > 0) {
+            cand = first_p;
+        } else if (next_p > 0) {
+            while (next_p <= end_p && next_p == first_p) next_p++;
+            if (next_p > end_p) {
+                last_err = -EADDRINUSE;
+                break;
+            }
+            cand = next_p++;
+        } else {
+            cand = 0;
+        }
+
+        if (tries_out) *tries_out = attempt + 1;
+        /* Windows reserves whole blocks of TCP ports and hands out UDP ports one after the other: UDP first
+         * could stay inside one block for all the tries. So every second try lets the system pick the TCP port. */
+        if (cand == 0 && (attempt & 1)) goto tcp_first;
+        if (cand == 0) {
+            /* Ephemeral mode: bind UDP port 0 first so the OS avoids occupied UDP ports and
+             * UDP excluded port ranges, then bind TCP on the exact same port. */
+            sy_addr_loopback(&same, SY_AF_INET4, 0);
+            ufd = sy_udp_bind(&same);
+            if (ufd < 0) {
+                dns_log_bind_fail(2, "udp-bind", attempt, 0, ufd);
+                last_err = ufd;
+                last_port = 0;
+                break;
+            }
+            sy_sock_local(ufd, &la_u);
+            port = la_u.port;
+            if (port <= 0) {
+                dns_log_bind_fail(2, "udp-port", attempt, port, -EIO);
+                sy_close(ufd);
+                last_err = -EIO;
+                last_port = 0;
+                break;
+            }
+            tfd = sy_tcp_listen(port, 16);
+            if (tfd >= 0) {
+                for (i = 0; i < nheld; i++) sy_close(held[i]);
+                *tfd_out = tfd;
+                *ufd_out = ufd;
+                *port_out = port;
+                if (last_port_out) *last_port_out = port;
+                return 0;
+            }
+            dns_log_bind_fail(2, "tcp-match-udp", attempt, port, tfd);
+            last_err = tfd;
+            last_port = port;
+            if (p3a_is_port_busy(tfd)) {
+                held[nheld++] = ufd;
+                continue;
+            }
+            sy_close(ufd);
+            break;
+        }
+
+tcp_first:
+        tfd = sy_tcp_listen(cand, 16);
+        if (tfd < 0) {
+            dns_log_bind_fail(2, "tcp-listen", attempt, cand, tfd);
+            last_err = tfd;
+            last_port = cand;
+            if (p3a_is_port_busy(tfd)) continue;
+            break;
+        }
+        port = sy_tcp_port(tfd);
+        if (port <= 0) {
+            int prc = port < 0 ? port : -EIO;
+            dns_log_bind_fail(2, "tcp-port", attempt, port, prc);
+            sy_close(tfd);
+            last_err = prc;
+            last_port = 0;
+            break;
+        }
+
+        sy_addr_loopback(&same, SY_AF_INET4, port);
+        ufd = sy_udp_bind(&same);
+        if (ufd >= 0) {
+            sy_sock_local(ufd, &la_u);
+            for (i = 0; i < nheld; i++) sy_close(held[i]);
+            *tfd_out = tfd;
+            *ufd_out = ufd;
+            *port_out = la_u.port;
+            if (last_port_out) *last_port_out = la_u.port;
+            return 0;
+        }
+
+        dns_log_bind_fail(2, "udp-match-tcp", attempt, port, ufd);
+        last_err = ufd;
+        last_port = port;
+        if (p3a_is_port_busy(ufd)) {
+            held[nheld++] = tfd;
+            continue;
+        }
+        sy_close(tfd);
+        break;
+    }
+
+    for (i = 0; i < nheld; i++) sy_close(held[i]);
+    if (last_port_out) *last_port_out = last_port;
+    return last_err < 0 ? last_err : -EIO;
+}
+
+static int dns_bind_dead_udp(const dns_child_args_t *cfg, int skip_port, int *port_out) {
+    sy_addr_t ba, la_d;
+    int fd;
+    if (port_out) *port_out = 0;
+    if (cfg && cfg->range_base > 0) {
+        int p, attempt = 0, last_err = -EADDRINUSE;
+        for (p = cfg->range_base; p <= cfg->range_end; p++) {
+            if (p == skip_port || p == cfg->first_port) continue;
+            sy_addr_loopback(&ba, SY_AF_INET4, p);
+            fd = sy_udp_bind(&ba);
+            if (fd >= 0) {
+                sy_sock_local(fd, &la_d);
+                if (port_out) *port_out = la_d.port;
+                return fd;
+            }
+            dns_log_bind_fail(2, "dead-udp", attempt++, p, fd);
+            last_err = fd;
+            if (!p3a_is_port_busy(fd)) return fd;
+        }
+        return last_err;
+    }
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    fd = sy_udp_bind(&ba);
+    if (fd < 0) {
+        dns_log_bind_fail(2, "dead-udp", 0, 0, fd);
+        return fd;
+    }
+    sy_sock_local(fd, &la_d);
+    if (port_out) *port_out = la_d.port;
+    return fd;
+}
+
 static int dns_child(void *arg) {
-    (void)arg;
-    sy_addr_t ba, la_u, la_d;
-    int ufd, tfd, dead_ufd;
-    char line[128];
+    dns_child_args_t def_cfg;
+    const dns_child_args_t *cfg = (const dns_child_args_t *)arg;
+    int ufd = -1, tfd = -1, dead_ufd = -1;
+    int dns_port = 0, dead_port = 0, last_port = 0, tries = 0, rc;
+    char line[192];
     long n;
     delayed_dns_t delayed[4];
     delayed_tcp_dns_t delayed_tcp[4];
@@ -318,28 +639,40 @@ static int dns_child(void *arg) {
     mm_fill(delayed, (long)sizeof delayed, 0, (long)sizeof delayed);
     mm_fill(delayed_tcp, (long)sizeof delayed_tcp, 0, (long)sizeof delayed_tcp);
 
-    sy_addr_loopback(&ba, SY_AF_INET4, 0);
-    ufd = sy_udp_bind(&ba);
-    dead_ufd = sy_udp_bind(&ba); /* bound but never replies -> blackhole */
-    tfd = sy_tcp_listen(0, 16);
-    if (ufd < 0 || dead_ufd < 0 || tfd < 0) return 1;
-    sy_sock_local(ufd, &la_u);
-    sy_sock_local(dead_ufd, &la_d);
-    px_set_nonblock(tfd);
-
-    /* Ensure TCP port == UDP port? Not required if resolver lists UDP + separate or we reuse?
-     * Wait: TC=1 TCP fallback dials the SAME server's ip:port over TCP!
-     * So bind TCP first on port P, then bind UDP on exact same port P! */
-    sy_close(ufd);
-    {
-        sy_addr_t same;
-        sy_addr_loopback(&same, SY_AF_INET4, sy_tcp_port(tfd));
-        ufd = sy_udp_bind(&same);
-        if (ufd < 0) return 2;
-        la_u = same;
+    if (!cfg) {
+        int base = p3a_port_base();
+        def_cfg.first_port = 0;
+        def_cfg.range_base = base > 0 ? base + 16 : 0;
+        def_cfg.range_end = base > 0 ? base + 47 : 0;
+        cfg = &def_cfg;
     }
 
-    n = tx_fmt(line, (unsigned long)sizeof line, "%d %d\n", la_u.port, la_d.port);
+    rc = dns_bind_pair(cfg, &tfd, &ufd, &dns_port, &last_port, &tries);
+    if (rc < 0) {
+        n = tx_fmt(line, (unsigned long)sizeof line,
+                   "ERR DNS stage=udp-match-tcp bind_rc=%d wsa=%d port=%d attempts=%d pid=%d\n",
+                   rc, dns_wsa_error(rc), last_port, tries, sy_pid());
+        sy_write_all(1, line, n);
+#if defined(_WIN32)
+        if (last_port > 0) dns_diag_port(last_port);
+#endif
+        return 2;
+    }
+
+    /* Bind the blackhole UDP socket after ufd is already bound so it can never collide with dns_port. */
+    dead_ufd = dns_bind_dead_udp(cfg, dns_port, &dead_port);
+    if (dead_ufd < 0) {
+        n = tx_fmt(line, (unsigned long)sizeof line,
+                   "ERR DNS stage=dead-udp bind_rc=%d wsa=%d port=0 dns_port=%d pid=%d\n",
+                   dead_ufd, dns_wsa_error(dead_ufd), dns_port, sy_pid());
+        sy_write_all(1, line, n);
+        sy_close(tfd);
+        sy_close(ufd);
+        return 1;
+    }
+    px_set_nonblock(tfd);
+
+    n = tx_fmt(line, (unsigned long)sizeof line, "%d %d\n", dns_port, dead_port);
     sy_write_all(1, line, n);
 
     for (;;) {
@@ -534,7 +867,18 @@ static int http_connect_echo(int px_port, const char *host, int dst_port, const 
 /* Session entries (testx tk_session): the children of this check start by name and flat payload, with
    or without fork. */
 static int ent_backends(const char *payload, long n) { (void)payload; (void)n; return backends_child(0); }
-static int ent_dns(const char *payload, long n) { (void)payload; (void)n; return dns_child(0); }
+static int ent_dns(const char *payload, long n) {
+    if (payload && n >= 24) {
+        tk_up_t u;
+        dns_child_args_t a;
+        tk_up_init(&u, payload, n);
+        a.first_port = (int)tk_up_i(&u);
+        a.range_base = (int)tk_up_i(&u);
+        a.range_end = (int)tk_up_i(&u);
+        return dns_child(&a);
+    }
+    return dns_child(0);
+}
 static int ent_srv(const char *payload, long n) {
     tk_up_t u;
     px_child_args_t a;
@@ -544,6 +888,19 @@ static int ent_srv(const char *payload, long n) {
     return px_srv_child(&a);
 }
 static const tk_entry_t entries[] = { { "backends", ent_backends }, { "dns", ent_dns }, { "srv", ent_srv } };
+
+static int start_dns(const dns_child_args_t *a, int fds[2]) {
+    tk_pk_t k;
+    int pid;
+    if (!a) return tk_session_start("dns", 0, 0, fds);
+    memset(&k, 0, sizeof k);
+    tk_pk_i(&k, (long)a->first_port);
+    tk_pk_i(&k, (long)a->range_base);
+    tk_pk_i(&k, (long)a->range_end);
+    pid = tk_session_start("dns", k.p, k.n, fds);
+    tk_pk_free(&k);
+    return pid;
+}
 
 static int start_srv(const px_child_args_t *a, int fds[2]) {
     tk_pk_t k;
@@ -568,6 +925,9 @@ int main(void) {
     int bports[4] = {0, 0, 0, 0};
     int dports[2] = {0, 0};
     int pxports[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int b_parsed = -1, dns_parsed = -1, srv_parsed = -1, b_ok, dns_ok, srv_ok;
+    long b_read_rc = -1, dns_read_rc = -1, srv_read_rc = -1;
+    long b_wait_ms = 0, dns_wait_ms = 0, srv_wait_ms = 0, start_ms;
     char line[256];
     char *toml = (char *)mm_zalloc(16384);
     px_child_args_t pargs;
@@ -576,19 +936,35 @@ int main(void) {
     sy_sig_ignore(SIGPIPE);
 
     /* 1. Start mock echo/PP backends + mock UDP/TCP DNS server */
+    line[0] = 0;
+    start_ms = sy_now_ms();
     bpid = sy_fork_session(backends_child, 0, bp);
-    tk_ok(bpid > 0 && read_line_fd(bp[0], line, (long)sizeof line, 3000) > 0 &&
-          parse_ports_line(line, bports, 4) == 4 && bports[0] > 0 && bports[1] > 0 && bports[2] > 0,
-          "start-mock-backends");
+    if (bpid > 0) b_read_rc = read_line_fd(bp[0], line, (long)sizeof line, 3000);
+    b_wait_ms = sy_now_ms() - start_ms;
+    if (b_read_rc > 0) b_parsed = parse_ports_line(line, bports, 4);
+    b_ok = bpid > 0 && b_read_rc > 0 && b_parsed == 4 && bports[0] > 0 && bports[1] > 0 && bports[2] > 0;
+    tk_ok(b_ok, "start-mock-backends");
+    if (!b_ok) start_diag("backends", bpid, bp[0], bp[1], line, b_read_rc, b_parsed, b_wait_ms, 3000);
 
+    line[0] = 0;
+    start_ms = sy_now_ms();
     dpid = sy_fork_session(dns_child, 0, dp);
-    tk_ok(dpid > 0 && read_line_fd(dp[0], line, (long)sizeof line, 3000) > 0 &&
-          parse_ports_line(line, dports, 2) == 2 && dports[0] > 0 && dports[1] > 0,
-          "start-mock-dns");
+    if (dpid > 0) dns_read_rc = read_line_fd(dp[0], line, (long)sizeof line, 3000);
+    dns_wait_ms = sy_now_ms() - start_ms;
+    if (dns_read_rc > 0) dns_parsed = parse_ports_line(line, dports, 2);
+    dns_ok = dpid > 0 && dns_read_rc > 0 && dns_parsed == 2 && dports[0] > 0 && dports[1] > 0;
+    tk_ok(dns_ok, "start-mock-dns");
+    if (dns_ok) drain_fd_nb(dp[1]);
+    else start_diag("dns", dpid, dp[0], dp[1], line, dns_read_rc, dns_parsed, dns_wait_ms, 3000);
 
     /* 2. Build TOML covering all 8 P3a control-plane services (including async tcp:// DNS) */
     {
+        int base = p3a_port_base();
+        int next_svc = base > 0 ? base + 48 : 0;
+        int end_svc = base > 0 ? base + 79 : 0;
+        int sp[8], si;
         long n = 0;
+        for (si = 0; si < 8; si++) sp[si] = p3a_pick_free_tcp_port(&next_svc, end_svc);
         n += tx_fmt(toml + n, (unsigned long)(16384 - n),
             "[px]\nmax_conns = 24\n"
             "services = [\"ad_deny\", \"ad_pp\", \"pp_untrusted\", \"bypass_rebind\", \"hosts_dns\", \"sel_fwd\", \"lim_svc\", \"tcp_dns\"]\n"
@@ -602,25 +978,30 @@ int main(void) {
             "[limiter.lim_16k]\nin_bps = 16384\nout_bps = 16384\nconn_rate = 2\nconn_burst = 2\n",
             dports[1], dports[0], dports[0], dports[0]);
         n += tx_fmt(toml + n, (unsigned long)(16384 - n),
-            "[service.ad_deny]\nurl = \"socks5://127.0.0.1:0\"\nadmission = \"ad_only_198\"\n"
-            "[service.ad_pp]\nurl = \"socks5://127.0.0.1:0\"\nadmission = \"ad_only_198\"\n"
+            "[service.ad_deny]\nurl = \"socks5://127.0.0.1:%d\"\nadmission = \"ad_only_198\"\n"
+            "[service.ad_pp]\nurl = \"socks5://127.0.0.1:%d\"\nadmission = \"ad_only_198\"\n"
             "proxy_protocol = \"auto\"\npp_trusted = [\"127.0.0.1/32\"]\nsend_pp = \"v2\"\n"
-            "[service.pp_untrusted]\nurl = \"socks5://127.0.0.1:0\"\n"
+            "[service.pp_untrusted]\nurl = \"socks5://127.0.0.1:%d\"\n"
             "proxy_protocol = \"v1\"\npp_trusted = [\"10.99.0.0/16\"]\n"
-            "[service.bypass_rebind]\nurl = \"socks5://127.0.0.1:0\"\nbypass = \"bp_rebind\"\nresolver = \"r_direct\"\n"
-            "[service.hosts_dns]\nurl = \"http://127.0.0.1:0\"\nhosts = \"h_local\"\nresolver = \"r_failover\"\n"
-            "[service.sel_fwd]\nurl = \"tcp://127.0.0.1:0/127.0.0.1:%d,127.0.0.1:%d,127.0.0.1:%d\"\nselector = \"sel_rr\"\n"
-            "[service.lim_svc]\nurl = \"tcp://127.0.0.1:0/127.0.0.1:%d\"\nlimiter = \"lim_16k\"\n"
-            "[service.tcp_dns]\nurl = \"http://127.0.0.1:0\"\nhosts = \"h_local\"\nresolver = \"r_tcp\"\n",
-            bports[3], bports[0], bports[1], bports[0]);
+            "[service.bypass_rebind]\nurl = \"socks5://127.0.0.1:%d\"\nbypass = \"bp_rebind\"\nresolver = \"r_direct\"\n"
+            "[service.hosts_dns]\nurl = \"http://127.0.0.1:%d\"\nhosts = \"h_local\"\nresolver = \"r_failover\"\n"
+            "[service.sel_fwd]\nurl = \"tcp://127.0.0.1:%d/127.0.0.1:%d,127.0.0.1:%d,127.0.0.1:%d\"\nselector = \"sel_rr\"\n"
+            "[service.lim_svc]\nurl = \"tcp://127.0.0.1:%d/127.0.0.1:%d\"\nlimiter = \"lim_16k\"\n"
+            "[service.tcp_dns]\nurl = \"http://127.0.0.1:%d\"\nhosts = \"h_local\"\nresolver = \"r_tcp\"\n",
+            sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], bports[3], bports[0], bports[1], sp[6], bports[0], sp[7]);
         pargs.toml = toml;
         pargs.toml_len = n;
     }
 
+    line[0] = 0;
+    start_ms = sy_now_ms();
     ppid = sy_fork_session(px_srv_child, &pargs, pp);
-    tk_ok(ppid > 0 && read_line_fd(pp[0], line, (long)sizeof line, 4000) > 0 &&
-          parse_ports_line(line, pxports, 8) == 8 && pxports[7] > 0,
-          "start-px-p3a-services");
+    if (ppid > 0) srv_read_rc = read_line_fd(pp[0], line, (long)sizeof line, 4000);
+    srv_wait_ms = sy_now_ms() - start_ms;
+    if (srv_read_rc > 0) srv_parsed = parse_ports_line(line, pxports, 8);
+    srv_ok = ppid > 0 && srv_read_rc > 0 && srv_parsed == 8 && pxports[7] > 0;
+    tk_ok(srv_ok, "start-px-p3a-services");
+    if (!srv_ok) start_diag("px", ppid, pp[0], pp[1], line, srv_read_rc, srv_parsed, srv_wait_ms, 4000);
 
     /* 3. Admission denies untrusted 127.0.0.1 socket peer */
     {
@@ -977,9 +1358,101 @@ int main(void) {
         tk_ok(rc == -EINVAL, "startup-refuse-cli-pp-without-trusted");
     }
 
-    stop_child(ppid, pp[0]);
-    stop_child(dpid, dp[0]);
-    stop_child(bpid, bp[0]);
+    /* 19. Deterministic reproducer: occupy a UDP endpoint on the port first (hold it open),
+     * then start dns_child with that port as its initial candidate. The old single-attempt bind
+     * path fails with -EADDRINUSE; the fixed path logs the failed bind, takes another TCP+UDP
+     * pair, and serves both UDP and TCP queries on the reported port. */
+    {
+        int base = p3a_port_base();
+        int blocker = -1, busy_port = 0;
+        int held_b[16], nheld_b = 0, bi;
+        int rp[2] = {-1, -1}, rpid = -1, rports[2] = {0, 0}, rparsed = -1;
+        long rrc = -1, rwait_ms = 0;
+        int rok = 0, udp_ok = 0, tcp_ok = 0;
+        int scan = base > 0 ? base + 80 : 0;
+        int scan_end = base > 0 ? base + 111 : 0;
+
+        for (bi = 0; bi < 16; bi++) {
+            sy_addr_t ba, la;
+            int u, probe;
+            if (base > 0) {
+                if (scan > scan_end) break;
+                sy_addr_loopback(&ba, SY_AF_INET4, scan++);
+            } else {
+                sy_addr_loopback(&ba, SY_AF_INET4, 0);
+            }
+            u = sy_udp_bind(&ba);
+            if (u < 0) continue;
+            sy_sock_local(u, &la);
+            probe = sy_tcp_listen(la.port, 1);
+            if (probe >= 0) {
+                sy_close(probe);
+                blocker = u;
+                busy_port = la.port;
+                break;
+            }
+            held_b[nheld_b++] = u;
+        }
+        for (bi = 0; bi < nheld_b; bi++) sy_close(held_b[bi]);
+
+        if (blocker >= 0 && busy_port > 0) {
+            dns_child_args_t da;
+            da.first_port = busy_port;
+            da.range_base = base > 0 ? base + 80 : 0;
+            da.range_end = base > 0 ? base + 111 : 0;
+            line[0] = 0;
+            start_ms = sy_now_ms();
+            rpid = start_dns(&da, rp);
+            if (rpid > 0) rrc = read_line_fd(rp[0], line, (long)sizeof line, 3000);
+            rwait_ms = sy_now_ms() - start_ms;
+            if (rrc > 0) rparsed = parse_ports_line(line, rports, 2);
+            rok = rpid > 0 && rrc > 0 && rparsed == 2 &&
+                  rports[0] > 0 && rports[1] > 0 &&
+                  rports[0] != busy_port && rports[1] != busy_port &&
+                  rports[0] != rports[1];
+            if (rok) {
+                drain_fd_nb(rp[1]);
+                {
+                    sy_addr_t cli_a, srv_a, from;
+                    unsigned char q[128], resp[512];
+                    long ql, rl = -1;
+                    px_dns_res_t dres;
+                    int cfd;
+                    sy_addr_loopback(&cli_a, SY_AF_INET4, 0);
+                    sy_addr_loopback(&srv_a, SY_AF_INET4, rports[0]);
+                    cfd = sy_udp_bind(&cli_a);
+                    ql = px_dns_build_query(0x5a5aU, "ok.test", PX_DNS_QTYPE_A, q, (long)sizeof q);
+                    if (cfd >= 0 && ql > 0 && sy_udp_send_to(cfd, q, ql, &srv_a) == ql) {
+                        rl = sy_udp_recv_from(cfd, resp, (long)sizeof resp, &from, 1000);
+                        if (rl > 0 &&
+                            px_dns_parse_resp(resp, rl, 0x5a5aU, "ok.test", PX_DNS_QTYPE_A, &dres) == 0 &&
+                            dres.naddrs == 1 && dres.addrs[0].ip[0] == 127 && dres.addrs[0].ip[3] == 1) {
+                            udp_ok = 1;
+                        }
+                    }
+                    if (cfd >= 0) sy_close(cfd);
+                }
+                {
+                    sy_addr_t srv_a;
+                    px_dns_res_t tres;
+                    sy_addr_loopback(&srv_a, SY_AF_INET4, rports[0]);
+                    if (px_dns_query_tcp_once(&srv_a, "big.test", PX_DNS_QTYPE_A, 1000, &tres) == 0 &&
+                        tres.naddrs == 1 && tres.addrs[0].ip[0] == 127 && tres.addrs[0].ip[3] == 1) {
+                        tcp_ok = 1;
+                    }
+                }
+            } else {
+                start_diag("dns-collision", rpid, rp[0], rp[1], line, rrc, rparsed, rwait_ms, 3000);
+            }
+            stop_child(rpid, rp[0], rp[1]);
+        }
+        if (blocker >= 0) sy_close(blocker);
+        tk_ok(rok && udp_ok && tcp_ok, "dns-bind-udp-collision-takes-another-pair");
+    }
+
+    stop_child(ppid, pp[0], pp[1]);
+    stop_child(dpid, dp[0], dp[1]);
+    stop_child(bpid, bp[0], bp[1]);
     mm_free(toml);
     return tk_end("PX_P3A", 0);
 }

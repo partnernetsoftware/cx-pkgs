@@ -1,0 +1,245 @@
+/* check-https-nodelay.cx -- small regression case for httpc TCP_NODELAY:
+ *   ClientFinished + encrypted HTTP GET must not stall on Nagle + Delayed ACK
+ *      (40 ms on Linux, 200 ms on Windows) between the two back-to-back small records.
+ *
+ * Run from the cx-pkgs root: sh cx.com -run pkgs/http/check-https-nodelay.cx
+ */
+#pragma cx use mem.bytes
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
+#pragma cx use http.httpc
+#pragma cx use http.httperr
+#pragma cx use testx.check
+
+static const char g_purpose[] = "pkgs/http/fixtures/tls/purpose";
+static const char g_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+
+static int sock_ready(int fd, long ms) {
+    sy_pollfd_t p;
+    p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+    return sy_poll(&p, 1, ms);
+}
+
+/* Bind 127.0.0.1 in the sandbox-allowed port window 42000..42999. */
+static int listen_42k(int *port_out) {
+    sy_addr_t addr;
+    int base = 42200 + (int)(sy_now_ms() % 600);
+    for (int i = 0; i < 900; i++) {
+        int cand = 42000 + ((base - 42000 + i) % 999);
+        if (sy_addr_parse(&addr, "127.0.0.1", cand) == 0) {
+            int lfd = sy_tcp_listen_at(&addr, 8, SY_LISTEN_REUSEADDR);
+            if (lfd >= 0) {
+                *port_out = sy_tcp_port(lfd);
+                return lfd;
+            }
+        }
+    }
+    return -1;
+}
+
+/* Minimal TLS 1.3 peer in a child session: serves N requests on one listening socket,
+ * measuring the gap (ms) between receiving ClientFinished (PX_TLSS_OPEN) and receiving the
+ * HTTP GET record. Without TCP_NODELAY on the client socket, Nagle holds the second small
+ * record (HTTP GET) until the peer's Delayed ACK timer fires (~40 ms Linux, ~200 ms Windows). */
+static int peer_entry(const char *payload, long plen) {
+    tk_up_t u;
+    tk_up_init(&u, payload, plen);
+    long nreq = tk_up_i(&u);
+    const char *cert = tk_up_s(&u, 0);
+    const char *key = tk_up_s(&u, 0);
+    if (!cert || !key || nreq < 1) return 2;
+
+    px_tls_cred cred;
+    px_tls_cred_init(&cred);
+    if (px_tls_cred_load_files(&cred, cert, key) != 0) return 3;
+
+    int port = 0, lfd = listen_42k(&port);
+    if (lfd < 0 || port <= 0) { px_tls_cred_free(&cred); return 4; }
+
+    char line[128];
+    cx_fmt(line, sizeof line, "PORT %d\n", port);
+    sy_write_all(1, line, (long)strlen(line));
+
+    static unsigned char inb[32768], txb[32768], appb[16645];
+    static char reqb[4096];
+    int ok_all = 1;
+
+    for (long k = 0; k < nreq; k++) {
+        int c = sy_tcp_accept(lfd, 5000);
+        if (c < 0) { ok_all = 0; break; }
+        /* Do NOT set TCP_NODELAY or send tickets on the server: mirror tls-peer.cx so
+         * Delayed ACK occurs after ClientFinished if the client left Nagle enabled. */
+        px_tls_srv srv;
+        px_tlss_init(&srv, &cred);
+        long have = 0, rlen = 0, deadline = sy_now_ms() + 5000;
+        long t_open = -1, t_req = -1;
+        int answered = 0;
+
+        for (;;) {
+            long cons = 0, txn = 0, appn = 0, got, left = deadline - sy_now_ms();
+            int r = sock_ready(c, left > 50 ? 50 : left > 0 ? left : 0);
+            if (r <= 0) { if (left <= 0) break; continue; }
+            /* Read at most 58 bytes while waiting for ClientFinished so a separate GET
+             * record is timed on the next recv if coalesced only after FIN arrived. */
+            long want = srv.state == PX_TLSS_WAIT_CFIN ? 58 : (long)sizeof inb - have;
+            if (want > (long)sizeof inb - have) want = (long)sizeof inb - have;
+            got = sy_recv(c, inb + have, want);
+            if (got <= 0) break;
+            have += got;
+            int rc = px_tlss_feed_net(&srv, inb, have, &cons, txb, (long)sizeof txb, &txn,
+                                      appb, (long)sizeof appb, &appn);
+            if (txn > 0) sy_send_all(c, txb, txn);
+            if (rc != 0) break;
+            if (cons > 0) {
+                mm_move(inb, (long)sizeof inb, inb + cons, have - cons);
+                have -= cons;
+            }
+            if (srv.state == PX_TLSS_OPEN && t_open < 0) t_open = sy_now_ms();
+            if (appn > 0 && !answered) {
+                long room = (long)sizeof reqb - 1 - rlen;
+                long cp = appn < room ? appn : room;
+                mm_copy(reqb + rlen, room, appb, cp);
+                rlen += cp;
+                reqb[rlen] = 0;
+                if (strstr(reqb, "\r\n\r\n")) {
+                    t_req = sy_now_ms();
+                    answered = 1;
+                    long n = px_tlss_seal_app(&srv, (const unsigned char *)g_reply,
+                                              (long)sizeof g_reply - 1, txb, (long)sizeof txb);
+                    if (n > 0) sy_send_all(c, txb, n);
+                    n = px_tlss_seal_close(&srv, txb, (long)sizeof txb);
+                    if (n > 0) sy_send_all(c, txb, n);
+                    break;
+                }
+            }
+            if (srv.peer_eof) break;
+        }
+        px_tlss_free(&srv);
+        sy_close(c);
+        long gap = (t_open >= 0 && t_req >= 0) ? (t_req - t_open) : -1;
+        cx_fmt(line, sizeof line, "GAP %ld %ld\n", k, gap);
+        sy_write_all(1, line, (long)strlen(line));
+        if (!answered) ok_all = 0;
+    }
+
+    sy_close(lfd);
+    px_tls_cred_free(&cred);
+    return ok_all ? 0 : 1;
+}
+
+static const tk_entry_t g_entries[] = { {"peer", peer_entry} };
+
+typedef struct { int status; long body_len; } Cap;
+static int on_hdr(int st, const char *raw, long n, void *ud) {
+    (void)raw; (void)n;
+    ((Cap *)ud)->status = st;
+    return 0;
+}
+static int on_data(const char *d, long n, void *ud) {
+    (void)d;
+    ((Cap *)ud)->body_len += n;
+    return 0;
+}
+
+static int read_line(int fd, char *buf, long cap, long until) {
+    long n = 0;
+    buf[0] = 0;
+    while (n < cap - 1 && sy_now_ms() < until) {
+        if (sy_readable(fd, 20) > 0) {
+            char c;
+            long k = sy_read(fd, &c, 1);
+            if (k <= 0) break;
+            if (c == '\r') continue;
+            buf[n++] = c;
+            buf[n] = 0;
+            if (c == '\n') return 1;
+        }
+    }
+    return 0;
+}
+
+static int bundle_two(const char *dir, const char *a_name, const char *b_name, char *out, long cap) {
+    char p1[4096], p2[4096], buf[8192];
+    size_t n1 = 0, n2 = 0;
+    if (cx_path_join(p1, sizeof p1, g_purpose, a_name) ||
+        cx_path_join(p2, sizeof p2, g_purpose, b_name) ||
+        cx_path_join(out, cap, dir, "served.pem")) return 0;
+    char *s1 = cx_read(p1, &n1), *s2 = cx_read(p2, &n2);
+    int ok = s1 && s2 && !cx_fmt(buf, sizeof buf, "%s%s", s1, s2) &&
+             !sy_write_file(out, buf, (long)(n1 + n2), 0600);
+    free(s1); free(s2);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    int child_rc = tk_session_child(argc, argv, g_entries, 1);
+    if (child_rc >= 0) return child_rc;
+
+    char dir[4096], cert[4096], key[4096], ca[4096], url[128], err[160], line[256];
+    tk_begin("https-nodelay.");
+    if (!tk_ok(tk_scratch("cx-https-nodelay", dir, sizeof dir) == 0, "scratch") ||
+        !tk_ok(bundle_two(dir, "chained.pem", "issuer.pem", cert, sizeof cert) &&
+               !cx_path_join(key, sizeof key, g_purpose, "leaf-TEST-ONLY.key") &&
+               !cx_path_join(ca, sizeof ca, g_purpose, "ca-path-one.pem"), "fixtures"))
+        return tk_end("CHECK_HTTPS_NODELAY", 0);
+
+    const long NREQ = 5;
+    tk_pk_t pk = {0};
+    tk_pk_i(&pk, NREQ);
+    tk_pk_s(&pk, cert, -1);
+    tk_pk_s(&pk, key, -1);
+
+    int fds[2] = {-1, -1};
+    int pid = tk_session_start("peer", pk.p, pk.n, fds);
+    tk_pk_free(&pk);
+    if (!tk_ok(pid > 0, "peer-start")) return tk_end("CHECK_HTTPS_NODELAY", 0);
+
+    int got_port = read_line(fds[0], line, sizeof line, sy_now_ms() + 5000);
+    int port = (got_port && !strncmp(line, "PORT ", 5)) ? atoi(line + 5) : -1;
+    if (!tk_ok(port > 0, "peer-port")) {
+        sy_kill(pid); sy_wait(pid, 0); sy_close(fds[0]); sy_close(fds[1]);
+        return tk_end("CHECK_HTTPS_NODELAY", 0);
+    }
+
+    cx_fmt(url, sizeof url, "https://localhost:%d/ok", port);
+    long n_slow = 0;
+    int all_ok = 1;
+    for (long k = 0; k < NREQ; k++) {
+        HcReq req = {0};
+        Cap cap = {0};
+        req.url = url;
+        req.resolved_ip = "127.0.0.1";
+        req.ca_pem_path = ca;
+        req.conn_ms = req.hdr_ms = req.idle_ms = 1500;
+        int rc = hc_stream_ex(&req, 0, on_hdr, on_data, &cap, err, sizeof err);
+        int gl = read_line(fds[0], line, sizeof line, sy_now_ms() + 3000);
+        long gap = -1;
+        if (gl && !strncmp(line, "GAP ", 4)) {
+            const char *sp = strchr(line + 4, ' ');
+            if (sp) gap = atol(sp + 1);
+        }
+        printf("NODELAY_CASE k=%ld rc=%d status=%d body=%ld gap_ms=%ld\n",
+               k, rc, cap.status, cap.body_len, gap);
+        if (rc != HC_OK || cap.status != 200 || cap.body_len != 2 || gap < 0) all_ok = 0;
+        if (gap >= 25) n_slow++;
+    }
+
+    int exited = 0, code = -1;
+    sy_wait_status(pid, 0, &exited, &code, 0);
+    sy_close(fds[0]); sy_close(fds[1]);
+
+    tk_ok(all_ok && exited && code == 0, "all-requests-ok");
+    /* Delayed ACK is ~40 ms on Linux and ~200 ms on Windows; with TCP_NODELAY on the
+     * client socket, ClientFinished -> HTTP GET gap stays well under 25 ms on loopback; one
+     * slow request out of five is tolerated for scheduler hiccups, the old behaviour makes all five slow. */
+    tk_ok(all_ok && n_slow <= 1, "no-nagle-delayed-ack-stall");
+    return tk_end("CHECK_HTTPS_NODELAY", 0);
+}

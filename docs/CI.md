@@ -105,15 +105,14 @@ A run of a pull request from a fork is never repeated by `ci-rerun.yml` (untrust
 
 ## Backend split matrix
 
-The static gates compile every module the root table resolves on the six targets with the default
-backend and with `--via-tape`, and compare the result with `facts/backend-split.tsv`. The tool is
+The static gates compile every module the root table resolves on the six targets with the floor
+compiler's default backend (Tape since cx v0.5.159), and compare the result with `facts/backend-split.tsv`. The tool is
 cx's own `tools/check-backend-split.cx`, fetched at the floor tag and checked against a sha256 in
 `ci.yml`; nothing of it is copied here.
 
-- A module that builds on one backend only, or on neither, must have a row. A both-backends row
-  starts with `class=by-design fail=compile-refusal` or
+- A module that does not build must have a row with a `tape_rc` other than 0. Its note starts with `class=by-design fail=compile-refusal` or
   `class=gap owner=NAME expires=vX.Y.Z fail=compile-refusal`; an expired gap row fails.
-- A row whose module now builds on both backends fails as stale: delete it.
+- A row whose module now builds fails as stale: delete it.
 - A module added, removed or moved must match `facts/backend-split-modules.tsv`. Regenerate it with
   `cx -run <copy of the tool inside this tree> -- --list-modules > facts/backend-split-modules.tsv`.
 - When the floor moves, update `BACKEND_SPLIT_TOOL_SHA256` in `ci.yml` to the tool's sha256 at the
