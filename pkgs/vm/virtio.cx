@@ -28,6 +28,8 @@ enum {
     VIO_CFG_MAX = 256,
     VIO_DESC_NEXT = 1,
     VIO_DESC_WRITE = 2,
+    VIO_DESC_INDIRECT = 4,
+    VIO_STATUS_DRIVER_OK = 4,
     VIO_STATUS_FAILED = 128,
     VIO_STATUS_NEEDS_RESET = 64
 };
@@ -156,9 +158,9 @@ void vio_mmio_write(vio_dev *d, uint32_t off, uint32_t v, int size) {
         return;
     case 0x024: d->drv_sel = v; return;
     case 0x030: d->qsel = v; return;
-    case 0x038: if (q && v >= 1 && v <= VIO_QMAX && !(v & (v - 1))) q->num = v; return;
+    case 0x038: if (q && !q->ready && v >= 1 && v <= VIO_QMAX && !(v & (v - 1))) q->num = v; return;
     case 0x044:
-        if (q) {
+        if (q && q->ready != (v & 1)) {
             q->ready = v & 1;
             if (q->ready) {
                 q->last_avail = 0;
@@ -167,7 +169,8 @@ void vio_mmio_write(vio_dev *d, uint32_t off, uint32_t v, int size) {
         }
         return;
     case 0x050:
-        if (v < (uint32_t)d->nq && d->q[v].ready && d->notify) d->notify(d, (int)v);
+        /* a kick before DRIVER_OK waits for it (below) */
+        if (v < (uint32_t)d->nq && d->q[v].ready && (d->status & VIO_STATUS_DRIVER_OK) && d->notify) d->notify(d, (int)v);
         return;
     case 0x064:
         d->isr &= ~v;
@@ -175,14 +178,20 @@ void vio_mmio_write(vio_dev *d, uint32_t off, uint32_t v, int size) {
         return;
     case 0x070:
         if (v == 0) vio_reset(d);
-        else d->status = v;
+        else {
+            int ok = (v & ~d->status & VIO_STATUS_DRIVER_OK) != 0, i;
+            d->status = v | (d->status & VIO_STATUS_NEEDS_RESET); /* only a reset clears it */
+            /* older Linux drivers post buffers and kick before DRIVER_OK: look at every queue now */
+            for (i = 0; ok && i < d->nq; i++)
+                if (d->q[i].ready && d->notify) d->notify(d, i);
+        }
         return;
-    case 0x080: if (q) q->desc = (q->desc & ~0xffffffffULL) | v; return;
-    case 0x084: if (q) q->desc = (q->desc & 0xffffffffULL) | ((uint64_t)v << 32); return;
-    case 0x090: if (q) q->avail = (q->avail & ~0xffffffffULL) | v; return;
-    case 0x094: if (q) q->avail = (q->avail & 0xffffffffULL) | ((uint64_t)v << 32); return;
-    case 0x0a0: if (q) q->used = (q->used & ~0xffffffffULL) | v; return;
-    case 0x0a4: if (q) q->used = (q->used & 0xffffffffULL) | ((uint64_t)v << 32); return;
+    case 0x080: if (q && !q->ready) q->desc = (q->desc & ~0xffffffffULL) | v; return;
+    case 0x084: if (q && !q->ready) q->desc = (q->desc & 0xffffffffULL) | ((uint64_t)v << 32); return;
+    case 0x090: if (q && !q->ready) q->avail = (q->avail & ~0xffffffffULL) | v; return;
+    case 0x094: if (q && !q->ready) q->avail = (q->avail & 0xffffffffULL) | ((uint64_t)v << 32); return;
+    case 0x0a0: if (q && !q->ready) q->used = (q->used & ~0xffffffffULL) | v; return;
+    case 0x0a4: if (q && !q->ready) q->used = (q->used & 0xffffffffULL) | ((uint64_t)v << 32); return;
     default: return;
     }
 }
@@ -214,15 +223,21 @@ int vio_pop(vio_dev *d, int qi, vio_chain *c) {
     int hops = 0;
     if (qi < 0 || qi >= d->nq) return -EINVAL;
     q = &d->q[qi];
-    if (!q->ready || !q->num) return 0;
+    if (!q->ready || !q->num || (d->status & VIO_STATUS_NEEDS_RESET)) return 0;
     avail = d->mem(d->ud, q->avail, 4 + 2 * (uint64_t)q->num);
     desc = d->mem(d->ud, q->desc, 16 * (uint64_t)q->num);
-    if (!avail || !desc) {
+    /* the used ring too, before the model acts: a request that cannot be completed is not started */
+    if (!avail || !desc || !d->mem(d->ud, q->used, 4 + 8 * (uint64_t)q->num)) {
         vio_fail(d);
         return -EINVAL;
     }
     idx = vio_rd16(avail + 2);
     if (idx == q->last_avail) return 0;
+    if ((uint16_t)(idx - q->last_avail) > q->num) { /* more chains than the ring holds */
+        vio_fail(d);
+        return -EINVAL;
+    }
+    __sync_synchronize(); /* the entries are read after the index that announced them */
     head = vio_rd16(avail + 4 + 2 * (q->last_avail % q->num));
     q->last_avail++;
     if (head >= q->num) {
@@ -240,7 +255,10 @@ int vio_pop(vio_dev *d, int qi, vio_chain *c) {
         uint32_t len = (uint32_t)vio_rd16(e + 8) | ((uint32_t)vio_rd16(e + 10) << 16);
         uint16_t fl = vio_rd16(e + 12), nx = vio_rd16(e + 14);
         unsigned char *p = d->mem(d->ud, a, len);
-        if ((!p && len) || c->n >= VIO_MAXSEG || ++hops > (int)q->num) {
+        /* indirect tables are not offered; readable segments come before writable ones (2.7.4.2);
+           a chain is at most 4 GiB (2.7.5), which also keeps the used length in its 32 bits */
+        if ((!p && len) || c->n >= VIO_MAXSEG || ++hops > (int)q->num || (fl & VIO_DESC_INDIRECT) ||
+            (c->n && c->s[c->n - 1].write && !(fl & VIO_DESC_WRITE)) || c->rd_len + c->wr_len + (long)len > 0xffffffffL) {
             vio_fail(d);
             return -EINVAL;
         }
