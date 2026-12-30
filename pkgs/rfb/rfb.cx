@@ -64,8 +64,14 @@
  *
  * Security: VNC Authentication is DES with an 8-byte password and no transport protection. The
  * default bind address is 127.0.0.1; bind elsewhere only on a trusted network or behind a tunnel.
- * Without a password the WebSocket port refuses a browser Origin that does not match its Host
- * (a page on another site cannot drive the machine through the viewer's port).
+ * The WebSocket port refuses a browser Origin that does not match its Host (another site's page
+ * can neither drive the machine nor guess the password through the viewer's port). A page under a
+ * name that was made to resolve here (DNS rebinding) has Origin == Host, so the Host is checked too:
+ * bound to loopback it must be a loopback address or "localhost", with or without a password; bound
+ * elsewhere it must be an IP address or "localhost" unless there is a password. Requests with no
+ * Origin (not a browser) are accepted. After RFB_AUTH_FREE wrong passwords in a row the server
+ * refuses every attempt for RFB_AUTH_WAIT ms, then allows one more, and so on until a right one;
+ * viewers already in are not affected. HTTP answers forbid framing. A client that stops reading is dropped once its queued replies pass RFB_CTL_CAP.
  */
 
 enum {
@@ -87,6 +93,8 @@ enum {
     RFB_PROG_BW = 128, RFB_PROG_BH = 64,       /* block that is sharpened at a time */
     RFB_IN_CAP = 1 << 20,           /* one client message (ClientCutText) at most */
     RFB_HTTP_CAP = 8192,
+    RFB_AUTH_FREE = 5, RFB_AUTH_WAIT = 5000,
+    RFB_CTL_CAP = 4 << 20,          /* acks, pongs, bell, clipboard queued since the output was last empty */
     RFB_SEND_CHUNK = 256 * 1024,
     RFB_SEND_CHUNK_BLOCKING = 8192, /* a blocking socket takes this much once poll says writable */
     RFB_MAX_DIM = 16384,
@@ -133,6 +141,7 @@ typedef struct rfb_cl {
     unsigned char *raw; long raw_n, raw_cap;   /* web: socket bytes before WebSocket decoding */
     unsigned char *out; long out_n, out_off, out_cap;
     unsigned char *st;  long st_n, st_cap;     /* web: one message, framed at commit */
+    long ctl_n;                                /* RFB_CTL_CAP: bytes of it so far */
     /* client pixel format */
     int bpp, big, rmax, gmax, bmax, rsh, gsh, bsh, fast32;
     int enc;                                   /* chosen rectangle encoding */
@@ -155,6 +164,9 @@ typedef struct rfb_server {
     char name[256];
     char pass[16];
     int has_pass, view_only, maxcl, interval;
+    int loop;                                  /* bound to a loopback address */
+    int auth_bad;                              /* wrong passwords in a row */
+    long auth_at;                              /* no password is looked at before this time (ms) */
     unsigned seq_applied;                      /* RFB_ENC_CXSEQ: number of the last numbered key taken, kept across connections */
     unsigned seq_dropped_max;                  /* highest numbered key counted in stat.keys_dropped (a resent key counts once) */
     int w, h;                                  /* shadow size */
@@ -227,9 +239,18 @@ static void rfb_u32(rfb_cl *c, unsigned v) {
     rfb_put(c, b, 4);
 }
 
+/* A reply or notice of N bytes that is queued whether or not the client reads: -1 (client dead)
+ * when too much is waiting. Updates need no such count: none is built while output is pending. */
+static int rfb_ctl(rfb_cl *c, long n) {
+    if (c->ctl_n > RFB_CTL_CAP) { c->state = RFB_ST_DEAD; return -1; }
+    c->ctl_n += n;
+    return 0;
+}
+
 /* RFB_ENC_CXSEQ acknowledgement: the number of the last numbered key the server has taken. */
 static void rfb_commit(rfb_cl *c);
 static void rfb_seq_ack(rfb_cl *c, unsigned applied, int not_taken) {
+    if (rfb_ctl(c, 8) < 0) return;
     rfb_u8(c, 240); rfb_u8(c, not_taken ? 1 : 0); rfb_u16(c, 0); rfb_u32(c, applied);
     rfb_commit(c);
 }
@@ -303,14 +324,22 @@ static void rfb_pix(rfb_cl *c, unsigned v) {
     rfb_put(c, b, n);
 }
 
-static void rfb_set_format(rfb_cl *c, const unsigned char *pf) {
-    c->bpp = pf[0];
+/* -1 (nothing changed) when a channel is empty or does not fit in the pixel. */
+static int rfb_set_format(rfb_cl *c, const unsigned char *pf) {
+    int i, bpp = pf[0];
+    for (i = 0; i < 3; i++) {
+        unsigned max = ((unsigned)pf[4 + 2 * i] << 8) | pf[5 + 2 * i];
+        int sh = pf[10 + i];
+        if (!max || sh >= bpp || (unsigned long long)max << sh >= 1ULL << bpp) return -1;
+    }
+    c->bpp = bpp;
     c->big = pf[2] != 0;
     c->rmax = (pf[4] << 8) | pf[5];
     c->gmax = (pf[6] << 8) | pf[7];
     c->bmax = (pf[8] << 8) | pf[9];
     c->rsh = pf[10]; c->gsh = pf[11]; c->bsh = pf[12];
     c->fast32 = c->rmax == 255 && c->gmax == 255 && c->bmax == 255;
+    return 0;
 }
 
 /* -- shadow framebuffer and change detection ------------------------------- */
@@ -922,14 +951,20 @@ static int rfb_parse(rfb_server *s, rfb_cl *c) {
         }
         if (c->state == RFB_ST_AUTH) {
             if (n < 16) return 0;
-            if (!rfbva_check(s->pass, c->chal, p)) {
+            int wait = s->auth_bad >= RFB_AUTH_FREE && sy_now_ms() < s->auth_at;
+            if (wait || !rfbva_check(s->pass, c->chal, p)) {
                 rfb_consume(c, 16);
                 s->stat.refused++;
+                if (!wait) {
+                    if (s->auth_bad < RFB_AUTH_FREE) s->auth_bad++;
+                    s->auth_at = sy_now_ms() + RFB_AUTH_WAIT;
+                }
                 rfb_u32(c, 1);
-                if (c->minor >= 8) rfb_fail(c, "authentication failed");
+                if (c->minor >= 8) rfb_fail(c, wait ? "too many wrong passwords, try again in a few seconds" : "authentication failed");
                 else { rfb_commit(c); c->state = RFB_ST_DRAIN; }
                 return 0;
             }
+            s->auth_bad = 0;
             rfb_consume(c, 16);
             rfb_u32(c, 0);
             rfb_commit(c);
@@ -953,11 +988,12 @@ static int rfb_parse(rfb_server *s, rfb_cl *c) {
                 /* colour maps are not supported */
                 return -1;
             }
-            rfb_set_format(c, p + 4);
+            if (rfb_set_format(c, p + 4) < 0) return -1;
             rfb_consume(c, 20);
             break;
         case 2: { /* SetEncodings */
             long cnt, i;
+            int raw_seen = 0;
             if (n < 4) return 0;
             cnt = (p[2] << 8) | p[3];
             if (n < 4 + 4 * cnt) return 0;
@@ -975,13 +1011,9 @@ static int rfb_parse(rfb_server *s, rfb_cl *c) {
                 else if (e >= -32 && e <= -23) { static const unsigned char jq[10] = { 15, 29, 41, 42, 62, 77, 79, 86, 92, 100 }; c->jq = jq[e + 32]; }
                 else if (c->enc == RFB_ENC_RAW && (e == RFB_ENC_HEXTILE || e == RFB_ENC_RRE)) {
                     /* first supported in the client's order wins; Raw is the floor */
-                    int k, raw_before = 0;
-                    for (k = 0; k < i; k++) {
-                        const unsigned char *q2 = p + 4 + 4 * k;
-                        if (!q2[0] && !q2[1] && !q2[2] && !q2[3]) raw_before = 1;
-                    }
-                    if (!raw_before) c->enc = e;
+                    if (!raw_seen) c->enc = e;
                 }
+                if (e == RFB_ENC_RAW) raw_seen = 1;
             }
             rfb_consume(c, 4 + 4 * cnt);
             if (c->seq_ok) rfb_seq_ack(c, s->seq_applied, 0);
@@ -1095,7 +1127,8 @@ static void rfb_http_reply(rfb_cl *c, const char *status, const char *ctype, con
     char h[512];
     int k = snprintf(h, sizeof h,
                      "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %ld\r\nCache-Control: no-store\r\n"
-                     "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", status, ctype, n);
+                     "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
+                     "Connection: close\r\n\r\n", status, ctype, n);
     rfb_put_out(c, h, k);
     if (n) rfb_put_out(c, body, n);
     c->state = RFB_ST_DRAIN;
@@ -1106,6 +1139,38 @@ static int rfb_origin_ok(const char *origin, const char *host) {
     const char *o = strstr(origin, "://");
     if (!o) return 0;
     return strcmp(o + 3, host) == 0;
+}
+
+/* Is the address text a loopback one? */
+static int rfb_is_loop(const char *a) { return !strncmp(a, "127.", 4) || !strcmp(a, "::1") || !strcmp(a, "localhost"); }
+
+/* Host header that names no DNS name: an IPv4 address, [IPv6] or "localhost", with an optional port.
+ * 2 for a loopback one, 1 for another, 0 for a name. */
+static int rfb_host_literal(const char *h) {
+    char name[64];
+    const char *end, *port;
+    int v6 = *h == '[';
+    sy_addr_t a;
+    if (v6) {
+        end = strstr(++h, "]");
+        if (!end) return 0;
+        port = end + 1;
+    } else {
+        end = strstr(h, ":");
+        if (!end) end = h + strlen(h);
+        port = end;
+    }
+    if (end - h >= (long)sizeof name) return 0;
+    memcpy(name, h, (size_t)(end - h));
+    name[end - h] = 0;
+    if (*port == ':') {
+        if (!*++port) return 0;
+        while (*port >= '0' && *port <= '9') port++;
+    }
+    if (*port) return 0;
+    if (!v6 && !strcmp(name, "localhost")) return 2;
+    if (sy_addr_parse(&a, name, 0) != 0 || a.family != (v6 ? SY_AF_INET6 : SY_AF_INET4)) return 0;   /* numeric only: no lookup */
+    return rfb_is_loop(name) ? 2 : 1;
 }
 
 static int rfb_http(rfb_server *s, rfb_cl *c) {
@@ -1134,10 +1199,10 @@ static int rfb_http(rfb_server *s, rfb_cl *c) {
         c->raw_n = 0;
         return 0;
     }
-    if (!s->has_pass) {
+    {
         char origin[256];
-        if (rfb_hdr(h, end, "Origin", origin, sizeof origin)) {
-            if (!rfb_hdr(h, end, "Host", host, sizeof host) || !rfb_origin_ok(origin, host)) {
+        if (rfb_hdr(h, end, "Origin", origin, sizeof origin)) {      /* a browser */
+            if (!rfb_hdr(h, end, "Host", host, sizeof host) || !rfb_origin_ok(origin, host) || (s->loop ? rfb_host_literal(host) != 2 : !s->has_pass && !rfb_host_literal(host))) {
                 s->stat.refused++;
                 rfb_http_reply(c, "403 Forbidden", "text/plain", "cross-origin viewer refused\n", 28);
                 c->raw_n = 0;
@@ -1166,6 +1231,8 @@ static int rfb_http(rfb_server *s, rfb_cl *c) {
     return 1;
 }
 
+static unsigned char rfb_rbuf[65536];     /* one read from a socket */
+
 /* Decode whole WebSocket frames from raw into in. 0, or -1 to drop. */
 static int rfb_ws_decode(rfb_cl *c) {
     long at = 0;
@@ -1192,6 +1259,8 @@ static int rfb_ws_decode(rfb_cl *c) {
             unsigned long k;
             for (k = 0; k < len; k++) pl[k] ^= mk[k & 3];
             if (op == 0 || op == 1 || op == 2) {
+                /* one message, plus what one read brought behind it */
+                if (c->in_n + (long)len > RFB_IN_CAP + (long)sizeof rfb_rbuf) return -1;
                 if (rfb_reserve(&c->in, &c->in_cap, c->in_n + (long)len) < 0) return -1;
                 memcpy(c->in + c->in_n, pl, (size_t)len);
                 c->in_n += (long)len;
@@ -1201,7 +1270,7 @@ static int rfb_ws_decode(rfb_cl *c) {
                 c->raw_n = 0;
                 return 0;
             } else if (op == 9) {
-                if (len > 125) return -1;
+                if (len > 125 || rfb_ctl(c, (long)len + 2) < 0) return -1;
                 rfb_ws_frame(c, 10, pl, (long)len);
             } else if (op != 10) return -1;
             at += hn + 4 + (long)len;
@@ -1245,8 +1314,6 @@ static void rfb_accept(rfb_server *s, int lfd, int web) {
     }
 }
 
-static unsigned char rfb_rbuf[65536];
-
 static void rfb_read(rfb_server *s, rfb_cl *c) {
     unsigned char *buf = rfb_rbuf;
     long k = sy_recv(c->fd, buf, sizeof rfb_rbuf);
@@ -1255,6 +1322,8 @@ static void rfb_read(rfb_server *s, rfb_cl *c) {
     s->stat.bytes_in += k;
     if (c->state == RFB_ST_DRAIN) return;
     if (c->web) {
+        /* what stays is at most a request or one unfinished frame */
+        if (c->raw_n + k > RFB_IN_CAP + 64 + (long)sizeof rfb_rbuf) { c->state = RFB_ST_DEAD; return; }
         if (rfb_reserve(&c->raw, &c->raw_cap, c->raw_n + k) < 0) { c->state = RFB_ST_DEAD; return; }
         memcpy(c->raw + c->raw_n, buf, (size_t)k);
         c->raw_n += k;
@@ -1281,7 +1350,7 @@ static void rfb_write(rfb_server *s, rfb_cl *c) {
     if (k < 0) { c->state = RFB_ST_DEAD; return; }
     c->out_off += k;
     s->stat.bytes_out += k;
-    if (c->out_off >= c->out_n) c->out_off = c->out_n = 0;
+    if (c->out_off >= c->out_n) c->out_off = c->out_n = c->ctl_n = 0;
 }
 
 static int rfb_listen(const char *bind, int port, int *fd_out, int *port_out) {
@@ -1320,6 +1389,7 @@ int rfb_open(rfb_server **out, const rfb_opts *o, const rfb_ops *ops) {
     s->maxcl = o->max_clients ? o->max_clients : 8;
     s->interval = o->min_interval_ms ? o->min_interval_ms : 15;
     bind = o->bind ? o->bind : "127.0.0.1";
+    s->loop = rfb_is_loop(bind);
     if (o->port >= 0 && (r = rfb_listen(bind, o->port, &s->lfd, &s->port)) < 0) { rfb_close(s); return r; }
     if (o->web_port >= 0 && (r = rfb_listen(bind, o->web_port, &s->wfd, &s->wport)) < 0) { rfb_close(s); return r; }
     *out = s;
@@ -1357,6 +1427,7 @@ int rfb_bell(rfb_server *s) {
     int i, n = 0;
     if (!s) return 0;
     for (i = 0; i < s->maxcl; i++) if (s->cl[i].state == RFB_ST_NORMAL) {
+        if (rfb_ctl(&s->cl[i], 1) < 0) continue;
         rfb_u8(&s->cl[i], 2);
         rfb_commit(&s->cl[i]);
         n++;
@@ -1369,6 +1440,7 @@ int rfb_cut_text(rfb_server *s, const char *text, long n) {
     if (!s || n < 0 || (n && !text) || n > RFB_IN_CAP) return -EINVAL;
     for (i = 0; i < s->maxcl; i++) if (s->cl[i].state == RFB_ST_NORMAL) {
         rfb_cl *c = &s->cl[i];
+        if (rfb_ctl(c, 8 + n) < 0) continue;
         rfb_u8(c, 3); rfb_u8(c, 0); rfb_u16(c, 0);
         rfb_u32(c, (unsigned)n);
         if (n) rfb_put(c, text, n);
