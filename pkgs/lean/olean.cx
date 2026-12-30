@@ -1,0 +1,4086 @@
+/* lean.olean: reader for Lean 4.37.1 compiled library files (.olean).
+ *
+ * Reads .olean files (format 4, Lean 4.37.1 only) and module-system sibling parts
+ * (.olean.server, .olean.private), validates every header field, trailer, object
+ * header, extent, UTF-8 string, MPZ limb array, and pointer target, resolves
+ * transitive imports with cycle detection and conflict checking, and streams
+ * Lean 4 NDJSON 3.1.0 lines suitable for lean.kernel (lk_line).
+ *
+ * One reader per process: state is static. lo_open() initializes it, lo_close()
+ * releases everything. All traversal of untrusted object graphs and expression
+ * trees is iterative with explicit heap stacks and bounded depth/counts. */
+#pragma cx module olean
+#pragma cx use sys.fs
+
+enum {
+    LO_HDR_SIZE = 88,
+    LO_DATA_OFF = 96,
+    LO_FORMAT_VER = 4,
+    LO_ERRCAP = 512,
+
+    LO_TAG_MAX_CTOR = 243,
+    LO_TAG_PROMISE = 244,
+    LO_TAG_CLOSURE = 245,
+    LO_TAG_ARRAY = 246,
+    LO_TAG_STRUCT_ARRAY = 247,
+    LO_TAG_SARRAY = 248,
+    LO_TAG_STRING = 249,
+    LO_TAG_MPZ = 250,
+    LO_TAG_THUNK = 251,
+    LO_TAG_TASK = 252,
+    LO_TAG_REF = 253,
+    LO_TAG_EXTERNAL = 254,
+    LO_TAG_RESERVED = 255,
+
+    LO_L_ZERO = 0,
+    LO_L_SUCC = 1,
+    LO_L_MAX = 2,
+    LO_L_IMAX = 3,
+    LO_L_PARAM = 4,
+
+    LO_E_BVAR = 1,
+    LO_E_SORT = 2,
+    LO_E_CONST = 3,
+    LO_E_APP = 4,
+    LO_E_LAM = 5,
+    LO_E_FORALL = 6,
+    LO_E_LET = 7,
+    LO_E_NAT = 8,
+    LO_E_STR = 9,
+    LO_E_PROJ = 10,
+
+    LO_C_AXIOM = 0,
+    LO_C_DEF = 1,
+    LO_C_THM = 2,
+    LO_C_OPAQUE = 3,
+    LO_C_QUOT = 4,
+    LO_C_IND = 5,
+    LO_C_CTOR = 6,
+    LO_C_REC = 7,
+
+    LO_MAX_FILE_BYTES = 536870912,      /* 512 MiB per .olean file */
+    LO_MAX_OBJS_REGION = 16000000,
+    LO_MAX_ARRAY_LEN = 10000000,
+    LO_MAX_STR_BYTES = 64000000,
+    LO_MAX_STR_BYTES_TOTAL = 268435456, /* 256 MiB global interned string buffer cap */
+    LO_MAX_NAME_PART_BYTES = 10000,
+    LO_MAX_MPZ_LIMBS = 10400,           /* 64-bit limbs (~200.3k decimal digits) */
+    LO_MAX_NAT_DIGITS = 200000,
+    LO_MAX_TOTAL_MPZ_WORDS = 65536,     /* global 32-bit multi-limb (wn > 4) MPZ conversion budget */
+    LO_MAX_NAME_NUM_DIGITS = 4096,
+    LO_MAX_NAME_DEPTH = 1000,
+    LO_MAX_LEVEL_DEPTH = 2000,
+    LO_MAX_EXPR_DEPTH_DEF = 65536,
+    LO_MAX_LIST_LEN = 100000,
+    LO_MAX_LIST_ELEMS_TOTAL = 8000000,  /* global cap on interned list elements */
+    LO_MAX_RULES_TOTAL = 2000000,       /* global cap on recursor rules */
+    LO_MAX_LIST_STEPS = 50000000,       /* global cap on list/rules cons nodes and tail copies */
+    LO_MAX_IND_GROUP = 4096,            /* max inductive types in one mutual group */
+    LO_MAX_IND_CTORS = 65536,           /* max constructors in one mutual group */
+    LO_MAX_OUT_LINE = 134217728,        /* 128 MiB max single NDJSON line */
+    LO_MAX_IMPORT_DEPTH = 4096,
+    LO_MAX_MODULES = 65536,
+    LO_MAX_CONSTS = 4000000,
+    LO_MAX_STRS = 16000000,
+    LO_MAX_NAMES = 16000000,
+    LO_MAX_LEVELS = 8000000,
+    LO_MAX_EXPRS = 256000000,
+    LO_MAX_CTOR_SZ = 4192,
+    LO_MAX_COUNT = 100000000,
+    LO_MAX_SEARCH_PATHS = 64,
+    LO_MAX_PATH_LEN = 4096
+};
+
+typedef int (*lo_emit_fn)(const char *line, long len, void *ctx);
+
+/* ---- error state ---- */
+static int lo_err;
+static char lo_errbuf[LO_ERRCAP];
+
+static int lo_fail(const char *msg) {
+    if (!lo_err) {
+        lo_err = 1;
+        snprintf(lo_errbuf, sizeof lo_errbuf, "%s", msg);
+    }
+    return -1;
+}
+
+static int lo_fail_s(const char *fmt, const char *s) {
+    if (!lo_err) {
+        lo_err = 1;
+        snprintf(lo_errbuf, sizeof lo_errbuf, fmt, s);
+    }
+    return -1;
+}
+
+static int lo_fail_u(const char *fmt, unsigned long long v) {
+    if (!lo_err) {
+        lo_err = 1;
+        snprintf(lo_errbuf, sizeof lo_errbuf, fmt, v);
+    }
+    return -1;
+}
+
+static int lo_fail_uu(const char *fmt, unsigned long long a, unsigned long long b) {
+    if (!lo_err) {
+        lo_err = 1;
+        snprintf(lo_errbuf, sizeof lo_errbuf, fmt, a, b);
+    }
+    return -1;
+}
+
+/* ---- checked arithmetic and little-endian readers ---- */
+static int lo_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a > (uint64_t)0xffffffffffffffffULL - b) return 0;
+    *out = a + b;
+    return 1;
+}
+
+static int lo_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0 && b > (uint64_t)0xffffffffffffffffULL / a) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static uint16_t lo_r16(const unsigned char *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t lo_r32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int32_t lo_rs32(const unsigned char *p) {
+    uint32_t u = lo_r32(p);
+    int32_t s;
+    memcpy(&s, &u, 4);
+    return s;
+}
+
+static uint64_t lo_r64(const unsigned char *p) {
+    return (uint64_t)lo_r32(p) | ((uint64_t)lo_r32(p + 4) << 32);
+}
+
+static int lo_utf8_ok(const unsigned char *p, long len, long *out_cp) {
+    long i = 0, cp_cnt = 0;
+    while (i < len) {
+        unsigned char c = p[i];
+        if (c < 0x80u) { i++; cp_cnt++; continue; }
+        if (c >= 0xc2u && c <= 0xdfu) {
+            if (i + 1 >= len || (p[i + 1] & 0xc0u) != 0x80u) return 0;
+            i += 2; cp_cnt++;
+        } else if (c >= 0xe0u && c <= 0xefu) {
+            uint32_t cp;
+            if (i + 2 >= len || (p[i + 1] & 0xc0u) != 0x80u || (p[i + 2] & 0xc0u) != 0x80u) return 0;
+            cp = ((uint32_t)(c & 0x0fu) << 12) | ((uint32_t)(p[i + 1] & 0x3fu) << 6) | (uint32_t)(p[i + 2] & 0x3fu);
+            if (cp < 0x800u || (cp >= 0xd800u && cp <= 0xdfffu)) return 0;
+            i += 3; cp_cnt++;
+        } else if (c >= 0xf0u && c <= 0xf4u) {
+            uint32_t cp;
+            if (i + 3 >= len || (p[i + 1] & 0xc0u) != 0x80u || (p[i + 2] & 0xc0u) != 0x80u || (p[i + 3] & 0xc0u) != 0x80u) return 0;
+            cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(p[i + 1] & 0x3fu) << 12) | ((uint32_t)(p[i + 2] & 0x3fu) << 6) | (uint32_t)(p[i + 3] & 0x3fu);
+            if (cp < 0x10000u || cp > 0x10ffffu) return 0;
+            i += 4; cp_cnt++;
+        } else {
+            return 0;
+        }
+    }
+    if (out_cp) *out_cp = cp_cnt;
+    return 1;
+}
+
+/* ---- dynamic array growth ---- */
+static void *lo_grow(void *p, int64_t need, int64_t *cap, int64_t elem) {
+    int64_t nc;
+    uint64_t bytes;
+    void *q;
+    if (lo_err) return p;
+    if (need <= *cap) return p;
+    nc = *cap ? *cap : 64;
+    while (nc < need) {
+        if (nc > (int64_t)0x3fffffffLL) { lo_fail("out of memory: table limit exceeded"); return p; }
+        nc *= 2;
+    }
+    if (!lo_mul_u64((uint64_t)nc, (uint64_t)elem, &bytes) || bytes > (uint64_t)0x7fffffff0000ULL) {
+        lo_fail("out of memory: allocation size overflow");
+        return p;
+    }
+    q = realloc(p, (size_t)bytes);
+    if (!q) { lo_fail("out of memory"); return p; }
+    *cap = nc;
+    return q;
+}
+
+static void *lo_growi(void *p, int need, int *cap, int64_t elem) {
+    int64_t c = (int64_t)*cap;
+    void *q = lo_grow(p, (int64_t)need, &c, elem);
+    if (!lo_err) *cap = (int)c;
+    return q;
+}
+
+/* ---- hashing helpers ---- */
+static uint32_t lo_mix(uint32_t h, uint32_t v) {
+    h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2);
+    return h;
+}
+
+static uint32_t lo_hbytes(const char *p, long len) {
+    uint32_t h = 2166136261u;
+    long i;
+    for (i = 0; i < len; i++) {
+        h ^= (unsigned char)p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* ---- global interned tables ---- */
+typedef struct { int64_t off; int len; uint32_t hash; int next; } lo_span;
+typedef struct {
+    int pre;
+    unsigned char kind;         /* 1 = str, 2 = num */
+    unsigned char is_internal;
+    uint16_t depth;
+    int val;                    /* string id (text or decimal digits) */
+    uint32_t hash;
+    int next;
+    int emit_idx;               /* NDJSON "in" index, -1 if not yet emitted */
+} lo_nm;
+typedef struct {
+    unsigned char tag;          /* LO_L_* */
+    unsigned char pad;
+    uint16_t depth;
+    int a, b;
+    uint32_t hash;
+    int next;
+    int emit_idx;               /* NDJSON "il" index, -1 if not yet emitted */
+} lo_lv;
+typedef struct {
+    unsigned char tag;          /* LO_E_* */
+    unsigned char extra;        /* binderInfo for lam/forallE, 0 for letE */
+    uint16_t pad;
+    int depth;                  /* 1 + max(child depths); leaves have depth 1 */
+    int a, b, c, d;
+    uint32_t hash;
+    int next;
+    int emit_idx;               /* NDJSON "ie" index, -1 if not yet emitted */
+} lo_ex;
+typedef struct { int ctor, nfields, rhs; } lo_rule;
+typedef struct {
+    unsigned char kind;         /* LO_C_* */
+    unsigned char safety;       /* 0=unsafe, 1=safe, 2=partial */
+    unsigned char hints_kind;   /* 0=opaque, 1=abbrev, 2=regular */
+    unsigned char quot_kind;    /* 0=type, 1=ctor, 2=lift, 3=ind */
+    unsigned char is_unsafe;
+    unsigned char is_rec;
+    unsigned char is_reflexive;
+    unsigned char k;
+    uint32_t hints_height;
+    int name, lparams, type, value;
+    int all, ctors, induct;
+    int num_params, num_indices, num_motives, num_minors, num_nested, cidx, num_fields;
+    int rules_off, rules_len;
+} lo_ci;
+typedef struct {
+    int name;
+    int state;                  /* 1 = loading (gray), 2 = loaded (black) */
+    int const_off, const_len;
+    int next;                   /* 1-based next index in lo_mod_h chain */
+} lo_mod;
+typedef struct { int rec_cidx, next; } lo_recnode;
+
+static lo_span *lo_s; static int lo_sn, lo_scap; static int *lo_sh; static int lo_shn;
+static char *lo_sb; static int64_t lo_sbn, lo_sbcap;
+
+static lo_nm *lo_n; static int lo_nn, lo_ncap; static int *lo_nh; static int lo_nhn;
+static lo_lv *lo_l; static int lo_ln, lo_lcap; static int *lo_lh; static int lo_lhn;
+static lo_span *lo_il; static int lo_iln, lo_ilcap; static int *lo_ilh; static int lo_ilhn;
+static int *lo_ib; static int64_t lo_ibn, lo_ibcap;
+static lo_ex *lo_e; static int lo_en, lo_ecap; static int *lo_eh; static int lo_ehn;
+
+static lo_ci *lo_c; static int lo_cn, lo_ccap;
+static lo_rule *lo_rules; static int lo_rulesn, lo_rulescap;
+
+static lo_mod *lo_mods; static int lo_modsn, lo_modscap;
+static int *lo_mod_h; static int lo_mod_hn;
+static int *lo_topo; static int lo_topon, lo_topocap;
+
+static int *lo_env; static int lo_envcap;              /* name_id -> const_idx + 1 (0 = absent) */
+static int *lo_env_list; static int lo_env_listn, lo_env_listcap; /* unique name_ids in merge order */
+static int *lo_rec_head; static int lo_rec_headcap;    /* ind_name_id -> head in lo_rec_nodes (1-based) */
+static lo_recnode *lo_rec_nodes; static int lo_rec_nodesn, lo_rec_nodescap;
+static unsigned int *lo_name_stamp; static int lo_name_stampcap; static unsigned int lo_name_gen;
+static unsigned int *lo_rec_stamp; static int lo_rec_stampcap; static unsigned int lo_rec_gen;
+
+static char *lo_spaths[LO_MAX_SEARCH_PATHS];
+static char *lo_spaths_real[LO_MAX_SEARCH_PATHS];
+static int lo_nspath;
+static char lo_githash[41];
+static int lo_have_githash;
+static int lo_max_expr_depth;
+static int lo_N_Nat, lo_N_Char_ofNat, lo_N_String_ofList, lo_N_Eq, lo_N_Quot, lo_N_Qmk, lo_N_Qlift, lo_N_Qind;
+static int64_t lo_mpz_words_total;
+static int64_t lo_list_steps_total;
+
+/* counters */
+static long lo_cnt_modules, lo_cnt_env_consts, lo_cnt_decls_emitted, lo_cnt_lines_emitted;
+
+/* streaming output buffer */
+static char *lo_out; static int64_t lo_outn, lo_outcap;
+static int lo_next_in, lo_next_il, lo_next_ie;
+
+/* ---- table interners ---- */
+static void lo_rehash_s(void) {
+    int nc, i;
+    int *h;
+    if (lo_shn >= 0x20000000) { lo_fail("string hash table limit exceeded"); return; }
+    nc = lo_shn ? lo_shn * 2 : 1024;
+    h = (int *)calloc((size_t)nc, sizeof(int));
+    if (!h) { lo_fail("out of memory"); return; }
+    for (i = 1; i < lo_sn; i++) {
+        uint32_t b = lo_s[i].hash & (uint32_t)(nc - 1);
+        lo_s[i].next = h[b]; h[b] = i;
+    }
+    free(lo_sh); lo_sh = h; lo_shn = nc;
+}
+
+static int lo_intern_str(const char *p, long len) {
+    uint32_t h;
+    int i, id;
+    if (lo_err) return 0;
+    if (len < 0 || len > LO_MAX_STR_BYTES) { lo_fail("string exceeds size limit"); return 0; }
+    h = lo_hbytes(p, len);
+    if (lo_shn) {
+        for (i = lo_sh[h & (uint32_t)(lo_shn - 1)]; i; i = lo_s[i].next) {
+            if (lo_s[i].hash == h && lo_s[i].len == len && (len == 0 || memcmp(lo_sb + lo_s[i].off, p, (size_t)len) == 0))
+                return i;
+        }
+    }
+    if (lo_sn == 0) lo_sn = 1;
+    if (lo_sn >= LO_MAX_STRS) { lo_fail("string table limit exceeded"); return 0; }
+    if (lo_sbn + (int64_t)len + 1 > (int64_t)LO_MAX_STR_BYTES_TOTAL) { lo_fail("total interned string bytes exceed limit"); return 0; }
+    if (lo_sn * 2 >= lo_shn) { lo_rehash_s(); if (lo_err) return 0; }
+    lo_s = (lo_span *)lo_growi(lo_s, lo_sn + 2, &lo_scap, sizeof(lo_span));
+    lo_sb = (char *)lo_grow(lo_sb, lo_sbn + (int64_t)len + 2, &lo_sbcap, 1);
+    if (lo_err) return 0;
+    id = lo_sn++;
+    lo_s[id].off = lo_sbn;
+    lo_s[id].len = (int)len;
+    lo_s[id].hash = h;
+    if (len > 0) memcpy(lo_sb + lo_sbn, p, (size_t)len);
+    lo_sb[lo_sbn + len] = 0;
+    lo_sbn += len + 1;
+    {
+        uint32_t b = h & (uint32_t)(lo_shn - 1);
+        lo_s[id].next = lo_sh[b]; lo_sh[b] = id;
+    }
+    return id;
+}
+
+static void lo_rehash_n(void) {
+    int nc, i;
+    int *h;
+    if (lo_nhn >= 0x20000000) { lo_fail("name hash table limit exceeded"); return; }
+    nc = lo_nhn ? lo_nhn * 2 : 1024;
+    h = (int *)calloc((size_t)nc, sizeof(int));
+    if (!h) { lo_fail("out of memory"); return; }
+    for (i = 1; i < lo_nn; i++) {
+        uint32_t b = lo_n[i].hash & (uint32_t)(nc - 1);
+        lo_n[i].next = h[b]; h[b] = i;
+    }
+    free(lo_nh); lo_nh = h; lo_nhn = nc;
+}
+
+static int lo_intern_name(int pre, int kind, int str_id) {
+    uint32_t h;
+    int i, id, depth;
+    unsigned char intern;
+    if (lo_err) return 0;
+    if (lo_nn == 0) {
+        lo_n = (lo_nm *)lo_growi(lo_n, 2, &lo_ncap, sizeof(lo_nm));
+        if (lo_err) return 0;
+        memset(&lo_n[0], 0, sizeof(lo_nm));
+        lo_n[0].emit_idx = 0;
+        lo_nn = 1;
+    }
+    if (pre < 0 || pre >= lo_nn) { lo_fail("internal: invalid name prefix"); return 0; }
+    depth = (int)lo_n[pre].depth + 1;
+    if (depth > LO_MAX_NAME_DEPTH) { lo_fail("name exceeds maximum depth of 1000 parts"); return 0; }
+    h = lo_mix(lo_mix(lo_mix(17u, (uint32_t)pre), (uint32_t)kind), (uint32_t)str_id);
+    if (lo_nhn) {
+        for (i = lo_nh[h & (uint32_t)(lo_nhn - 1)]; i; i = lo_n[i].next) {
+            if (lo_n[i].hash == h && lo_n[i].pre == pre && lo_n[i].kind == (unsigned char)kind && lo_n[i].val == str_id)
+                return i;
+        }
+    }
+    if (lo_nn >= LO_MAX_NAMES) { lo_fail("name table limit exceeded"); return 0; }
+    if (lo_nn * 2 >= lo_nhn) { lo_rehash_n(); if (lo_err) return 0; }
+    lo_n = (lo_nm *)lo_growi(lo_n, lo_nn + 2, &lo_ncap, sizeof(lo_nm));
+    if (lo_err) return 0;
+    intern = lo_n[pre].is_internal;
+    if (kind == 1 && lo_s[str_id].len > 0 && lo_sb[lo_s[str_id].off] == '_') intern = 1;
+    id = lo_nn++;
+    lo_n[id].pre = pre;
+    lo_n[id].kind = (unsigned char)kind;
+    lo_n[id].is_internal = intern;
+    lo_n[id].depth = (uint16_t)depth;
+    lo_n[id].val = str_id;
+    lo_n[id].hash = h;
+    lo_n[id].emit_idx = -1;
+    {
+        uint32_t b = h & (uint32_t)(lo_nhn - 1);
+        lo_n[id].next = lo_nh[b]; lo_nh[b] = id;
+    }
+    return id;
+}
+
+static int lo_name_dotted(const char *s) {
+    long i, st = 0, n = (long)strlen(s);
+    int pre = 0;
+    for (i = 0; i <= n; i++) {
+        if (i == n || s[i] == '.') {
+            if (i == st) { lo_fail("empty component in module name"); return 0; }
+            pre = lo_intern_name(pre, 1, lo_intern_str(s + st, i - st));
+            if (lo_err) return 0;
+            st = i + 1;
+        }
+    }
+    return pre;
+}
+
+static void lo_name_to_str(int nid, char *buf, int cap) {
+    int parts[LO_MAX_NAME_DEPTH + 4];
+    int np = 0, cur = nid, pos = 0, i;
+    if (cap <= 0) return;
+    buf[0] = 0;
+    while (cur > 0 && cur < lo_nn && np < LO_MAX_NAME_DEPTH + 2) {
+        parts[np++] = cur;
+        cur = lo_n[cur].pre;
+    }
+    for (i = np - 1; i >= 0; i--) {
+        int id = parts[i];
+        int sid = lo_n[id].val;
+        int slen = lo_s[sid].len;
+        if (i != np - 1 && pos + 1 < cap) buf[pos++] = '.';
+        if (pos + slen >= cap) slen = cap - 1 - pos;
+        if (slen > 0) { memcpy(buf + pos, lo_sb + lo_s[sid].off, (size_t)slen); pos += slen; }
+    }
+    buf[pos] = 0;
+}
+
+static void lo_rehash_l(void) {
+    int nc, i;
+    int *h;
+    if (lo_lhn >= 0x20000000) { lo_fail("level hash table limit exceeded"); return; }
+    nc = lo_lhn ? lo_lhn * 2 : 1024;
+    h = (int *)calloc((size_t)nc, sizeof(int));
+    if (!h) { lo_fail("out of memory"); return; }
+    for (i = 1; i < lo_ln; i++) {
+        uint32_t b = lo_l[i].hash & (uint32_t)(nc - 1);
+        lo_l[i].next = h[b]; h[b] = i;
+    }
+    free(lo_lh); lo_lh = h; lo_lhn = nc;
+}
+
+static int lo_intern_level(int tag, int a, int b) {
+    uint32_t h;
+    int i, id, depth = 1;
+    if (lo_err) return 0;
+    if (lo_ln == 0) {
+        lo_l = (lo_lv *)lo_growi(lo_l, 2, &lo_lcap, sizeof(lo_lv));
+        if (lo_err) return 0;
+        memset(&lo_l[0], 0, sizeof(lo_lv));
+        lo_l[0].emit_idx = 0;
+        lo_ln = 1;
+    }
+    if (tag == LO_L_ZERO) return 0;
+    if (tag == LO_L_SUCC) depth = (int)lo_l[a].depth + 1;
+    else if (tag == LO_L_MAX || tag == LO_L_IMAX) {
+        int da = (int)lo_l[a].depth, db = (int)lo_l[b].depth;
+        depth = (da > db ? da : db) + 1;
+    }
+    if (depth > LO_MAX_LEVEL_DEPTH) { lo_fail("universe level exceeds maximum depth of 2000"); return 0; }
+    h = lo_mix(lo_mix(lo_mix(31u, (uint32_t)tag), (uint32_t)a), (uint32_t)b);
+    if (lo_lhn) {
+        for (i = lo_lh[h & (uint32_t)(lo_lhn - 1)]; i; i = lo_l[i].next) {
+            if (lo_l[i].hash == h && lo_l[i].tag == (unsigned char)tag && lo_l[i].a == a && lo_l[i].b == b)
+                return i;
+        }
+    }
+    if (lo_ln >= LO_MAX_LEVELS) { lo_fail("level table limit exceeded"); return 0; }
+    if (lo_ln * 2 >= lo_lhn) { lo_rehash_l(); if (lo_err) return 0; }
+    lo_l = (lo_lv *)lo_growi(lo_l, lo_ln + 2, &lo_lcap, sizeof(lo_lv));
+    if (lo_err) return 0;
+    id = lo_ln++;
+    lo_l[id].tag = (unsigned char)tag;
+    lo_l[id].pad = 0;
+    lo_l[id].depth = (uint16_t)depth;
+    lo_l[id].a = a;
+    lo_l[id].b = b;
+    lo_l[id].hash = h;
+    lo_l[id].emit_idx = -1;
+    {
+        uint32_t bucket = h & (uint32_t)(lo_lhn - 1);
+        lo_l[id].next = lo_lh[bucket]; lo_lh[bucket] = id;
+    }
+    return id;
+}
+
+static void lo_rehash_il(void) {
+    int nc, i;
+    int *h;
+    if (lo_ilhn >= 0x20000000) { lo_fail("list hash table limit exceeded"); return; }
+    nc = lo_ilhn ? lo_ilhn * 2 : 1024;
+    h = (int *)calloc((size_t)nc, sizeof(int));
+    if (!h) { lo_fail("out of memory"); return; }
+    for (i = 1; i < lo_iln; i++) {
+        uint32_t b = lo_il[i].hash & (uint32_t)(nc - 1);
+        lo_il[i].next = h[b]; h[b] = i;
+    }
+    free(lo_ilh); lo_ilh = h; lo_ilhn = nc;
+}
+
+static int lo_intern_list(const int *vals, int n) {
+    uint32_t h = 53u;
+    int i, id;
+    if (lo_err) return 0;
+    if (n == 0) return 0;
+    for (i = 0; i < n; i++) h = lo_mix(h, (uint32_t)vals[i]);
+    if (lo_ilhn) {
+        for (i = lo_ilh[h & (uint32_t)(lo_ilhn - 1)]; i; i = lo_il[i].next) {
+            if (lo_il[i].hash == h && lo_il[i].len == n && memcmp(lo_ib + lo_il[i].off, vals, (size_t)n * sizeof(int)) == 0)
+                return i;
+        }
+    }
+    if (lo_iln == 0) lo_iln = 1;
+    if (lo_ibn + (long)n > LO_MAX_LIST_ELEMS_TOTAL) { lo_fail("total interned list elements exceed limit"); return 0; }
+    if (lo_iln * 2 >= lo_ilhn) { lo_rehash_il(); if (lo_err) return 0; }
+    lo_il = (lo_span *)lo_growi(lo_il, lo_iln + 2, &lo_ilcap, sizeof(lo_span));
+    lo_ib = (int *)lo_grow(lo_ib, lo_ibn + (long)n + 2, &lo_ibcap, sizeof(int));
+    if (lo_err) return 0;
+    id = lo_iln++;
+    lo_il[id].off = lo_ibn;
+    lo_il[id].len = n;
+    lo_il[id].hash = h;
+    memcpy(lo_ib + lo_ibn, vals, (size_t)n * sizeof(int));
+    lo_ibn += n;
+    {
+        uint32_t bucket = h & (uint32_t)(lo_ilhn - 1);
+        lo_il[id].next = lo_ilh[bucket]; lo_ilh[bucket] = id;
+    }
+    return id;
+}
+
+static int lo_list_len(int lid) { return lid <= 0 ? 0 : lo_il[lid].len; }
+static int lo_list_at(int lid, int i) { return lo_ib[lo_il[lid].off + i]; }
+
+static int lo_name_stamp_next(void) {
+    if (lo_nn + 2 > lo_name_stampcap) {
+        int oldcap = lo_name_stampcap;
+        lo_name_stamp = (unsigned int *)lo_growi(lo_name_stamp, lo_nn + 2, &lo_name_stampcap, sizeof(unsigned int));
+        if (lo_err) return -1;
+        memset(lo_name_stamp + oldcap, 0, (size_t)(lo_name_stampcap - oldcap) * sizeof(unsigned int));
+    }
+    if (++lo_name_gen == 0) {
+        memset(lo_name_stamp, 0, (size_t)lo_name_stampcap * sizeof(unsigned int));
+        lo_name_gen = 1;
+    }
+    return 0;
+}
+
+static int lo_check_unique_name_list(int lid, const char *err_msg) {
+    int i, n = lo_list_len(lid);
+    if (n <= 1) return 0;
+    if (lo_name_stamp_next() != 0) return -1;
+    for (i = 0; i < n; i++) {
+        int nid = lo_list_at(lid, i);
+        if (nid < 0 || nid >= lo_nn) return lo_fail("invalid name id in list");
+        if (lo_name_stamp[nid] == lo_name_gen) return lo_fail(err_msg);
+        lo_name_stamp[nid] = lo_name_gen;
+    }
+    return 0;
+}
+
+static void lo_rehash_e(void) {
+    int nc, i;
+    int *h;
+    if (lo_ehn >= 0x20000000) { lo_fail("expr hash table limit exceeded"); return; }
+    nc = lo_ehn ? lo_ehn * 2 : 4096;
+    h = (int *)calloc((size_t)nc, sizeof(int));
+    if (!h) { lo_fail("out of memory"); return; }
+    for (i = 1; i < lo_en; i++) {
+        uint32_t b = lo_e[i].hash & (uint32_t)(nc - 1);
+        lo_e[i].next = h[b]; h[b] = i;
+    }
+    free(lo_eh); lo_eh = h; lo_ehn = nc;
+}
+
+static int lo_intern_expr(int tag, int extra, int a, int b, int c, int d) {
+    uint32_t h;
+    int i, id, depth = 1;
+    if (lo_err) return 0;
+    if (lo_en == 0) {
+        lo_e = (lo_ex *)lo_growi(lo_e, 2, &lo_ecap, sizeof(lo_ex));
+        if (lo_err) return 0;
+        memset(&lo_e[0], 0, sizeof(lo_ex));
+        lo_en = 1;
+    }
+    if (tag == LO_E_APP) {
+        int da = lo_e[a].depth, db = lo_e[b].depth;
+        depth = (da > db ? da : db) + 1;
+    } else if (tag == LO_E_LAM || tag == LO_E_FORALL) {
+        int db = lo_e[b].depth, dc = lo_e[c].depth;
+        depth = (db > dc ? db : dc) + 1;
+    } else if (tag == LO_E_LET) {
+        int dm = lo_e[b].depth;
+        if (lo_e[c].depth > dm) dm = lo_e[c].depth;
+        if (lo_e[d].depth > dm) dm = lo_e[d].depth;
+        depth = dm + 1;
+    } else if (tag == LO_E_PROJ) {
+        depth = lo_e[c].depth + 1;
+    }
+    if (depth > lo_max_expr_depth) {
+        lo_fail("Expr exceeds maximum recursion depth");
+        return 0;
+    }
+    h = lo_mix(lo_mix(lo_mix(lo_mix(lo_mix(lo_mix(97u, (uint32_t)tag), (uint32_t)extra), (uint32_t)a), (uint32_t)b), (uint32_t)c), (uint32_t)d);
+    if (lo_ehn) {
+        for (i = lo_eh[h & (uint32_t)(lo_ehn - 1)]; i; i = lo_e[i].next) {
+            if (lo_e[i].hash == h && lo_e[i].tag == (unsigned char)tag && lo_e[i].extra == (unsigned char)extra &&
+                lo_e[i].a == a && lo_e[i].b == b && lo_e[i].c == c && lo_e[i].d == d)
+                return i;
+        }
+    }
+    if (lo_en >= LO_MAX_EXPRS) { lo_fail("expr table limit exceeded"); return 0; }
+    if (lo_en * 2 >= lo_ehn) { lo_rehash_e(); if (lo_err) return 0; }
+    lo_e = (lo_ex *)lo_growi(lo_e, lo_en + 2, &lo_ecap, sizeof(lo_ex));
+    if (lo_err) return 0;
+    id = lo_en++;
+    lo_e[id].tag = (unsigned char)tag;
+    lo_e[id].extra = (unsigned char)extra;
+    lo_e[id].pad = 0;
+    lo_e[id].depth = depth;
+    lo_e[id].a = a;
+    lo_e[id].b = b;
+    lo_e[id].c = c;
+    lo_e[id].d = d;
+    lo_e[id].hash = h;
+    lo_e[id].emit_idx = -1;
+    {
+        uint32_t bucket = h & (uint32_t)(lo_ehn - 1);
+        lo_e[id].next = lo_eh[bucket]; lo_eh[bucket] = id;
+    }
+    return id;
+}
+
+/* ---- region validation and pointer resolution ---- */
+typedef struct {
+    const unsigned char *buf;
+    unsigned char *owned;       /* non-NULL if allocated by us */
+    long file_len;
+    uint64_t base_addr;
+    uint64_t data_size;
+    uint64_t root_ptr;
+    unsigned char flags;
+    unsigned char *obj_bits;    /* 1 bit per 8-byte word in [LO_DATA_OFF, LO_DATA_OFF + data_size) */
+    long obj_bits_len;
+} lo_region;
+
+typedef struct {
+    lo_region r[3];
+    int nr;
+} lo_regset;
+
+static void lo_region_free(lo_region *rg) {
+    free(rg->owned);
+    free(rg->obj_bits);
+    memset(rg, 0, sizeof(*rg));
+}
+
+static void lo_regset_free(lo_regset *rs) {
+    int i;
+    for (i = 0; i < rs->nr; i++) lo_region_free(&rs->r[i]);
+    rs->nr = 0;
+}
+
+static int lo_obj_bit_get(const lo_region *rg, uint64_t file_off) {
+    uint64_t w;
+    if (file_off < (uint64_t)(LO_DATA_OFF + 8) || file_off >= (uint64_t)LO_DATA_OFF + rg->data_size) return 0;
+    if ((file_off & 7u) != 0) return 0;
+    w = (file_off - (uint64_t)LO_DATA_OFF) >> 3;
+    return (rg->obj_bits[w >> 3] >> (w & 7u)) & 1;
+}
+
+static void lo_obj_bit_set(lo_region *rg, uint64_t file_off) {
+    uint64_t w = (file_off - (uint64_t)LO_DATA_OFF) >> 3;
+    rg->obj_bits[w >> 3] |= (unsigned char)(1u << (w & 7u));
+}
+
+/* Resolve a non-scalar pointer to (region_idx, file_off). Returns 1 if valid, 0 if invalid. */
+static int lo_resolve_ptr(const lo_regset *rs, uint64_t ptr, int *out_ri, uint64_t *out_off) {
+    int i;
+    if ((ptr & 1u) != 0) return 0;
+    for (i = 0; i < rs->nr; i++) {
+        const lo_region *rg = &rs->r[i];
+        uint64_t dstart = rg->base_addr + (uint64_t)LO_DATA_OFF;
+        uint64_t dend = dstart + rg->data_size;
+        if (ptr >= dstart + 8 && ptr < dend) {
+            uint64_t foff = ptr - rg->base_addr;
+            if (!lo_obj_bit_get(rg, foff)) return 0;
+            *out_ri = i;
+            *out_off = foff;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int lo_check_ptr_or_scalar(const lo_regset *rs, uint64_t ptr) {
+    int ri; uint64_t off;
+    if ((ptr & 1u) != 0) return 1;
+    return lo_resolve_ptr(rs, ptr, &ri, &off);
+}
+
+static int lo_validate_region(lo_regset *rs, int idx, const unsigned char *buf, long len, unsigned char *owned) {
+    lo_region *rg = &rs->r[idx];
+    uint64_t base_addr, data_size, data_end, end_addr, off, p;
+    uint32_t nclos, nlibs, i;
+    long obj_cnt = 0;
+    char ver_disp[36];
+    int ver_ok, k;
+
+    memset(rg, 0, sizeof(*rg));
+    rg->buf = buf;
+    rg->owned = owned;
+    rg->file_len = len;
+    if (rs->nr <= idx) rs->nr = idx + 1;
+
+    if (len < LO_DATA_OFF) return lo_fail("truncated .olean header");
+    if (len > LO_MAX_FILE_BYTES) return lo_fail(".olean file exceeds 512 MiB limit");
+    if (memcmp(buf, "olean", 5) != 0) return lo_fail("invalid .olean magic");
+    if (buf[5] != LO_FORMAT_VER) return lo_fail_u("unsupported .olean format version %llu (expected 4)", (unsigned long long)buf[5]);
+    if (buf[6] > 1u) return lo_fail_u("unsupported .olean flags 0x%llx", (unsigned long long)buf[6]);
+    rg->flags = buf[6];
+
+    /* Lean version string: 33 bytes at offset 7..39; accept ONLY exact "4.37.1" with NUL padding */
+    for (k = 0; k < 33 && buf[7 + k] != 0; k++) {
+        unsigned char c = buf[7 + k];
+        ver_disp[k] = (c >= 0x20u && c <= 0x7eu) ? (char)c : '?';
+    }
+    ver_disp[k] = 0;
+    ver_ok = (memcmp(buf + 7, "4.37.1", 6) == 0 && buf[13] == 0);
+    if (ver_ok) {
+        for (k = 7; k < 33; k++) {
+            if (buf[7 + k] != 0)
+                return lo_fail("non-NUL padding after Lean version '4.37.1' (only 4.37.1 is supported)");
+        }
+    }
+    if (!ver_ok) return lo_fail_s("unsupported Lean version '%s' (only 4.37.1 is supported)", ver_disp);
+
+    /* Githash: 40 bytes at offset 40..79, printable ASCII or NUL */
+    for (k = 0; k < 40; k++) {
+        unsigned char c = buf[40 + k];
+        if (c != 0 && (c < 0x20u || c > 0x7eu)) return lo_fail("invalid byte in .olean githash");
+    }
+    if (!lo_have_githash) {
+        for (k = 0; k < 40 && buf[40 + k] != 0; k++) lo_githash[k] = (char)buf[40 + k];
+        lo_githash[k] = 0;
+        lo_have_githash = 1;
+    }
+
+    base_addr = lo_r64(buf + 80);
+    data_size = lo_r64(buf + 88);
+    if ((base_addr & 7u) != 0) return lo_fail("unaligned .olean base_addr");
+    if (data_size < 8 || (data_size & 7u) != 0) return lo_fail("invalid .olean data_size");
+    if (!lo_add_u64((uint64_t)LO_DATA_OFF, data_size, &data_end) || data_end > (uint64_t)len)
+        return lo_fail("truncated .olean data section");
+    if (!lo_add_u64(base_addr, (uint64_t)len, &end_addr))
+        return lo_fail(".olean base_addr + file_size overflows 64 bits");
+
+    /* Ensure non-overlapping logical address range with all prior dep regions */
+    for (k = 0; k < idx; k++) {
+        uint64_t d0 = rs->r[k].base_addr;
+        uint64_t d1 = d0 + (uint64_t)rs->r[k].file_len;
+        if (base_addr < d1 && d0 < end_addr)
+            return lo_fail("overlapping base_addr ranges across .olean parts");
+    }
+
+    /* Trailer validation */
+    p = data_end;
+    if (!lo_add_u64(p, 4, &off) || off > (uint64_t)len) return lo_fail("truncated .olean trailer (closure count)");
+    nclos = lo_r32(buf + p);
+    p = off;
+    {
+        uint64_t cbytes;
+        if (!lo_mul_u64((uint64_t)nclos, 8, &cbytes) || !lo_add_u64(p, cbytes, &off) || off > (uint64_t)len)
+            return lo_fail("truncated .olean trailer (closure offsets)");
+        p = off;
+    }
+    if (!lo_add_u64(p, 4, &off) || off > (uint64_t)len) return lo_fail("truncated .olean trailer (lib count)");
+    nlibs = lo_r32(buf + p);
+    p = off;
+    for (i = 0; i < nlibs; i++) {
+        uint32_t idlen;
+        if (!lo_add_u64(p, 12, &off) || off > (uint64_t)len) return lo_fail("truncated .olean trailer (lib entry)");
+        idlen = lo_r32(buf + p + 8);
+        p = off;
+        if (!lo_add_u64(p, (uint64_t)idlen, &off) || off > (uint64_t)len) return lo_fail("truncated .olean trailer (lib id)");
+        p = off;
+    }
+    if (p != (uint64_t)len) return lo_fail("trailing bytes after .olean trailer");
+    if (nclos != 0 || nlibs != 0) return lo_fail("closures in .olean are not supported");
+
+    rg->base_addr = base_addr;
+    rg->data_size = data_size;
+    rg->root_ptr = lo_r64(buf + LO_DATA_OFF);
+
+    /* Allocate 1-bit-per-word object start bitset */
+    {
+        uint64_t nwords = data_size >> 3;
+        uint64_t bbytes = (nwords + 7) >> 3;
+        if (bbytes == 0) bbytes = 1;
+        rg->obj_bits = (unsigned char *)calloc((size_t)bbytes, 1);
+        if (!rg->obj_bits) return lo_fail("out of memory");
+        rg->obj_bits_len = (long)bbytes;
+    }
+
+    /* Pass 1: walk every object in [LO_DATA_OFF + 8, data_end), validate header/size, mark obj_bits */
+    off = (uint64_t)LO_DATA_OFF + 8;
+    while (off < data_end) {
+        int32_t rc;
+        uint16_t cs_sz;
+        unsigned char other, tag;
+        uint64_t sz = 0, aligned_sz = 0, next_off = 0;
+
+        if (data_end - off < 8) return lo_fail("truncated object header in .olean");
+        rc = lo_rs32(buf + off);
+        cs_sz = lo_r16(buf + off + 4);
+        other = buf[off + 6];
+        tag = buf[off + 7];
+        if (rc != 0) return lo_fail_u("non-zero reference count in compacted object at offset %llu", (unsigned long long)off);
+
+        if (tag <= LO_TAG_MAX_CTOR) {
+            uint64_t min_sz = 8 + 8 * (uint64_t)other;
+            if ((uint64_t)cs_sz < min_sz || (uint64_t)cs_sz > LO_MAX_CTOR_SZ)
+                return lo_fail_uu("invalid constructor size %llu for %llu object fields", (unsigned long long)cs_sz, (unsigned long long)other);
+            sz = (uint64_t)cs_sz;
+        } else if (tag == LO_TAG_ARRAY) {
+            uint64_t asz, acap, bsz;
+            if (data_end - off < 24) return lo_fail("truncated array header in .olean");
+            if (other != 0) return lo_fail("invalid array header 'other' field");
+            asz = lo_r64(buf + off + 8);
+            acap = lo_r64(buf + off + 16);
+            if (asz > acap || acap > LO_MAX_ARRAY_LEN) return lo_fail("oversized or invalid array length in .olean");
+            if (!lo_mul_u64(acap, 8, &bsz) || !lo_add_u64(24, bsz, &sz)) return lo_fail("array size overflow in .olean");
+        } else if (tag == LO_TAG_SARRAY) {
+            uint64_t asz, acap, esz, bsz;
+            if (data_end - off < 24) return lo_fail("truncated scalar array header in .olean");
+            if ((other & 0x80u) != 0 || other == 0) return lo_fail("invalid element size in scalar array");
+            esz = (uint64_t)other;
+            asz = lo_r64(buf + off + 8);
+            acap = lo_r64(buf + off + 16);
+            if (asz > acap || acap > LO_MAX_STR_BYTES) return lo_fail("oversized scalar array in .olean");
+            if (!lo_mul_u64(acap, esz, &bsz) || !lo_add_u64(24, bsz, &sz)) return lo_fail("scalar array size overflow in .olean");
+        } else if (tag == LO_TAG_STRING) {
+            uint64_t ssz, scap, sulen;
+            if (data_end - off < 32) return lo_fail("truncated string header in .olean");
+            if (other != 0) return lo_fail("invalid string header 'other' field");
+            ssz = lo_r64(buf + off + 8);
+            scap = lo_r64(buf + off + 16);
+            sulen = lo_r64(buf + off + 24);
+            if (ssz == 0 || ssz > scap || scap > LO_MAX_STR_BYTES || sulen > ssz - 1) return lo_fail("invalid or oversized string in .olean");
+            if (!lo_add_u64(32, scap, &sz) || sz > data_end - off) return lo_fail("string extends past .olean data section");
+            if (buf[off + 32 + ssz - 1] != 0) return lo_fail("string in .olean is not NUL-terminated");
+        } else if (tag == LO_TAG_MPZ) {
+            if (other != 0) return lo_fail("invalid MPZ header 'other' field");
+            if ((rg->flags & 1u) != 0) {
+                int32_t mp_alloc, mp_size;
+                uint64_t mp_d, nlimbs, lbytes, exp_d;
+                if (data_end - off < 24) return lo_fail("truncated GMP MPZ object in .olean");
+                mp_alloc = lo_rs32(buf + off + 8);
+                mp_size = lo_rs32(buf + off + 12);
+                mp_d = lo_r64(buf + off + 16);
+                if (mp_size == (int32_t)(-2147483647 - 1)) return lo_fail("invalid GMP MPZ size");
+                nlimbs = (uint64_t)(mp_size < 0 ? -mp_size : mp_size);
+                if (mp_alloc < 0 || (uint64_t)mp_alloc != nlimbs || nlimbs > LO_MAX_MPZ_LIMBS)
+                    return lo_fail("invalid or oversized GMP MPZ limb count");
+                if (!lo_add_u64(base_addr, off + 24, &exp_d) || mp_d != exp_d)
+                    return lo_fail("GMP MPZ limb pointer does not match inline data");
+                if (!lo_mul_u64(nlimbs, 8, &lbytes) || !lo_add_u64(24, lbytes, &sz))
+                    return lo_fail("GMP MPZ size overflow");
+                if (cs_sz != (uint16_t)(sz & 0xffffu)) return lo_fail("GMP MPZ header size mismatch");
+            } else {
+                unsigned char m_sign;
+                uint64_t m_size, m_digits, dbytes, exp_d;
+                if (data_end - off < 32) return lo_fail("truncated native MPZ object in .olean");
+                m_sign = buf[off + 8];
+                m_size = lo_r64(buf + off + 16);
+                m_digits = lo_r64(buf + off + 24);
+                if (m_sign > 1u || m_size > (uint64_t)LO_MAX_MPZ_LIMBS * 2)
+                    return lo_fail("invalid or oversized native MPZ");
+                if (!lo_add_u64(base_addr, off + 32, &exp_d) || m_digits != exp_d)
+                    return lo_fail("native MPZ digit pointer does not match inline data");
+                if (!lo_mul_u64(m_size, 4, &dbytes) || !lo_add_u64(32, dbytes, &sz))
+                    return lo_fail("native MPZ size overflow");
+                if (cs_sz != (uint16_t)(sz & 0xffffu)) return lo_fail("native MPZ header size mismatch");
+            }
+        } else if (tag == LO_TAG_THUNK) {
+            if (other != 0 || cs_sz != 24 || data_end - off < 24) return lo_fail("invalid thunk object in .olean");
+            sz = 24;
+        } else if (tag == LO_TAG_TASK) {
+            if (other != 0 || cs_sz != 24 || data_end - off < 24) return lo_fail("invalid task object in .olean");
+            if (lo_r64(buf + off + 16) != 0) return lo_fail("task object in .olean has non-null implementation");
+            sz = 24;
+        } else if (tag == LO_TAG_REF || tag == LO_TAG_PROMISE) {
+            if (other != 0 || cs_sz != 16 || data_end - off < 16) return lo_fail("invalid ref/promise object in .olean");
+            sz = 16;
+        } else {
+            return lo_fail_u("unsupported object tag %llu in .olean", (unsigned long long)tag);
+        }
+
+        if (!lo_add_u64(sz, 7, &aligned_sz)) return lo_fail("object size alignment overflow");
+        aligned_sz &= ~(uint64_t)7;
+        if (aligned_sz == 0 || !lo_add_u64(off, aligned_sz, &next_off) || next_off > data_end)
+            return lo_fail("object extends past .olean data section");
+        lo_obj_bit_set(rg, off);
+        if (++obj_cnt > LO_MAX_OBJS_REGION) return lo_fail("too many objects in .olean region");
+        off = next_off;
+    }
+    if (off != data_end) return lo_fail("object stream did not end at data_size");
+
+    /* Pass 2: validate root pointer and every child pointer field across the region */
+    if (!lo_check_ptr_or_scalar(rs, rg->root_ptr)) return lo_fail("invalid root pointer in .olean");
+    off = (uint64_t)LO_DATA_OFF + 8;
+    while (off < data_end) {
+        uint16_t cs_sz = lo_r16(buf + off + 4);
+        unsigned char other = buf[off + 6];
+        unsigned char tag = buf[off + 7];
+        uint64_t sz = 0, aligned_sz;
+
+        if (tag <= LO_TAG_MAX_CTOR) {
+            unsigned int j;
+            for (j = 0; j < (unsigned int)other; j++) {
+                uint64_t cp = lo_r64(buf + off + 8 + (uint64_t)j * 8);
+                if (!lo_check_ptr_or_scalar(rs, cp))
+                    return lo_fail_u("invalid pointer in constructor at offset %llu", (unsigned long long)off);
+            }
+            sz = (uint64_t)cs_sz;
+        } else if (tag == LO_TAG_ARRAY) {
+            uint64_t asz = lo_r64(buf + off + 8);
+            uint64_t acap = lo_r64(buf + off + 16);
+            uint64_t j;
+            for (j = 0; j < asz; j++) {
+                uint64_t cp = lo_r64(buf + off + 24 + j * 8);
+                if (!lo_check_ptr_or_scalar(rs, cp))
+                    return lo_fail_u("invalid pointer in array at offset %llu", (unsigned long long)off);
+            }
+            sz = 24 + acap * 8;
+        } else if (tag == LO_TAG_SARRAY) {
+            uint64_t acap = lo_r64(buf + off + 16);
+            sz = 24 + acap * (uint64_t)(other & 0x7fu);
+        } else if (tag == LO_TAG_STRING) {
+            uint64_t scap = lo_r64(buf + off + 16);
+            sz = 32 + scap;
+        } else if (tag == LO_TAG_MPZ) {
+            if ((rg->flags & 1u) != 0) {
+                int32_t mp_size = lo_rs32(buf + off + 12);
+                uint64_t nlimbs = (uint64_t)(mp_size < 0 ? -mp_size : mp_size);
+                sz = 24 + nlimbs * 8;
+            } else {
+                uint64_t m_size = lo_r64(buf + off + 16);
+                sz = 32 + m_size * 4;
+            }
+        } else if (tag == LO_TAG_THUNK) {
+            uint64_t v = lo_r64(buf + off + 8), cl = lo_r64(buf + off + 16);
+            if (!lo_check_ptr_or_scalar(rs, v)) return lo_fail("invalid thunk value pointer");
+            if (cl != 0 && !lo_check_ptr_or_scalar(rs, cl)) return lo_fail("invalid thunk closure pointer");
+            sz = 24;
+        } else if (tag == LO_TAG_TASK) {
+            if (!lo_check_ptr_or_scalar(rs, lo_r64(buf + off + 8))) return lo_fail("invalid task value pointer");
+            sz = 24;
+        } else { /* REF or PROMISE */
+            if (!lo_check_ptr_or_scalar(rs, lo_r64(buf + off + 8))) return lo_fail("invalid ref/promise pointer");
+            sz = 16;
+        }
+        aligned_sz = (sz + 7) & ~(uint64_t)7;
+        off += aligned_sz;
+    }
+    return 0;
+}
+
+/* ---- per-module pointer memo and 3-color cycle detector ---- */
+enum {
+    LO_MK_NAME = 1,
+    LO_MK_LEVEL = 2,
+    LO_MK_EXPR = 3,
+    LO_MK_MPZ = 4,
+    LO_MK_STR = 5,
+    LO_MK_LIST_NAME = 6,
+    LO_MK_LIST_LEVEL = 7,
+    LO_MK_REC_RULES = 8
+};
+
+typedef struct {
+    uint64_t key;               /* (off << 6) | (ri << 4) | kind; 0 = empty */
+    int val;                    /* decoded id */
+    unsigned char state;        /* 0=empty, 1=gray, 2=black */
+} lo_mcell;
+
+typedef struct { int64_t ib_off; int len; int lid; } lo_lslice;
+typedef struct { int off; int len; } lo_rslice;
+
+typedef struct {
+    lo_mcell *tab;
+    long cap;
+    long used;
+    lo_lslice *lslices;
+    int lslicen, lslicecap;
+    lo_rslice *rslices;
+    int rslicen, rslicecap;
+} lo_memo;
+
+static uint64_t lo_mkey(int ri, uint64_t off, int kind) {
+    return (off << 6) | ((uint64_t)(ri & 3) << 4) | (uint64_t)(kind & 15);
+}
+
+static uint64_t lo_mhash(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+    return k;
+}
+
+static void lo_memo_init(lo_memo *m) {
+    memset(m, 0, sizeof(*m));
+    m->cap = 4096;
+    m->used = 0;
+    m->tab = (lo_mcell *)calloc((size_t)m->cap, sizeof(lo_mcell));
+    if (!m->tab) { m->cap = 0; lo_fail("out of memory"); }
+}
+
+static void lo_memo_free(lo_memo *m) {
+    free(m->tab);
+    free(m->lslices);
+    free(m->rslices);
+    memset(m, 0, sizeof(*m));
+}
+
+static void lo_memo_grow(lo_memo *m) {
+    long nc, i;
+    lo_mcell *nt;
+    if (m->cap >= 0x20000000L) { lo_fail("memo table size limit exceeded"); return; }
+    nc = m->cap * 2;
+    nt = (lo_mcell *)calloc((size_t)nc, sizeof(lo_mcell));
+    if (!nt) { lo_fail("out of memory"); return; }
+    for (i = 0; i < m->cap; i++) {
+        if (m->tab[i].state) {
+            uint64_t idx = lo_mhash(m->tab[i].key) & (uint64_t)(nc - 1);
+            while (nt[idx].state) idx = (idx + 1) & (uint64_t)(nc - 1);
+            nt[idx] = m->tab[i];
+        }
+    }
+    free(m->tab);
+    m->tab = nt;
+    m->cap = nc;
+}
+
+static lo_mcell *lo_memo_find(lo_memo *m, uint64_t key, int insert) {
+    uint64_t idx;
+    if (lo_err) return (lo_mcell *)0;
+    if (insert && m->used * 10 >= m->cap * 7) {
+        lo_memo_grow(m);
+        if (lo_err) return (lo_mcell *)0;
+    }
+    idx = lo_mhash(key) & (uint64_t)(m->cap - 1);
+    for (;;) {
+        if (!m->tab[idx].state) {
+            if (!insert) return (lo_mcell *)0;
+            m->tab[idx].key = key;
+            m->tab[idx].state = 1;
+            m->tab[idx].val = 0;
+            m->used++;
+            return &m->tab[idx];
+        }
+        if (m->tab[idx].key == key) return &m->tab[idx];
+        idx = (idx + 1) & (uint64_t)(m->cap - 1);
+    }
+}
+
+/* ---- typed object helpers ---- */
+static int lo_expect_ctor(const lo_regset *rs, uint64_t ptr, int exp_tag, int exp_objs, int min_sc,
+                          int *out_ri, uint64_t *out_off) {
+    int ri; uint64_t off;
+    const unsigned char *h;
+    uint16_t cs_sz;
+    unsigned char other, tag;
+    if (!lo_resolve_ptr(rs, ptr, &ri, &off)) return lo_fail("expected constructor object, got scalar or invalid pointer");
+    h = rs->r[ri].buf + off;
+    cs_sz = lo_r16(h + 4);
+    other = h[6];
+    tag = h[7];
+    if (tag > LO_TAG_MAX_CTOR) return lo_fail("expected constructor object");
+    if (exp_tag >= 0 && (int)tag != exp_tag) return lo_fail_uu("unexpected constructor tag %llu (expected %llu)", (unsigned long long)tag, (unsigned long long)exp_tag);
+    if (exp_objs >= 0 && (int)other != exp_objs) return lo_fail_uu("unexpected constructor field count %llu (expected %llu)", (unsigned long long)other, (unsigned long long)exp_objs);
+    if ((int)cs_sz < 8 + 8 * (int)other + min_sc) return lo_fail("constructor scalar area too small");
+    *out_ri = ri;
+    *out_off = off;
+    return 0;
+}
+
+static uint64_t lo_ctor_obj(const lo_regset *rs, int ri, uint64_t off, int idx) {
+    return lo_r64(rs->r[ri].buf + off + 8 + (uint64_t)idx * 8);
+}
+
+static unsigned char lo_ctor_u8(const lo_regset *rs, int ri, uint64_t off, int num_objs, int sc_off) {
+    return rs->r[ri].buf[off + 8 + (uint64_t)num_objs * 8 + (uint64_t)sc_off];
+}
+
+static uint32_t lo_ctor_u32(const lo_regset *rs, int ri, uint64_t off, int num_objs, int sc_off) {
+    return lo_r32(rs->r[ri].buf + off + 8 + (uint64_t)num_objs * 8 + (uint64_t)sc_off);
+}
+
+static int lo_dec_string(const lo_regset *rs, lo_memo *memo, uint64_t ptr, long max_bytes) {
+    int ri, sid;
+    uint64_t off, ssz, key = 0;
+    lo_mcell *mc;
+    const unsigned char *p;
+    if (lo_err) return 0;
+    if (!lo_resolve_ptr(rs, ptr, &ri, &off)) { lo_fail("expected string object"); return 0; }
+    p = rs->r[ri].buf + off;
+    if (p[7] != LO_TAG_STRING) { lo_fail("expected string object"); return 0; }
+    if (memo) {
+        key = lo_mkey(ri, off, LO_MK_STR);
+        mc = lo_memo_find(memo, key, 0);
+        if (mc && mc->state == 2) {
+            sid = mc->val;
+            if ((long)lo_s[sid].len > max_bytes) { lo_fail("string exceeds length limit"); return 0; }
+            return sid;
+        }
+    }
+    ssz = lo_r64(p + 8);
+    if (ssz == 0 || ssz - 1 > (uint64_t)max_bytes) { lo_fail("string exceeds length limit"); return 0; }
+    {
+        long cp_cnt = 0;
+        if (!lo_utf8_ok(p + 32, (long)(ssz - 1), &cp_cnt)) { lo_fail("invalid UTF-8 in .olean string"); return 0; }
+        if ((uint64_t)cp_cnt != lo_r64(p + 24)) { lo_fail("string UTF-8 codepoint count mismatch"); return 0; }
+    }
+    sid = lo_intern_str((const char *)(p + 32), (long)(ssz - 1));
+    if (!lo_err && memo) {
+        mc = lo_memo_find(memo, key, 1);
+        if (mc) { mc->state = 2; mc->val = sid; }
+    }
+    return sid;
+}
+
+/* ---- sub-quadratic base-2^32 to base-10^9 conversion (Karatsuba tree) ---- */
+static long lo_b1e9_trim(const uint32_t *a, long n) {
+    while (n > 0 && a[n - 1] == 0) n--;
+    return n;
+}
+
+static long lo_b1e9_add(const uint32_t *a, long na, const uint32_t *b, long nb, uint32_t *out) {
+    long i, mn = na < nb ? na : nb, mx = na > nb ? na : nb;
+    uint32_t carry = 0;
+    for (i = 0; i < mn; i++) {
+        uint32_t s = a[i] + b[i] + carry;
+        if (s >= 1000000000u) { s -= 1000000000u; carry = 1; } else carry = 0;
+        out[i] = s;
+    }
+    for (; i < na; i++) {
+        uint32_t s = a[i] + carry;
+        if (s >= 1000000000u) { s -= 1000000000u; carry = 1; } else carry = 0;
+        out[i] = s;
+    }
+    for (; i < nb; i++) {
+        uint32_t s = b[i] + carry;
+        if (s >= 1000000000u) { s -= 1000000000u; carry = 1; } else carry = 0;
+        out[i] = s;
+    }
+    if (carry) out[mx++] = carry;
+    return lo_b1e9_trim(out, mx);
+}
+
+static long lo_b1e9_sub_inplace(uint32_t *a, long na, const uint32_t *b, long nb) {
+    long i;
+    int64_t borrow = 0;
+    for (i = 0; i < na; i++) {
+        int64_t d = (int64_t)a[i] - (i < nb ? (int64_t)b[i] : 0LL) - borrow;
+        if (d < 0) { d += 1000000000LL; borrow = 1; } else borrow = 0;
+        a[i] = (uint32_t)d;
+    }
+    return lo_b1e9_trim(a, na);
+}
+
+static void lo_b1e9_add_shifted(uint32_t *dst, long dcap, const uint32_t *src, long ns, long shift) {
+    long i;
+    uint32_t carry = 0;
+    for (i = 0; i < ns; i++) {
+        uint32_t s = dst[shift + i] + src[i] + carry;
+        if (s >= 1000000000u) { s -= 1000000000u; carry = 1; } else carry = 0;
+        dst[shift + i] = s;
+    }
+    for (i = shift + ns; carry && i < dcap; i++) {
+        uint32_t s = dst[i] + carry;
+        if (s >= 1000000000u) { s -= 1000000000u; carry = 1; } else carry = 0;
+        dst[i] = s;
+    }
+}
+
+static long lo_b1e9_mul_base16(const uint32_t *a, long na, const uint32_t *b, long nb, uint32_t *out) {
+    uint64_t acc[32], carry = 0;
+    long i, j, n = na + nb;
+    for (i = 0; i < n; i++) acc[i] = 0;
+    for (i = 0; i < na; i++) {
+        uint64_t ai = (uint64_t)a[i];
+        for (j = 0; j < nb; j++) acc[i + j] += ai * (uint64_t)b[j];
+    }
+    for (i = 0; i < n; i++) {
+        uint64_t v = acc[i] + carry;
+        out[i] = (uint32_t)(v % 1000000000ULL);
+        carry = v / 1000000000ULL;
+    }
+    return lo_b1e9_trim(out, n);
+}
+
+static long lo_b1e9_mul_base(const uint32_t *a, long na, const uint32_t *b, long nb, uint32_t *out) {
+    long i, j, n = na + nb;
+    for (i = 0; i < n; i++) out[i] = 0;
+    for (i = 0; i < na; i++) {
+        uint64_t ai = (uint64_t)a[i], carry = 0;
+        for (j = 0; j < nb; j++) {
+            uint64_t v = (uint64_t)out[i + j] + ai * (uint64_t)b[j] + carry;
+            out[i + j] = (uint32_t)(v % 1000000000ULL);
+            carry = v / 1000000000ULL;
+        }
+        out[i + nb] = (uint32_t)carry;
+    }
+    return lo_b1e9_trim(out, n);
+}
+
+static long lo_b1e9_mul(const uint32_t *a, long na, const uint32_t *b, long nb,
+                        uint32_t *out, uint32_t *scratch, int depth) {
+    long m, na0, na1, nb0, nb1;
+    na = lo_b1e9_trim(a, na);
+    nb = lo_b1e9_trim(b, nb);
+    if (na == 0 || nb == 0) return 0;
+    if (na <= 16 && nb <= 16) return lo_b1e9_mul_base16(a, na, b, nb, out);
+    if (na <= 24 || nb <= 24 || depth >= 20) return lo_b1e9_mul_base(a, na, b, nb, out);
+
+    m = (na > nb ? na : nb) / 2;
+    na0 = na < m ? na : m; na1 = na > m ? na - m : 0;
+    nb0 = nb < m ? nb : m; nb1 = nb > m ? nb - m : 0;
+
+    if (na1 == 0) {
+        long nz0 = lo_b1e9_mul(a, na0, b, nb0, out, scratch, depth + 1);
+        long i, nz1;
+        for (i = nz0; i < na + nb; i++) out[i] = 0;
+        nz1 = lo_b1e9_mul(a, na0, b + m, nb1, scratch, scratch + na0 + nb1, depth + 1);
+        lo_b1e9_add_shifted(out, na + nb, scratch, nz1, m);
+        return lo_b1e9_trim(out, na + nb);
+    }
+    if (nb1 == 0) {
+        long nz0 = lo_b1e9_mul(a, na0, b, nb0, out, scratch, depth + 1);
+        long i, nz1;
+        for (i = nz0; i < na + nb; i++) out[i] = 0;
+        nz1 = lo_b1e9_mul(a + m, na1, b, nb0, scratch, scratch + na1 + nb0, depth + 1);
+        lo_b1e9_add_shifted(out, na + nb, scratch, nz1, m);
+        return lo_b1e9_trim(out, na + nb);
+    }
+    {
+        uint32_t *sa = scratch;
+        uint32_t *sb = sa + (m + 2);
+        uint32_t *z0 = sb + (m + 2);
+        uint32_t *z2 = z0 + (na0 + nb0);
+        uint32_t *z1 = z2 + (na1 + nb1);
+        uint32_t *nxt = z1 + (2 * m + 4);
+        long nsa, nsb, nz0, nz2, nz1, i;
+        nsa = lo_b1e9_add(a, na0, a + m, na1, sa);
+        nsb = lo_b1e9_add(b, nb0, b + m, nb1, sb);
+        nz0 = lo_b1e9_mul(a, na0, b, nb0, z0, nxt, depth + 1);
+        nz2 = lo_b1e9_mul(a + m, na1, b + m, nb1, z2, nxt, depth + 1);
+        nz1 = lo_b1e9_mul(sa, nsa, sb, nsb, z1, nxt, depth + 1);
+        nz1 = lo_b1e9_sub_inplace(z1, nz1, z0, nz0);
+        nz1 = lo_b1e9_sub_inplace(z1, nz1, z2, nz2);
+        for (i = 0; i < na + nb; i++) out[i] = 0;
+        for (i = 0; i < nz0; i++) out[i] = z0[i];
+        lo_b1e9_add_shifted(out, na + nb, z1, nz1, m);
+        lo_b1e9_add_shifted(out, na + nb, z2, nz2, 2 * m);
+        return lo_b1e9_trim(out, na + nb);
+    }
+}
+
+/* Test hook for differential verification of lo_b1e9_mul against schoolbook multiplication. */
+long lo_test_b1e9_mul(const uint32_t *a, long na, const uint32_t *b, long nb, uint32_t *out) {
+    long mx = na > nb ? na : nb;
+    uint32_t *scratch;
+    long n;
+    if (na <= 0 || nb <= 0) return 0;
+    scratch = (uint32_t *)malloc((size_t)(mx * 12 + 4096) * sizeof(uint32_t));
+    if (!scratch) return -1;
+    n = lo_b1e9_mul(a, na, b, nb, out, scratch, 0);
+    free(scratch);
+    return n;
+}
+
+/* Convert normalized non-empty base-2^32 array w[0..wn-1] to base-10^9 chunks (little-endian).
+ * Returns newly allocated chunk array and sets *out_cn, or NULL on OOM. */
+static uint32_t *lo_words_to_b1e9(const uint32_t *w, long wn, long *out_cn) {
+    long max_chunks = (wn * 11) / 10 + 16;
+    long buf_cap = wn * 2 + 32;
+    uint32_t *cur = (uint32_t *)0, *nxt = (uint32_t *)0;
+    uint32_t *pw = (uint32_t *)0, *pw2 = (uint32_t *)0, *prod = (uint32_t *)0, *scratch = (uint32_t *)0;
+    long *coff = (long *)0, *clen = (long *)0, *noff = (long *)0, *nlen = (long *)0;
+    long m, plen, j, pos;
+
+    cur = (uint32_t *)malloc((size_t)buf_cap * sizeof(uint32_t));
+    nxt = (uint32_t *)malloc((size_t)buf_cap * sizeof(uint32_t));
+    pw = (uint32_t *)malloc((size_t)max_chunks * sizeof(uint32_t));
+    pw2 = (uint32_t *)malloc((size_t)max_chunks * sizeof(uint32_t));
+    prod = (uint32_t *)malloc((size_t)(max_chunks + 4) * sizeof(uint32_t));
+    scratch = (uint32_t *)malloc((size_t)(max_chunks * 12 + 4096) * sizeof(uint32_t));
+    coff = (long *)malloc((size_t)wn * sizeof(long));
+    clen = (long *)malloc((size_t)wn * sizeof(long));
+    noff = (long *)malloc((size_t)wn * sizeof(long));
+    nlen = (long *)malloc((size_t)wn * sizeof(long));
+    if (!cur || !nxt || !pw || !pw2 || !prod || !scratch || !coff || !clen || !noff || !nlen) {
+        free(cur); free(nxt); free(pw); free(pw2); free(prod); free(scratch);
+        free(coff); free(clen); free(noff); free(nlen);
+        lo_fail("out of memory");
+        return (uint32_t *)0;
+    }
+
+    pos = 0;
+    for (j = 0; j < wn; j++) {
+        uint32_t q = w[j] / 1000000000u;
+        uint32_t r = w[j] % 1000000000u;
+        coff[j] = pos;
+        if (q) { cur[pos++] = r; cur[pos++] = q; clen[j] = 2; }
+        else if (r) { cur[pos++] = r; clen[j] = 1; }
+        else { clen[j] = 0; }
+    }
+    m = wn;
+    pw[0] = 294967296u; pw[1] = 4u; plen = 2; /* 2^32 = 4 * 10^9 + 294967296 */
+
+    while (m > 1) {
+        long nm = 0;
+        pos = 0;
+        for (j = 0; j < m; j += 2) {
+            noff[nm] = pos;
+            if (j + 1 == m) {
+                long l = clen[j];
+                if (l > 0) memcpy(nxt + pos, cur + coff[j], (size_t)l * sizeof(uint32_t));
+                nlen[nm] = l;
+                pos += l;
+            } else {
+                long l0 = clen[j], l1 = clen[j + 1], nl;
+                if (l1 == 0) {
+                    if (l0 > 0) memcpy(nxt + pos, cur + coff[j], (size_t)l0 * sizeof(uint32_t));
+                    nl = l0;
+                } else {
+                    long np = lo_b1e9_mul(cur + coff[j + 1], l1, pw, plen, prod, scratch, 0);
+                    nl = lo_b1e9_add(cur + coff[j], l0, prod, np, nxt + pos);
+                }
+                nlen[nm] = nl;
+                pos += nl;
+            }
+            nm++;
+        }
+        {
+            uint32_t *t = cur; cur = nxt; nxt = t;
+            long *to = coff; coff = noff; noff = to;
+            long *tl = clen; clen = nlen; nlen = tl;
+        }
+        m = nm;
+        if (m > 1) {
+            uint32_t *tp;
+            plen = lo_b1e9_mul(pw, plen, pw, plen, pw2, scratch, 0);
+            tp = pw; pw = pw2; pw2 = tp;
+        }
+    }
+
+    *out_cn = clen[0];
+    free(nxt); free(pw); free(pw2); free(prod); free(scratch);
+    free(coff); free(clen); free(noff); free(nlen);
+    return cur;
+}
+
+/* Decode a Nat (scalar or non-negative MPZ) to decimal string id, enforcing max_digits. */
+static int lo_dec_nat_str(const lo_regset *rs, lo_memo *memo, uint64_t ptr, int max_digits) {
+    if (lo_err) return 0;
+    if ((ptr & 1u) != 0) {
+        char b[32];
+        int n = snprintf(b, sizeof b, "%llu", (unsigned long long)(ptr >> 1));
+        if (n > max_digits) { lo_fail("natural number exceeds digit limit"); return 0; }
+        return lo_intern_str(b, n);
+    }
+    {
+        int ri; uint64_t off, key;
+        lo_mcell *mc;
+        const lo_region *rg;
+        const unsigned char *p;
+        uint32_t *w = (uint32_t *)0;
+        long wn = 0, i;
+        uint32_t *chunks = (uint32_t *)0;
+        long cn = 0;
+        char *dbuf = (char *)0;
+        long dlen = 0;
+        int sid = 0;
+
+        if (!lo_resolve_ptr(rs, ptr, &ri, &off)) { lo_fail("expected Nat (scalar or MPZ)"); return 0; }
+        rg = &rs->r[ri];
+        p = rg->buf + off;
+        if (p[7] != LO_TAG_MPZ) { lo_fail("expected MPZ for boxed Nat"); return 0; }
+
+        if (memo) {
+            key = lo_mkey(ri, off, LO_MK_MPZ);
+            mc = lo_memo_find(memo, key, 0);
+            if (mc && mc->state == 2) {
+                sid = mc->val;
+                if (lo_s[sid].len > max_digits) {
+                    lo_fail("natural number exceeds digit limit");
+                    return 0;
+                }
+                return sid;
+            }
+        }
+
+        if ((rg->flags & 1u) != 0) {
+            int32_t mp_size = lo_rs32(p + 12);
+            if (mp_size < 0) { lo_fail("negative MPZ where Nat expected"); return 0; }
+            wn = (long)mp_size * 2;
+            if (wn > 0) {
+                w = (uint32_t *)malloc((size_t)wn * sizeof(uint32_t));
+                if (!w) { lo_fail("out of memory"); return 0; }
+                for (i = 0; i < (long)mp_size; i++) {
+                    uint64_t limb = lo_r64(p + 24 + (uint64_t)i * 8);
+                    w[2 * i] = (uint32_t)(limb & 0xffffffffu);
+                    w[2 * i + 1] = (uint32_t)(limb >> 32);
+                }
+            }
+        } else {
+            unsigned char sign = p[8];
+            uint64_t m_size = lo_r64(p + 16);
+            if (sign != 0) { lo_fail("negative native MPZ where Nat expected"); return 0; }
+            wn = (long)m_size;
+            if (wn > 0) {
+                w = (uint32_t *)malloc((size_t)wn * sizeof(uint32_t));
+                if (!w) { lo_fail("out of memory"); return 0; }
+                for (i = 0; i < wn; i++) w[i] = lo_r32(p + 32 + (uint64_t)i * 4);
+            }
+        }
+        while (wn > 0 && w[wn - 1] == 0) wn--;
+        if (wn == 0) {
+            free(w);
+            sid = lo_intern_str("0", 1);
+            if (!lo_err && memo) {
+                mc = lo_memo_find(memo, key, 1);
+                if (mc) { mc->state = 2; mc->val = sid; }
+            }
+            return sid;
+        }
+        /* Exact lower bound on decimal digits from bit length: reject early before conversion */
+        {
+            uint32_t top = w[wn - 1];
+            uint64_t tbits = 0, total_bits, min_digits;
+            while (top) { tbits++; top >>= 1; }
+            total_bits = (uint64_t)(wn - 1) * 32ULL + tbits;
+            min_digits = ((total_bits - 1ULL) * 301029995ULL) / 1000000000ULL + 1ULL;
+            if (min_digits > (uint64_t)max_digits || min_digits > (uint64_t)LO_MAX_NAT_DIGITS) {
+                free(w);
+                lo_fail("natural number exceeds digit limit");
+                return 0;
+            }
+        }
+        if (wn <= 4) {
+            long ccap = 16;
+            chunks = (uint32_t *)malloc((size_t)ccap * sizeof(uint32_t));
+            if (!chunks) { free(w); lo_fail("out of memory"); return 0; }
+            while (wn > 0) {
+                uint64_t rem = 0;
+                for (i = wn - 1; i >= 0; i--) {
+                    rem = (rem << 32) | (uint64_t)w[i];
+                    w[i] = (uint32_t)(rem / 1000000000ULL);
+                    rem = rem % 1000000000ULL;
+                }
+                while (wn > 0 && w[wn - 1] == 0) wn--;
+                chunks[cn++] = (uint32_t)rem;
+            }
+        } else {
+            if (lo_mpz_words_total + (int64_t)wn > (int64_t)LO_MAX_TOTAL_MPZ_WORDS) {
+                free(w);
+                lo_fail("total MPZ conversion budget exceeded");
+                return 0;
+            }
+            lo_mpz_words_total += (int64_t)wn;
+            chunks = lo_words_to_b1e9(w, wn, &cn);
+            if (!chunks) { free(w); return 0; }
+        }
+        free(w);
+        if (cn <= 0) {
+            free(chunks);
+            sid = lo_intern_str("0", 1);
+            if (!lo_err && memo) {
+                mc = lo_memo_find(memo, key, 1);
+                if (mc) { mc->state = 2; mc->val = sid; }
+            }
+            return sid;
+        }
+        if ((cn - 1) * 9 > LO_MAX_NAT_DIGITS) {
+            free(chunks);
+            lo_fail("natural number exceeds digit limit");
+            return 0;
+        }
+        dbuf = (char *)malloc((size_t)(cn * 9 + 16));
+        if (!dbuf) { free(chunks); lo_fail("out of memory"); return 0; }
+        dlen = snprintf(dbuf, 16, "%u", (unsigned int)chunks[cn - 1]);
+        for (i = cn - 2; i >= 0; i--) {
+            dlen += snprintf(dbuf + dlen, 16, "%09u", (unsigned int)chunks[i]);
+        }
+        free(chunks);
+        if (dlen > LO_MAX_NAT_DIGITS) {
+            free(dbuf);
+            lo_fail("natural number exceeds digit limit");
+            return 0;
+        }
+        sid = lo_intern_str(dbuf, dlen);
+        free(dbuf);
+        if (lo_err) return 0;
+        if (memo) {
+            mc = lo_memo_find(memo, key, 1);
+            if (mc) { mc->state = 2; mc->val = sid; }
+        }
+        if (dlen > max_digits) {
+            lo_fail("natural number exceeds digit limit");
+            return 0;
+        }
+        return sid;
+    }
+}
+
+static int lo_dec_small_nat(const lo_regset *rs, uint64_t ptr, uint64_t max_val, uint64_t *out) {
+    if (lo_err) return -1;
+    if ((ptr & 1u) != 0) {
+        uint64_t v = ptr >> 1;
+        if (v > max_val) return lo_fail("Nat count out of range");
+        *out = v;
+        return 0;
+    }
+    {
+        int ri; uint64_t off;
+        const lo_region *rg;
+        const unsigned char *p;
+        uint64_t v = 0;
+        if (!lo_resolve_ptr(rs, ptr, &ri, &off)) return lo_fail("expected Nat (scalar or MPZ)");
+        rg = &rs->r[ri];
+        p = rg->buf + off;
+        if (p[7] != LO_TAG_MPZ) return lo_fail("expected MPZ for boxed Nat");
+        if ((rg->flags & 1u) != 0) {
+            int32_t mp_size = lo_rs32(p + 12);
+            if (mp_size < 0) return lo_fail("negative MPZ where Nat expected");
+            if (mp_size == 0) v = 0;
+            else if (mp_size == 1) v = lo_r64(p + 24);
+            else return lo_fail("Nat count out of range");
+        } else {
+            uint64_t m_size = lo_r64(p + 16);
+            if (p[8] != 0) return lo_fail("negative native MPZ where Nat expected");
+            if (m_size == 0) v = 0;
+            else if (m_size == 1) v = (uint64_t)lo_r32(p + 32);
+            else if (m_size == 2) v = (uint64_t)lo_r32(p + 32) | ((uint64_t)lo_r32(p + 36) << 32);
+            else return lo_fail("Nat count out of range");
+        }
+        if (v > max_val) return lo_fail("Nat count out of range");
+        *out = v;
+        return 0;
+    }
+}
+
+/* ---- iterative decoders for Name, Level, Lists, Expr ---- */
+typedef struct {
+    int ri;
+    uint64_t off;
+    uint64_t key;
+    unsigned char tag;
+    unsigned char phase;
+    unsigned char extra;
+    int a, b, c;
+} lo_dframe;
+
+static lo_dframe *lo_nf;
+static int64_t lo_nfcap;
+static lo_dframe *lo_df;
+static int64_t lo_dfcap;
+
+static int lo_ensure_nf(long need) {
+    lo_nf = (lo_dframe *)lo_grow(lo_nf, (int64_t)need + 2, &lo_nfcap, sizeof(lo_dframe));
+    return lo_err ? -1 : 0;
+}
+
+static int lo_ensure_df(long need) {
+    lo_df = (lo_dframe *)lo_grow(lo_df, (int64_t)need + 2, &lo_dfcap, sizeof(lo_dframe));
+    return lo_err ? -1 : 0;
+}
+
+static int lo_dec_name(const lo_regset *rs, lo_memo *memo, uint64_t ptr) {
+    long sp = 0;
+    int result = 0;
+    if (lo_err) return 0;
+
+    for (;;) {
+        if ((ptr & 1u) != 0) {
+            if ((ptr >> 1) != 0) { lo_fail("invalid scalar tag for Name"); return 0; }
+            result = 0;
+            break;
+        }
+        {
+            int ri; uint64_t off, key;
+            lo_mcell *mc;
+            const unsigned char *h;
+            unsigned char tag, other;
+            uint16_t cs_sz;
+
+            if (!lo_resolve_ptr(rs, ptr, &ri, &off)) { lo_fail("invalid Name pointer"); return 0; }
+            key = lo_mkey(ri, off, 1);
+            mc = lo_memo_find(memo, key, 0);
+            if (mc) {
+                if (mc->state == 1) { lo_fail("cyclic reference in Name"); return 0; }
+                result = mc->val;
+                break;
+            }
+            h = rs->r[ri].buf + off;
+            cs_sz = lo_r16(h + 4); other = h[6]; tag = h[7];
+            if ((tag != 1 && tag != 2) || other != 2 || cs_sz < 32) {
+                lo_fail("invalid Name constructor");
+                return 0;
+            }
+            if (sp >= LO_MAX_NAME_DEPTH) { lo_fail("Name exceeds maximum depth of 1000 parts"); return 0; }
+            if (lo_ensure_nf(sp + 1) != 0) return 0;
+            mc = lo_memo_find(memo, key, 1);
+            if (lo_err) return 0;
+            lo_nf[sp].ri = ri;
+            lo_nf[sp].off = off;
+            lo_nf[sp].key = key;
+            lo_nf[sp].tag = tag;
+            sp++;
+            ptr = lo_ctor_obj(rs, ri, off, 0);
+        }
+    }
+
+    while (sp > 0) {
+        lo_dframe *f = &lo_nf[--sp];
+        uint64_t part_ptr = lo_ctor_obj(rs, f->ri, f->off, 1);
+        int sid;
+        lo_mcell *mc;
+        if (f->tag == 1) sid = lo_dec_string(rs, memo, part_ptr, LO_MAX_NAME_PART_BYTES);
+        else sid = lo_dec_nat_str(rs, memo, part_ptr, LO_MAX_NAME_NUM_DIGITS);
+        if (lo_err) return 0;
+        result = lo_intern_name(result, (int)f->tag, sid);
+        if (lo_err) return 0;
+        mc = lo_memo_find(memo, f->key, 0);
+        if (mc) { mc->state = 2; mc->val = result; }
+    }
+    return result;
+}
+
+static int lo_dec_level(const lo_regset *rs, lo_memo *memo, uint64_t root_ptr) {
+    long sp = 0;
+    int result = 0;
+    uint64_t ptr = root_ptr;
+    int have_val = 0;
+
+    if (lo_err) return 0;
+
+    for (;;) {
+        if (!have_val) {
+            if ((ptr & 1u) != 0) {
+                if ((ptr >> 1) != 0) { lo_fail("invalid scalar tag for Level"); return 0; }
+                result = 0;
+                have_val = 1;
+            } else {
+                int ri; uint64_t off, key;
+                lo_mcell *mc;
+                const unsigned char *h;
+                unsigned char tag, other;
+                uint16_t cs_sz;
+
+                if (!lo_resolve_ptr(rs, ptr, &ri, &off)) { lo_fail("invalid Level pointer"); return 0; }
+                key = lo_mkey(ri, off, 2);
+                mc = lo_memo_find(memo, key, 0);
+                if (mc) {
+                    if (mc->state == 1) { lo_fail("cyclic reference in Level"); return 0; }
+                    result = mc->val;
+                    have_val = 1;
+                } else {
+                    h = rs->r[ri].buf + off;
+                    cs_sz = lo_r16(h + 4); other = h[6]; tag = h[7];
+                    if (tag == 5) { lo_fail("Level.mvar is not allowed in declarations"); return 0; }
+                    if (tag == 4) {
+                        int nid;
+                        if (other != 1 || cs_sz < 24) { lo_fail("invalid Level.param constructor"); return 0; }
+                        mc = lo_memo_find(memo, key, 1);
+                        if (lo_err) return 0;
+                        nid = lo_dec_name(rs, memo, lo_ctor_obj(rs, ri, off, 0));
+                        if (lo_err) return 0;
+                        result = lo_intern_level(LO_L_PARAM, nid, 0);
+                        if (lo_err) return 0;
+                        mc = lo_memo_find(memo, key, 0);
+                        if (mc) { mc->state = 2; mc->val = result; }
+                        have_val = 1;
+                    } else if (tag == 1 || tag == 2 || tag == 3) {
+                        int need_objs = (tag == 1) ? 1 : 2;
+                        if ((int)other != need_objs || (int)cs_sz < 8 + 8 * need_objs + 8) {
+                            lo_fail("invalid Level constructor");
+                            return 0;
+                        }
+                        if (sp >= LO_MAX_LEVEL_DEPTH) { lo_fail("universe level exceeds maximum depth of 2000"); return 0; }
+                        if (lo_ensure_df(sp + 1) != 0) return 0;
+                        mc = lo_memo_find(memo, key, 1);
+                        if (lo_err) return 0;
+                        lo_df[sp].ri = ri;
+                        lo_df[sp].off = off;
+                        lo_df[sp].key = key;
+                        lo_df[sp].tag = tag;
+                        lo_df[sp].phase = 0;
+                        lo_df[sp].a = 0;
+                        sp++;
+                        ptr = lo_ctor_obj(rs, ri, off, 0);
+                    } else {
+                        lo_fail("invalid Level constructor tag");
+                        return 0;
+                    }
+                }
+            }
+        }
+        if (have_val) {
+            if (sp == 0) return result;
+            {
+                lo_dframe *f = &lo_df[sp - 1];
+                if ((f->tag == 2 || f->tag == 3) && f->phase == 0) {
+                    f->a = result;
+                    f->phase = 1;
+                    ptr = lo_ctor_obj(rs, f->ri, f->off, 1);
+                    have_val = 0;
+                } else {
+                    int id;
+                    lo_mcell *mc;
+                    if (f->tag == 1) id = lo_intern_level(LO_L_SUCC, result, 0);
+                    else id = lo_intern_level((int)f->tag, f->a, result);
+                    if (lo_err) return 0;
+                    mc = lo_memo_find(memo, f->key, 0);
+                    if (mc) { mc->state = 2; mc->val = id; }
+                    result = id;
+                    sp--;
+                }
+            }
+        }
+    }
+}
+
+/* Iterative List decoder with 3-color cycle detection, tail-slice memoization, and global caps.
+ * kind: 0 = List Name, 1 = List Level */
+static int lo_dec_list(const lo_regset *rs, lo_memo *memo, uint64_t ptr, int kind) {
+    int *tmp = (int *)0;
+    uint64_t *keys = (uint64_t *)0;
+    int n = 0, cap = 0, nkeys = 0, kcap = 0, res = 0, hit_memo = 0, hit_sidx = -1, j;
+    int mkind = (kind == 0) ? LO_MK_LIST_NAME : LO_MK_LIST_LEVEL;
+
+    if (lo_err) return 0;
+    while ((ptr & 1u) == 0) {
+        int ri; uint64_t off, key, head, tail;
+        lo_mcell *mc;
+        int item;
+        if (lo_expect_ctor(rs, ptr, 1, 2, 0, &ri, &off) != 0) { free(tmp); free(keys); return 0; }
+        key = lo_mkey(ri, off, mkind);
+        mc = lo_memo_find(memo, key, 0);
+        if (mc) {
+            if (mc->state == 1) { free(tmp); free(keys); lo_fail("cyclic reference in List"); return 0; }
+            {
+                const lo_lslice *sl = &memo->lslices[mc->val];
+                if (n == 0 && sl->lid >= 0) { free(tmp); free(keys); return sl->lid; }
+                if (n + sl->len > LO_MAX_LIST_LEN) { free(tmp); free(keys); lo_fail("list exceeds maximum length"); return 0; }
+                if (lo_list_steps_total + (int64_t)sl->len > (int64_t)LO_MAX_LIST_STEPS) {
+                    free(tmp); free(keys);
+                    lo_fail("total list decode steps exceed limit");
+                    return 0;
+                }
+                lo_list_steps_total += (int64_t)sl->len;
+                tmp = (int *)lo_growi(tmp, n + sl->len + 2, &cap, sizeof(int));
+                if (lo_err) { free(tmp); free(keys); return 0; }
+                if (sl->len > 0) memcpy(tmp + n, lo_ib + sl->ib_off, (size_t)sl->len * sizeof(int));
+                n += sl->len;
+                hit_memo = 1;
+                hit_sidx = mc->val;
+                break;
+            }
+        }
+        if (n >= LO_MAX_LIST_LEN) { free(tmp); free(keys); lo_fail("list exceeds maximum length"); return 0; }
+        if (++lo_list_steps_total > (int64_t)LO_MAX_LIST_STEPS) { free(tmp); free(keys); lo_fail("total list decode steps exceed limit"); return 0; }
+        mc = lo_memo_find(memo, key, 1);
+        if (lo_err) { free(tmp); free(keys); return 0; }
+        keys = (uint64_t *)lo_growi(keys, nkeys + 2, &kcap, sizeof(uint64_t));
+        if (lo_err) { free(tmp); free(keys); return 0; }
+        keys[nkeys++] = key;
+        head = lo_ctor_obj(rs, ri, off, 0);
+        tail = lo_ctor_obj(rs, ri, off, 1);
+        if (kind == 0) item = lo_dec_name(rs, memo, head);
+        else item = lo_dec_level(rs, memo, head);
+        if (lo_err) { free(tmp); free(keys); return 0; }
+        tmp = (int *)lo_growi(tmp, n + 2, &cap, sizeof(int));
+        if (lo_err) { free(tmp); free(keys); return 0; }
+        tmp[n++] = item;
+        ptr = tail;
+    }
+    if (!hit_memo && (ptr >> 1) != 0) { free(tmp); free(keys); lo_fail("invalid scalar tag for List.nil"); return 0; }
+    res = lo_intern_list(tmp, n);
+    free(tmp);
+    if (lo_err) { free(keys); return 0; }
+    if (nkeys > 0) {
+        int64_t base_off = (res > 0) ? lo_il[res].off : 0;
+        memo->lslices = (lo_lslice *)lo_growi(memo->lslices, memo->lslicen + nkeys + 2, &memo->lslicecap, sizeof(lo_lslice));
+        if (lo_err) { free(keys); return 0; }
+        for (j = 0; j < nkeys; j++) {
+            int sidx = memo->lslicen++;
+            lo_mcell *mc = lo_memo_find(memo, keys[j], 0);
+            memo->lslices[sidx].ib_off = base_off + (long)j;
+            memo->lslices[sidx].len = n - j;
+            memo->lslices[sidx].lid = (j == 0) ? res : -1;
+            if (mc) { mc->state = 2; mc->val = sidx; }
+        }
+    } else if (hit_memo && hit_sidx >= 0) {
+        memo->lslices[hit_sidx].lid = res;
+    }
+    free(keys);
+    return res;
+}
+
+/* Separate expression decoder stack so Name/Level helpers never clobber it */
+static lo_dframe *lo_ef;
+static int64_t lo_efcap;
+
+static int lo_ensure_ef(long need) {
+    lo_ef = (lo_dframe *)lo_grow(lo_ef, (int64_t)need + 2, &lo_efcap, sizeof(lo_dframe));
+    return lo_err ? -1 : 0;
+}
+
+static int lo_dec_expr(const lo_regset *rs, lo_memo *memo, uint64_t root_ptr) {
+    long sp = 0;
+    int result = 0;
+    uint64_t ptr = root_ptr;
+    int have_val = 0;
+
+    if (lo_err) return 0;
+
+    for (;;) {
+        if (!have_val) {
+            int ri; uint64_t off, key;
+            lo_mcell *mc;
+            const unsigned char *h;
+            unsigned char tag, other;
+            uint16_t cs_sz;
+
+            if (!lo_resolve_ptr(rs, ptr, &ri, &off)) { lo_fail("expected Expr object"); return 0; }
+            key = lo_mkey(ri, off, 3);
+            mc = lo_memo_find(memo, key, 0);
+            if (mc) {
+                if (mc->state == 1) { lo_fail("cyclic reference in Expr"); return 0; }
+                result = mc->val;
+                have_val = 1;
+            } else {
+                h = rs->r[ri].buf + off;
+                cs_sz = lo_r16(h + 4); other = h[6]; tag = h[7];
+                if (tag == 1 || tag == 2) {
+                    lo_fail("free variable or metavariable in declaration Expr");
+                    return 0;
+                }
+                if (sp >= lo_max_expr_depth) {
+                    lo_fail("Expr exceeds maximum recursion depth");
+                    return 0;
+                }
+                if (tag == 0) { /* bvar(idx : Nat) */
+                    uint64_t idx = 0;
+                    if (other != 1 || cs_sz < 24) { lo_fail("invalid Expr.bvar"); return 0; }
+                    if (lo_dec_small_nat(rs, lo_ctor_obj(rs, ri, off, 0), 0x3fffffffULL, &idx) != 0) return 0;
+                    result = lo_intern_expr(LO_E_BVAR, 0, (int)idx, 0, 0, 0);
+                    if (lo_err) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (mc) { mc->state = 2; mc->val = result; }
+                    have_val = 1;
+                } else if (tag == 3) { /* sort(u : Level) */
+                    int lid;
+                    if (other != 1 || cs_sz < 24) { lo_fail("invalid Expr.sort"); return 0; }
+                    lid = lo_dec_level(rs, memo, lo_ctor_obj(rs, ri, off, 0));
+                    if (lo_err) return 0;
+                    result = lo_intern_expr(LO_E_SORT, 0, lid, 0, 0, 0);
+                    if (lo_err) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (mc) { mc->state = 2; mc->val = result; }
+                    have_val = 1;
+                } else if (tag == 4) { /* const(name : Name, us : List Level) */
+                    int nid, us;
+                    if (other != 2 || cs_sz < 32) { lo_fail("invalid Expr.const"); return 0; }
+                    nid = lo_dec_name(rs, memo, lo_ctor_obj(rs, ri, off, 0));
+                    us = lo_dec_list(rs, memo, lo_ctor_obj(rs, ri, off, 1), 1);
+                    if (lo_err) return 0;
+                    result = lo_intern_expr(LO_E_CONST, 0, nid, us, 0, 0);
+                    if (lo_err) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (mc) { mc->state = 2; mc->val = result; }
+                    have_val = 1;
+                } else if (tag == 9) { /* lit(Literal) */
+                    int lri; uint64_t loff;
+                    const unsigned char *lh;
+                    unsigned char ltag, lother;
+                    int sid;
+                    if (other != 1 || cs_sz < 24) { lo_fail("invalid Expr.lit"); return 0; }
+                    if (!lo_resolve_ptr(rs, lo_ctor_obj(rs, ri, off, 0), &lri, &loff)) { lo_fail("invalid Literal pointer"); return 0; }
+                    lh = rs->r[lri].buf + loff;
+                    lother = lh[6]; ltag = lh[7];
+                    if ((ltag != 0 && ltag != 1) || lother != 1) { lo_fail("invalid Literal constructor"); return 0; }
+                    if (ltag == 0) {
+                        sid = lo_dec_nat_str(rs, memo, lo_ctor_obj(rs, lri, loff, 0), LO_MAX_NAT_DIGITS);
+                        if (lo_err) return 0;
+                        result = lo_intern_expr(LO_E_NAT, 0, sid, 0, 0, 0);
+                    } else {
+                        sid = lo_dec_string(rs, memo, lo_ctor_obj(rs, lri, loff, 0), LO_MAX_STR_BYTES);
+                        if (lo_err) return 0;
+                        result = lo_intern_expr(LO_E_STR, 0, sid, 0, 0, 0);
+                    }
+                    if (lo_err) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (mc) { mc->state = 2; mc->val = result; }
+                    have_val = 1;
+                } else if (tag == 5) { /* app(fn, arg) */
+                    if (other != 2 || cs_sz < 32) { lo_fail("invalid Expr.app"); return 0; }
+                    if (lo_ensure_ef(sp + 1) != 0) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (lo_err) return 0;
+                    lo_ef[sp].ri = ri; lo_ef[sp].off = off; lo_ef[sp].key = key;
+                    lo_ef[sp].tag = 5; lo_ef[sp].phase = 0;
+                    sp++;
+                    ptr = lo_ctor_obj(rs, ri, off, 0);
+                } else if (tag == 6 || tag == 7) { /* lam / forallE(name, type, body, binderInfo) */
+                    unsigned char bi;
+                    int nid;
+                    if (other != 3 || cs_sz < 41) { lo_fail("invalid Expr.lam/forallE"); return 0; }
+                    bi = lo_ctor_u8(rs, ri, off, 3, 8);
+                    if (bi > 3u) { lo_fail("invalid BinderInfo value"); return 0; }
+                    nid = lo_dec_name(rs, memo, lo_ctor_obj(rs, ri, off, 0));
+                    if (lo_err) return 0;
+                    if (lo_ensure_ef(sp + 1) != 0) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (lo_err) return 0;
+                    lo_ef[sp].ri = ri; lo_ef[sp].off = off; lo_ef[sp].key = key;
+                    lo_ef[sp].tag = tag; lo_ef[sp].phase = 0; lo_ef[sp].extra = bi; lo_ef[sp].a = nid;
+                    sp++;
+                    ptr = lo_ctor_obj(rs, ri, off, 1);
+                } else if (tag == 8) { /* letE(name, type, value, body, nondep) */
+                    unsigned char nondep;
+                    int nid;
+                    if (other != 4 || cs_sz < 49) { lo_fail("invalid Expr.letE"); return 0; }
+                    nondep = lo_ctor_u8(rs, ri, off, 4, 8);
+                    if (nondep > 1u) { lo_fail("invalid nondep Bool in Expr.letE"); return 0; }
+                    nid = lo_dec_name(rs, memo, lo_ctor_obj(rs, ri, off, 0));
+                    if (lo_err) return 0;
+                    if (lo_ensure_ef(sp + 1) != 0) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (lo_err) return 0;
+                    lo_ef[sp].ri = ri; lo_ef[sp].off = off; lo_ef[sp].key = key;
+                    lo_ef[sp].tag = 8; lo_ef[sp].phase = 0; lo_ef[sp].extra = 0; lo_ef[sp].a = nid;
+                    sp++;
+                    ptr = lo_ctor_obj(rs, ri, off, 1);
+                } else if (tag == 10) { /* mdata(data, expr) -> strip mdata */
+                    if (other != 2 || cs_sz < 32) { lo_fail("invalid Expr.mdata"); return 0; }
+                    if (lo_ensure_ef(sp + 1) != 0) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (lo_err) return 0;
+                    lo_ef[sp].ri = ri; lo_ef[sp].off = off; lo_ef[sp].key = key;
+                    lo_ef[sp].tag = 10; lo_ef[sp].phase = 0;
+                    sp++;
+                    ptr = lo_ctor_obj(rs, ri, off, 1);
+                } else if (tag == 11) { /* proj(typeName, idx, struct) */
+                    int nid;
+                    uint64_t idx = 0;
+                    if (other != 3 || cs_sz < 40) { lo_fail("invalid Expr.proj"); return 0; }
+                    nid = lo_dec_name(rs, memo, lo_ctor_obj(rs, ri, off, 0));
+                    if (lo_dec_small_nat(rs, lo_ctor_obj(rs, ri, off, 1), 0x3fffffffULL, &idx) != 0) return 0;
+                    if (lo_err) return 0;
+                    if (lo_ensure_ef(sp + 1) != 0) return 0;
+                    mc = lo_memo_find(memo, key, 1);
+                    if (lo_err) return 0;
+                    lo_ef[sp].ri = ri; lo_ef[sp].off = off; lo_ef[sp].key = key;
+                    lo_ef[sp].tag = 11; lo_ef[sp].phase = 0; lo_ef[sp].a = nid; lo_ef[sp].b = (int)idx;
+                    sp++;
+                    ptr = lo_ctor_obj(rs, ri, off, 2);
+                } else {
+                    lo_fail_u("invalid Expr constructor tag %llu", (unsigned long long)tag);
+                    return 0;
+                }
+            }
+        }
+        if (have_val) {
+            if (sp == 0) return result;
+            {
+                lo_dframe *f = &lo_ef[sp - 1];
+                if (f->tag == 5) {
+                    if (f->phase == 0) {
+                        f->a = result;
+                        f->phase = 1;
+                        ptr = lo_ctor_obj(rs, f->ri, f->off, 1);
+                        have_val = 0;
+                    } else {
+                        int id = lo_intern_expr(LO_E_APP, 0, f->a, result, 0, 0);
+                        lo_mcell *mc;
+                        if (lo_err) return 0;
+                        mc = lo_memo_find(memo, f->key, 0);
+                        if (mc) { mc->state = 2; mc->val = id; }
+                        result = id;
+                        sp--;
+                    }
+                } else if (f->tag == 6 || f->tag == 7) {
+                    if (f->phase == 0) {
+                        f->b = result;
+                        f->phase = 1;
+                        ptr = lo_ctor_obj(rs, f->ri, f->off, 2);
+                        have_val = 0;
+                    } else {
+                        int etag = (f->tag == 6) ? LO_E_LAM : LO_E_FORALL;
+                        int id = lo_intern_expr(etag, (int)f->extra, f->a, f->b, result, 0);
+                        lo_mcell *mc;
+                        if (lo_err) return 0;
+                        mc = lo_memo_find(memo, f->key, 0);
+                        if (mc) { mc->state = 2; mc->val = id; }
+                        result = id;
+                        sp--;
+                    }
+                } else if (f->tag == 8) {
+                    if (f->phase == 0) {
+                        f->b = result;
+                        f->phase = 1;
+                        ptr = lo_ctor_obj(rs, f->ri, f->off, 2);
+                        have_val = 0;
+                    } else if (f->phase == 1) {
+                        f->c = result;
+                        f->phase = 2;
+                        ptr = lo_ctor_obj(rs, f->ri, f->off, 3);
+                        have_val = 0;
+                    } else {
+                        int id = lo_intern_expr(LO_E_LET, 0, f->a, f->b, f->c, result);
+                        lo_mcell *mc;
+                        if (lo_err) return 0;
+                        mc = lo_memo_find(memo, f->key, 0);
+                        if (mc) { mc->state = 2; mc->val = id; }
+                        result = id;
+                        sp--;
+                    }
+                } else if (f->tag == 10) {
+                    lo_mcell *mc = lo_memo_find(memo, f->key, 0);
+                    if (mc) { mc->state = 2; mc->val = result; }
+                    sp--;
+                } else { /* proj (11) */
+                    int id = lo_intern_expr(LO_E_PROJ, 0, f->a, f->b, result, 0);
+                    lo_mcell *mc;
+                    if (lo_err) return 0;
+                    mc = lo_memo_find(memo, f->key, 0);
+                    if (mc) { mc->state = 2; mc->val = id; }
+                    result = id;
+                    sp--;
+                }
+            }
+        }
+    }
+}
+
+/* ---- ConstantInfo decoder ---- */
+static int lo_dec_const_val(const lo_regset *rs, lo_memo *memo, uint64_t ptr, int *out_name, int *out_lp, int *out_type) {
+    int ri; uint64_t off;
+    if (lo_expect_ctor(rs, ptr, 0, 3, 0, &ri, &off) != 0) return -1;
+    *out_name = lo_dec_name(rs, memo, lo_ctor_obj(rs, ri, off, 0));
+    *out_lp = lo_dec_list(rs, memo, lo_ctor_obj(rs, ri, off, 1), 0);
+    *out_type = lo_dec_expr(rs, memo, lo_ctor_obj(rs, ri, off, 2));
+    return lo_err ? -1 : 0;
+}
+
+static int lo_dec_const_info(const lo_regset *rs, lo_memo *memo, uint64_t ptr, lo_ci *out) {
+    int ci_ri, v_ri;
+    uint64_t ci_off, v_off, v_ptr;
+    unsigned char tag;
+    memset(out, 0, sizeof(*out));
+    if (lo_expect_ctor(rs, ptr, -1, 1, 0, &ci_ri, &ci_off) != 0) return -1;
+    tag = rs->r[ci_ri].buf[ci_off + 7];
+    if (tag > LO_C_REC) return lo_fail_u("invalid ConstantInfo tag %llu", (unsigned long long)tag);
+    out->kind = tag;
+    v_ptr = lo_ctor_obj(rs, ci_ri, ci_off, 0);
+
+    if (tag == LO_C_AXIOM) {
+        unsigned char u;
+        if (lo_expect_ctor(rs, v_ptr, 0, 1, 1, &v_ri, &v_off) != 0) return -1;
+        if (lo_dec_const_val(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 0), &out->name, &out->lparams, &out->type) != 0) return -1;
+        u = lo_ctor_u8(rs, v_ri, v_off, 1, 0);
+        if (u > 1u) return lo_fail("invalid AxiomVal.isUnsafe Bool");
+        out->is_unsafe = u;
+    } else if (tag == LO_C_DEF) {
+        unsigned char saf;
+        uint64_t hp;
+        if (lo_expect_ctor(rs, v_ptr, 0, 4, 1, &v_ri, &v_off) != 0) return -1;
+        if (lo_dec_const_val(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 0), &out->name, &out->lparams, &out->type) != 0) return -1;
+        out->value = lo_dec_expr(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 1));
+        hp = lo_ctor_obj(rs, v_ri, v_off, 2);
+        if ((hp & 1u) != 0) {
+            uint64_t hk = hp >> 1;
+            if (hk > 1u) return lo_fail("invalid scalar ReducibilityHints");
+            out->hints_kind = (unsigned char)hk;
+        } else {
+            int hri; uint64_t hoff;
+            if (lo_expect_ctor(rs, hp, 2, 0, 4, &hri, &hoff) != 0) return -1;
+            out->hints_kind = 2;
+            out->hints_height = lo_ctor_u32(rs, hri, hoff, 0, 0);
+        }
+        out->all = lo_dec_list(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 3), 0);
+        saf = lo_ctor_u8(rs, v_ri, v_off, 4, 0);
+        if (saf > 2u) return lo_fail("invalid DefinitionSafety value");
+        out->safety = saf;
+        out->is_unsafe = (saf == 0) ? 1 : 0;
+    } else if (tag == LO_C_THM) {
+        if (lo_expect_ctor(rs, v_ptr, 0, 3, 0, &v_ri, &v_off) != 0) return -1;
+        if (lo_dec_const_val(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 0), &out->name, &out->lparams, &out->type) != 0) return -1;
+        out->value = lo_dec_expr(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 1));
+        out->all = lo_dec_list(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 2), 0);
+    } else if (tag == LO_C_OPAQUE) {
+        unsigned char u;
+        if (lo_expect_ctor(rs, v_ptr, 0, 3, 1, &v_ri, &v_off) != 0) return -1;
+        if (lo_dec_const_val(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 0), &out->name, &out->lparams, &out->type) != 0) return -1;
+        out->value = lo_dec_expr(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 1));
+        out->all = lo_dec_list(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 2), 0);
+        u = lo_ctor_u8(rs, v_ri, v_off, 3, 0);
+        if (u > 1u) return lo_fail("invalid OpaqueVal.isUnsafe Bool");
+        out->is_unsafe = u;
+    } else if (tag == LO_C_QUOT) {
+        unsigned char qk;
+        if (lo_expect_ctor(rs, v_ptr, 0, 1, 1, &v_ri, &v_off) != 0) return -1;
+        if (lo_dec_const_val(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 0), &out->name, &out->lparams, &out->type) != 0) return -1;
+        if (out->name != lo_N_Quot && out->name != lo_N_Qmk && out->name != lo_N_Qlift && out->name != lo_N_Qind)
+            return lo_fail("non-standard QuotVal name");
+        qk = lo_ctor_u8(rs, v_ri, v_off, 1, 0);
+        if (qk > 3u) return lo_fail("invalid QuotKind value");
+        out->quot_kind = qk;
+    } else if (tag == LO_C_IND) {
+        uint64_t np = 0, ni = 0, nn = 0;
+        unsigned char ir, iu, iref;
+        if (lo_expect_ctor(rs, v_ptr, 0, 6, 3, &v_ri, &v_off) != 0) return -1;
+        if (lo_dec_const_val(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 0), &out->name, &out->lparams, &out->type) != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 1), LO_MAX_COUNT, &np) != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 2), LO_MAX_COUNT, &ni) != 0) return -1;
+        out->all = lo_dec_list(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 3), 0);
+        out->ctors = lo_dec_list(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 4), 0);
+        if (lo_err) return -1;
+        if (lo_list_len(out->all) > LO_MAX_IND_GROUP) return lo_fail("InductiveVal.all exceeds mutual group size limit");
+        if (lo_list_len(out->ctors) > LO_MAX_IND_CTORS) return lo_fail("InductiveVal.ctors exceeds limit");
+        if (lo_check_unique_name_list(out->all, "duplicate name in InductiveVal.all") != 0) return -1;
+        if (lo_check_unique_name_list(out->ctors, "duplicate name in InductiveVal.ctors") != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 5), LO_MAX_COUNT, &nn) != 0) return -1;
+        ir = lo_ctor_u8(rs, v_ri, v_off, 6, 0);
+        iu = lo_ctor_u8(rs, v_ri, v_off, 6, 1);
+        iref = lo_ctor_u8(rs, v_ri, v_off, 6, 2);
+        if (ir > 1u || iu > 1u || iref > 1u) return lo_fail("invalid InductiveVal Bool flags");
+        out->num_params = (int)np;
+        out->num_indices = (int)ni;
+        out->num_nested = (int)nn;
+        out->is_rec = ir;
+        out->is_unsafe = iu;
+        out->is_reflexive = iref;
+    } else if (tag == LO_C_CTOR) {
+        uint64_t cidx = 0, np = 0, nf = 0;
+        unsigned char iu;
+        if (lo_expect_ctor(rs, v_ptr, 0, 5, 1, &v_ri, &v_off) != 0) return -1;
+        if (lo_dec_const_val(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 0), &out->name, &out->lparams, &out->type) != 0) return -1;
+        out->induct = lo_dec_name(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 1));
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 2), LO_MAX_COUNT, &cidx) != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 3), LO_MAX_COUNT, &np) != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 4), LO_MAX_COUNT, &nf) != 0) return -1;
+        iu = lo_ctor_u8(rs, v_ri, v_off, 5, 0);
+        if (iu > 1u) return lo_fail("invalid ConstructorVal.isUnsafe Bool");
+        out->cidx = (int)cidx;
+        out->num_params = (int)np;
+        out->num_fields = (int)nf;
+        out->is_unsafe = iu;
+    } else { /* LO_C_REC */
+        uint64_t np = 0, ni = 0, nm = 0, nmin = 0, rp;
+        unsigned char kv, iu;
+        lo_rule *rtmp = (lo_rule *)0;
+        uint64_t *rkeys = (uint64_t *)0;
+        int rlen = 0, rcap = 0, nrkeys = 0, rkcap = 0, hit_memo = 0, rstart = 0, j;
+        if (lo_expect_ctor(rs, v_ptr, 0, 7, 2, &v_ri, &v_off) != 0) return -1;
+        if (lo_dec_const_val(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 0), &out->name, &out->lparams, &out->type) != 0) return -1;
+        out->all = lo_dec_list(rs, memo, lo_ctor_obj(rs, v_ri, v_off, 1), 0);
+        if (lo_err) return -1;
+        if (lo_list_len(out->all) > LO_MAX_IND_GROUP) return lo_fail("RecursorVal.all exceeds mutual group size limit");
+        if (lo_check_unique_name_list(out->all, "duplicate name in RecursorVal.all") != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 2), LO_MAX_COUNT, &np) != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 3), LO_MAX_COUNT, &ni) != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 4), LO_MAX_COUNT, &nm) != 0) return -1;
+        if (lo_dec_small_nat(rs, lo_ctor_obj(rs, v_ri, v_off, 5), LO_MAX_COUNT, &nmin) != 0) return -1;
+        kv = lo_ctor_u8(rs, v_ri, v_off, 7, 0);
+        iu = lo_ctor_u8(rs, v_ri, v_off, 7, 1);
+        if (kv > 1u || iu > 1u) return lo_fail("invalid RecursorVal Bool flags");
+        out->num_params = (int)np;
+        out->num_indices = (int)ni;
+        out->num_motives = (int)nm;
+        out->num_minors = (int)nmin;
+        out->k = kv;
+        out->is_unsafe = iu;
+
+        rp = lo_ctor_obj(rs, v_ri, v_off, 6);
+        while ((rp & 1u) == 0) {
+            int lri, rri; uint64_t loff, roff, rptr, tail, nf = 0, rkey;
+            lo_mcell *mc;
+            int cname, rhs;
+            if (lo_expect_ctor(rs, rp, 1, 2, 0, &lri, &loff) != 0) { free(rtmp); free(rkeys); return -1; }
+            rkey = lo_mkey(lri, loff, LO_MK_REC_RULES);
+            mc = lo_memo_find(memo, rkey, 0);
+            if (mc) {
+                if (mc->state == 1) { free(rtmp); free(rkeys); return lo_fail("cyclic reference in RecursorVal.rules"); }
+                {
+                    const lo_rslice *rsl = &memo->rslices[mc->val];
+                    if (rlen == 0) {
+                        free(rtmp); free(rkeys);
+                        out->rules_off = rsl->off;
+                        out->rules_len = rsl->len;
+                        return lo_err ? -1 : 0;
+                    }
+                    if (rlen + rsl->len > LO_MAX_LIST_LEN) { free(rtmp); free(rkeys); return lo_fail("RecursorVal.rules exceeds maximum length"); }
+                    if (lo_list_steps_total + (int64_t)rsl->len > (int64_t)LO_MAX_LIST_STEPS) { free(rtmp); free(rkeys); return lo_fail("total list decode steps exceed limit"); }
+                    lo_list_steps_total += (int64_t)rsl->len;
+                    if (lo_rulesn + rlen + rsl->len > LO_MAX_RULES_TOTAL) { free(rtmp); free(rkeys); return lo_fail("total recursor rules exceed limit"); }
+                    rtmp = (lo_rule *)lo_growi(rtmp, rlen + rsl->len + 2, &rcap, sizeof(lo_rule));
+                    if (lo_err) { free(rtmp); free(rkeys); return -1; }
+                    if (rsl->len > 0) memcpy(rtmp + rlen, lo_rules + rsl->off, (size_t)rsl->len * sizeof(lo_rule));
+                    rlen += rsl->len;
+                    hit_memo = 1;
+                    break;
+                }
+            }
+            if (rlen >= LO_MAX_LIST_LEN) { free(rtmp); free(rkeys); return lo_fail("RecursorVal.rules exceeds maximum length"); }
+            if (++lo_list_steps_total > LO_MAX_LIST_STEPS) { free(rtmp); free(rkeys); return lo_fail("total list decode steps exceed limit"); }
+            mc = lo_memo_find(memo, rkey, 1);
+            if (lo_err) { free(rtmp); free(rkeys); return -1; }
+            rkeys = (uint64_t *)lo_growi(rkeys, nrkeys + 2, &rkcap, sizeof(uint64_t));
+            if (lo_err) { free(rtmp); free(rkeys); return -1; }
+            rkeys[nrkeys++] = rkey;
+            rptr = lo_ctor_obj(rs, lri, loff, 0);
+            tail = lo_ctor_obj(rs, lri, loff, 1);
+            if (lo_expect_ctor(rs, rptr, 0, 3, 0, &rri, &roff) != 0) { free(rtmp); free(rkeys); return -1; }
+            cname = lo_dec_name(rs, memo, lo_ctor_obj(rs, rri, roff, 0));
+            if (lo_dec_small_nat(rs, lo_ctor_obj(rs, rri, roff, 1), LO_MAX_COUNT, &nf) != 0) { free(rtmp); free(rkeys); return -1; }
+            rhs = lo_dec_expr(rs, memo, lo_ctor_obj(rs, rri, roff, 2));
+            if (lo_err) { free(rtmp); free(rkeys); return -1; }
+            rtmp = (lo_rule *)lo_growi(rtmp, rlen + 2, &rcap, sizeof(lo_rule));
+            if (lo_err) { free(rtmp); free(rkeys); return -1; }
+            rtmp[rlen].ctor = cname;
+            rtmp[rlen].nfields = (int)nf;
+            rtmp[rlen].rhs = rhs;
+            rlen++;
+            rp = tail;
+        }
+        if (!hit_memo && (rp >> 1) != 0) { free(rtmp); free(rkeys); return lo_fail("invalid List.nil in RecursorVal.rules"); }
+        rstart = lo_rulesn;
+        if (rlen > 0) {
+            if (lo_rulesn + rlen > LO_MAX_RULES_TOTAL) { free(rtmp); free(rkeys); return lo_fail("total recursor rules exceed limit"); }
+            lo_rules = (lo_rule *)lo_growi(lo_rules, lo_rulesn + rlen + 2, &lo_rulescap, sizeof(lo_rule));
+            if (lo_err) { free(rtmp); free(rkeys); return -1; }
+            memcpy(lo_rules + lo_rulesn, rtmp, (size_t)rlen * sizeof(lo_rule));
+            lo_rulesn += rlen;
+        }
+        free(rtmp);
+        if (nrkeys > 0) {
+            memo->rslices = (lo_rslice *)lo_growi(memo->rslices, memo->rslicen + nrkeys + 2, &memo->rslicecap, sizeof(lo_rslice));
+            if (lo_err) { free(rkeys); return -1; }
+            for (j = 0; j < nrkeys; j++) {
+                int sidx = memo->rslicen++;
+                lo_mcell *mc = lo_memo_find(memo, rkeys[j], 0);
+                memo->rslices[sidx].off = rstart + j;
+                memo->rslices[sidx].len = rlen - j;
+                if (mc) { mc->state = 2; mc->val = sidx; }
+            }
+        }
+        free(rkeys);
+        out->rules_off = rstart;
+        out->rules_len = rlen;
+    }
+    return lo_err ? -1 : 0;
+}
+
+/* ---- ModuleData decoder ---- */
+static int lo_dec_module_data(const lo_regset *rs, int root_part,
+                              int **out_imps, int *out_nimp,
+                              int *out_const_off, int *out_const_len,
+                              int *out_is_module) {
+    lo_memo memo;
+    int m_ri, i_ri, cn_ri, cs_ri;
+    uint64_t m_off, i_off, cn_off, cs_off;
+    uint64_t i_sz, cn_sz, cs_sz, j;
+    unsigned char is_mod;
+    int *imps = (int *)0;
+    int cstart = lo_cn;
+
+    if (lo_expect_ctor(rs, rs->r[root_part].root_ptr, 0, 7, 1, &m_ri, &m_off) != 0) return -1;
+    is_mod = lo_ctor_u8(rs, m_ri, m_off, 7, 0);
+    if (is_mod > 1u) return lo_fail("invalid ModuleData.isModule Bool");
+    if (out_is_module) *out_is_module = (int)is_mod;
+
+    if (!lo_resolve_ptr(rs, lo_ctor_obj(rs, m_ri, m_off, 0), &i_ri, &i_off) || rs->r[i_ri].buf[i_off + 7] != LO_TAG_ARRAY)
+        return lo_fail("ModuleData.imports is not an Array");
+    if (!lo_resolve_ptr(rs, lo_ctor_obj(rs, m_ri, m_off, 1), &cn_ri, &cn_off) || rs->r[cn_ri].buf[cn_off + 7] != LO_TAG_ARRAY)
+        return lo_fail("ModuleData.constNames is not an Array");
+    if (!lo_resolve_ptr(rs, lo_ctor_obj(rs, m_ri, m_off, 2), &cs_ri, &cs_off) || rs->r[cs_ri].buf[cs_off + 7] != LO_TAG_ARRAY)
+        return lo_fail("ModuleData.constants is not an Array");
+
+    i_sz = lo_r64(rs->r[i_ri].buf + i_off + 8);
+    cn_sz = lo_r64(rs->r[cn_ri].buf + cn_off + 8);
+    cs_sz = lo_r64(rs->r[cs_ri].buf + cs_off + 8);
+    if (cn_sz != cs_sz) return lo_fail("ModuleData constNames and constants length mismatch");
+    if (i_sz > LO_MAX_MODULES) return lo_fail("ModuleData.imports exceeds limit");
+    if ((uint64_t)lo_cn + cs_sz > LO_MAX_CONSTS) return lo_fail("total constants exceed limit");
+
+    lo_memo_init(&memo);
+    if (lo_err) return -1;
+
+    if (i_sz > 0) {
+        imps = (int *)malloc((size_t)i_sz * sizeof(int));
+        if (!imps) { lo_memo_free(&memo); return lo_fail("out of memory"); }
+        for (j = 0; j < i_sz; j++) {
+            uint64_t imp_ptr = lo_r64(rs->r[i_ri].buf + i_off + 24 + j * 8);
+            int iri; uint64_t ioff;
+            unsigned char b0, b1, b2;
+            if (lo_expect_ctor(rs, imp_ptr, 0, 1, 3, &iri, &ioff) != 0) { free(imps); lo_memo_free(&memo); return -1; }
+            b0 = lo_ctor_u8(rs, iri, ioff, 1, 0);
+            b1 = lo_ctor_u8(rs, iri, ioff, 1, 1);
+            b2 = lo_ctor_u8(rs, iri, ioff, 1, 2);
+            if (b0 > 1u || b1 > 1u || b2 > 1u) { free(imps); lo_memo_free(&memo); return lo_fail("invalid Import Bool flags"); }
+            imps[j] = lo_dec_name(rs, &memo, lo_ctor_obj(rs, iri, ioff, 0));
+            if (lo_err) { free(imps); lo_memo_free(&memo); return -1; }
+        }
+    }
+
+    for (j = 0; j < cs_sz; j++) {
+        uint64_t cn_ptr = lo_r64(rs->r[cn_ri].buf + cn_off + 24 + j * 8);
+        uint64_t ci_ptr = lo_r64(rs->r[cs_ri].buf + cs_off + 24 + j * 8);
+        int cname = lo_dec_name(rs, &memo, cn_ptr);
+        lo_ci ci;
+        if (lo_err) { free(imps); lo_memo_free(&memo); return -1; }
+        if (lo_dec_const_info(rs, &memo, ci_ptr, &ci) != 0) { free(imps); lo_memo_free(&memo); return -1; }
+        if (ci.name != cname) {
+            free(imps); lo_memo_free(&memo);
+            return lo_fail("ModuleData constNames[i] does not match constants[i].name");
+        }
+        lo_c = (lo_ci *)lo_growi(lo_c, lo_cn + 2, &lo_ccap, sizeof(lo_ci));
+        if (lo_err) { free(imps); lo_memo_free(&memo); return -1; }
+        lo_c[lo_cn++] = ci;
+    }
+
+    lo_memo_free(&memo);
+    *out_imps = imps;
+    *out_nimp = (int)i_sz;
+    *out_const_off = cstart;
+    *out_const_len = (int)cs_sz;
+    return 0;
+}
+
+/* ---- filesystem and import search path resolution ---- */
+static int lo_open_flags_nofollow(void) {
+#ifdef _WIN32
+    return O_RDONLY;
+#else
+    return O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+#endif
+}
+
+/* True if canonical path `real_path` is strictly inside canonical directory `real_root`. */
+static int lo_path_within_root(const char *real_path, const char *real_root) {
+    long rlen;
+    if (!real_path || !real_root || !real_root[0]) return 0;
+    rlen = (long)strlen(real_root);
+    if (rlen == 1 && (real_root[0] == '/' || real_root[0] == '\\')) {
+        return real_path[0] == real_root[0] && real_path[1] != 0;
+    }
+    if (strncmp(real_path, real_root, (size_t)rlen) != 0) return 0;
+    return (real_path[rlen] == '/' || real_path[rlen] == '\\') && real_path[rlen + 1] != 0;
+}
+
+static int lo_parent_dir(const char *path, char *out, int cap) {
+    long n = (long)strlen(path), i;
+    if (n <= 0 || n >= cap) return -1;
+    for (i = n - 1; i >= 0; i--) {
+        if (path[i] == '/' || path[i] == '\\') break;
+    }
+    if (i < 0) return -1;
+    while (i > 0 && (path[i - 1] == '/' || path[i - 1] == '\\')) i--;
+    if (i == 0) {
+        if (cap < 2) return -1;
+        out[0] = path[0]; out[1] = 0;
+        return 0;
+    }
+    memcpy(out, path, (size_t)i);
+    out[i] = 0;
+    return 0;
+}
+
+/* Read an entire regular .olean* file via fd + fstat, refusing symlinks and verifying
+ * canonical containment under `root_real` when non-NULL. */
+static unsigned char *lo_read_file_all(const char *path, const char *root_real, long *out_len) {
+    sy_stat_t lst, fst;
+    char real[LO_MAX_PATH_LEN];
+    int fd;
+    unsigned char *buf;
+    unsigned char extra;
+    long nrd;
+
+    if (sy_lstat(path, &lst) != 0) {
+        lo_fail_s("cannot stat .olean file '%s'", path);
+        return (unsigned char *)0;
+    }
+    if (lst.kind == 'l') {
+        lo_fail_s("refusing symlink .olean file '%s'", path);
+        return (unsigned char *)0;
+    }
+    if (lst.kind != 'f') {
+        lo_fail_s(".olean path is not a regular file: '%s'", path);
+        return (unsigned char *)0;
+    }
+    if (sy_realpath(path, real, (int)sizeof real) <= 0) {
+        lo_fail_s("cannot resolve .olean path '%s'", path);
+        return (unsigned char *)0;
+    }
+    if (root_real && root_real[0] && !lo_path_within_root(real, root_real)) {
+        lo_fail_s(".olean file escapes allowed directory: '%s'", path);
+        return (unsigned char *)0;
+    }
+    fd = sy_open(path, lo_open_flags_nofollow(), 0);
+    if (fd < 0) {
+        lo_fail_s("cannot open .olean file '%s'", path);
+        return (unsigned char *)0;
+    }
+    if (sy_fstat(fd, &fst) != 0) {
+        sy_close(fd);
+        lo_fail_s("cannot fstat .olean file '%s'", path);
+        return (unsigned char *)0;
+    }
+    if (fst.kind != 'f') {
+        sy_close(fd);
+        lo_fail_s(".olean path is not a regular file: '%s'", path);
+        return (unsigned char *)0;
+    }
+    if (lst.ino != 0 && fst.ino != 0 && (fst.ino != lst.ino || fst.dev != lst.dev)) {
+        sy_close(fd);
+        lo_fail_s(".olean file changed during open: '%s'", path);
+        return (unsigned char *)0;
+    }
+    if (fst.size < 0 || fst.size > LO_MAX_FILE_BYTES) {
+        sy_close(fd);
+        lo_fail_s(".olean file exceeds size limit: '%s'", path);
+        return (unsigned char *)0;
+    }
+    buf = (unsigned char *)malloc((size_t)(fst.size > 0 ? fst.size : 1));
+    if (!buf) { sy_close(fd); lo_fail("out of memory"); return (unsigned char *)0; }
+    if (fst.size > 0 && sy_read_full(fd, buf, fst.size) != 0) {
+        sy_close(fd); free(buf);
+        lo_fail_s("short read on .olean file '%s'", path);
+        return (unsigned char *)0;
+    }
+    nrd = sy_read(fd, &extra, 1);
+    sy_close(fd);
+    if (nrd != 0) {
+        free(buf);
+        lo_fail_s(".olean file changed during read: '%s'", path);
+        return (unsigned char *)0;
+    }
+    *out_len = fst.size;
+    return buf;
+}
+
+/* Check every directory segment along `rel` (excluding the final file component) under
+ * canonical `root_real`: refuses symlinks (returns -1 with lo_err set), returns 0 if
+ * a segment is missing or not a dir, returns 1 if all parent segments are real dirs. */
+static int lo_check_rel_dirs(const char *root_real, const char *rel) {
+    char cur[LO_MAX_PATH_LEN], real[LO_MAX_PATH_LEN];
+    const char *p = rel;
+    long rlen = (long)strlen(root_real);
+    if (rlen <= 0 || rlen + 2 >= (long)sizeof cur) { lo_fail("search path too long"); return -1; }
+    memcpy(cur, root_real, (size_t)rlen);
+    cur[rlen] = 0;
+
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        long seglen;
+        sy_stat_t st;
+        if (!slash) break; /* final file component checked separately */
+        seglen = (long)(slash - p);
+        if (rlen + 1 + seglen >= (long)sizeof cur) { lo_fail("module path too long"); return -1; }
+        cur[rlen] = '/';
+        memcpy(cur + rlen + 1, p, (size_t)seglen);
+        rlen += 1 + seglen;
+        cur[rlen] = 0;
+        if (sy_lstat(cur, &st) != 0) return 0;
+        if (st.kind == 'l') { lo_fail_s("refusing symlink directory in search path: '%s'", cur); return -1; }
+        if (st.kind != 'd') return 0;
+        if (sy_realpath(cur, real, (int)sizeof real) <= 0 || !lo_path_within_root(real, root_real)) {
+            lo_fail_s("directory escapes search root: '%s'", cur);
+            return -1;
+        }
+        p = slash + 1;
+    }
+    return 1;
+}
+
+static int lo_name_to_relpath(int mod_nid, char *out, int cap, char *root_pkg, int root_cap) {
+    int parts[LO_MAX_NAME_DEPTH + 4];
+    int np = 0, cur = mod_nid, pos = 0, i;
+    while (cur > 0 && cur < lo_nn && np < LO_MAX_NAME_DEPTH + 2) {
+        if (lo_n[cur].kind != 1) return lo_fail("ill-formed numeric module name in import");
+        parts[np++] = cur;
+        cur = lo_n[cur].pre;
+    }
+    if (np == 0) return lo_fail("anonymous module name in import");
+    for (i = np - 1; i >= 0; i--) {
+        int sid = lo_n[parts[i]].val;
+        const char *s = lo_sb + lo_s[sid].off;
+        int slen = lo_s[sid].len, j;
+        if (slen == 0 || (slen == 1 && s[0] == '.') || (slen == 2 && s[0] == '.' && s[1] == '.'))
+            return lo_fail("invalid path segment in module name");
+        for (j = 0; j < slen; j++) {
+            if (s[j] == '/' || s[j] == '\\' || s[j] == 0) return lo_fail("invalid character in module name");
+        }
+        if (i == np - 1) {
+            if (slen >= root_cap) return lo_fail("module root name too long");
+            memcpy(root_pkg, s, (size_t)slen);
+            root_pkg[slen] = 0;
+        }
+        if (i != np - 1) {
+            if (pos + 1 >= cap) return lo_fail("module path too long");
+            out[pos++] = '/';
+        }
+        if (pos + slen >= cap) return lo_fail("module path too long");
+        memcpy(out + pos, s, (size_t)slen);
+        pos += slen;
+    }
+    out[pos] = 0;
+    return 0;
+}
+
+static int lo_find_olean(int mod_nid, char *out, int cap, const char **out_root_real) {
+    char rel[LO_MAX_PATH_LEN], pkg[512], probe[LO_MAX_PATH_LEN], real[LO_MAX_PATH_LEN];
+    int i;
+    if (lo_name_to_relpath(mod_nid, rel, (int)sizeof rel, pkg, (int)sizeof pkg) != 0) return -1;
+    for (i = 0; i < lo_nspath; i++) {
+        const char *sp = lo_spaths_real[i];
+        int n1, ok = 0;
+        sy_stat_t st;
+        if (!sp || !sp[0]) continue;
+        n1 = snprintf(probe, sizeof probe, "%s/%s", sp, pkg);
+        if (n1 > 0 && n1 < (int)sizeof probe && sy_lstat(probe, &st) == 0) {
+            if (st.kind == 'l') return lo_fail_s("refusing symlink package directory: '%s'", probe);
+            if (st.kind == 'd') {
+                if (sy_realpath(probe, real, (int)sizeof real) <= 0 || !lo_path_within_root(real, sp))
+                    return lo_fail_s("package directory escapes search root: '%s'", probe);
+                ok = 1;
+            }
+        }
+        if (!ok) {
+            int n2 = snprintf(probe, sizeof probe, "%s/%s.olean", sp, pkg);
+            if (n2 > 0 && n2 < (int)sizeof probe && sy_lstat(probe, &st) == 0) {
+                if (st.kind == 'l') return lo_fail_s("refusing symlink .olean file: '%s'", probe);
+                if (st.kind == 'f') {
+                    if (sy_realpath(probe, real, (int)sizeof real) <= 0 || !lo_path_within_root(real, sp))
+                        return lo_fail_s(".olean file escapes search root: '%s'", probe);
+                    ok = 1;
+                }
+            }
+        }
+        if (ok) {
+            int n3, dchk;
+            dchk = lo_check_rel_dirs(sp, rel);
+            if (dchk < 0) return -1;
+            n3 = snprintf(out, (size_t)cap, "%s/%s.olean", sp, rel);
+            if (n3 <= 0 || n3 >= cap) return lo_fail("resolved .olean path too long");
+            if (dchk == 0 || sy_lstat(out, &st) != 0)
+                return lo_fail_s("imported .olean file not found: '%s'", out);
+            if (st.kind == 'l') return lo_fail_s("refusing symlink .olean file: '%s'", out);
+            if (st.kind != 'f') return lo_fail_s(".olean path is not a regular file: '%s'", out);
+            if (sy_realpath(out, real, (int)sizeof real) <= 0 || !lo_path_within_root(real, sp))
+                return lo_fail_s(".olean file escapes search root: '%s'", out);
+            if (out_root_real) *out_root_real = sp;
+            return 0;
+        }
+    }
+    {
+        char mname[256];
+        lo_name_to_str(mod_nid, mname, (int)sizeof mname);
+        return lo_fail_s("cannot locate module '%s' in search path", mname);
+    }
+}
+
+static void lo_rehash_mods(void) {
+    int nc, i;
+    int *h;
+    if (lo_mod_hn >= 0x20000000) { lo_fail("module hash table limit exceeded"); return; }
+    nc = lo_mod_hn ? lo_mod_hn * 2 : 256;
+    h = (int *)calloc((size_t)nc, sizeof(int));
+    if (!h) { lo_fail("out of memory"); return; }
+    for (i = 0; i < lo_modsn; i++) {
+        uint32_t b = lo_mix(71u, (uint32_t)lo_mods[i].name) & (uint32_t)(nc - 1);
+        lo_mods[i].next = h[b];
+        h[b] = i + 1;
+    }
+    free(lo_mod_h); lo_mod_h = h; lo_mod_hn = nc;
+}
+
+static void lo_mod_index(int midx) {
+    uint32_t b;
+    if (lo_err) return;
+    if (lo_modsn * 2 >= lo_mod_hn) { lo_rehash_mods(); return; }
+    b = lo_mix(71u, (uint32_t)lo_mods[midx].name) & (uint32_t)(lo_mod_hn - 1);
+    lo_mods[midx].next = lo_mod_h[b];
+    lo_mod_h[b] = midx + 1;
+}
+
+static int lo_find_mod_idx(int mod_nid) {
+    int cur;
+    if (!lo_mod_hn) return -1;
+    for (cur = lo_mod_h[lo_mix(71u, (uint32_t)mod_nid) & (uint32_t)(lo_mod_hn - 1)]; cur; cur = lo_mods[cur - 1].next) {
+        if (lo_mods[cur - 1].name == mod_nid) return cur - 1;
+    }
+    return -1;
+}
+
+/* Load a module's .olean (plus .olean.server and .olean.private when isModule == 1),
+ * decode its imports and constants, then immediately free its raw .olean buffers. */
+static int lo_read_module_files(const char *path, const char *root_real,
+                                int **out_imps, int *out_nimp,
+                                int *out_coff, int *out_clen) {
+    lo_regset rs;
+    unsigned char *b0;
+    long l0 = 0;
+    int m_ri, root_part = 0;
+    uint64_t m_off;
+    unsigned char is_mod;
+    char sib_root_buf[LO_MAX_PATH_LEN];
+    const char *sib_root = root_real;
+
+    memset(&rs, 0, sizeof rs);
+    b0 = lo_read_file_all(path, root_real, &l0);
+    if (!b0) return -1;
+    if (lo_validate_region(&rs, 0, b0, l0, b0) != 0) {
+        lo_regset_free(&rs);
+        return -1;
+    }
+    if (lo_expect_ctor(&rs, rs.r[0].root_ptr, 0, 7, 1, &m_ri, &m_off) != 0) {
+        lo_regset_free(&rs);
+        return -1;
+    }
+    is_mod = lo_ctor_u8(&rs, m_ri, m_off, 7, 0);
+    if (is_mod > 1u) {
+        lo_regset_free(&rs);
+        return lo_fail("invalid ModuleData.isModule Bool");
+    }
+    if (is_mod == 1) {
+        char spath[LO_MAX_PATH_LEN], ppath[LO_MAX_PATH_LEN], real_main[LO_MAX_PATH_LEN];
+        unsigned char *b1, *b2;
+        long l1 = 0, l2 = 0;
+        int ns = snprintf(spath, sizeof spath, "%s.server", path);
+        int np = snprintf(ppath, sizeof ppath, "%s.private", path);
+        if (ns <= 0 || ns >= (int)sizeof spath || np <= 0 || np >= (int)sizeof ppath) {
+            lo_regset_free(&rs);
+            return lo_fail(".olean sibling path too long");
+        }
+        if (!sib_root || !sib_root[0]) {
+            if (sy_realpath(path, real_main, (int)sizeof real_main) <= 0 ||
+                lo_parent_dir(real_main, sib_root_buf, (int)sizeof sib_root_buf) != 0) {
+                lo_regset_free(&rs);
+                return lo_fail_s("cannot determine parent directory for '%s'", path);
+            }
+            sib_root = sib_root_buf;
+        }
+        b1 = lo_read_file_all(spath, sib_root, &l1);
+        if (!b1) { lo_regset_free(&rs); return -1; }
+        if (lo_validate_region(&rs, 1, b1, l1, b1) != 0) { lo_regset_free(&rs); return -1; }
+        b2 = lo_read_file_all(ppath, sib_root, &l2);
+        if (!b2) { lo_regset_free(&rs); return -1; }
+        if (lo_validate_region(&rs, 2, b2, l2, b2) != 0) { lo_regset_free(&rs); return -1; }
+        root_part = 2;
+    }
+    if (lo_dec_module_data(&rs, root_part, out_imps, out_nimp, out_coff, out_clen, (int *)0) != 0) {
+        lo_regset_free(&rs);
+        return -1;
+    }
+    lo_regset_free(&rs);
+    lo_cnt_modules++;
+    return 0;
+}
+
+typedef struct {
+    int midx;
+    int *imps;
+    int nimp;
+    int pos;
+} lo_impframe;
+
+/* Iterative DFS over the import DAG with gray/black cycle detection. */
+static int lo_load_graph_from(int root_mod_nid, const char *root_path, int *root_imps, int root_nimp,
+                              int root_coff, int root_clen) {
+    lo_impframe *stk = (lo_impframe *)0;
+    int64_t sp = 0, cap = 0;
+    int midx;
+
+    if (lo_modsn >= LO_MAX_MODULES) { free(root_imps); return lo_fail("too many imported modules"); }
+    lo_mods = (lo_mod *)lo_growi(lo_mods, lo_modsn + 2, &lo_modscap, sizeof(lo_mod));
+    if (lo_err) { free(root_imps); return -1; }
+    midx = lo_modsn++;
+    lo_mods[midx].name = root_mod_nid;
+    lo_mods[midx].state = 1;
+    lo_mods[midx].const_off = root_coff;
+    lo_mods[midx].const_len = root_clen;
+    lo_mods[midx].next = 0;
+    lo_mod_index(midx);
+    if (lo_err) { free(root_imps); return -1; }
+    (void)root_path;
+
+    stk = (lo_impframe *)lo_grow(stk, 16, &cap, sizeof(lo_impframe));
+    if (lo_err) { free(root_imps); return -1; }
+    stk[0].midx = midx; stk[0].imps = root_imps; stk[0].nimp = root_nimp; stk[0].pos = 0;
+    sp = 1;
+
+    while (sp > 0) {
+        lo_impframe *top = &stk[sp - 1];
+        if (top->pos < top->nimp) {
+            int dep_nid = top->imps[top->pos++];
+            int existing = lo_find_mod_idx(dep_nid);
+            if (existing >= 0) {
+                if (lo_mods[existing].state == 1) {
+                    char mname[256];
+                    lo_name_to_str(dep_nid, mname, (int)sizeof mname);
+                    lo_fail_s("cyclic module import involving '%s'", mname);
+                    break;
+                }
+                continue;
+            }
+            if (sp >= LO_MAX_IMPORT_DEPTH) {
+                lo_fail("module import depth exceeds limit");
+                break;
+            }
+            {
+                char fpath[LO_MAX_PATH_LEN];
+                const char *root_real = (const char *)0;
+                int *dimps = (int *)0;
+                int dnimp = 0, dcoff = 0, dclen = 0, dmidx;
+                if (lo_find_olean(dep_nid, fpath, (int)sizeof fpath, &root_real) != 0) break;
+                if (lo_read_module_files(fpath, root_real, &dimps, &dnimp, &dcoff, &dclen) != 0) break;
+                if (lo_modsn >= LO_MAX_MODULES) { free(dimps); lo_fail("too many imported modules"); break; }
+                lo_mods = (lo_mod *)lo_growi(lo_mods, lo_modsn + 2, &lo_modscap, sizeof(lo_mod));
+                if (lo_err) { free(dimps); break; }
+                dmidx = lo_modsn++;
+                lo_mods[dmidx].name = dep_nid;
+                lo_mods[dmidx].state = 1;
+                lo_mods[dmidx].const_off = dcoff;
+                lo_mods[dmidx].const_len = dclen;
+                lo_mods[dmidx].next = 0;
+                lo_mod_index(dmidx);
+                if (lo_err) { free(dimps); break; }
+                stk = (lo_impframe *)lo_grow(stk, sp + 2, &cap, sizeof(lo_impframe));
+                if (lo_err) { free(dimps); break; }
+                stk[sp].midx = dmidx; stk[sp].imps = dimps; stk[sp].nimp = dnimp; stk[sp].pos = 0;
+                sp++;
+            }
+        } else {
+            int done_midx = top->midx;
+            free(top->imps);
+            sp--;
+            lo_mods[done_midx].state = 2;
+            lo_topo = (int *)lo_growi(lo_topo, lo_topon + 2, &lo_topocap, sizeof(int));
+            if (lo_err) break;
+            lo_topo[lo_topon++] = done_midx;
+        }
+    }
+
+    while (sp > 0) { sp--; free(stk[sp].imps); }
+    free(stk);
+    return lo_err ? -1 : 0;
+}
+
+/* ---- constant merging with Lean's subsumesInfo ---- */
+typedef struct { int a, b; } lo_epair;
+
+/* Structural Expr equality ignoring binder names and binderInfo (matches Lean Expr.eqv). */
+static int lo_expr_eqv(int e1, int e2) {
+    lo_epair *st = (lo_epair *)0;
+    int64_t sp = 0, cap = 0, steps = 0;
+    int eq = 1;
+    if (e1 == e2) return 1;
+    st = (lo_epair *)lo_grow(st, 64, &cap, sizeof(lo_epair));
+    if (lo_err) return 0;
+    st[sp].a = e1; st[sp].b = e2; sp++;
+    while (sp > 0) {
+        int a = st[sp - 1].a, b = st[sp - 1].b;
+        const lo_ex *xa, *xb;
+        sp--;
+        if (++steps > 1000000L) { eq = 0; break; }
+        if (a == b) continue;
+        xa = &lo_e[a]; xb = &lo_e[b];
+        if (xa->tag != xb->tag) { eq = 0; break; }
+        switch (xa->tag) {
+        case LO_E_BVAR: case LO_E_SORT: case LO_E_NAT: case LO_E_STR:
+            if (xa->a != xb->a) eq = 0;
+            break;
+        case LO_E_CONST:
+            if (xa->a != xb->a || xa->b != xb->b) eq = 0;
+            break;
+        case LO_E_APP:
+            st = (lo_epair *)lo_grow(st, sp + 4, &cap, sizeof(lo_epair));
+            if (lo_err) { eq = 0; break; }
+            st[sp].a = xa->a; st[sp].b = xb->a; sp++;
+            st[sp].a = xa->b; st[sp].b = xb->b; sp++;
+            break;
+        case LO_E_LAM: case LO_E_FORALL:
+            st = (lo_epair *)lo_grow(st, sp + 4, &cap, sizeof(lo_epair));
+            if (lo_err) { eq = 0; break; }
+            st[sp].a = xa->b; st[sp].b = xb->b; sp++;
+            st[sp].a = xa->c; st[sp].b = xb->c; sp++;
+            break;
+        case LO_E_LET:
+            st = (lo_epair *)lo_grow(st, sp + 4, &cap, sizeof(lo_epair));
+            if (lo_err) { eq = 0; break; }
+            st[sp].a = xa->b; st[sp].b = xb->b; sp++;
+            st[sp].a = xa->c; st[sp].b = xb->c; sp++;
+            st[sp].a = xa->d; st[sp].b = xb->d; sp++;
+            break;
+        case LO_E_PROJ:
+            if (xa->a != xb->a || xa->b != xb->b) { eq = 0; break; }
+            st = (lo_epair *)lo_grow(st, sp + 2, &cap, sizeof(lo_epair));
+            if (lo_err) { eq = 0; break; }
+            st[sp].a = xa->c; st[sp].b = xb->c; sp++;
+            break;
+        default:
+            eq = 0;
+            break;
+        }
+        if (!eq) break;
+    }
+    free(st);
+    return eq;
+}
+
+static int lo_is_prop_cheap(int ty) {
+    int nargs = 0, fn, ci, p, i, guard = 0;
+    while (lo_e[ty].tag == LO_E_FORALL && ++guard < lo_max_expr_depth) ty = lo_e[ty].c;
+    fn = ty;
+    while (lo_e[fn].tag == LO_E_APP && ++guard < lo_max_expr_depth) { fn = lo_e[fn].a; nargs++; }
+    if (lo_e[fn].tag != LO_E_CONST) return 0;
+    if (lo_e[fn].a <= 0 || lo_e[fn].a >= lo_envcap || !lo_env[lo_e[fn].a]) return 0;
+    ci = lo_env[lo_e[fn].a] - 1;
+    p = lo_c[ci].type;
+    for (i = 0; i < nargs; i++) {
+        if (lo_e[p].tag != LO_E_FORALL) return 0;
+        p = lo_e[p].c;
+    }
+    return lo_e[p].tag == LO_E_SORT && lo_e[p].a == 0;
+}
+
+static int lo_subsumes(const lo_ci *c1, const lo_ci *c2) {
+    if (c1->name != c2->name || c1->lparams != c2->lparams) return 0;
+    if (!lo_expr_eqv(c1->type, c2->type)) return 0;
+    if (c1->kind == LO_C_THM && c2->kind == LO_C_THM) return c1->all == c2->all;
+    if (c1->kind == LO_C_THM && c2->kind == LO_C_AXIOM) {
+        return !c2->is_unsafe && lo_list_len(c1->all) == 1 && lo_list_at(c1->all, 0) == c2->name;
+    }
+    if (c1->kind == LO_C_AXIOM && c2->kind == LO_C_AXIOM) {
+        return c1->is_unsafe == c2->is_unsafe && lo_is_prop_cheap(c1->type);
+    }
+    return 0;
+}
+
+static int lo_merge_env(void) {
+    int ti, i;
+    if (lo_nn + 2 > lo_envcap) {
+        int oldcap = lo_envcap;
+        lo_env = (int *)lo_growi(lo_env, lo_nn + 2, &lo_envcap, sizeof(int));
+        if (lo_err) return -1;
+        memset(lo_env + oldcap, 0, (size_t)(lo_envcap - oldcap) * sizeof(int));
+    }
+    for (ti = 0; ti < lo_topon; ti++) {
+        lo_mod *m = &lo_mods[lo_topo[ti]];
+        for (i = 0; i < m->const_len; i++) {
+            int cidx = m->const_off + i;
+            int nid = lo_c[cidx].name;
+            if (nid <= 0 || nid >= lo_nn) return lo_fail("constant with anonymous or invalid name");
+            if (!lo_env[nid]) {
+                lo_env[nid] = cidx + 1;
+                lo_env_list = (int *)lo_growi(lo_env_list, lo_env_listn + 2, &lo_env_listcap, sizeof(int));
+                if (lo_err) return -1;
+                lo_env_list[lo_env_listn++] = nid;
+                lo_cnt_env_consts++;
+            } else {
+                int prev = lo_env[nid] - 1;
+                if (lo_subsumes(&lo_c[cidx], &lo_c[prev])) {
+                    lo_env[nid] = cidx + 1;
+                } else if (!lo_subsumes(&lo_c[prev], &lo_c[cidx])) {
+                    char nm[256];
+                    lo_name_to_str(nid, nm, (int)sizeof nm);
+                    return lo_fail_s("conflicting duplicate constant '%s' across modules", nm);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---- NDJSON 3.1.0 builder and emitter ---- */
+static void lo_oput(char c) {
+    if (lo_err) return;
+    if (lo_outn + 1 > LO_MAX_OUT_LINE) { lo_fail("NDJSON output line exceeds size limit"); return; }
+    lo_out = (char *)lo_grow(lo_out, lo_outn + 2, &lo_outcap, 1);
+    if (!lo_err) lo_out[lo_outn++] = c;
+}
+
+static void lo_ostr(const char *s) {
+    long n = (long)strlen(s);
+    if (lo_err) return;
+    if (lo_outn + n > LO_MAX_OUT_LINE) { lo_fail("NDJSON output line exceeds size limit"); return; }
+    lo_out = (char *)lo_grow(lo_out, lo_outn + n + 2, &lo_outcap, 1);
+    if (!lo_err) { memcpy(lo_out + lo_outn, s, (size_t)n); lo_outn += n; }
+}
+
+static void lo_obytes(const char *s, long n) {
+    if (lo_err) return;
+    if (n < 0 || lo_outn + n > LO_MAX_OUT_LINE) { lo_fail("NDJSON output line exceeds size limit"); return; }
+    lo_out = (char *)lo_grow(lo_out, lo_outn + n + 2, &lo_outcap, 1);
+    if (!lo_err && n > 0) { memcpy(lo_out + lo_outn, s, (size_t)n); lo_outn += n; }
+}
+
+static void lo_oint(long v) {
+    char b[32];
+    int n = snprintf(b, sizeof b, "%ld", v);
+    lo_obytes(b, n);
+}
+
+static void lo_ou64(uint64_t v) {
+    char b[32];
+    int n = snprintf(b, sizeof b, "%llu", (unsigned long long)v);
+    lo_obytes(b, n);
+}
+
+static void lo_ojstr(const char *s, long len) {
+    static const char hex[] = "0123456789abcdef";
+    long i;
+    lo_oput('"');
+    for (i = 0; i < len && !lo_err; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') lo_ostr("\\\"");
+        else if (c == '\\') lo_ostr("\\\\");
+        else if (c == '\b') lo_ostr("\\b");
+        else if (c == '\f') lo_ostr("\\f");
+        else if (c == '\n') lo_ostr("\\n");
+        else if (c == '\r') lo_ostr("\\r");
+        else if (c == '\t') lo_ostr("\\t");
+        else if (c < 0x20u) {
+            char u[7];
+            u[0] = '\\'; u[1] = 'u'; u[2] = '0'; u[3] = '0';
+            u[4] = hex[(c >> 4) & 15u]; u[5] = hex[c & 15u]; u[6] = 0;
+            lo_obytes(u, 6);
+        } else {
+            lo_oput((char)c);
+        }
+    }
+    lo_oput('"');
+}
+
+static int lo_flush_line(lo_emit_fn emit, void *ctx) {
+    int rc;
+    if (lo_err) return -1;
+    lo_out = (char *)lo_grow(lo_out, lo_outn + 2, &lo_outcap, 1);
+    if (lo_err) return -1;
+    lo_out[lo_outn] = 0;
+    rc = emit(lo_out, (long)lo_outn, ctx);
+    lo_outn = 0;
+    lo_cnt_lines_emitted++;
+    if (rc != 0) return lo_fail("downstream consumer refused line");
+    return 0;
+}
+
+static int lo_emit_name(int nid, lo_emit_fn emit, void *ctx) {
+    int chain[LO_MAX_NAME_DEPTH + 4];
+    int n = 0, cur = nid, i;
+    if (lo_err) return -1;
+    if (nid == 0) return 0;
+    if (lo_n[nid].emit_idx >= 0) return lo_n[nid].emit_idx;
+    while (cur > 0 && lo_n[cur].emit_idx < 0) {
+        if (n >= LO_MAX_NAME_DEPTH + 2) return lo_fail("name chain too deep");
+        chain[n++] = cur;
+        cur = lo_n[cur].pre;
+    }
+    for (i = n - 1; i >= 0; i--) {
+        int id = chain[i];
+        int pre_idx = lo_n[lo_n[id].pre].emit_idx;
+        int sid = lo_n[id].val;
+        int idx = lo_next_in++;
+        lo_outn = 0;
+        if (lo_n[id].kind == 1) {
+            lo_ostr("{\"in\":"); lo_oint(idx);
+            lo_ostr(",\"str\":{\"pre\":"); lo_oint(pre_idx);
+            lo_ostr(",\"str\":"); lo_ojstr(lo_sb + lo_s[sid].off, lo_s[sid].len);
+            lo_ostr("}}");
+        } else {
+            lo_ostr("{\"in\":"); lo_oint(idx);
+            lo_ostr(",\"num\":{\"pre\":"); lo_oint(pre_idx);
+            lo_ostr(",\"i\":"); lo_obytes(lo_sb + lo_s[sid].off, lo_s[sid].len);
+            lo_ostr("}}");
+        }
+        if (lo_flush_line(emit, ctx) != 0) return -1;
+        lo_n[id].emit_idx = idx;
+    }
+    return lo_n[nid].emit_idx;
+}
+
+static int lo_emit_level(int lid, lo_emit_fn emit, void *ctx) {
+    typedef struct { int id; unsigned char phase; } lfr;
+    lfr *stk = (lfr *)0;
+    int64_t sp = 0, cap = 0;
+    if (lo_err) return -1;
+    if (lid == 0) return 0;
+    if (lo_l[lid].emit_idx >= 0) return lo_l[lid].emit_idx;
+    stk = (lfr *)lo_grow(stk, 64, &cap, sizeof(lfr));
+    if (lo_err) return -1;
+    stk[sp].id = lid; stk[sp].phase = 0; sp++;
+    while (sp > 0 && !lo_err) {
+        lfr *f = &stk[sp - 1];
+        int id = f->id;
+        lo_lv *lv = &lo_l[id];
+        if (lv->emit_idx >= 0) { sp--; continue; }
+        if (f->phase == 0) {
+            f->phase = 1;
+            if (lv->tag == LO_L_SUCC) {
+                if (lo_l[lv->a].emit_idx < 0) {
+                    stk = (lfr *)lo_grow(stk, sp + 2, &cap, sizeof(lfr));
+                    if (lo_err) break;
+                    stk[sp].id = lv->a; stk[sp].phase = 0; sp++;
+                }
+            } else if (lv->tag == LO_L_MAX || lv->tag == LO_L_IMAX) {
+                stk = (lfr *)lo_grow(stk, sp + 4, &cap, sizeof(lfr));
+                if (lo_err) break;
+                if (lo_l[lv->b].emit_idx < 0) { stk[sp].id = lv->b; stk[sp].phase = 0; sp++; }
+                if (lo_l[lv->a].emit_idx < 0) { stk[sp].id = lv->a; stk[sp].phase = 0; sp++; }
+            }
+        } else {
+            int idx;
+            if (lv->tag == LO_L_PARAM) {
+                int nidx = lo_emit_name(lv->a, emit, ctx);
+                if (lo_err) break;
+                idx = lo_next_il++;
+                lo_outn = 0;
+                lo_ostr("{\"il\":"); lo_oint(idx);
+                lo_ostr(",\"param\":"); lo_oint(nidx); lo_oput('}');
+            } else if (lv->tag == LO_L_SUCC) {
+                idx = lo_next_il++;
+                lo_outn = 0;
+                lo_ostr("{\"il\":"); lo_oint(idx);
+                lo_ostr(",\"succ\":"); lo_oint(lo_l[lv->a].emit_idx); lo_oput('}');
+            } else {
+                idx = lo_next_il++;
+                lo_outn = 0;
+                lo_ostr("{\"il\":"); lo_oint(idx);
+                lo_ostr(lv->tag == LO_L_MAX ? ",\"max\":[" : ",\"imax\":[");
+                lo_oint(lo_l[lv->a].emit_idx); lo_oput(',');
+                lo_oint(lo_l[lv->b].emit_idx); lo_ostr("]}");
+            }
+            if (lo_flush_line(emit, ctx) != 0) break;
+            lv->emit_idx = idx;
+            sp--;
+        }
+    }
+    free(stk);
+    return lo_err ? -1 : lo_l[lid].emit_idx;
+}
+
+static const char *lo_bi_str(unsigned char bi) {
+    if (bi == 1) return "implicit";
+    if (bi == 2) return "strictImplicit";
+    if (bi == 3) return "instImplicit";
+    return "default";
+}
+
+typedef struct { int id; unsigned char phase; } lo_efr;
+static lo_efr *lo_estk; static int64_t lo_estkcap;
+
+static int lo_emit_expr(int eid, lo_emit_fn emit, void *ctx) {
+    long sp = 0;
+    if (lo_err) return -1;
+    if (lo_e[eid].emit_idx >= 0) return lo_e[eid].emit_idx;
+    lo_estk = (lo_efr *)lo_grow(lo_estk, 64, &lo_estkcap, sizeof(lo_efr));
+    if (lo_err) return -1;
+    lo_estk[sp].id = eid; lo_estk[sp].phase = 0; sp++;
+
+    while (sp > 0 && !lo_err) {
+        int id = lo_estk[sp - 1].id;
+        unsigned char phase = lo_estk[sp - 1].phase;
+        lo_ex *ex = &lo_e[id];
+        if (ex->emit_idx >= 0) { sp--; continue; }
+        if (phase == 0) {
+            lo_estk[sp - 1].phase = 1;
+            lo_estk = (lo_efr *)lo_grow(lo_estk, sp + 6, &lo_estkcap, sizeof(lo_efr));
+            if (lo_err) break;
+            if (ex->tag == LO_E_APP) {
+                if (lo_e[ex->b].emit_idx < 0) { lo_estk[sp].id = ex->b; lo_estk[sp].phase = 0; sp++; }
+                if (lo_e[ex->a].emit_idx < 0) { lo_estk[sp].id = ex->a; lo_estk[sp].phase = 0; sp++; }
+            } else if (ex->tag == LO_E_LAM || ex->tag == LO_E_FORALL) {
+                if (lo_e[ex->c].emit_idx < 0) { lo_estk[sp].id = ex->c; lo_estk[sp].phase = 0; sp++; }
+                if (lo_e[ex->b].emit_idx < 0) { lo_estk[sp].id = ex->b; lo_estk[sp].phase = 0; sp++; }
+            } else if (ex->tag == LO_E_LET) {
+                if (lo_e[ex->d].emit_idx < 0) { lo_estk[sp].id = ex->d; lo_estk[sp].phase = 0; sp++; }
+                if (lo_e[ex->c].emit_idx < 0) { lo_estk[sp].id = ex->c; lo_estk[sp].phase = 0; sp++; }
+                if (lo_e[ex->b].emit_idx < 0) { lo_estk[sp].id = ex->b; lo_estk[sp].phase = 0; sp++; }
+            } else if (ex->tag == LO_E_PROJ) {
+                if (lo_e[ex->c].emit_idx < 0) { lo_estk[sp].id = ex->c; lo_estk[sp].phase = 0; sp++; }
+            }
+        } else {
+            int idx;
+            switch (ex->tag) {
+            case LO_E_BVAR:
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(",\"bvar\":"); lo_oint(ex->a); lo_oput('}');
+                break;
+            case LO_E_SORT: {
+                int lidx = lo_emit_level(ex->a, emit, ctx);
+                if (lo_err) break;
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(",\"sort\":"); lo_oint(lidx); lo_oput('}');
+                break;
+            }
+            case LO_E_CONST: {
+                int nidx = lo_emit_name(ex->a, emit, ctx);
+                int n = lo_list_len(ex->b), i;
+                for (i = 0; i < n && !lo_err; i++) lo_emit_level(lo_list_at(ex->b, i), emit, ctx);
+                if (lo_err) break;
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(",\"const\":{\"name\":"); lo_oint(nidx);
+                lo_ostr(",\"us\":[");
+                for (i = 0; i < n; i++) {
+                    if (i) lo_oput(',');
+                    lo_oint(lo_l[lo_list_at(ex->b, i)].emit_idx);
+                }
+                lo_ostr("]}}");
+                break;
+            }
+            case LO_E_APP:
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(",\"app\":{\"fn\":"); lo_oint(lo_e[ex->a].emit_idx);
+                lo_ostr(",\"arg\":"); lo_oint(lo_e[ex->b].emit_idx); lo_ostr("}}");
+                break;
+            case LO_E_LAM:
+            case LO_E_FORALL: {
+                int nidx = lo_emit_name(ex->a, emit, ctx);
+                if (lo_err) break;
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(ex->tag == LO_E_LAM ? ",\"lam\":{\"name\":" : ",\"forallE\":{\"name\":");
+                lo_oint(nidx);
+                lo_ostr(",\"type\":"); lo_oint(lo_e[ex->b].emit_idx);
+                lo_ostr(",\"body\":"); lo_oint(lo_e[ex->c].emit_idx);
+                lo_ostr(",\"binderInfo\":\""); lo_ostr(lo_bi_str(ex->extra)); lo_ostr("\"}}");
+                break;
+            }
+            case LO_E_LET: {
+                int nidx = lo_emit_name(ex->a, emit, ctx);
+                if (lo_err) break;
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(",\"letE\":{\"name\":"); lo_oint(nidx);
+                lo_ostr(",\"type\":"); lo_oint(lo_e[ex->b].emit_idx);
+                lo_ostr(",\"value\":"); lo_oint(lo_e[ex->c].emit_idx);
+                lo_ostr(",\"body\":"); lo_oint(lo_e[ex->d].emit_idx);
+                lo_ostr(",\"nondep\":false}}");
+                break;
+            }
+            case LO_E_NAT:
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(",\"natVal\":"); lo_ojstr(lo_sb + lo_s[ex->a].off, lo_s[ex->a].len); lo_oput('}');
+                break;
+            case LO_E_STR:
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(",\"strVal\":"); lo_ojstr(lo_sb + lo_s[ex->a].off, lo_s[ex->a].len); lo_oput('}');
+                break;
+            case LO_E_PROJ: {
+                int nidx = lo_emit_name(ex->a, emit, ctx);
+                if (lo_err) break;
+                idx = lo_next_ie++;
+                lo_outn = 0;
+                lo_ostr("{\"ie\":"); lo_oint(idx);
+                lo_ostr(",\"proj\":{\"typeName\":"); lo_oint(nidx);
+                lo_ostr(",\"idx\":"); lo_oint(ex->b);
+                lo_ostr(",\"struct\":"); lo_oint(lo_e[ex->c].emit_idx); lo_ostr("}}");
+                break;
+            }
+            default:
+                lo_fail("internal: unknown expr tag");
+                idx = -1;
+                break;
+            }
+            if (lo_err) break;
+            if (lo_flush_line(emit, ctx) != 0) break;
+            ex->emit_idx = idx;
+            sp--;
+        }
+    }
+    return lo_err ? -1 : lo_e[eid].emit_idx;
+}
+
+static void lo_emit_names_pre(int lid, lo_emit_fn emit, void *ctx) {
+    int i, n = lo_list_len(lid);
+    for (i = 0; i < n && !lo_err; i++) lo_emit_name(lo_list_at(lid, i), emit, ctx);
+}
+
+static void lo_emit_uparams_pre(int lid, lo_emit_fn emit, void *ctx) {
+    int i, n = lo_list_len(lid);
+    for (i = 0; i < n && !lo_err; i++) {
+        int nid = lo_list_at(lid, i);
+        lo_emit_name(nid, emit, ctx);
+        if (!lo_err) {
+            int lv = lo_intern_level(LO_L_PARAM, nid, 0);
+            if (!lo_err) lo_emit_level(lv, emit, ctx);
+        }
+    }
+}
+
+static void lo_append_name_arr(int lid) {
+    int i, n = lo_list_len(lid);
+    lo_oput('[');
+    for (i = 0; i < n; i++) {
+        if (i) lo_oput(',');
+        lo_oint(lo_n[lo_list_at(lid, i)].emit_idx);
+    }
+    lo_oput(']');
+}
+
+/* ---- dependency collection and iterative dumpConstant ---- */
+static unsigned int *lo_dep_stamp; static int lo_dep_stampcap; static unsigned int lo_dep_gen;
+static int *lo_dep_stk; static int64_t lo_dep_stkcap;
+static int *lo_dep_out; static int64_t lo_dep_outn, lo_dep_outcap;
+
+static void lo_dep_push_name(int nid) {
+    if (nid <= 0 || nid >= lo_nn || !lo_env[nid]) return;
+    lo_dep_out = (int *)lo_grow(lo_dep_out, lo_dep_outn + 2, &lo_dep_outcap, sizeof(int));
+    if (!lo_err) lo_dep_out[lo_dep_outn++] = nid;
+}
+
+/* Collect all constant names referenced by expr `eid` (including Nat / Char.ofNat / String.ofList
+ * for literals) into lo_dep_out[..], iteratively without recursion. */
+static void lo_collect_expr_deps(int eid) {
+    long sp = 0;
+    if (lo_err || eid <= 0) return;
+    if (lo_en + 2 > lo_dep_stampcap) {
+        int oldcap = lo_dep_stampcap;
+        lo_dep_stamp = (unsigned int *)lo_growi(lo_dep_stamp, lo_en + 2, &lo_dep_stampcap, sizeof(unsigned int));
+        if (lo_err) return;
+        memset(lo_dep_stamp + oldcap, 0, (size_t)(lo_dep_stampcap - oldcap) * sizeof(unsigned int));
+    }
+    if (++lo_dep_gen == 0) {
+        memset(lo_dep_stamp, 0, (size_t)lo_dep_stampcap * sizeof(unsigned int));
+        lo_dep_gen = 1;
+    }
+    lo_dep_stk = (int *)lo_grow(lo_dep_stk, 64, &lo_dep_stkcap, sizeof(int));
+    if (lo_err) return;
+    lo_dep_stk[sp++] = eid;
+    lo_dep_stamp[eid] = lo_dep_gen;
+
+    while (sp > 0 && !lo_err) {
+        int id = lo_dep_stk[--sp];
+        const lo_ex *ex = &lo_e[id];
+        switch (ex->tag) {
+        case LO_E_CONST:
+            lo_dep_push_name(ex->a);
+            break;
+        case LO_E_NAT:
+            lo_dep_push_name(lo_N_Nat);
+            break;
+        case LO_E_STR:
+            lo_dep_push_name(lo_N_Char_ofNat);
+            lo_dep_push_name(lo_N_String_ofList);
+            break;
+        case LO_E_APP:
+            lo_dep_stk = (int *)lo_grow(lo_dep_stk, sp + 4, &lo_dep_stkcap, sizeof(int));
+            if (lo_err) break;
+            if (lo_dep_stamp[ex->b] != lo_dep_gen) { lo_dep_stamp[ex->b] = lo_dep_gen; lo_dep_stk[sp++] = ex->b; }
+            if (lo_dep_stamp[ex->a] != lo_dep_gen) { lo_dep_stamp[ex->a] = lo_dep_gen; lo_dep_stk[sp++] = ex->a; }
+            break;
+        case LO_E_LAM:
+        case LO_E_FORALL:
+            lo_dep_stk = (int *)lo_grow(lo_dep_stk, sp + 4, &lo_dep_stkcap, sizeof(int));
+            if (lo_err) break;
+            if (lo_dep_stamp[ex->c] != lo_dep_gen) { lo_dep_stamp[ex->c] = lo_dep_gen; lo_dep_stk[sp++] = ex->c; }
+            if (lo_dep_stamp[ex->b] != lo_dep_gen) { lo_dep_stamp[ex->b] = lo_dep_gen; lo_dep_stk[sp++] = ex->b; }
+            break;
+        case LO_E_LET:
+            lo_dep_stk = (int *)lo_grow(lo_dep_stk, sp + 6, &lo_dep_stkcap, sizeof(int));
+            if (lo_err) break;
+            if (lo_dep_stamp[ex->d] != lo_dep_gen) { lo_dep_stamp[ex->d] = lo_dep_gen; lo_dep_stk[sp++] = ex->d; }
+            if (lo_dep_stamp[ex->c] != lo_dep_gen) { lo_dep_stamp[ex->c] = lo_dep_gen; lo_dep_stk[sp++] = ex->c; }
+            if (lo_dep_stamp[ex->b] != lo_dep_gen) { lo_dep_stamp[ex->b] = lo_dep_gen; lo_dep_stk[sp++] = ex->b; }
+            break;
+        case LO_E_PROJ:
+            lo_dep_stk = (int *)lo_grow(lo_dep_stk, sp + 2, &lo_dep_stkcap, sizeof(int));
+            if (lo_err) break;
+            if (lo_dep_stamp[ex->c] != lo_dep_gen) { lo_dep_stamp[ex->c] = lo_dep_gen; lo_dep_stk[sp++] = ex->c; }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static int lo_build_recursor_map(void) {
+    int i, j;
+    if (lo_nn + 2 > lo_rec_headcap) {
+        int oldcap = lo_rec_headcap;
+        lo_rec_head = (int *)lo_growi(lo_rec_head, lo_nn + 2, &lo_rec_headcap, sizeof(int));
+        if (lo_err) return -1;
+        memset(lo_rec_head + oldcap, 0, (size_t)(lo_rec_headcap - oldcap) * sizeof(int));
+    }
+    lo_rec_nodesn = 1;
+    for (i = 0; i < lo_env_listn; i++) {
+        int nid = lo_env_list[i];
+        int cidx = lo_env[nid] - 1;
+        if (lo_c[cidx].kind == LO_C_REC) {
+            int all = lo_c[cidx].all;
+            int n = lo_list_len(all);
+            if (lo_name_stamp_next() != 0) return -1;
+            for (j = 0; j < n; j++) {
+                int inid = lo_list_at(all, j);
+                if (inid <= 0 || inid >= lo_nn) continue;
+                if (lo_name_stamp[inid] == lo_name_gen) continue;
+                lo_name_stamp[inid] = lo_name_gen;
+                lo_rec_nodes = (lo_recnode *)lo_growi(lo_rec_nodes, lo_rec_nodesn + 2, &lo_rec_nodescap, sizeof(lo_recnode));
+                if (lo_err) return -1;
+                lo_rec_nodes[lo_rec_nodesn].rec_cidx = cidx;
+                lo_rec_nodes[lo_rec_nodesn].next = lo_rec_head[inid];
+                lo_rec_head[inid] = lo_rec_nodesn++;
+            }
+        }
+    }
+    return 0;
+}
+
+static int lo_emit_single_decl(int cidx, lo_emit_fn emit, void *ctx) {
+    const lo_ci *c = &lo_c[cidx];
+    if (c->kind == LO_C_AXIOM) {
+        lo_emit_name(c->name, emit, ctx);
+        lo_emit_uparams_pre(c->lparams, emit, ctx);
+        lo_emit_expr(c->type, emit, ctx);
+        if (lo_err) return -1;
+        lo_outn = 0;
+        lo_ostr("{\"axiom\":{\"name\":"); lo_oint(lo_n[c->name].emit_idx);
+        lo_ostr(",\"levelParams\":"); lo_append_name_arr(c->lparams);
+        lo_ostr(",\"type\":"); lo_oint(lo_e[c->type].emit_idx);
+        lo_ostr(",\"isUnsafe\":"); lo_ostr(c->is_unsafe ? "true" : "false");
+        lo_ostr("}}");
+        lo_cnt_decls_emitted++;
+        return lo_flush_line(emit, ctx);
+    } else if (c->kind == LO_C_DEF) {
+        lo_emit_name(c->name, emit, ctx);
+        lo_emit_uparams_pre(c->lparams, emit, ctx);
+        lo_emit_expr(c->type, emit, ctx);
+        lo_emit_expr(c->value, emit, ctx);
+        lo_emit_names_pre(c->all, emit, ctx);
+        if (lo_err) return -1;
+        lo_outn = 0;
+        lo_ostr("{\"def\":{\"name\":"); lo_oint(lo_n[c->name].emit_idx);
+        lo_ostr(",\"levelParams\":"); lo_append_name_arr(c->lparams);
+        lo_ostr(",\"type\":"); lo_oint(lo_e[c->type].emit_idx);
+        lo_ostr(",\"value\":"); lo_oint(lo_e[c->value].emit_idx);
+        lo_ostr(",\"hints\":");
+        if (c->hints_kind == 0) lo_ostr("\"opaque\"");
+        else if (c->hints_kind == 1) lo_ostr("\"abbrev\"");
+        else { lo_ostr("{\"regular\":"); lo_ou64((uint64_t)c->hints_height); lo_oput('}'); }
+        lo_ostr(",\"safety\":\"");
+        lo_ostr(c->safety == 1 ? "safe" : c->safety == 2 ? "partial" : "unsafe");
+        lo_ostr("\",\"all\":"); lo_append_name_arr(c->all);
+        lo_ostr("}}");
+        lo_cnt_decls_emitted++;
+        return lo_flush_line(emit, ctx);
+    } else if (c->kind == LO_C_THM) {
+        lo_emit_name(c->name, emit, ctx);
+        lo_emit_uparams_pre(c->lparams, emit, ctx);
+        lo_emit_expr(c->type, emit, ctx);
+        lo_emit_expr(c->value, emit, ctx);
+        lo_emit_names_pre(c->all, emit, ctx);
+        if (lo_err) return -1;
+        lo_outn = 0;
+        lo_ostr("{\"thm\":{\"name\":"); lo_oint(lo_n[c->name].emit_idx);
+        lo_ostr(",\"levelParams\":"); lo_append_name_arr(c->lparams);
+        lo_ostr(",\"type\":"); lo_oint(lo_e[c->type].emit_idx);
+        lo_ostr(",\"value\":"); lo_oint(lo_e[c->value].emit_idx);
+        lo_ostr(",\"all\":"); lo_append_name_arr(c->all);
+        lo_ostr("}}");
+        lo_cnt_decls_emitted++;
+        return lo_flush_line(emit, ctx);
+    } else if (c->kind == LO_C_OPAQUE) {
+        lo_emit_name(c->name, emit, ctx);
+        lo_emit_uparams_pre(c->lparams, emit, ctx);
+        lo_emit_expr(c->type, emit, ctx);
+        lo_emit_expr(c->value, emit, ctx);
+        lo_emit_names_pre(c->all, emit, ctx);
+        if (lo_err) return -1;
+        lo_outn = 0;
+        lo_ostr("{\"opaque\":{\"name\":"); lo_oint(lo_n[c->name].emit_idx);
+        lo_ostr(",\"levelParams\":"); lo_append_name_arr(c->lparams);
+        lo_ostr(",\"type\":"); lo_oint(lo_e[c->type].emit_idx);
+        lo_ostr(",\"value\":"); lo_oint(lo_e[c->value].emit_idx);
+        lo_ostr(",\"all\":"); lo_append_name_arr(c->all);
+        lo_ostr(",\"isUnsafe\":"); lo_ostr(c->is_unsafe ? "true" : "false");
+        lo_ostr("}}");
+        lo_cnt_decls_emitted++;
+        return lo_flush_line(emit, ctx);
+    }
+    return 0;
+}
+
+static int lo_emit_quot_pkg(unsigned char *visited, int *quot_emitted, lo_emit_fn emit, void *ctx) {
+    int qs[4], i;
+    if (*quot_emitted) return 0;
+    *quot_emitted = 1;
+    qs[0] = lo_N_Quot; qs[1] = lo_N_Qmk; qs[2] = lo_N_Qlift; qs[3] = lo_N_Qind;
+    for (i = 0; i < 4; i++) {
+        int nid = qs[i], cidx;
+        const lo_ci *c;
+        const char *ks;
+        if (nid <= 0 || nid >= lo_nn || !lo_env[nid]) return lo_fail("incomplete quotient package in environment");
+        cidx = lo_env[nid] - 1;
+        c = &lo_c[cidx];
+        if (c->kind != LO_C_QUOT) return lo_fail("quotient name is not a QuotVal");
+        visited[nid] = 1;
+        lo_emit_name(c->name, emit, ctx);
+        lo_emit_uparams_pre(c->lparams, emit, ctx);
+        lo_emit_expr(c->type, emit, ctx);
+        if (lo_err) return -1;
+        ks = c->quot_kind == 0 ? "type" : c->quot_kind == 1 ? "ctor" : c->quot_kind == 2 ? "lift" : "ind";
+        lo_outn = 0;
+        lo_ostr("{\"quot\":{\"name\":"); lo_oint(lo_n[c->name].emit_idx);
+        lo_ostr(",\"levelParams\":"); lo_append_name_arr(c->lparams);
+        lo_ostr(",\"type\":"); lo_oint(lo_e[c->type].emit_idx);
+        lo_ostr(",\"kind\":\""); lo_ostr(ks); lo_ostr("\"}}");
+        lo_cnt_decls_emitted++;
+        if (lo_flush_line(emit, ctx) != 0) return -1;
+    }
+    return 0;
+}
+
+static int lo_emit_ind_group(int base_cidx, lo_emit_fn emit, void *ctx) {
+    const lo_ci *base = &lo_c[base_cidx];
+    int all = base->all, nind = lo_list_len(all);
+    int *inds = (int *)0, *ctors = (int *)0, *recs = (int *)0;
+    int nctor = 0, ccap = 0, nrec = 0, rcap = 0, i, j;
+
+    if (nind <= 0) return lo_fail("inductive declaration with empty 'all' list");
+    if (nind > LO_MAX_IND_GROUP) return lo_fail("inductive mutual group exceeds size limit");
+    if (lo_check_unique_name_list(all, "duplicate name in InductiveVal.all") != 0) return -1;
+    inds = (int *)malloc((size_t)nind * sizeof(int));
+    if (!inds) return lo_fail("out of memory");
+
+    if (lo_name_stamp_next() != 0) { free(inds); return -1; }
+    for (i = 0; i < nind; i++) {
+        int inid = lo_list_at(all, i), icidx, nct;
+        if (inid <= 0 || inid >= lo_nn || !lo_env[inid]) { free(inds); free(ctors); free(recs); return lo_fail("missing inductive type in mutual group"); }
+        icidx = lo_env[inid] - 1;
+        if (lo_c[icidx].kind != LO_C_IND) { free(inds); free(ctors); free(recs); return lo_fail("expected InductiveVal in mutual group"); }
+        if (lo_c[icidx].is_unsafe) { free(inds); free(ctors); free(recs); return lo_fail("unsafe inductive type inside safe mutual group"); }
+        inds[i] = icidx;
+        nct = lo_list_len(lo_c[icidx].ctors);
+        if (nctor + nct > LO_MAX_IND_CTORS) { free(inds); free(ctors); free(recs); return lo_fail("inductive group constructors exceed limit"); }
+        for (j = 0; j < nct; j++) {
+            int cnid = lo_list_at(lo_c[icidx].ctors, j), ccidx;
+            if (cnid <= 0 || cnid >= lo_nn || !lo_env[cnid]) { free(inds); free(ctors); free(recs); return lo_fail("missing constructor in inductive group"); }
+            if (lo_name_stamp[cnid] == lo_name_gen) { free(inds); free(ctors); free(recs); return lo_fail("duplicate constructor in inductive group"); }
+            lo_name_stamp[cnid] = lo_name_gen;
+            ccidx = lo_env[cnid] - 1;
+            if (lo_c[ccidx].kind != LO_C_CTOR) { free(inds); free(ctors); free(recs); return lo_fail("expected ConstructorVal in inductive group"); }
+            if (lo_c[ccidx].is_unsafe) { free(inds); free(ctors); free(recs); return lo_fail("unsafe constructor in safe inductive group"); }
+            ctors = (int *)lo_growi(ctors, nctor + 2, &ccap, sizeof(int));
+            if (lo_err) { free(inds); free(ctors); free(recs); return -1; }
+            ctors[nctor++] = ccidx;
+        }
+    }
+    /* Collect all unique recursors registered for any inductive in the group (O(1) stamp dedup) */
+    if (lo_cn + 2 > lo_rec_stampcap) {
+        int oldcap = lo_rec_stampcap;
+        lo_rec_stamp = (unsigned int *)lo_growi(lo_rec_stamp, lo_cn + 2, &lo_rec_stampcap, sizeof(unsigned int));
+        if (lo_err) { free(inds); free(ctors); free(recs); return -1; }
+        memset(lo_rec_stamp + oldcap, 0, (size_t)(lo_rec_stampcap - oldcap) * sizeof(unsigned int));
+    }
+    if (++lo_rec_gen == 0) {
+        memset(lo_rec_stamp, 0, (size_t)lo_rec_stampcap * sizeof(unsigned int));
+        lo_rec_gen = 1;
+    }
+    for (i = 0; i < nind; i++) {
+        int inid = lo_c[inds[i]].name, cur;
+        for (cur = lo_rec_head[inid]; cur; cur = lo_rec_nodes[cur].next) {
+            int rcidx = lo_rec_nodes[cur].rec_cidx;
+            if (lo_c[rcidx].is_unsafe) continue;
+            if (lo_rec_stamp[rcidx] == lo_rec_gen) continue;
+            lo_rec_stamp[rcidx] = lo_rec_gen;
+            recs = (int *)lo_growi(recs, nrec + 2, &rcap, sizeof(int));
+            if (lo_err) { free(inds); free(ctors); free(recs); return -1; }
+            recs[nrec++] = rcidx;
+        }
+    }
+
+    /* Pre-emit all names, levels, and expressions referenced by the inductive line */
+    for (i = 0; i < nind && !lo_err; i++) {
+        const lo_ci *t = &lo_c[inds[i]];
+        lo_emit_name(t->name, emit, ctx);
+        lo_emit_uparams_pre(t->lparams, emit, ctx);
+        lo_emit_expr(t->type, emit, ctx);
+        lo_emit_names_pre(t->all, emit, ctx);
+        lo_emit_names_pre(t->ctors, emit, ctx);
+    }
+    for (i = 0; i < nctor && !lo_err; i++) {
+        const lo_ci *t = &lo_c[ctors[i]];
+        lo_emit_name(t->name, emit, ctx);
+        lo_emit_uparams_pre(t->lparams, emit, ctx);
+        lo_emit_expr(t->type, emit, ctx);
+        lo_emit_name(t->induct, emit, ctx);
+    }
+    for (i = 0; i < nrec && !lo_err; i++) {
+        const lo_ci *t = &lo_c[recs[i]];
+        lo_emit_name(t->name, emit, ctx);
+        lo_emit_uparams_pre(t->lparams, emit, ctx);
+        lo_emit_expr(t->type, emit, ctx);
+        lo_emit_names_pre(t->all, emit, ctx);
+        for (j = 0; j < t->rules_len && !lo_err; j++) {
+            const lo_rule *rl = &lo_rules[t->rules_off + j];
+            lo_emit_name(rl->ctor, emit, ctx);
+            lo_emit_expr(rl->rhs, emit, ctx);
+        }
+    }
+    if (lo_err) { free(inds); free(ctors); free(recs); return -1; }
+
+    /* Format the single {"inductive":{...}} JSON line */
+    lo_outn = 0;
+    lo_ostr("{\"inductive\":{\"types\":[");
+    for (i = 0; i < nind; i++) {
+        const lo_ci *t = &lo_c[inds[i]];
+        if (i) lo_oput(',');
+        lo_ostr("{\"name\":"); lo_oint(lo_n[t->name].emit_idx);
+        lo_ostr(",\"levelParams\":"); lo_append_name_arr(t->lparams);
+        lo_ostr(",\"type\":"); lo_oint(lo_e[t->type].emit_idx);
+        lo_ostr(",\"numParams\":"); lo_oint(t->num_params);
+        lo_ostr(",\"numIndices\":"); lo_oint(t->num_indices);
+        lo_ostr(",\"all\":"); lo_append_name_arr(t->all);
+        lo_ostr(",\"ctors\":"); lo_append_name_arr(t->ctors);
+        lo_ostr(",\"numNested\":"); lo_oint(t->num_nested);
+        lo_ostr(",\"isRec\":"); lo_ostr(t->is_rec ? "true" : "false");
+        lo_ostr(",\"isReflexive\":"); lo_ostr(t->is_reflexive ? "true" : "false");
+        lo_ostr(",\"isUnsafe\":"); lo_ostr(t->is_unsafe ? "true" : "false");
+        lo_oput('}');
+    }
+    lo_ostr("],\"ctors\":[");
+    for (i = 0; i < nctor; i++) {
+        const lo_ci *t = &lo_c[ctors[i]];
+        if (i) lo_oput(',');
+        lo_ostr("{\"name\":"); lo_oint(lo_n[t->name].emit_idx);
+        lo_ostr(",\"levelParams\":"); lo_append_name_arr(t->lparams);
+        lo_ostr(",\"type\":"); lo_oint(lo_e[t->type].emit_idx);
+        lo_ostr(",\"induct\":"); lo_oint(lo_n[t->induct].emit_idx);
+        lo_ostr(",\"cidx\":"); lo_oint(t->cidx);
+        lo_ostr(",\"numParams\":"); lo_oint(t->num_params);
+        lo_ostr(",\"numFields\":"); lo_oint(t->num_fields);
+        lo_ostr(",\"isUnsafe\":"); lo_ostr(t->is_unsafe ? "true" : "false");
+        lo_oput('}');
+    }
+    lo_ostr("],\"recs\":[");
+    for (i = 0; i < nrec; i++) {
+        const lo_ci *t = &lo_c[recs[i]];
+        if (i) lo_oput(',');
+        lo_ostr("{\"name\":"); lo_oint(lo_n[t->name].emit_idx);
+        lo_ostr(",\"levelParams\":"); lo_append_name_arr(t->lparams);
+        lo_ostr(",\"type\":"); lo_oint(lo_e[t->type].emit_idx);
+        lo_ostr(",\"all\":"); lo_append_name_arr(t->all);
+        lo_ostr(",\"numParams\":"); lo_oint(t->num_params);
+        lo_ostr(",\"numIndices\":"); lo_oint(t->num_indices);
+        lo_ostr(",\"numMotives\":"); lo_oint(t->num_motives);
+        lo_ostr(",\"numMinors\":"); lo_oint(t->num_minors);
+        lo_ostr(",\"rules\":[");
+        for (j = 0; j < t->rules_len; j++) {
+            const lo_rule *rl = &lo_rules[t->rules_off + j];
+            if (j) lo_oput(',');
+            lo_ostr("{\"ctor\":"); lo_oint(lo_n[rl->ctor].emit_idx);
+            lo_ostr(",\"nfields\":"); lo_oint(rl->nfields);
+            lo_ostr(",\"rhs\":"); lo_oint(lo_e[rl->rhs].emit_idx);
+            lo_oput('}');
+        }
+        lo_ostr("],\"k\":"); lo_ostr(t->k ? "true" : "false");
+        lo_ostr(",\"isUnsafe\":"); lo_ostr(t->is_unsafe ? "true" : "false");
+        lo_oput('}');
+    }
+    lo_ostr("]}}");
+    lo_cnt_decls_emitted += (long)(nind + nctor + nrec);
+    free(inds); free(ctors); free(recs);
+    return lo_flush_line(emit, ctx);
+}
+
+typedef struct {
+    int nid;
+    int cidx;
+    unsigned char phase;        /* 0=enter, 1=emit_single, 2=emit_quot, 3=emit_ind */
+} lo_cfr;
+
+static int lo_dump_constant_iter(int root_nid, unsigned char *visited, int *quot_emitted, lo_emit_fn emit, void *ctx) {
+    lo_cfr *stk = (lo_cfr *)0;
+    int64_t sp = 0, cap = 0;
+
+    if (lo_err || root_nid <= 0 || root_nid >= lo_nn || !lo_env[root_nid]) return 0;
+    if (visited[root_nid]) return 0;
+
+    stk = (lo_cfr *)lo_grow(stk, 64, &cap, sizeof(lo_cfr));
+    if (lo_err) return -1;
+    stk[sp].nid = root_nid; stk[sp].cidx = lo_env[root_nid] - 1; stk[sp].phase = 0; sp++;
+
+    while (sp > 0 && !lo_err) {
+        lo_cfr f = stk[--sp];
+        if (f.phase == 1) {
+            lo_emit_single_decl(f.cidx, emit, ctx);
+            continue;
+        }
+        if (f.phase == 2) {
+            lo_emit_quot_pkg(visited, quot_emitted, emit, ctx);
+            continue;
+        }
+        if (f.phase == 3) {
+            lo_emit_ind_group(f.cidx, emit, ctx);
+            continue;
+        }
+        /* phase == 0: enter */
+        if (f.nid <= 0 || f.nid >= lo_nn || !lo_env[f.nid]) continue;
+        if (visited[f.nid]) continue;
+        {
+            int cidx = lo_env[f.nid] - 1;
+            const lo_ci *c = &lo_c[cidx];
+            if (c->is_unsafe) continue;
+            visited[f.nid] = 1;
+
+            if (c->kind == LO_C_CTOR) {
+                if (c->induct > 0 && c->induct < lo_nn && lo_env[c->induct] && !visited[c->induct]) {
+                    stk = (lo_cfr *)lo_grow(stk, sp + 2, &cap, sizeof(lo_cfr));
+                    if (lo_err) break;
+                    stk[sp].nid = c->induct; stk[sp].cidx = lo_env[c->induct] - 1; stk[sp].phase = 0; sp++;
+                }
+                continue;
+            }
+            if (c->kind == LO_C_REC) {
+                int n = lo_list_len(c->all), i;
+                stk = (lo_cfr *)lo_grow(stk, sp + n + 2, &cap, sizeof(lo_cfr));
+                if (lo_err) break;
+                for (i = n - 1; i >= 0; i--) {
+                    int inid = lo_list_at(c->all, i);
+                    if (inid > 0 && inid < lo_nn && lo_env[inid] && !visited[inid]) {
+                        stk[sp].nid = inid; stk[sp].cidx = lo_env[inid] - 1; stk[sp].phase = 0; sp++;
+                    }
+                }
+                continue;
+            }
+            if (c->kind == LO_C_QUOT) {
+                int qnames[4], i;
+                qnames[0] = lo_N_Quot; qnames[1] = lo_N_Qmk; qnames[2] = lo_N_Qlift; qnames[3] = lo_N_Qind;
+                for (i = 0; i < 4; i++) if (qnames[i] > 0 && qnames[i] < lo_nn) visited[qnames[i]] = 1;
+                stk = (lo_cfr *)lo_grow(stk, sp + 4, &cap, sizeof(lo_cfr));
+                if (lo_err) break;
+                stk[sp].nid = f.nid; stk[sp].cidx = cidx; stk[sp].phase = 2; sp++;
+                if (lo_N_Eq > 0 && lo_N_Eq < lo_nn && lo_env[lo_N_Eq] && !visited[lo_N_Eq]) {
+                    stk[sp].nid = lo_N_Eq; stk[sp].cidx = lo_env[lo_N_Eq] - 1; stk[sp].phase = 0; sp++;
+                }
+                continue;
+            }
+            if (c->kind == LO_C_AXIOM || c->kind == LO_C_DEF || c->kind == LO_C_THM || c->kind == LO_C_OPAQUE) {
+                long i;
+                lo_dep_outn = 0;
+                lo_collect_expr_deps(c->type);
+                if (c->kind != LO_C_AXIOM) lo_collect_expr_deps(c->value);
+                if (lo_err) break;
+                stk = (lo_cfr *)lo_grow(stk, sp + lo_dep_outn + 4, &cap, sizeof(lo_cfr));
+                if (lo_err) break;
+                stk[sp].nid = f.nid; stk[sp].cidx = cidx; stk[sp].phase = 1; sp++;
+                for (i = lo_dep_outn - 1; i >= 0; i--) {
+                    int dnid = lo_dep_out[i];
+                    if (!visited[dnid]) {
+                        stk[sp].nid = dnid; stk[sp].cidx = lo_env[dnid] - 1; stk[sp].phase = 0; sp++;
+                    }
+                }
+                continue;
+            }
+            if (c->kind == LO_C_IND) {
+                int all = c->all, nind = lo_list_len(all), i, j;
+                long k;
+                /* Mark all inductives, constructors, and recursors of this group visited first */
+                for (i = 0; i < nind; i++) {
+                    int inid = lo_list_at(all, i), icidx, nct;
+                    if (inid <= 0 || inid >= lo_nn || !lo_env[inid]) { lo_fail("missing inductive in group"); break; }
+                    visited[inid] = 1;
+                    icidx = lo_env[inid] - 1;
+                    nct = lo_list_len(lo_c[icidx].ctors);
+                    for (j = 0; j < nct; j++) {
+                        int cnid = lo_list_at(lo_c[icidx].ctors, j);
+                        if (cnid > 0 && cnid < lo_nn) visited[cnid] = 1;
+                    }
+                    {
+                        int cur;
+                        for (cur = lo_rec_head[inid]; cur; cur = lo_rec_nodes[cur].next) {
+                            int rnid = lo_c[lo_rec_nodes[cur].rec_cidx].name;
+                            if (rnid > 0 && rnid < lo_nn) visited[rnid] = 1;
+                        }
+                    }
+                }
+                if (lo_err) break;
+                /* Collect dependencies in exact LeanExport order: types, ctors, rec types, rec rhs */
+                lo_dep_outn = 0;
+                for (i = 0; i < nind && !lo_err; i++) {
+                    int icidx = lo_env[lo_list_at(all, i)] - 1;
+                    lo_collect_expr_deps(lo_c[icidx].type);
+                }
+                for (i = 0; i < nind && !lo_err; i++) {
+                    int icidx = lo_env[lo_list_at(all, i)] - 1;
+                    int nct = lo_list_len(lo_c[icidx].ctors);
+                    for (j = 0; j < nct && !lo_err; j++) {
+                        int cnid = lo_list_at(lo_c[icidx].ctors, j);
+                        if (cnid > 0 && cnid < lo_nn && lo_env[cnid])
+                            lo_collect_expr_deps(lo_c[lo_env[cnid] - 1].type);
+                    }
+                }
+                for (i = 0; i < nind && !lo_err; i++) {
+                    int inid = lo_list_at(all, i), cur;
+                    for (cur = lo_rec_head[inid]; cur && !lo_err; cur = lo_rec_nodes[cur].next) {
+                        const lo_ci *rc = &lo_c[lo_rec_nodes[cur].rec_cidx];
+                        if (!rc->is_unsafe) lo_collect_expr_deps(rc->type);
+                    }
+                }
+                for (i = 0; i < nind && !lo_err; i++) {
+                    int inid = lo_list_at(all, i), cur;
+                    for (cur = lo_rec_head[inid]; cur && !lo_err; cur = lo_rec_nodes[cur].next) {
+                        const lo_ci *rc = &lo_c[lo_rec_nodes[cur].rec_cidx];
+                        if (!rc->is_unsafe) {
+                            for (j = 0; j < rc->rules_len && !lo_err; j++)
+                                lo_collect_expr_deps(lo_rules[rc->rules_off + j].rhs);
+                        }
+                    }
+                }
+                if (lo_err) break;
+                stk = (lo_cfr *)lo_grow(stk, sp + lo_dep_outn + 4, &cap, sizeof(lo_cfr));
+                if (lo_err) break;
+                stk[sp].nid = f.nid; stk[sp].cidx = cidx; stk[sp].phase = 3; sp++;
+                for (k = lo_dep_outn - 1; k >= 0; k--) {
+                    int dnid = lo_dep_out[k];
+                    if (!visited[dnid]) {
+                        stk[sp].nid = dnid; stk[sp].cidx = lo_env[dnid] - 1; stk[sp].phase = 0; sp++;
+                    }
+                }
+            }
+        }
+    }
+
+    free(stk);
+    return lo_err ? -1 : 0;
+}
+
+/* ---- public API ---- */
+void lo_close(void) {
+    int i;
+    free(lo_s); lo_s = (lo_span *)0; lo_sn = lo_scap = 0;
+    free(lo_sh); lo_sh = (int *)0; lo_shn = 0;
+    free(lo_sb); lo_sb = (char *)0; lo_sbn = lo_sbcap = 0;
+    free(lo_n); lo_n = (lo_nm *)0; lo_nn = lo_ncap = 0;
+    free(lo_nh); lo_nh = (int *)0; lo_nhn = 0;
+    free(lo_l); lo_l = (lo_lv *)0; lo_ln = lo_lcap = 0;
+    free(lo_lh); lo_lh = (int *)0; lo_lhn = 0;
+    free(lo_il); lo_il = (lo_span *)0; lo_iln = lo_ilcap = 0;
+    free(lo_ilh); lo_ilh = (int *)0; lo_ilhn = 0;
+    free(lo_ib); lo_ib = (int *)0; lo_ibn = lo_ibcap = 0;
+    free(lo_e); lo_e = (lo_ex *)0; lo_en = lo_ecap = 0;
+    free(lo_eh); lo_eh = (int *)0; lo_ehn = 0;
+    free(lo_c); lo_c = (lo_ci *)0; lo_cn = lo_ccap = 0;
+    free(lo_rules); lo_rules = (lo_rule *)0; lo_rulesn = lo_rulescap = 0;
+    free(lo_mods); lo_mods = (lo_mod *)0; lo_modsn = lo_modscap = 0;
+    free(lo_mod_h); lo_mod_h = (int *)0; lo_mod_hn = 0;
+    free(lo_topo); lo_topo = (int *)0; lo_topon = lo_topocap = 0;
+    free(lo_env); lo_env = (int *)0; lo_envcap = 0;
+    free(lo_env_list); lo_env_list = (int *)0; lo_env_listn = lo_env_listcap = 0;
+    free(lo_rec_head); lo_rec_head = (int *)0; lo_rec_headcap = 0;
+    free(lo_rec_nodes); lo_rec_nodes = (lo_recnode *)0; lo_rec_nodesn = lo_rec_nodescap = 0;
+    free(lo_name_stamp); lo_name_stamp = (unsigned int *)0; lo_name_stampcap = 0; lo_name_gen = 0;
+    free(lo_rec_stamp); lo_rec_stamp = (unsigned int *)0; lo_rec_stampcap = 0; lo_rec_gen = 0;
+    free(lo_nf); lo_nf = (lo_dframe *)0; lo_nfcap = 0;
+    free(lo_df); lo_df = (lo_dframe *)0; lo_dfcap = 0;
+    free(lo_ef); lo_ef = (lo_dframe *)0; lo_efcap = 0;
+    free(lo_out); lo_out = (char *)0; lo_outn = lo_outcap = 0;
+    free(lo_estk); lo_estk = (lo_efr *)0; lo_estkcap = 0;
+    free(lo_dep_stamp); lo_dep_stamp = (unsigned int *)0; lo_dep_stampcap = 0; lo_dep_gen = 0;
+    free(lo_dep_stk); lo_dep_stk = (int *)0; lo_dep_stkcap = 0;
+    free(lo_dep_out); lo_dep_out = (int *)0; lo_dep_outn = lo_dep_outcap = 0;
+    for (i = 0; i < lo_nspath; i++) {
+        free(lo_spaths[i]); lo_spaths[i] = (char *)0;
+        free(lo_spaths_real[i]); lo_spaths_real[i] = (char *)0;
+    }
+    lo_nspath = 0;
+}
+
+int lo_open(void) {
+    lo_close();
+    lo_err = 0;
+    lo_errbuf[0] = 0;
+    lo_githash[0] = 0;
+    lo_have_githash = 0;
+    lo_max_expr_depth = LO_MAX_EXPR_DEPTH_DEF;
+    lo_mpz_words_total = 0;
+    lo_list_steps_total = 0;
+    lo_cnt_modules = 0;
+    lo_cnt_env_consts = 0;
+    lo_cnt_decls_emitted = 0;
+    lo_cnt_lines_emitted = 0;
+    lo_next_in = 1;
+    lo_next_il = 1;
+    lo_next_ie = 0;
+    /* Reserve index 0 for anonymous name and zero level */
+    lo_intern_name(0, 1, lo_intern_str("Nat", 3));
+    lo_N_Nat = lo_name_dotted("Nat");
+    lo_N_Char_ofNat = lo_name_dotted("Char.ofNat");
+    lo_N_String_ofList = lo_name_dotted("String.ofList");
+    lo_N_Eq = lo_name_dotted("Eq");
+    lo_N_Quot = lo_name_dotted("Quot");
+    lo_N_Qmk = lo_name_dotted("Quot.mk");
+    lo_N_Qlift = lo_name_dotted("Quot.lift");
+    lo_N_Qind = lo_name_dotted("Quot.ind");
+    lo_intern_level(LO_L_ZERO, 0, 0);
+    return lo_err ? -1 : 0;
+}
+
+void lo_set_max_depth(int expr_depth) {
+    if (expr_depth > 0 && expr_depth <= 1000000) lo_max_expr_depth = expr_depth;
+}
+
+int lo_add_search_path(const char *dir) {
+    long n, rn;
+    char *copy, *rcopy = (char *)0;
+    char real[LO_MAX_PATH_LEN];
+    sy_stat_t st;
+    if (lo_err) return -1;
+    if (!dir || !dir[0]) return 0;
+    if (lo_nspath >= LO_MAX_SEARCH_PATHS) return lo_fail("too many search path entries");
+    n = (long)strlen(dir);
+    while (n > 1 && (dir[n - 1] == '/' || dir[n - 1] == '\\')) n--;
+    copy = (char *)malloc((size_t)(n + 1));
+    if (!copy) return lo_fail("out of memory");
+    memcpy(copy, dir, (size_t)n);
+    copy[n] = 0;
+    if (sy_realpath(copy, real, (int)sizeof real) > 0 && sy_stat(real, &st) == 0 && st.kind == 'd') {
+        rn = (long)strlen(real);
+        while (rn > 1 && (real[rn - 1] == '/' || real[rn - 1] == '\\')) rn--;
+        rcopy = (char *)malloc((size_t)(rn + 1));
+        if (!rcopy) { free(copy); return lo_fail("out of memory"); }
+        memcpy(rcopy, real, (size_t)rn);
+        rcopy[rn] = 0;
+    }
+    lo_spaths[lo_nspath] = copy;
+    lo_spaths_real[lo_nspath] = rcopy;
+    lo_nspath++;
+    return 0;
+}
+
+static char lo_path_sep(void) {
+#ifdef _WIN32
+    return ';';
+#else
+    return ':';
+#endif
+}
+
+int lo_add_env_search_path(void) {
+    const char *env = getenv("LEAN_PATH");
+    const char *p;
+    char sep = lo_path_sep();
+    if (lo_err || !env || !env[0]) return 0;
+    p = env;
+    while (*p) {
+        const char *q = p;
+        char tmp[LO_MAX_PATH_LEN];
+        long n;
+        while (*q && *q != sep) q++;
+        n = (long)(q - p);
+        if (n > 0 && n < (long)sizeof tmp) {
+            memcpy(tmp, p, (size_t)n);
+            tmp[n] = 0;
+            if (lo_add_search_path(tmp) != 0) return -1;
+        }
+        p = (*q == sep) ? q + 1 : q;
+    }
+    return 0;
+}
+
+/* Load a multi-part .olean directly from memory buffers (for testing and embedding). */
+int lo_load_parts_buffers(const unsigned char **bufs, const long *lens, int nparts) {
+    lo_regset rs;
+    int i, *imps = (int *)0, nimp = 0, coff = 0, clen = 0, root_nid;
+    if (lo_err) return -1;
+    if (nparts < 1 || nparts > 3) return lo_fail("invalid number of .olean parts (must be 1..3)");
+    memset(&rs, 0, sizeof rs);
+    for (i = 0; i < nparts; i++) {
+        if (!bufs[i] || lens[i] < 0) { lo_regset_free(&rs); return lo_fail("null or negative buffer"); }
+        if (lo_validate_region(&rs, i, bufs[i], lens[i], (unsigned char *)0) != 0) {
+            lo_regset_free(&rs);
+            return -1;
+        }
+    }
+    if (lo_dec_module_data(&rs, nparts - 1, &imps, &nimp, &coff, &clen, (int *)0) != 0) {
+        lo_regset_free(&rs);
+        return -1;
+    }
+    lo_regset_free(&rs);
+    lo_cnt_modules++;
+    root_nid = lo_intern_name(0, 1, lo_intern_str("__buffer__", 10));
+    if (lo_load_graph_from(root_nid, "<buffer>", imps, nimp, coff, clen) != 0) return -1;
+    return lo_merge_env();
+}
+
+int lo_load_buffer(const unsigned char *buf, long len) {
+    return lo_load_parts_buffers(&buf, &len, 1);
+}
+
+/* Add the file's immediate parent directory as a fallback search root (never "/" or ancestor dirs). */
+static void lo_add_fallback_roots(const char *path) {
+    char dir[LO_MAX_PATH_LEN], real[LO_MAX_PATH_LEN];
+    long n = (long)strlen(path), i;
+    if (n >= (long)sizeof dir) return;
+    for (i = n - 1; i >= 0; i--) {
+        if (path[i] == '/' || path[i] == '\\') break;
+    }
+    if (i < 0) {
+        if (sy_realpath(".", real, (int)sizeof real) > 0) {
+            if ((real[0] == '/' && real[1] == 0) ||
+                (real[0] && real[1] == ':' && (real[2] == 0 || ((real[2] == '/' || real[2] == '\\') && real[3] == 0))))
+                return;
+        }
+        lo_add_search_path(".");
+        return;
+    }
+    while (i > 0 && (path[i - 1] == '/' || path[i - 1] == '\\')) i--;
+    if (i == 0) return;
+    if (i == 2 && path[1] == ':') return;
+    memcpy(dir, path, (size_t)i);
+    dir[i] = 0;
+    if (sy_realpath(dir, real, (int)sizeof real) > 0) {
+        if ((real[0] == '/' && real[1] == 0) ||
+            (real[0] && real[1] == ':' && (real[2] == 0 || ((real[2] == '/' || real[2] == '\\') && real[3] == 0))))
+            return;
+    }
+    lo_add_search_path(dir);
+}
+
+int lo_load_file(const char *path) {
+    int *imps = (int *)0, nimp = 0, coff = 0, clen = 0, root_nid;
+    const char *base, *dot;
+    char stem[256];
+    long slen;
+    if (lo_err) return -1;
+    if (!path || !path[0]) return lo_fail("empty .olean file path");
+    if (lo_nspath == 0) lo_add_fallback_roots(path);
+    if (lo_read_module_files(path, (const char *)0, &imps, &nimp, &coff, &clen) != 0) return -1;
+    base = path;
+    {
+        const char *p;
+        for (p = path; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    dot = strstr(base, ".olean");
+    slen = dot ? (long)(dot - base) : (long)strlen(base);
+    if (slen <= 0 || slen >= (long)sizeof stem) {
+        root_nid = lo_intern_name(0, 1, lo_intern_str("__root__", 8));
+    } else {
+        memcpy(stem, base, (size_t)slen);
+        stem[slen] = 0;
+        root_nid = lo_intern_name(0, 1, lo_intern_str(stem, slen));
+    }
+    if (lo_load_graph_from(root_nid, path, imps, nimp, coff, clen) != 0) return -1;
+    return lo_merge_env();
+}
+
+int lo_load_module(const char *mod_name) {
+    int mod_nid;
+    char fpath[LO_MAX_PATH_LEN];
+    const char *root_real = (const char *)0;
+    int *imps = (int *)0, nimp = 0, coff = 0, clen = 0;
+    if (lo_err) return -1;
+    if (!mod_name || !mod_name[0]) return lo_fail("empty module name");
+    mod_nid = lo_name_dotted(mod_name);
+    if (lo_err) return -1;
+    if (lo_find_olean(mod_nid, fpath, (int)sizeof fpath, &root_real) != 0) return -1;
+    if (lo_read_module_files(fpath, root_real, &imps, &nimp, &coff, &clen) != 0) return -1;
+    if (lo_load_graph_from(mod_nid, fpath, imps, nimp, coff, clen) != 0) return -1;
+    return lo_merge_env();
+}
+
+/* Stream the loaded environment as Lean 4 NDJSON 3.1.0 lines to `emit`. */
+int lo_stream(lo_emit_fn emit, void *ctx) {
+    unsigned char *visited;
+    int i, quot_emitted = 0;
+    if (lo_err) return -1;
+    if (!emit) return lo_fail("null emit callback");
+    /* Release decode-only hash tables and stacks before streaming to reduce peak RSS */
+    free(lo_sh); lo_sh = (int *)0; lo_shn = 0;
+    free(lo_nh); lo_nh = (int *)0; lo_nhn = 0;
+    free(lo_ilh); lo_ilh = (int *)0; lo_ilhn = 0;
+    free(lo_eh); lo_eh = (int *)0; lo_ehn = 0;
+    free(lo_mod_h); lo_mod_h = (int *)0; lo_mod_hn = 0;
+    free(lo_nf); lo_nf = (lo_dframe *)0; lo_nfcap = 0;
+    free(lo_df); lo_df = (lo_dframe *)0; lo_dfcap = 0;
+    free(lo_ef); lo_ef = (lo_dframe *)0; lo_efcap = 0;
+    if (lo_build_recursor_map() != 0) return -1;
+
+    /* Emit metadata header line */
+    lo_outn = 0;
+    lo_ostr("{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":");
+    lo_ojstr(lo_githash, (long)strlen(lo_githash));
+    lo_ostr(",\"version\":\"4.37.1\"}}}");
+    if (lo_flush_line(emit, ctx) != 0) return -1;
+
+    visited = (unsigned char *)calloc((size_t)(lo_nn + 1), 1);
+    if (!visited) return lo_fail("out of memory");
+
+    for (i = 0; i < lo_env_listn && !lo_err; i++) {
+        int nid = lo_env_list[i];
+        if (!lo_n[nid].is_internal && !visited[nid]) {
+            lo_dump_constant_iter(nid, visited, &quot_emitted, emit, ctx);
+        }
+    }
+    free(visited);
+    return lo_err ? -1 : 0;
+}
+
+const char *lo_error(void) { return lo_errbuf; }
+
+long lo_count(int what) {
+    switch (what) {
+    case 0: return lo_cnt_modules;
+    case 1: return lo_cnt_env_consts;
+    case 2: return lo_cnt_decls_emitted;
+    case 3: return lo_cnt_lines_emitted;
+    case 4: return lo_en > 0 ? (long)(lo_en - 1) : 0;
+    case 5: return lo_nn > 0 ? (long)(lo_nn - 1) : 0;
+    case 6: return lo_ln > 0 ? (long)(lo_ln - 1) : 0;
+    default: return -1;
+    }
+}

@@ -1,0 +1,2615 @@
+/* Checks for lean.olean. Run from the repository root.
+ *   1. Valid synthetic .olean files (GMP MPZ, native MPZ, multi-part .olean/.server/.private,
+ *      multi-module imports on disk, mdata stripping, exponential DAG sharing) are loaded by
+ *      lean.olean, streamed as NDJSON 3.1.0, and accepted by lean.kernel in strict mode.
+ *   2. Hostile / malformed .olean inputs: wrong magic, wrong format version, wrong Lean version
+ *      (verifying the found version string is printed), invalid flags, truncated header/data/
+ *      trailer, trailing bytes, closures, non-zero RC, unsupported tags, bad constructor sizes,
+ *      oversized lengths, bad UTF-8 / missing NUL, bad MPZ headers/pointers/signs, out-of-range
+ *      and interior pointers, overlapping multi-part regions, cyclic Name/Level/Expr/List/
+ *      RecursorRules/module imports, deep Name/Level/Expr recursion, and schema mismatches. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use testx.check
+#pragma cx use lean.olean
+#pragma cx use lean.kernel
+
+/* ---- minimal synthetic .olean builder ---- */
+typedef struct {
+    unsigned char *buf;
+    long len, cap;
+    uint64_t base;
+    unsigned char flags;
+} ob_t;
+
+static void ob_init(ob_t *b, uint64_t base, unsigned char flags) {
+    memset(b, 0, sizeof(*b));
+    b->base = base;
+    b->flags = flags;
+    b->cap = 4096;
+    b->buf = (unsigned char *)calloc(1, (size_t)b->cap);
+    b->len = 104; /* 88 header + 8 data_size + 8 root_ptr */
+}
+
+static void ob_free(ob_t *b) { free(b->buf); memset(b, 0, sizeof(*b)); }
+
+static void ob_ensure(ob_t *b, long need) {
+    if (need <= b->cap) return;
+    while (b->cap < need) b->cap *= 2;
+    b->buf = (unsigned char *)realloc(b->buf, (size_t)b->cap);
+}
+
+static void ob_w16(unsigned char *p, uint16_t v) { p[0] = (unsigned char)(v & 0xffu); p[1] = (unsigned char)(v >> 8); }
+static void ob_w32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xffu); p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu); p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+static void ob_w64(unsigned char *p, uint64_t v) { ob_w32(p, (uint32_t)v); ob_w32(p + 4, (uint32_t)(v >> 32)); }
+
+static uint64_t ob_scalar(uint64_t v) { return (v << 1) | 1u; }
+
+static long ob_alloc(ob_t *b, long sz) {
+    long off = b->len;
+    long asz = (sz + 7) & ~7L;
+    ob_ensure(b, off + asz + 64);
+    memset(b->buf + off, 0, (size_t)asz);
+    b->len = off + asz;
+    return off;
+}
+
+static uint64_t ob_ptr(const ob_t *b, long off) { return b->base + (uint64_t)off; }
+
+static void ob_hdr(ob_t *b, long off, uint16_t cs_sz, unsigned char other, unsigned char tag) {
+    ob_w32(b->buf + off, 0);
+    ob_w16(b->buf + off + 4, cs_sz);
+    b->buf[off + 6] = other;
+    b->buf[off + 7] = tag;
+}
+
+static uint64_t ob_str(ob_t *b, const char *s) {
+    long slen = (long)strlen(s);
+    long sz = slen + 1;
+    long off = ob_alloc(b, 32 + sz);
+    ob_hdr(b, off, 1, 0, 249);
+    ob_w64(b->buf + off + 8, (uint64_t)sz);
+    ob_w64(b->buf + off + 16, (uint64_t)sz);
+    ob_w64(b->buf + off + 24, (uint64_t)slen);
+    memcpy(b->buf + off + 32, s, (size_t)sz);
+    return ob_ptr(b, off);
+}
+
+static uint64_t ob_arr(ob_t *b, const uint64_t *elems, int n) {
+    long off = ob_alloc(b, 24 + (long)n * 8);
+    int i;
+    ob_hdr(b, off, 1, 0, 246);
+    ob_w64(b->buf + off + 8, (uint64_t)n);
+    ob_w64(b->buf + off + 16, (uint64_t)n);
+    for (i = 0; i < n; i++) ob_w64(b->buf + off + 24 + (long)i * 8, elems[i]);
+    return ob_ptr(b, off);
+}
+
+static uint64_t ob_ctor(ob_t *b, unsigned char tag, const uint64_t *objs, int nobjs, const unsigned char *sc, int nsc) {
+    long sz = ((8 + (long)nobjs * 8 + (long)nsc) + 7) & ~7L;
+    long off = ob_alloc(b, sz);
+    int i;
+    ob_hdr(b, off, (uint16_t)sz, (unsigned char)nobjs, tag);
+    for (i = 0; i < nobjs; i++) ob_w64(b->buf + off + 8 + (long)i * 8, objs[i]);
+    if (nsc > 0 && sc) memcpy(b->buf + off + 8 + (long)nobjs * 8, sc, (size_t)nsc);
+    return ob_ptr(b, off);
+}
+
+static uint64_t ob_mpz_gmp(ob_t *b, const uint64_t *limbs, int nlimbs, int neg) {
+    long sz = 24 + (long)nlimbs * 8;
+    long off = ob_alloc(b, sz);
+    int i;
+    ob_hdr(b, off, (uint16_t)(sz & 0xffffL), 0, 250);
+    ob_w32(b->buf + off + 8, (uint32_t)nlimbs);
+    ob_w32(b->buf + off + 12, (uint32_t)(neg ? -nlimbs : nlimbs));
+    ob_w64(b->buf + off + 16, ob_ptr(b, off + 24));
+    for (i = 0; i < nlimbs; i++) ob_w64(b->buf + off + 24 + (long)i * 8, limbs[i]);
+    return ob_ptr(b, off);
+}
+
+static uint64_t ob_mpz_native(ob_t *b, const uint32_t *digits, int ndigits, int neg) {
+    long sz = 32 + (long)ndigits * 4;
+    long off = ob_alloc(b, sz);
+    int i;
+    ob_hdr(b, off, (uint16_t)(sz & 0xffffL), 0, 250);
+    b->buf[off + 8] = (unsigned char)(neg ? 1 : 0);
+    ob_w64(b->buf + off + 16, (uint64_t)ndigits);
+    ob_w64(b->buf + off + 24, ob_ptr(b, off + 32));
+    for (i = 0; i < ndigits; i++) ob_w32(b->buf + off + 32 + (long)i * 4, digits[i]);
+    return ob_ptr(b, off);
+}
+
+static uint64_t ob_name_str(ob_t *b, uint64_t pre, const char *s) {
+    uint64_t o[2]; unsigned char sc[8];
+    memset(sc, 0, sizeof sc);
+    o[0] = pre; o[1] = ob_str(b, s);
+    return ob_ctor(b, 1, o, 2, sc, 8);
+}
+
+static uint64_t ob_name_num(ob_t *b, uint64_t pre, uint64_t n) {
+    uint64_t o[2]; unsigned char sc[8];
+    memset(sc, 0, sizeof sc);
+    o[0] = pre; o[1] = n;
+    return ob_ctor(b, 2, o, 2, sc, 8);
+}
+
+static uint64_t ob_cons(ob_t *b, uint64_t hd, uint64_t tl) {
+    uint64_t o[2]; o[0] = hd; o[1] = tl;
+    return ob_ctor(b, 1, o, 2, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_lsucc(ob_t *b, uint64_t u) {
+    uint64_t o[1]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = u; return ob_ctor(b, 1, o, 1, sc, 8);
+}
+
+static uint64_t ob_lmax(ob_t *b, uint64_t u, uint64_t v) {
+    uint64_t o[2]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = u; o[1] = v; return ob_ctor(b, 2, o, 2, sc, 8);
+}
+
+static uint64_t ob_limax(ob_t *b, uint64_t u, uint64_t v) {
+    uint64_t o[2]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = u; o[1] = v; return ob_ctor(b, 3, o, 2, sc, 8);
+}
+
+static uint64_t ob_lparam(ob_t *b, uint64_t nm) {
+    uint64_t o[1]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = nm; return ob_ctor(b, 4, o, 1, sc, 8);
+}
+
+static uint64_t ob_bvar(ob_t *b, uint64_t idx) {
+    uint64_t o[1]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = ob_scalar(idx); return ob_ctor(b, 0, o, 1, sc, 8);
+}
+
+static uint64_t ob_sort(ob_t *b, uint64_t lv) {
+    uint64_t o[1]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = lv; return ob_ctor(b, 3, o, 1, sc, 8);
+}
+
+static uint64_t ob_const(ob_t *b, uint64_t nm, uint64_t us) {
+    uint64_t o[2]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = nm; o[1] = us; return ob_ctor(b, 4, o, 2, sc, 8);
+}
+
+static uint64_t ob_app(ob_t *b, uint64_t fn, uint64_t arg) {
+    uint64_t o[2]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = fn; o[1] = arg; return ob_ctor(b, 5, o, 2, sc, 8);
+}
+
+static uint64_t ob_lam(ob_t *b, uint64_t nm, uint64_t ty, uint64_t body, unsigned char bi) {
+    uint64_t o[3]; unsigned char sc[9]; memset(sc, 0, sizeof sc);
+    o[0] = nm; o[1] = ty; o[2] = body; sc[8] = bi;
+    return ob_ctor(b, 6, o, 3, sc, 9);
+}
+
+static uint64_t ob_pi(ob_t *b, uint64_t nm, uint64_t ty, uint64_t body, unsigned char bi) {
+    uint64_t o[3]; unsigned char sc[9]; memset(sc, 0, sizeof sc);
+    o[0] = nm; o[1] = ty; o[2] = body; sc[8] = bi;
+    return ob_ctor(b, 7, o, 3, sc, 9);
+}
+
+static uint64_t ob_let(ob_t *b, uint64_t nm, uint64_t ty, uint64_t val, uint64_t body, unsigned char nondep) {
+    uint64_t o[4]; unsigned char sc[9]; memset(sc, 0, sizeof sc);
+    o[0] = nm; o[1] = ty; o[2] = val; o[3] = body; sc[8] = nondep;
+    return ob_ctor(b, 8, o, 4, sc, 9);
+}
+
+static uint64_t ob_natlit(ob_t *b, uint64_t nat_obj) {
+    uint64_t lo[1], o[1]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    lo[0] = nat_obj;
+    o[0] = ob_ctor(b, 0, lo, 1, (const unsigned char *)0, 0);
+    return ob_ctor(b, 9, o, 1, sc, 8);
+}
+
+static uint64_t ob_strlit(ob_t *b, uint64_t str_obj) {
+    uint64_t lo[1], o[1]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    lo[0] = str_obj;
+    o[0] = ob_ctor(b, 1, lo, 1, (const unsigned char *)0, 0);
+    return ob_ctor(b, 9, o, 1, sc, 8);
+}
+
+static uint64_t ob_mdata(ob_t *b, uint64_t inner) {
+    uint64_t o[2]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+    o[0] = ob_scalar(0); o[1] = inner;
+    return ob_ctor(b, 10, o, 2, sc, 8);
+}
+
+static uint64_t ob_cval(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty) {
+    uint64_t o[3]; o[0] = nm; o[1] = lp; o[2] = ty;
+    return ob_ctor(b, 0, o, 3, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_ci_axiom(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty, unsigned char is_unsafe) {
+    uint64_t vo[1], co[1];
+    vo[0] = ob_cval(b, nm, lp, ty);
+    co[0] = ob_ctor(b, 0, vo, 1, &is_unsafe, 1);
+    return ob_ctor(b, 0, co, 1, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_ci_def(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty, uint64_t val, uint64_t hints, unsigned char safety, uint64_t all) {
+    uint64_t vo[4], co[1];
+    vo[0] = ob_cval(b, nm, lp, ty); vo[1] = val; vo[2] = hints; vo[3] = all;
+    co[0] = ob_ctor(b, 0, vo, 4, &safety, 1);
+    return ob_ctor(b, 1, co, 1, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_ci_thm(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty, uint64_t val, uint64_t all) {
+    uint64_t vo[3], co[1];
+    vo[0] = ob_cval(b, nm, lp, ty); vo[1] = val; vo[2] = all;
+    co[0] = ob_ctor(b, 0, vo, 3, (const unsigned char *)0, 0);
+    return ob_ctor(b, 2, co, 1, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_ci_opaque(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty, uint64_t val, uint64_t all, unsigned char is_unsafe) {
+    uint64_t vo[3], co[1];
+    vo[0] = ob_cval(b, nm, lp, ty); vo[1] = val; vo[2] = all;
+    co[0] = ob_ctor(b, 0, vo, 3, &is_unsafe, 1);
+    return ob_ctor(b, 3, co, 1, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_ci_quot(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty, unsigned char qk) {
+    uint64_t vo[1], co[1];
+    vo[0] = ob_cval(b, nm, lp, ty);
+    co[0] = ob_ctor(b, 0, vo, 1, &qk, 1);
+    return ob_ctor(b, 4, co, 1, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_ci_ind(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty, int np, int ni, uint64_t all, uint64_t ctors, int nn, unsigned char is_rec, unsigned char is_unsafe, unsigned char is_refl) {
+    uint64_t vo[6], co[1]; unsigned char sc[3];
+    vo[0] = ob_cval(b, nm, lp, ty);
+    vo[1] = ob_scalar((uint64_t)np); vo[2] = ob_scalar((uint64_t)ni);
+    vo[3] = all; vo[4] = ctors; vo[5] = ob_scalar((uint64_t)nn);
+    sc[0] = is_rec; sc[1] = is_unsafe; sc[2] = is_refl;
+    co[0] = ob_ctor(b, 0, vo, 6, sc, 3);
+    return ob_ctor(b, 5, co, 1, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_ci_ctor(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty, uint64_t ind, int cidx, int np, int nf, unsigned char is_unsafe) {
+    uint64_t vo[5], co[1];
+    vo[0] = ob_cval(b, nm, lp, ty); vo[1] = ind;
+    vo[2] = ob_scalar((uint64_t)cidx); vo[3] = ob_scalar((uint64_t)np); vo[4] = ob_scalar((uint64_t)nf);
+    co[0] = ob_ctor(b, 0, vo, 5, &is_unsafe, 1);
+    return ob_ctor(b, 6, co, 1, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_rec_rule(ob_t *b, uint64_t ctor, int nf, uint64_t rhs) {
+    uint64_t o[3]; o[0] = ctor; o[1] = ob_scalar((uint64_t)nf); o[2] = rhs;
+    return ob_ctor(b, 0, o, 3, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_ci_rec(ob_t *b, uint64_t nm, uint64_t lp, uint64_t ty, uint64_t all, int np, int ni, int nmot, int nmin, uint64_t rules, unsigned char k, unsigned char is_unsafe) {
+    uint64_t vo[7], co[1]; unsigned char sc[2];
+    vo[0] = ob_cval(b, nm, lp, ty); vo[1] = all;
+    vo[2] = ob_scalar((uint64_t)np); vo[3] = ob_scalar((uint64_t)ni);
+    vo[4] = ob_scalar((uint64_t)nmot); vo[5] = ob_scalar((uint64_t)nmin);
+    vo[6] = rules;
+    sc[0] = k; sc[1] = is_unsafe;
+    co[0] = ob_ctor(b, 0, vo, 7, sc, 2);
+    return ob_ctor(b, 7, co, 1, (const unsigned char *)0, 0);
+}
+
+static uint64_t ob_import(ob_t *b, uint64_t mod_nm) {
+    uint64_t o[1]; unsigned char sc[3];
+    o[0] = mod_nm; sc[0] = 0; sc[1] = 1; sc[2] = 0;
+    return ob_ctor(b, 0, o, 1, sc, 3);
+}
+
+static uint64_t ob_moddata(ob_t *b, unsigned char is_mod, uint64_t imps, uint64_t cnames, uint64_t consts) {
+    uint64_t o[7];
+    o[0] = imps; o[1] = cnames; o[2] = consts;
+    o[3] = ob_arr(b, (const uint64_t *)0, 0);
+    o[4] = ob_arr(b, (const uint64_t *)0, 0);
+    o[5] = ob_scalar(0);
+    o[6] = ob_scalar(0);
+    return ob_ctor(b, 0, o, 7, &is_mod, 1);
+}
+
+static void ob_finish(ob_t *b, uint64_t root_ptr) {
+    long data_sz = b->len - 96;
+    ob_ensure(b, b->len + 16);
+    memset(b->buf, 0, 96);
+    memcpy(b->buf, "olean", 5);
+    b->buf[5] = 4;
+    b->buf[6] = b->flags;
+    memcpy(b->buf + 7, "4.37.1", 6);
+    memcpy(b->buf + 40, "6be762c4573d467cf3159beda61a8e74cc269a36", 40);
+    ob_w64(b->buf + 80, b->base);
+    ob_w64(b->buf + 88, (uint64_t)data_sz);
+    ob_w64(b->buf + 96, root_ptr);
+    ob_w32(b->buf + b->len, 0);      /* num_closure_offsets = 0 */
+    ob_w32(b->buf + b->len + 4, 0);  /* num_libs = 0 */
+    b->len += 8;
+}
+
+static int has_sub(const char *hay, const char *needle) {
+    return hay && needle && strstr(hay, needle) != (char *)0;
+}
+
+static int emit_to_kernel(const char *p, long n, void *ctx) {
+    (void)ctx;
+    return lk_line(p, n);
+}
+
+typedef struct {
+    const char *needle;
+    int found;
+} mpz_cap_ctx;
+
+static int mpz_capture_emit(const char *p, long n, void *vctx) {
+    mpz_cap_ctx *c = (mpz_cap_ctx *)vctx;
+    (void)n;
+    if (c->needle && strstr(p, c->needle)) c->found = 1;
+    return 0;
+}
+
+/* Build a complete valid small world: Nat, Eq, Quot package, myAx, myId, myBig (MPZ 2^64+42),
+ * myRefl (with mdata), myBigEq, myOp (opaque), _internal_unused. */
+static void build_good_world(ob_t *b, uint64_t base, unsigned char flags) {
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0), l0 = ob_scalar(0);
+    uint64_t l1, n_u, l_u, l_u1, n_Nat, n_zero, n_succ, n_Nat_rec, n_Eq, n_refl, n_Eq_rec;
+    uint64_t n_Quot, n_Qmk, n_Qlift, n_Qind, n_ax, n_id, n_big, n_mrefl, n_bigeq, n_op, n_int;
+    uint64_t e_prop, e_type0, e_Nat, e_zero, e_succ, e_Eq_u, e_Eq1, e_refl1;
+    uint64_t b0, b1, b2, b3, b4, lp_u, us_u, us_1;
+    uint64_t cnames[20], consts[20];
+    int nc = 0;
+
+    ob_init(b, base, flags);
+    l1 = ob_lsucc(b, l0);
+    n_u = ob_name_str(b, anon, "u");
+    l_u = ob_lparam(b, n_u);
+    l_u1 = ob_lsucc(b, l_u);
+    lp_u = ob_cons(b, n_u, nil);
+    us_u = ob_cons(b, l_u, nil);
+    us_1 = ob_cons(b, l1, nil);
+
+    e_prop = ob_sort(b, l0);
+    e_type0 = ob_sort(b, l1);
+    b0 = ob_bvar(b, 0); b1 = ob_bvar(b, 1); b2 = ob_bvar(b, 2); b3 = ob_bvar(b, 3); b4 = ob_bvar(b, 4);
+
+    /* Nat */
+    n_Nat = ob_name_str(b, anon, "Nat");
+    n_zero = ob_name_str(b, n_Nat, "zero");
+    n_succ = ob_name_str(b, n_Nat, "succ");
+    n_Nat_rec = ob_name_str(b, n_Nat, "rec");
+    e_Nat = ob_const(b, n_Nat, nil);
+    e_zero = ob_const(b, n_zero, nil);
+    e_succ = ob_const(b, n_succ, nil);
+    {
+        uint64_t all_nat = ob_cons(b, n_Nat, nil);
+        uint64_t ctors_nat = ob_cons(b, n_zero, ob_cons(b, n_succ, nil));
+        uint64_t ty_succ = ob_pi(b, anon, e_Nat, e_Nat, 0);
+        /* Nat.rec.{u} : (motive : Nat -> Sort u) -> motive zero -> ((n : Nat) -> motive n -> motive (succ n)) -> (t : Nat) -> motive t */
+        uint64_t mot_ty = ob_pi(b, anon, e_Nat, ob_sort(b, l_u), 0);
+        uint64_t min0 = ob_app(b, b0, e_zero);
+        uint64_t min1 = ob_pi(b, anon, e_Nat, ob_pi(b, anon, ob_app(b, b2, b0), ob_app(b, b3, ob_app(b, e_succ, b1)), 0), 0);
+        uint64_t rec_ty = ob_pi(b, anon, mot_ty, ob_pi(b, anon, min0, ob_pi(b, anon, min1, ob_pi(b, anon, e_Nat, ob_app(b, b3, b0), 0), 0), 0), 0);
+        /* rules: zero -> fun m z s => z; succ -> fun m z s n => s n (Nat.rec m z s n) */
+        uint64_t rhs_z = ob_lam(b, anon, mot_ty, ob_lam(b, anon, min0, ob_lam(b, anon, min1, b1, 0), 0), 0);
+        uint64_t rec_app = ob_app(b, ob_app(b, ob_app(b, ob_app(b, ob_const(b, n_Nat_rec, us_u), b3), b2), b1), b0);
+        uint64_t rhs_s = ob_lam(b, anon, mot_ty, ob_lam(b, anon, min0, ob_lam(b, anon, min1, ob_lam(b, anon, e_Nat, ob_app(b, ob_app(b, b1, b0), rec_app), 0), 0), 0), 0);
+        uint64_t rules = ob_cons(b, ob_rec_rule(b, n_zero, 0, rhs_z), ob_cons(b, ob_rec_rule(b, n_succ, 1, rhs_s), nil));
+        cnames[nc] = n_Nat; consts[nc++] = ob_ci_ind(b, n_Nat, nil, e_type0, 0, 0, all_nat, ctors_nat, 0, 1, 0, 0);
+        cnames[nc] = n_zero; consts[nc++] = ob_ci_ctor(b, n_zero, nil, e_Nat, n_Nat, 0, 0, 0, 0);
+        cnames[nc] = n_succ; consts[nc++] = ob_ci_ctor(b, n_succ, nil, ty_succ, n_Nat, 1, 0, 1, 0);
+        cnames[nc] = n_Nat_rec; consts[nc++] = ob_ci_rec(b, n_Nat_rec, lp_u, rec_ty, all_nat, 0, 0, 1, 2, rules, 0, 0);
+    }
+
+    /* Eq.{u} */
+    n_Eq = ob_name_str(b, anon, "Eq");
+    n_refl = ob_name_str(b, n_Eq, "refl");
+    n_Eq_rec = ob_name_str(b, n_Eq, "rec");
+    e_Eq_u = ob_const(b, n_Eq, us_u);
+    e_Eq1 = ob_const(b, n_Eq, us_1);
+    e_refl1 = ob_const(b, n_refl, us_1);
+    {
+        uint64_t n_u2 = ob_name_str(b, anon, "u_2");
+        uint64_t l_u2 = ob_lparam(b, n_u2);
+        uint64_t lp_eq_rec = ob_cons(b, n_u2, ob_cons(b, n_u, nil));
+        uint64_t all_eq = ob_cons(b, n_Eq, nil);
+        uint64_t ctors_eq = ob_cons(b, n_refl, nil);
+        /* Eq.{u} : (a : Sort u) -> a -> a -> Prop */
+        uint64_t eq_ty = ob_pi(b, anon, ob_sort(b, l_u), ob_pi(b, anon, b0, ob_pi(b, anon, b1, e_prop, 0), 0), 1);
+        /* Eq.refl.{u} : (a : Sort u) -> (x : a) -> Eq a x x */
+        uint64_t refl_ty = ob_pi(b, anon, ob_sort(b, l_u), ob_pi(b, anon, b0, ob_app(b, ob_app(b, ob_app(b, e_Eq_u, b1), b0), b0), 0), 1);
+        /* Eq.rec.{u_2, u} : (a : Sort u) -> (x : a) -> (m : (y : a) -> Eq a x y -> Sort u_2) -> m x (refl a x) -> (y : a) -> (h : Eq a x y) -> m y h */
+        uint64_t m_ty = ob_pi(b, anon, b1, ob_pi(b, anon, ob_app(b, ob_app(b, ob_app(b, e_Eq_u, b2), b1), b0), ob_sort(b, l_u2), 0), 0);
+        uint64_t min_r = ob_app(b, ob_app(b, b0, b1), ob_app(b, ob_app(b, ob_const(b, n_refl, us_u), b2), b1));
+        uint64_t eq_rec_ty = ob_pi(b, anon, ob_sort(b, l_u),
+                             ob_pi(b, anon, b0,
+                             ob_pi(b, anon, m_ty,
+                             ob_pi(b, anon, min_r,
+                             ob_pi(b, anon, b3,
+                             ob_pi(b, anon, ob_app(b, ob_app(b, ob_app(b, e_Eq_u, b4), b3), b0),
+                                   ob_app(b, ob_app(b, b3, b1), b0), 0), 0), 0), 0), 0), 1);
+        uint64_t rhs_r = ob_lam(b, anon, ob_sort(b, l_u),
+                         ob_lam(b, anon, b0,
+                         ob_lam(b, anon, m_ty,
+                         ob_lam(b, anon, min_r, b0, 0), 0), 0), 1);
+        uint64_t rules = ob_cons(b, ob_rec_rule(b, n_refl, 0, rhs_r), nil);
+        cnames[nc] = n_Eq; consts[nc++] = ob_ci_ind(b, n_Eq, lp_u, eq_ty, 2, 1, all_eq, ctors_eq, 0, 0, 0, 0);
+        cnames[nc] = n_refl; consts[nc++] = ob_ci_ctor(b, n_refl, lp_u, refl_ty, n_Eq, 0, 2, 0, 0);
+        cnames[nc] = n_Eq_rec; consts[nc++] = ob_ci_rec(b, n_Eq_rec, lp_eq_rec, eq_rec_ty, all_eq, 2, 1, 1, 1, rules, 1, 0);
+    }
+
+    /* Quot package: Quot, Quot.mk, Quot.lift, Quot.ind */
+    n_Quot = ob_name_str(b, anon, "Quot");
+    n_Qmk = ob_name_str(b, n_Quot, "mk");
+    n_Qlift = ob_name_str(b, n_Quot, "lift");
+    n_Qind = ob_name_str(b, n_Quot, "ind");
+    {
+        uint64_t n_v = ob_name_str(b, anon, "v");
+        uint64_t l_v = ob_lparam(b, n_v);
+        uint64_t lp_uv = ob_cons(b, n_u, ob_cons(b, n_v, nil));
+        uint64_t e_Q = ob_const(b, n_Quot, us_u);
+        uint64_t e_Qmk = ob_const(b, n_Qmk, us_u);
+        uint64_t rel_a = ob_pi(b, anon, b0, ob_pi(b, anon, b1, e_prop, 0), 0);
+        uint64_t q_ty = ob_pi(b, anon, ob_sort(b, l_u), ob_pi(b, anon, rel_a, ob_sort(b, l_u), 0), 1);
+        uint64_t qmk_ty = ob_pi(b, anon, ob_sort(b, l_u), ob_pi(b, anon, rel_a, ob_pi(b, anon, b1, ob_app(b, ob_app(b, e_Q, b2), b1), 0), 0), 1);
+        /* Quot.lift.{u,v} : (a : Sort u) -> (r : a -> a -> Prop) -> (b : Sort v) -> (f : a -> b) -> ((x y : a) -> r x y -> Eq.{v} b (f x) (f y)) -> Quot a r -> b */
+        uint64_t e_Eq_v = ob_const(b, n_Eq, ob_cons(b, l_v, nil));
+        uint64_t cond = ob_pi(b, anon, b3, ob_pi(b, anon, b4, ob_pi(b, anon, ob_app(b, ob_app(b, b4, b1), b0),
+                        ob_app(b, ob_app(b, ob_app(b, e_Eq_v, b4), ob_app(b, b3, b2)), ob_app(b, b3, b1)), 0), 0), 0);
+        uint64_t qlift_ty = ob_pi(b, anon, ob_sort(b, l_u),
+                            ob_pi(b, anon, rel_a,
+                            ob_pi(b, anon, ob_sort(b, l_v),
+                            ob_pi(b, anon, ob_pi(b, anon, b2, b1, 0),
+                            ob_pi(b, anon, cond,
+                            ob_pi(b, anon, ob_app(b, ob_app(b, e_Q, b4), b3), b3, 0), 0), 0), 1), 1), 1);
+        /* Quot.ind.{u} : (a : Sort u) -> (r : a -> a -> Prop) -> (b : Quot a r -> Prop) -> ((x : a) -> b (Quot.mk a r x)) -> (q : Quot a r) -> b q */
+        uint64_t qind_ty = ob_pi(b, anon, ob_sort(b, l_u),
+                           ob_pi(b, anon, rel_a,
+                           ob_pi(b, anon, ob_pi(b, anon, ob_app(b, ob_app(b, e_Q, b1), b0), e_prop, 0),
+                           ob_pi(b, anon, ob_pi(b, anon, b2, ob_app(b, b1, ob_app(b, ob_app(b, ob_app(b, e_Qmk, b3), b2), b0)), 0),
+                           ob_pi(b, anon, ob_app(b, ob_app(b, e_Q, b3), b2), ob_app(b, b2, b0), 0), 0), 1), 1), 1);
+        cnames[nc] = n_Quot; consts[nc++] = ob_ci_quot(b, n_Quot, lp_u, q_ty, 0);
+        cnames[nc] = n_Qmk; consts[nc++] = ob_ci_quot(b, n_Qmk, lp_u, qmk_ty, 1);
+        cnames[nc] = n_Qlift; consts[nc++] = ob_ci_quot(b, n_Qlift, lp_uv, qlift_ty, 2);
+        cnames[nc] = n_Qind; consts[nc++] = ob_ci_quot(b, n_Qind, lp_u, qind_ty, 3);
+    }
+
+    /* axiom myAx : Nat */
+    n_ax = ob_name_str(b, anon, "myAx");
+    cnames[nc] = n_ax; consts[nc++] = ob_ci_axiom(b, n_ax, nil, e_Nat, 0);
+
+    /* def myId : Nat -> Nat := fun x => let y : Nat := x; y */
+    n_id = ob_name_str(b, anon, "myId");
+    {
+        unsigned char hsc[4]; ob_w32(hsc, 1);
+        uint64_t hints = ob_ctor(b, 2, (const uint64_t *)0, 0, hsc, 4);
+        uint64_t ty = ob_pi(b, anon, e_Nat, e_Nat, 0);
+        uint64_t val = ob_lam(b, ob_name_num(b, anon, ob_scalar(7)), e_Nat, ob_let(b, anon, e_Nat, b0, b0, 1), 0);
+        cnames[nc] = n_id; consts[nc++] = ob_ci_def(b, n_id, nil, ty, val, hints, 1, ob_cons(b, n_id, nil));
+    }
+
+    /* def myBig : Nat := 2^64 + 42 (MPZ!) */
+    n_big = ob_name_str(b, anon, "myBig");
+    {
+        uint64_t big_obj, lit_e;
+        if (flags & 1u) {
+            uint64_t limbs[2]; limbs[0] = 42ULL; limbs[1] = 1ULL;
+            big_obj = ob_mpz_gmp(b, limbs, 2, 0);
+        } else {
+            uint32_t digits[3]; digits[0] = 42u; digits[1] = 0u; digits[2] = 1u;
+            big_obj = ob_mpz_native(b, digits, 3, 0);
+        }
+        lit_e = ob_natlit(b, big_obj);
+        cnames[nc] = n_big; consts[nc++] = ob_ci_def(b, n_big, nil, e_Nat, lit_e, ob_scalar(1), 1, ob_cons(b, n_big, nil));
+
+        /* thm myBigEq : Eq myBig (2^64 + 42) := Eq.refl myBig */
+        n_bigeq = ob_name_str(b, anon, "myBigEq");
+        {
+            uint64_t cbig = ob_const(b, n_big, nil);
+            uint64_t ty = ob_app(b, ob_app(b, ob_app(b, e_Eq1, e_Nat), cbig), lit_e);
+            uint64_t prf = ob_app(b, ob_app(b, e_refl1, e_Nat), cbig);
+            cnames[nc] = n_bigeq; consts[nc++] = ob_ci_thm(b, n_bigeq, nil, ty, prf, ob_cons(b, n_bigeq, nil));
+        }
+    }
+
+    /* thm myRefl : (n : Nat) -> Eq (myId n) n := fun n => Eq.refl n (wrapped in mdata) */
+    n_mrefl = ob_name_str(b, anon, "myRefl");
+    {
+        uint64_t cid = ob_const(b, n_id, nil);
+        uint64_t ty = ob_pi(b, anon, e_Nat, ob_app(b, ob_app(b, ob_app(b, e_Eq1, e_Nat), ob_app(b, cid, b0)), b0), 0);
+        uint64_t prf = ob_mdata(b, ob_lam(b, anon, e_Nat, ob_app(b, ob_app(b, e_refl1, e_Nat), b0), 0));
+        cnames[nc] = n_mrefl; consts[nc++] = ob_ci_thm(b, n_mrefl, nil, ty, prf, ob_cons(b, n_mrefl, nil));
+    }
+
+    /* opaque myOp : Nat := 0 */
+    n_op = ob_name_str(b, anon, "myOp");
+    cnames[nc] = n_op; consts[nc++] = ob_ci_opaque(b, n_op, nil, e_Nat, ob_natlit(b, ob_scalar(0)), ob_cons(b, n_op, nil), 0);
+
+    /* internal unused theorem (should NOT be emitted as top-level root) */
+    n_int = ob_name_str(b, anon, "_internal_unused");
+    {
+        uint64_t ty = ob_app(b, ob_app(b, ob_app(b, e_Eq1, e_Nat), e_zero), e_zero);
+        uint64_t prf = ob_app(b, ob_app(b, e_refl1, e_Nat), e_zero);
+        cnames[nc] = n_int; consts[nc++] = ob_ci_thm(b, n_int, nil, ty, prf, ob_cons(b, n_int, nil));
+    }
+
+    (void)l_u1;
+    {
+        uint64_t root = ob_moddata(b, 0, ob_arr(b, (const uint64_t *)0, 0), ob_arr(b, cnames, nc), ob_arr(b, consts, nc));
+        ob_finish(b, root);
+    }
+}
+
+/* Build a minimal valid empty ModuleData for bad-file mutation tests. */
+static void build_min_valid(ob_t *b, uint64_t base) {
+    uint64_t empty;
+    ob_init(b, base, 1);
+    empty = ob_arr(b, (const uint64_t *)0, 0);
+    ob_finish(b, ob_moddata(b, 0, empty, empty, empty));
+}
+
+static void expect_bad_buf(const unsigned char *buf, long len, const char *label, const char *want) {
+    int rc, ok;
+    lo_open();
+    rc = lo_load_buffer(buf, len);
+    ok = (rc != 0) && has_sub(lo_error(), want);
+    tk_ok(ok, label);
+    if (!ok) printf("INFO\t%s: rc=%d want='%s' got='%s'\n", label, rc, want, lo_error());
+    lo_close();
+}
+
+static void test_good_cases(void) {
+    /* 1. Good small .olean with GMP MPZ */
+    {
+        ob_t b;
+        char ax[1024];
+        int rc1, rc2;
+        build_good_world(&b, 0x10000000ULL, 1);
+        lo_open(); lk_open(0, 1);
+        rc1 = lo_load_buffer(b.buf, b.len);
+        rc2 = (rc1 == 0) ? lo_stream(emit_to_kernel, (void *)0) : -1;
+        tk_ok(rc1 == 0 && rc2 == 0, "good-small-gmp-accepted");
+        if (rc1 != 0 || rc2 != 0) printf("INFO\tgood-small-gmp: lo='%s' lk='%s'\n", lo_error(), lk_error());
+        /* Nat(4) + Eq(3) + Quot(4) + myAx(1) + myId(1) + myBig(1) + myBigEq(1) + myRefl(1) + myOp(1) = 17 */
+        tk_ok(lk_count(0) == 17, "good-small-gmp-decl-count");
+        tk_ok(lk_count(1) == 2, "good-small-gmp-thm-count");
+        tk_ok(lk_count(2) == 2, "good-small-gmp-def-count");
+        tk_ok(lk_count(9) == 1, "good-small-gmp-opaque-count");
+        tk_ok(lk_count(4) == 2, "good-small-gmp-ind-groups");
+        tk_ok(lk_axioms(ax, (long)sizeof ax) == 1 && has_sub(ax, "myAx"), "good-small-gmp-axioms");
+        tk_ok(lk_kind("_internal_unused") == 0, "good-small-internal-unused-skipped");
+        lk_close(); lo_close(); ob_free(&b);
+    }
+
+    /* 2. Good small .olean with native MPZ (flags = 0) */
+    {
+        ob_t b;
+        int rc1, rc2;
+        build_good_world(&b, 0x20000000ULL, 0);
+        lo_open(); lk_open(0, 1);
+        rc1 = lo_load_buffer(b.buf, b.len);
+        rc2 = (rc1 == 0) ? lo_stream(emit_to_kernel, (void *)0) : -1;
+        tk_ok(rc1 == 0 && rc2 == 0 && lk_count(0) == 17 && lk_count(1) == 2, "good-small-native-mpz-accepted");
+        if (rc1 != 0 || rc2 != 0) printf("INFO\tgood-native-mpz: lo='%s' lk='%s'\n", lo_error(), lk_error());
+        lk_close(); lo_close(); ob_free(&b);
+    }
+
+    /* 3. Good 3-part module (.olean + .olean.server + .olean.private) with cross-region pointers */
+    {
+        ob_t p0, p1, p2;
+        uint64_t anon = ob_scalar(0), nil = ob_scalar(0), l0 = ob_scalar(0), l1;
+        uint64_t n_P, e_prop, c0n[1], c0v[1], c2n[2], c2v[2];
+        const unsigned char *bufs[3];
+        long lens[3];
+        int rc1, rc2;
+
+        ob_init(&p0, 0x30000000ULL, 1);
+        l1 = ob_lsucc(&p0, l0); (void)l1;
+        n_P = ob_name_str(&p0, anon, "SharedProp");
+        e_prop = ob_sort(&p0, l0);
+        c0n[0] = n_P; c0v[0] = ob_ci_axiom(&p0, n_P, nil, e_prop, 0);
+        ob_finish(&p0, ob_moddata(&p0, 1, ob_arr(&p0, (const uint64_t *)0, 0), ob_arr(&p0, c0n, 1), ob_arr(&p0, c0v, 1)));
+
+        /* Part 1 (.server) carries an object referenced by part 2 */
+        ob_init(&p1, 0x30010000ULL, 1);
+        {
+            uint64_t n_T = ob_name_str(&p1, anon, "PrivThm");
+            uint64_t e_P = ob_const(&p1, n_P, nil); /* cross-region pointer into p0! */
+            uint64_t ty_imp = ob_pi(&p1, anon, e_P, e_P, 0);
+            uint64_t prf_imp = ob_lam(&p1, anon, e_P, ob_bvar(&p1, 0), 0);
+            ob_finish(&p1, ob_moddata(&p1, 1, ob_arr(&p1, (const uint64_t *)0, 0), ob_arr(&p1, c0n, 1), ob_arr(&p1, c0v, 1)));
+
+            /* Part 2 (.private) references objects in BOTH p0 and p1 */
+            ob_init(&p2, 0x30020000ULL, 1);
+            c2n[0] = n_P; c2v[0] = c0v[0];
+            c2n[1] = n_T; c2v[1] = ob_ci_thm(&p2, n_T, nil, ty_imp, prf_imp, ob_cons(&p2, n_T, nil));
+            ob_finish(&p2, ob_moddata(&p2, 1, ob_arr(&p2, (const uint64_t *)0, 0), ob_arr(&p2, c2n, 2), ob_arr(&p2, c2v, 2)));
+        }
+
+        bufs[0] = p0.buf; bufs[1] = p1.buf; bufs[2] = p2.buf;
+        lens[0] = p0.len; lens[1] = p1.len; lens[2] = p2.len;
+        lo_open(); lk_open(0, 1);
+        rc1 = lo_load_parts_buffers(bufs, lens, 3);
+        rc2 = (rc1 == 0) ? lo_stream(emit_to_kernel, (void *)0) : -1;
+        tk_ok(rc1 == 0 && rc2 == 0 && lk_count(0) == 2 && lk_count(1) == 1, "good-multipart-cross-region");
+        if (rc1 != 0 || rc2 != 0) printf("INFO\tgood-multipart: lo='%s' lk='%s'\n", lo_error(), lk_error());
+        lk_close(); lo_close();
+
+        /* Also verify overlapping base_addr between parts is refused */
+        ob_w64(p1.buf + 80, 0x30000000ULL);
+        lo_open();
+        rc1 = lo_load_parts_buffers(bufs, lens, 2);
+        tk_ok(rc1 != 0 && has_sub(lo_error(), "overlapping"), "bad-overlapping-part-base-addr");
+        lo_close();
+
+        ob_free(&p0); ob_free(&p1); ob_free(&p2);
+    }
+
+    /* 4. Exponentially shared DAG decodes in linear time */
+    {
+        ob_t b;
+        uint64_t anon = ob_scalar(0), nil = ob_scalar(0);
+        uint64_t cur, n_dag, cnames[1], consts[1];
+        int i, rc;
+        ob_init(&b, 0x40000000ULL, 1);
+        cur = ob_bvar(&b, 0);
+        for (i = 0; i < 40; i++) cur = ob_app(&b, cur, cur);
+        n_dag = ob_name_str(&b, anon, "DagAx");
+        cnames[0] = n_dag; consts[0] = ob_ci_axiom(&b, n_dag, nil, cur, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        tk_ok(rc == 0 && lo_count(4) == 41, "good-shared-dag-linear");
+        if (rc == 0) {
+            mpz_cap_ctx dag_ctx;
+            dag_ctx.needle = "\"DagAx\""; dag_ctx.found = 0;
+            rc = lo_stream(mpz_capture_emit, &dag_ctx);
+            tk_ok(rc == 0 && dag_ctx.found && lo_count(3) <= 50, "good-shared-dag-stream-linear");
+        }
+        lo_close(); ob_free(&b);
+    }
+}
+
+static void test_header_and_trailer_errors(void) {
+    ob_t base;
+    unsigned char *m;
+    long len;
+
+    build_min_valid(&base, 0x10000000ULL);
+    len = base.len;
+    m = (unsigned char *)malloc((size_t)(len + 64));
+
+    /* Truncated headers */
+    expect_bad_buf(base.buf, 0, "bad-truncated-0", "truncated");
+    expect_bad_buf(base.buf, 4, "bad-truncated-4", "truncated");
+    expect_bad_buf(base.buf, 87, "bad-truncated-87", "truncated");
+    expect_bad_buf(base.buf, 95, "bad-truncated-95", "truncated");
+
+    /* Wrong magic */
+    memcpy(m, base.buf, (size_t)len); m[0] = 'X';
+    expect_bad_buf(m, len, "bad-magic", "magic");
+
+    /* Wrong format version (prints version found) */
+    memcpy(m, base.buf, (size_t)len); m[5] = 3;
+    expect_bad_buf(m, len, "bad-format-v3", "3");
+    memcpy(m, base.buf, (size_t)len); m[5] = 5;
+    expect_bad_buf(m, len, "bad-format-v5", "5");
+
+    /* Invalid flags */
+    memcpy(m, base.buf, (size_t)len); m[6] = 2;
+    expect_bad_buf(m, len, "bad-flags-2", "flags");
+    memcpy(m, base.buf, (size_t)len); m[6] = 0xff;
+    expect_bad_buf(m, len, "bad-flags-ff", "flags");
+
+    /* Wrong Lean version (must print version found) */
+    memcpy(m, base.buf, (size_t)len); memset(m + 7, 0, 33); memcpy(m + 7, "4.37.0", 6);
+    expect_bad_buf(m, len, "bad-lean-ver-4.37.0", "4.37.0");
+    memcpy(m, base.buf, (size_t)len); memset(m + 7, 0, 33); memcpy(m + 7, "4.38.0-rc1", 10);
+    expect_bad_buf(m, len, "bad-lean-ver-4.38.0-rc1", "4.38.0-rc1");
+    memcpy(m, base.buf, (size_t)len); memset(m + 7, 0, 33);
+    expect_bad_buf(m, len, "bad-lean-ver-empty", "only 4.37.1");
+    memcpy(m, base.buf, (size_t)len); m[20] = 'Z'; /* trailing non-NUL after 4.37.1 */
+    expect_bad_buf(m, len, "bad-lean-ver-trailing-nonzero", "only 4.37.1");
+    memcpy(m, base.buf, (size_t)len); memset(m + 7, '9', 33);
+    expect_bad_buf(m, len, "bad-lean-ver-unterminated-33", "999999");
+
+    /* Bad githash byte */
+    memcpy(m, base.buf, (size_t)len); m[40] = 0x01;
+    expect_bad_buf(m, len, "bad-githash-ctrl", "githash");
+
+    /* Unaligned and overflowing base_addr */
+    memcpy(m, base.buf, (size_t)len); ob_w64(m + 80, 0x10000001ULL);
+    expect_bad_buf(m, len, "bad-unaligned-base-addr", "base_addr");
+    memcpy(m, base.buf, (size_t)len); ob_w64(m + 80, 0xffffffffffffffe0ULL);
+    expect_bad_buf(m, len, "bad-overflow-base-addr", "overflows");
+
+    /* Invalid and overflowing data_size */
+    memcpy(m, base.buf, (size_t)len); ob_w64(m + 88, 0);
+    expect_bad_buf(m, len, "bad-data-size-zero", "data_size");
+    memcpy(m, base.buf, (size_t)len); ob_w64(m + 88, 12);
+    expect_bad_buf(m, len, "bad-data-size-unaligned", "data_size");
+    memcpy(m, base.buf, (size_t)len); ob_w64(m + 88, (uint64_t)len);
+    expect_bad_buf(m, len, "bad-data-size-past-eof", "truncated");
+    memcpy(m, base.buf, (size_t)len); ob_w64(m + 88, 0xfffffffffffffff8ULL);
+    expect_bad_buf(m, len, "bad-data-size-overflow", "truncated");
+
+    /* Truncated data and trailer, trailing bytes, closures */
+    expect_bad_buf(base.buf, len - 12, "bad-truncated-data", "truncated");
+    expect_bad_buf(base.buf, len - 6, "bad-truncated-trailer-clos", "trailer");
+    expect_bad_buf(base.buf, len - 2, "bad-truncated-trailer-libs", "trailer");
+    memcpy(m, base.buf, (size_t)len); m[len] = 0;
+    expect_bad_buf(m, len + 1, "bad-trailing-byte", "trailing");
+    /* Valid trailer with 1 closure offset -> refused as unsupported closures */
+    memcpy(m, base.buf, (size_t)(len - 8));
+    ob_w32(m + len - 8, 1);
+    ob_w64(m + len - 4, 0);
+    ob_w32(m + len + 4, 0);
+    expect_bad_buf(m, len + 8, "bad-closures-unsupported", "closures");
+    /* Oversized closure count in trailer */
+    memcpy(m, base.buf, (size_t)len);
+    ob_w32(m + len - 8, 0x40000000u);
+    expect_bad_buf(m, len, "bad-oversized-closure-count", "trailer");
+
+    free(m);
+    ob_free(&base);
+}
+
+static uint64_t lo_r64_test(const unsigned char *p) {
+    uint64_t lo = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24);
+    uint64_t hi = (uint64_t)p[4] | ((uint64_t)p[5] << 8) | ((uint64_t)p[6] << 16) | ((uint64_t)p[7] << 24);
+    return lo | (hi << 32);
+}
+
+static void test_object_and_pointer_errors(void) {
+    ob_t b;
+    long off;
+
+    /* Non-zero RC */
+    build_min_valid(&b, 0x10000000ULL);
+    ob_w32(b.buf + 104, 1);
+    expect_bad_buf(b.buf, b.len, "bad-nonzero-rc", "reference count");
+    ob_free(&b);
+
+    /* Unsupported tags: 245 (Closure), 247 (StructArray), 254 (External), 255 (Reserved) */
+    {
+        unsigned char bad_tags[4];
+        const char *labels[4];
+        int i;
+        bad_tags[0] = 245; bad_tags[1] = 247; bad_tags[2] = 254; bad_tags[3] = 255;
+        labels[0] = "bad-tag-closure-245"; labels[1] = "bad-tag-structarray-247";
+        labels[2] = "bad-tag-external-254"; labels[3] = "bad-tag-reserved-255";
+        for (i = 0; i < 4; i++) {
+            ob_init(&b, 0x10000000ULL, 1);
+            off = ob_alloc(&b, 16);
+            ob_hdr(&b, off, 16, 0, bad_tags[i]);
+            ob_finish(&b, ob_ptr(&b, off));
+            expect_bad_buf(b.buf, b.len, labels[i], "unsupported object tag");
+            ob_free(&b);
+        }
+    }
+
+    /* Invalid constructor sizes: too small, > 4192, past data_end */
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 16);
+    ob_hdr(&b, off, 8, 2, 0); /* 2 objs need >= 24 bytes, cs_sz says 8 */
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-ctor-size-too-small", "constructor size");
+    ob_free(&b);
+
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 16);
+    ob_hdr(&b, off, 5000, 0, 0);
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-ctor-size-over-4192", "constructor size");
+    ob_free(&b);
+
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 16);
+    ob_hdr(&b, off, 64, 0, 0); /* extends past data_end */
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-ctor-past-data-end", "extends past");
+    ob_free(&b);
+
+    /* Oversized / invalid Array */
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 24);
+    ob_hdr(&b, off, 1, 0, 246);
+    ob_w64(b.buf + off + 8, 5); ob_w64(b.buf + off + 16, 2); /* sz > cap */
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-array-sz-gt-cap", "array");
+    ob_free(&b);
+
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 24);
+    ob_hdr(&b, off, 1, 0, 246);
+    ob_w64(b.buf + off + 8, 20000000ULL); ob_w64(b.buf + off + 16, 20000000ULL);
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-array-oversized", "array");
+    ob_free(&b);
+
+    /* Invalid String: size 0, missing NUL, bad UTF-8 */
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 40);
+    ob_hdr(&b, off, 1, 0, 249);
+    ob_w64(b.buf + off + 8, 0); ob_w64(b.buf + off + 16, 8); ob_w64(b.buf + off + 24, 0);
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-string-size-zero", "string");
+    ob_free(&b);
+
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 40);
+    ob_hdr(&b, off, 1, 0, 249);
+    ob_w64(b.buf + off + 8, 4); ob_w64(b.buf + off + 16, 4); ob_w64(b.buf + off + 24, 3);
+    memcpy(b.buf + off + 32, "ABCD", 4); /* no NUL! */
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-string-no-nul", "NUL");
+    ob_free(&b);
+
+    /* Bad UTF-8 in Name string */
+    {
+        uint64_t anon = ob_scalar(0), nil = ob_scalar(0), sptr, nm, cnames[1], consts[1];
+        ob_init(&b, 0x10000000ULL, 1);
+        off = ob_alloc(&b, 40);
+        ob_hdr(&b, off, 1, 0, 249);
+        ob_w64(b.buf + off + 8, 3); ob_w64(b.buf + off + 16, 3); ob_w64(b.buf + off + 24, 2);
+        b.buf[off + 32] = 0xff; b.buf[off + 33] = 0xfe; b.buf[off + 34] = 0;
+        sptr = ob_ptr(&b, off);
+        {
+            uint64_t o[2]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+            o[0] = anon; o[1] = sptr;
+            nm = ob_ctor(&b, 1, o, 2, sc, 8);
+        }
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-string-utf8", "UTF-8");
+        ob_free(&b);
+    }
+
+    /* Bad MPZ: wrong limb pointer, oversized limbs, negative MPZ for Nat */
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 32);
+    ob_hdr(&b, off, 32, 0, 250);
+    ob_w32(b.buf + off + 8, 1); ob_w32(b.buf + off + 12, 1);
+    ob_w64(b.buf + off + 16, 0x10000000ULL); /* wrong _mp_d */
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-mpz-bad-ptr", "limb pointer");
+    ob_free(&b);
+
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 32);
+    ob_hdr(&b, off, 32, 0, 250);
+    ob_w32(b.buf + off + 8, 50000); ob_w32(b.buf + off + 12, 50000);
+    ob_w64(b.buf + off + 16, ob_ptr(&b, off + 24));
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-mpz-oversized", "MPZ");
+    ob_free(&b);
+
+    /* Negative GMP MPZ in Literal.natVal */
+    {
+        uint64_t anon = ob_scalar(0), nil = ob_scalar(0), limbs[1], negm, nm, cnames[1], consts[1];
+        ob_init(&b, 0x10000000ULL, 1);
+        limbs[0] = 5;
+        negm = ob_mpz_gmp(&b, limbs, 1, 1);
+        nm = ob_name_str(&b, anon, "NegNat");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_natlit(&b, negm), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-mpz-negative-nat", "negative MPZ");
+        ob_free(&b);
+    }
+
+    /* Oversized / invalid ScalarArray */
+    ob_init(&b, 0x10000000ULL, 1);
+    off = ob_alloc(&b, 24);
+    ob_hdr(&b, off, 1, 0, 248); /* elem_sz = 0 */
+    ob_w64(b.buf + off + 8, 1); ob_w64(b.buf + off + 16, 1);
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-sarray-elem-zero", "scalar array");
+    ob_free(&b);
+
+    /* Bad native MPZ (flags = 0): wrong m_digits pointer, negative native MPZ for Nat */
+    ob_init(&b, 0x10000000ULL, 0);
+    off = ob_alloc(&b, 40);
+    ob_hdr(&b, off, 36, 0, 250);
+    b.buf[off + 8] = 0;
+    ob_w64(b.buf + off + 16, 1);
+    ob_w64(b.buf + off + 24, 0x10000000ULL); /* wrong m_digits */
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-native-mpz-ptr", "digit pointer");
+    ob_free(&b);
+
+    {
+        uint64_t anon = ob_scalar(0), nil = ob_scalar(0), negm, nm, cnames[1], consts[1];
+        uint32_t digits[1]; digits[0] = 7u;
+        ob_init(&b, 0x10000000ULL, 0);
+        negm = ob_mpz_native(&b, digits, 1, 1);
+        nm = ob_name_str(&b, anon, "NegNativeNat");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_natlit(&b, negm), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-native-mpz-negative", "negative native MPZ");
+        ob_free(&b);
+    }
+
+    /* Bad pointers: out-of-range root, header root, unaligned root, interior pointer */
+    build_min_valid(&b, 0x10000000ULL);
+    ob_w64(b.buf + 96, 0x20000000ULL);
+    expect_bad_buf(b.buf, b.len, "bad-ptr-out-of-range", "root pointer");
+    ob_w64(b.buf + 96, 0x10000000ULL); /* points to file header */
+    expect_bad_buf(b.buf, b.len, "bad-ptr-into-header", "root pointer");
+    ob_w64(b.buf + 96, 0x1000006aULL); /* unaligned even */
+    expect_bad_buf(b.buf, b.len, "bad-ptr-unaligned", "root pointer");
+    ob_w64(b.buf + 96, 0x10000070ULL); /* 8-byte aligned interior of first object (104+8=112=0x70) */
+    expect_bad_buf(b.buf, b.len, "bad-ptr-interior", "root pointer");
+    ob_free(&b);
+
+    /* Out-of-range child pointer inside a constructor */
+    build_min_valid(&b, 0x10000000ULL);
+    {
+        uint64_t rptr = lo_r64_test(b.buf + 96);
+        long roff = (long)(rptr - 0x10000000ULL);
+        ob_w64(b.buf + roff + 8, 0x99999900ULL);
+    }
+    expect_bad_buf(b.buf, b.len, "bad-child-ptr-out-of-range", "invalid pointer");
+    ob_free(&b);
+}
+
+static void test_cycles_and_deep_recursion(void) {
+    ob_t b;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0);
+
+    /* Cyclic Name: n.pre = n */
+    {
+        uint64_t nm, cnames[1], consts[1];
+        long noff;
+        ob_init(&b, 0x10000000ULL, 1);
+        nm = ob_name_str(&b, anon, "loop");
+        noff = (long)(nm - 0x10000000ULL);
+        ob_w64(b.buf + noff + 8, nm); /* pre = self */
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-cyclic-name", "cyclic reference in Name");
+        ob_free(&b);
+    }
+
+    /* Cyclic Level: l = succ l */
+    {
+        uint64_t lv, nm, cnames[1], consts[1];
+        long loff;
+        ob_init(&b, 0x10000000ULL, 1);
+        lv = ob_lsucc(&b, ob_scalar(0));
+        loff = (long)(lv - 0x10000000ULL);
+        ob_w64(b.buf + loff + 8, lv); /* succ(self) */
+        nm = ob_name_str(&b, anon, "CycLvl");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_sort(&b, lv), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-cyclic-level", "cyclic reference in Level");
+        ob_free(&b);
+    }
+
+    /* Cyclic Expr: e = app e e */
+    {
+        uint64_t ex, nm, cnames[1], consts[1];
+        long eoff;
+        ob_init(&b, 0x10000000ULL, 1);
+        ex = ob_app(&b, ob_bvar(&b, 0), ob_bvar(&b, 0));
+        eoff = (long)(ex - 0x10000000ULL);
+        ob_w64(b.buf + eoff + 8, ex);
+        nm = ob_name_str(&b, anon, "CycExpr");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ex, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-cyclic-expr", "cyclic reference in Expr");
+        ob_free(&b);
+    }
+
+    /* Cyclic List (levelParams) */
+    {
+        uint64_t nm, u, lp, cnames[1], consts[1];
+        long loff;
+        ob_init(&b, 0x10000000ULL, 1);
+        u = ob_name_str(&b, anon, "u");
+        lp = ob_cons(&b, u, nil);
+        loff = (long)(lp - 0x10000000ULL);
+        ob_w64(b.buf + loff + 16, lp); /* tail = self */
+        nm = ob_name_str(&b, anon, "CycList");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, lp, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-cyclic-list", "cyclic reference in List");
+        ob_free(&b);
+    }
+
+    /* Deep Name (> 1000 parts) */
+    {
+        uint64_t nm = anon, cnames[1], consts[1];
+        int i;
+        ob_init(&b, 0x10000000ULL, 1);
+        for (i = 0; i < 1005; i++) nm = ob_name_str(&b, nm, "a");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-deep-name", "maximum depth");
+        ob_free(&b);
+    }
+
+    /* Deep Level (> 2000 nested succ) */
+    {
+        uint64_t lv = ob_scalar(0), nm, cnames[1], consts[1];
+        int i;
+        ob_init(&b, 0x10000000ULL, 1);
+        for (i = 0; i < 2005; i++) lv = ob_lsucc(&b, lv);
+        nm = ob_name_str(&b, anon, "DeepLvl");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_sort(&b, lv), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-deep-level", "maximum depth");
+        ob_free(&b);
+    }
+
+    /* Deep Expr (> 65536 nested apps) */
+    {
+        uint64_t cur, leaf, nm, cnames[1], consts[1];
+        int i;
+        ob_init(&b, 0x10000000ULL, 1);
+        leaf = ob_bvar(&b, 0);
+        cur = leaf;
+        for (i = 0; i < 66000; i++) cur = ob_app(&b, cur, leaf);
+        nm = ob_name_str(&b, anon, "DeepExpr");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, cur, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-deep-expr", "maximum recursion depth");
+        ob_free(&b);
+    }
+
+    /* Schema errors: Level.mvar, Expr.fvar, constNames mismatch */
+    {
+        uint64_t o[1], lv, nm, cnames[1], consts[1];
+        unsigned char sc[8]; memset(sc, 0, sizeof sc);
+        ob_init(&b, 0x10000000ULL, 1);
+        nm = ob_name_str(&b, anon, "HasMVar");
+        o[0] = nm;
+        lv = ob_ctor(&b, 5, o, 1, sc, 8); /* Level.mvar */
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_sort(&b, lv), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-level-mvar", "Level.mvar");
+        ob_free(&b);
+    }
+    {
+        uint64_t o[1], ex, nm, cnames[1], consts[1];
+        unsigned char sc[8]; memset(sc, 0, sizeof sc);
+        ob_init(&b, 0x10000000ULL, 1);
+        nm = ob_name_str(&b, anon, "HasFVar");
+        o[0] = nm;
+        ex = ob_ctor(&b, 1, o, 1, sc, 8); /* Expr.fvar */
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ex, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-expr-fvar", "free variable");
+        ob_free(&b);
+    }
+    {
+        uint64_t nm1, nm2, cnames[1], consts[1];
+        ob_init(&b, 0x10000000ULL, 1);
+        nm1 = ob_name_str(&b, anon, "A");
+        nm2 = ob_name_str(&b, anon, "B");
+        cnames[0] = nm1; consts[0] = ob_ci_axiom(&b, nm2, nil, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-constname-mismatch", "does not match");
+        ob_free(&b);
+    }
+}
+
+static int write_bin(const char *path, const unsigned char *buf, long len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    if (len > 0 && (long)fwrite(buf, 1, (size_t)len, f) != len) { fclose(f); return -1; }
+    fclose(f);
+    return 0;
+}
+
+static void test_disk_imports_and_cycles(void) {
+    char dir[512], pa[600], pb[600], pc[600], pcs[600], pcp[600], ca[600], cb[600], pd[600], pm[600];
+    if (sy_mkdtemp(sy_tmpdir(), "lean-olean-", dir, (int)sizeof dir) != 0) {
+        tk_ok(0, "disk-mkdtemp");
+        return;
+    }
+    snprintf(pa, sizeof pa, "%s/ModA.olean", dir);
+    snprintf(pb, sizeof pb, "%s/ModB.olean", dir);
+    snprintf(pc, sizeof pc, "%s/ModC.olean", dir);
+    snprintf(pcs, sizeof pcs, "%s/ModC.olean.server", dir);
+    snprintf(pcp, sizeof pcp, "%s/ModC.olean.private", dir);
+    snprintf(ca, sizeof ca, "%s/CycA.olean", dir);
+    snprintf(cb, sizeof cb, "%s/CycB.olean", dir);
+    snprintf(pd, sizeof pd, "%s/DupB.olean", dir);
+    snprintf(pm, sizeof pm, "%s/MissPriv.olean", dir);
+
+    /* ModA defines axiom BaseProp : Prop */
+    {
+        ob_t a, b, c0, c1, c2;
+        uint64_t anon = ob_scalar(0), nil = ob_scalar(0), e_prop, n_P, n_T, n_Q;
+        uint64_t cn[1], cv[1], imps[1];
+        int rc1, rc2;
+
+        ob_init(&a, 0x50000000ULL, 1);
+        e_prop = ob_sort(&a, ob_scalar(0));
+        n_P = ob_name_str(&a, anon, "BaseProp");
+        cn[0] = n_P; cv[0] = ob_ci_axiom(&a, n_P, nil, e_prop, 0);
+        ob_finish(&a, ob_moddata(&a, 0, ob_arr(&a, (const uint64_t *)0, 0), ob_arr(&a, cn, 1), ob_arr(&a, cv, 1)));
+        write_bin(pa, a.buf, a.len);
+
+        /* ModB imports ModA and proves BaseThm : BaseProp -> BaseProp */
+        ob_init(&b, 0x51000000ULL, 1);
+        n_P = ob_name_str(&b, anon, "BaseProp");
+        n_T = ob_name_str(&b, anon, "BaseThm");
+        {
+            uint64_t eP = ob_const(&b, n_P, nil);
+            imps[0] = ob_import(&b, ob_name_str(&b, anon, "ModA"));
+            cn[0] = n_T; cv[0] = ob_ci_thm(&b, n_T, nil, ob_pi(&b, anon, eP, eP, 0), ob_lam(&b, anon, eP, ob_bvar(&b, 0), 0), ob_cons(&b, n_T, nil));
+            ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, imps, 1), ob_arr(&b, cn, 1), ob_arr(&b, cv, 1)));
+        }
+        write_bin(pb, b.buf, b.len);
+
+        /* ModC is a module-system 3-part module importing ModB; exported weakens PrivUse to axiom, private has proof */
+        ob_init(&c0, 0x52000000ULL, 1);
+        n_P = ob_name_str(&c0, anon, "BaseProp");
+        n_T = ob_name_str(&c0, anon, "BaseThm");
+        n_Q = ob_name_str(&c0, anon, "ModCThm");
+        {
+            uint64_t eP = ob_const(&c0, n_P, nil);
+            uint64_t ty = ob_pi(&c0, anon, eP, eP, 0);
+            uint64_t imp_arr;
+            imps[0] = ob_import(&c0, ob_name_str(&c0, anon, "ModB"));
+            imp_arr = ob_arr(&c0, imps, 1);
+            cn[0] = n_Q; cv[0] = ob_ci_axiom(&c0, n_Q, nil, ty, 0);
+            ob_finish(&c0, ob_moddata(&c0, 1, imp_arr, ob_arr(&c0, cn, 1), ob_arr(&c0, cv, 1)));
+
+            ob_init(&c1, 0x52010000ULL, 1);
+            ob_finish(&c1, ob_moddata(&c1, 1, imp_arr, ob_arr(&c1, cn, 1), ob_arr(&c1, cv, 1)));
+
+            ob_init(&c2, 0x52020000ULL, 1);
+            {
+                uint64_t prf = ob_const(&c2, n_T, nil);
+                cn[0] = n_Q; cv[0] = ob_ci_thm(&c2, n_Q, nil, ty, prf, ob_cons(&c2, n_Q, nil));
+                ob_finish(&c2, ob_moddata(&c2, 1, imp_arr, ob_arr(&c2, cn, 1), ob_arr(&c2, cv, 1)));
+            }
+        }
+        write_bin(pc, c0.buf, c0.len);
+        write_bin(pcs, c1.buf, c1.len);
+        write_bin(pcp, c2.buf, c2.len);
+
+        lo_open(); lk_open(0, 1);
+        rc1 = lo_load_file(pc);
+        rc2 = (rc1 == 0) ? lo_stream(emit_to_kernel, (void *)0) : -1;
+        tk_ok(rc1 == 0 && rc2 == 0 && lk_count(0) == 3 && lk_count(1) == 2 && lk_count(3) == 1, "good-disk-imports-and-private-parts");
+        if (rc1 != 0 || rc2 != 0) printf("INFO\tdisk-imports: lo='%s' lk='%s'\n", lo_error(), lk_error());
+        lk_close(); lo_close();
+
+        ob_free(&a); ob_free(&b); ob_free(&c0); ob_free(&c1); ob_free(&c2);
+    }
+
+    /* Cyclic imports: CycA -> CycB -> CycA */
+    {
+        ob_t a, b;
+        uint64_t anon = ob_scalar(0), imp[1], empty;
+        int rc;
+        ob_init(&a, 0x60000000ULL, 1);
+        empty = ob_arr(&a, (const uint64_t *)0, 0);
+        imp[0] = ob_import(&a, ob_name_str(&a, anon, "CycB"));
+        ob_finish(&a, ob_moddata(&a, 0, ob_arr(&a, imp, 1), empty, empty));
+        write_bin(ca, a.buf, a.len);
+
+        ob_init(&b, 0x61000000ULL, 1);
+        empty = ob_arr(&b, (const uint64_t *)0, 0);
+        imp[0] = ob_import(&b, ob_name_str(&b, anon, "CycA"));
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, imp, 1), empty, empty));
+        write_bin(cb, b.buf, b.len);
+
+        lo_open();
+        rc = lo_load_file(ca);
+        tk_ok(rc != 0 && has_sub(lo_error(), "cyclic module import"), "bad-cyclic-module-imports");
+        if (rc == 0 || !has_sub(lo_error(), "cyclic module import"))
+            printf("INFO\tcyclic-imports: rc=%d err='%s'\n", rc, lo_error());
+        lo_close();
+
+        ob_free(&a); ob_free(&b);
+    }
+
+    /* Conflicting duplicate constant across modules: DupB imports ModA and redeclares BaseProp with different type */
+    {
+        ob_t d;
+        uint64_t anon = ob_scalar(0), nil = ob_scalar(0), n_P, cn[1], cv[1], imps[1];
+        int rc;
+        ob_init(&d, 0x62000000ULL, 1);
+        n_P = ob_name_str(&d, anon, "BaseProp");
+        imps[0] = ob_import(&d, ob_name_str(&d, anon, "ModA"));
+        cn[0] = n_P; cv[0] = ob_ci_axiom(&d, n_P, nil, ob_sort(&d, ob_lsucc(&d, ob_scalar(0))), 0);
+        ob_finish(&d, ob_moddata(&d, 0, ob_arr(&d, imps, 1), ob_arr(&d, cn, 1), ob_arr(&d, cv, 1)));
+        write_bin(pd, d.buf, d.len);
+        lo_open();
+        rc = lo_load_file(pd);
+        tk_ok(rc != 0 && has_sub(lo_error(), "conflicting duplicate"), "bad-conflicting-duplicate-const");
+        lo_close();
+        ob_free(&d);
+    }
+
+    /* isModule == 1 with missing .olean.server / .olean.private -> refused */
+    {
+        ob_t m;
+        uint64_t empty;
+        int rc;
+        ob_init(&m, 0x63000000ULL, 1);
+        empty = ob_arr(&m, (const uint64_t *)0, 0);
+        ob_finish(&m, ob_moddata(&m, 1, empty, empty, empty));
+        write_bin(pm, m.buf, m.len);
+        lo_open();
+        rc = lo_load_file(pm);
+        tk_ok(rc != 0 && has_sub(lo_error(), "cannot stat"), "bad-missing-module-sibling");
+        lo_close();
+        ob_free(&m);
+    }
+
+    /* Cleanup temp files */
+    sy_unlink(pa); sy_unlink(pb); sy_unlink(pc); sy_unlink(pcs); sy_unlink(pcp);
+    sy_unlink(ca); sy_unlink(cb); sy_unlink(pd); sy_unlink(pm); sy_rmdir(dir);
+}
+
+static uint64_t ob_name_from_path_segs(ob_t *b, const char *p) {
+    uint64_t nm = ob_scalar(0);
+    const char *s = p;
+    while (*s) {
+        char seg[256];
+        int k = 0;
+        while (*s == '/' || *s == '\\') s++;
+        if (!*s) break;
+        while (*s && *s != '/' && *s != '\\') {
+            if (k + 1 < (int)sizeof seg) seg[k++] = *s;
+            s++;
+        }
+        seg[k] = 0;
+        if (k > 0) nm = ob_name_str(b, nm, seg);
+    }
+    return nm;
+}
+
+static void test_search_path_confinement(void) {
+    char base[512], d_out[600], d_sbox[600], d_untr[600];
+    char p_sec[700], p_evil_anc[700], p_evil_root[700];
+    ob_t sec, ea, er;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0), empty;
+    uint64_t cn[1], cv[1], imps[1];
+    int rc;
+
+    if (sy_mkdtemp(sy_tmpdir(), "lean-sp-", base, (int)sizeof base) != 0) {
+        tk_ok(0, "sp-mkdtemp");
+        return;
+    }
+    snprintf(d_out, sizeof d_out, "%s/outside", base);
+    snprintf(d_sbox, sizeof d_sbox, "%s/sandbox", base);
+    snprintf(d_untr, sizeof d_untr, "%s/untrusted", base);
+    sy_mkdir(d_out, 0700);
+    sy_mkdir(d_sbox, 0700);
+    sy_mkdir(d_untr, 0700);
+    snprintf(p_sec, sizeof p_sec, "%s/Secret.olean", d_out);
+    snprintf(p_evil_anc, sizeof p_evil_anc, "%s/EvilAnc.olean", d_untr);
+    snprintf(p_evil_root, sizeof p_evil_root, "%s/EvilRoot.olean", d_untr);
+
+    /* outside/Secret.olean */
+    ob_init(&sec, 0x70000000ULL, 1);
+    cn[0] = ob_name_str(&sec, anon, "SecretAx");
+    cv[0] = ob_ci_axiom(&sec, cn[0], nil, ob_sort(&sec, ob_scalar(0)), 0);
+    ob_finish(&sec, ob_moddata(&sec, 0, ob_arr(&sec, (const uint64_t *)0, 0), ob_arr(&sec, cn, 1), ob_arr(&sec, cv, 1)));
+    write_bin(p_sec, sec.buf, sec.len);
+
+    /* untrusted/EvilAnc.olean imports outside.Secret */
+    ob_init(&ea, 0x71000000ULL, 1);
+    empty = ob_arr(&ea, (const uint64_t *)0, 0);
+    imps[0] = ob_import(&ea, ob_name_str(&ea, ob_name_str(&ea, anon, "outside"), "Secret"));
+    ob_finish(&ea, ob_moddata(&ea, 0, ob_arr(&ea, imps, 1), empty, empty));
+    write_bin(p_evil_anc, ea.buf, ea.len);
+
+    /* untrusted/EvilRoot.olean imports <base_segments>.outside.Secret (via "/" fallback) */
+    ob_init(&er, 0x72000000ULL, 1);
+    empty = ob_arr(&er, (const uint64_t *)0, 0);
+    {
+        uint64_t root_mod = ob_name_from_path_segs(&er, base);
+        root_mod = ob_name_str(&er, ob_name_str(&er, root_mod, "outside"), "Secret");
+        imps[0] = ob_import(&er, root_mod);
+    }
+    ob_finish(&er, ob_moddata(&er, 0, ob_arr(&er, imps, 1), empty, empty));
+    write_bin(p_evil_root, er.buf, er.len);
+
+    /* 1. Explicit search path (--lean-path sandbox) must NOT fall back to ancestor dirs */
+    lo_open();
+    lo_add_search_path(d_sbox);
+    rc = lo_load_file(p_evil_anc);
+    tk_ok(rc != 0 && has_sub(lo_error(), "cannot locate module"), "bad-fallback-bypass-with-lean-path");
+    if (rc == 0) printf("INFO\tfallback-bypass: unexpectedly succeeded\n");
+    lo_close();
+
+    /* 2. Explicit search path must NOT fall back to "/" */
+    lo_open();
+    lo_add_search_path(d_sbox);
+    rc = lo_load_file(p_evil_root);
+    tk_ok(rc != 0 && has_sub(lo_error(), "cannot locate module"), "bad-fallback-root-slash-with-lean-path");
+    if (rc == 0) printf("INFO\tfallback-root-slash: unexpectedly succeeded\n");
+    lo_close();
+
+    /* 3. Without explicit search path, must NOT walk up ancestor dirs */
+    lo_open();
+    rc = lo_load_file(p_evil_anc);
+    tk_ok(rc != 0 && has_sub(lo_error(), "cannot locate module"), "bad-fallback-no-ancestor-escape");
+    if (rc == 0) printf("INFO\tfallback-no-ancestor: unexpectedly succeeded\n");
+    lo_close();
+
+    /* 4. Without explicit search path, must NEVER add "/" */
+    lo_open();
+    rc = lo_load_file(p_evil_root);
+    tk_ok(rc != 0 && has_sub(lo_error(), "cannot locate module"), "bad-fallback-never-root-slash");
+    if (rc == 0) printf("INFO\tfallback-never-root: unexpectedly succeeded\n");
+    lo_close();
+
+    /* 5. Explicit search path pointing to base allows outside.Secret */
+    lo_open();
+    lo_add_search_path(base);
+    rc = lo_load_file(p_evil_anc);
+    tk_ok(rc == 0, "good-explicit-lean-path-finds-module");
+    if (rc != 0) printf("INFO\texplicit-lean-path: err='%s'\n", lo_error());
+    lo_close();
+
+    ob_free(&sec); ob_free(&ea); ob_free(&er);
+    sy_unlink(p_sec); sy_unlink(p_evil_anc); sy_unlink(p_evil_root);
+    sy_rmdir(d_out); sy_rmdir(d_sbox); sy_rmdir(d_untr); sy_rmdir(base);
+}
+
+static void test_symlink_containment(void) {
+    char base[512], d_out[600], d_sbox[600], d_pkg[640];
+    char p_sec[700], p_out_srv[700], p_out_priv[700];
+    char p_sym_file[700], p_sym_dir[700], p_sym_sub[700];
+    char p_use_sym[700], p_use_dir[700], p_use_sub[700];
+    char p_m1[700], p_m1s[700], p_m1p[700];
+    char p_m2[700], p_m2s[700], p_m2p[700];
+    ob_t sec, us, ud, un, m0, m1, m2;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0), empty;
+    uint64_t cn[1], cv[1], imps[1];
+    int rc;
+
+    if (sy_mkdtemp(sy_tmpdir(), "lean-sym-", base, (int)sizeof base) != 0) {
+        tk_ok(0, "sym-mkdtemp");
+        return;
+    }
+    snprintf(d_out, sizeof d_out, "%s/outside", base);
+    snprintf(d_sbox, sizeof d_sbox, "%s/sandbox", base);
+    snprintf(d_pkg, sizeof d_pkg, "%s/Pkg", d_sbox);
+    sy_mkdir(d_out, 0700);
+    sy_mkdir(d_sbox, 0700);
+    sy_mkdir(d_pkg, 0700);
+
+    snprintf(p_sec, sizeof p_sec, "%s/Secret.olean", d_out);
+    snprintf(p_out_srv, sizeof p_out_srv, "%s/secret.server", d_out);
+    snprintf(p_out_priv, sizeof p_out_priv, "%s/secret.private", d_out);
+    snprintf(p_sym_file, sizeof p_sym_file, "%s/SymSecret.olean", d_sbox);
+    snprintf(p_sym_dir, sizeof p_sym_dir, "%s/SymDir", d_sbox);
+    snprintf(p_sym_sub, sizeof p_sym_sub, "%s/Sub", d_pkg);
+    snprintf(p_use_sym, sizeof p_use_sym, "%s/UseSym.olean", d_sbox);
+    snprintf(p_use_dir, sizeof p_use_dir, "%s/UseSymDir.olean", d_sbox);
+    snprintf(p_use_sub, sizeof p_use_sub, "%s/UseNested.olean", d_sbox);
+    snprintf(p_m1, sizeof p_m1, "%s/ModPrivSym.olean", d_sbox);
+    snprintf(p_m1s, sizeof p_m1s, "%s/ModPrivSym.olean.server", d_sbox);
+    snprintf(p_m1p, sizeof p_m1p, "%s/ModPrivSym.olean.private", d_sbox);
+    snprintf(p_m2, sizeof p_m2, "%s/ModSrvSym.olean", d_sbox);
+    snprintf(p_m2s, sizeof p_m2s, "%s/ModSrvSym.olean.server", d_sbox);
+    snprintf(p_m2p, sizeof p_m2p, "%s/ModSrvSym.olean.private", d_sbox);
+
+    /* outside/Secret.olean */
+    ob_init(&sec, 0x73000000ULL, 1);
+    cn[0] = ob_name_str(&sec, anon, "SymSecAx");
+    cv[0] = ob_ci_axiom(&sec, cn[0], nil, ob_sort(&sec, ob_scalar(0)), 0);
+    ob_finish(&sec, ob_moddata(&sec, 0, ob_arr(&sec, (const uint64_t *)0, 0), ob_arr(&sec, cn, 1), ob_arr(&sec, cv, 1)));
+    write_bin(p_sec, sec.buf, sec.len);
+
+    /* sandbox/UseSym.olean imports SymSecret */
+    ob_init(&us, 0x73100000ULL, 1);
+    empty = ob_arr(&us, (const uint64_t *)0, 0);
+    imps[0] = ob_import(&us, ob_name_str(&us, anon, "SymSecret"));
+    ob_finish(&us, ob_moddata(&us, 0, ob_arr(&us, imps, 1), empty, empty));
+    write_bin(p_use_sym, us.buf, us.len);
+
+    /* sandbox/UseSymDir.olean imports SymDir.Secret */
+    ob_init(&ud, 0x73200000ULL, 1);
+    empty = ob_arr(&ud, (const uint64_t *)0, 0);
+    imps[0] = ob_import(&ud, ob_name_str(&ud, ob_name_str(&ud, anon, "SymDir"), "Secret"));
+    ob_finish(&ud, ob_moddata(&ud, 0, ob_arr(&ud, imps, 1), empty, empty));
+    write_bin(p_use_dir, ud.buf, ud.len);
+
+    /* sandbox/UseNested.olean imports Pkg.Sub.Secret */
+    ob_init(&un, 0x73300000ULL, 1);
+    empty = ob_arr(&un, (const uint64_t *)0, 0);
+    imps[0] = ob_import(&un, ob_name_str(&un, ob_name_str(&un, ob_name_str(&un, anon, "Pkg"), "Sub"), "Secret"));
+    ob_finish(&un, ob_moddata(&un, 0, ob_arr(&un, imps, 1), empty, empty));
+    write_bin(p_use_sub, un.buf, un.len);
+
+    /* 3-part module for sibling symlink tests */
+    ob_init(&m0, 0x73400000ULL, 1);
+    cn[0] = ob_name_str(&m0, anon, "SibAx");
+    cv[0] = ob_ci_axiom(&m0, cn[0], nil, ob_sort(&m0, ob_scalar(0)), 0);
+    ob_finish(&m0, ob_moddata(&m0, 1, ob_arr(&m0, (const uint64_t *)0, 0), ob_arr(&m0, cn, 1), ob_arr(&m0, cv, 1)));
+    ob_init(&m1, 0x73410000ULL, 1);
+    ob_finish(&m1, ob_moddata(&m1, 1, ob_arr(&m1, (const uint64_t *)0, 0), ob_arr(&m1, cn, 1), ob_arr(&m1, cv, 1)));
+    ob_init(&m2, 0x73420000ULL, 1);
+    ob_finish(&m2, ob_moddata(&m2, 1, ob_arr(&m2, (const uint64_t *)0, 0), ob_arr(&m2, cn, 1), ob_arr(&m2, cv, 1)));
+
+    write_bin(p_out_srv, m1.buf, m1.len);
+    write_bin(p_out_priv, m2.buf, m2.len);
+    write_bin(p_m1, m0.buf, m0.len);
+    write_bin(p_m1s, m1.buf, m1.len);
+    write_bin(p_m2, m0.buf, m0.len);
+    write_bin(p_m2p, m2.buf, m2.len);
+
+    if (sy_symlink(p_sec, p_sym_file) == 0 &&
+        sy_symlink(d_out, p_sym_dir) == 0 &&
+        sy_symlink(d_out, p_sym_sub) == 0 &&
+        sy_symlink(p_out_priv, p_m1p) == 0 &&
+        sy_symlink(p_out_srv, p_m2s) == 0) {
+
+        /* 1. Symlinked imported .olean */
+        lo_open();
+        lo_add_search_path(d_sbox);
+        rc = lo_load_file(p_use_sym);
+        tk_ok(rc != 0 && has_sub(lo_error(), "symlink"), "bad-symlink-imported-olean");
+        if (rc == 0) printf("INFO\tsymlink-imported: unexpectedly succeeded\n");
+        lo_close();
+
+        /* 2. Symlinked package directory */
+        lo_open();
+        lo_add_search_path(d_sbox);
+        rc = lo_load_file(p_use_dir);
+        tk_ok(rc != 0 && has_sub(lo_error(), "symlink"), "bad-symlink-package-dir");
+        if (rc == 0) printf("INFO\tsymlink-pkg-dir: unexpectedly succeeded\n");
+        lo_close();
+
+        /* 3. Symlinked nested intermediate directory */
+        lo_open();
+        lo_add_search_path(d_sbox);
+        rc = lo_load_file(p_use_sub);
+        tk_ok(rc != 0 && has_sub(lo_error(), "symlink"), "bad-symlink-nested-dir");
+        if (rc == 0) printf("INFO\tsymlink-nested-dir: unexpectedly succeeded\n");
+        lo_close();
+
+        /* 4. Symlinked .olean.private sibling */
+        lo_open();
+        lo_add_search_path(d_sbox);
+        rc = lo_load_file(p_m1);
+        tk_ok(rc != 0 && has_sub(lo_error(), "symlink"), "bad-symlink-private-sibling");
+        if (rc == 0) printf("INFO\tsymlink-priv-sib: unexpectedly succeeded\n");
+        lo_close();
+
+        /* 5. Symlinked .olean.server sibling */
+        lo_open();
+        lo_add_search_path(d_sbox);
+        rc = lo_load_file(p_m2);
+        tk_ok(rc != 0 && has_sub(lo_error(), "symlink"), "bad-symlink-server-sibling");
+        if (rc == 0) printf("INFO\tsymlink-srv-sib: unexpectedly succeeded\n");
+        lo_close();
+
+        /* 6. Symlinked root .olean file */
+        lo_open();
+        rc = lo_load_file(p_sym_file);
+        tk_ok(rc != 0 && has_sub(lo_error(), "symlink"), "bad-symlink-root-olean");
+        if (rc == 0) printf("INFO\tsymlink-root: unexpectedly succeeded\n");
+        lo_close();
+    }
+
+    ob_free(&sec); ob_free(&us); ob_free(&ud); ob_free(&un);
+    ob_free(&m0); ob_free(&m1); ob_free(&m2);
+    sy_unlink(p_sym_file); sy_unlink(p_sym_dir); sy_unlink(p_sym_sub);
+    sy_unlink(p_use_sym); sy_unlink(p_use_dir); sy_unlink(p_use_sub);
+    sy_unlink(p_m1); sy_unlink(p_m1s); sy_unlink(p_m1p);
+    sy_unlink(p_m2); sy_unlink(p_m2s); sy_unlink(p_m2p);
+    sy_unlink(p_sec); sy_unlink(p_out_srv); sy_unlink(p_out_priv);
+    sy_rmdir(d_pkg); sy_rmdir(d_out); sy_rmdir(d_sbox); sy_rmdir(base);
+}
+
+static void test_mpz_scaling_and_bounds(void) {
+    ob_t b;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0);
+
+    /* 1. Exact decimal conversion for multi-limb MPZ (2^128 - 1 and 2^256) */
+    {
+        uint64_t limbs128[2], limbs256[5];
+        uint64_t m1, m2, n1, n2, cnames[2], consts[2];
+        mpz_cap_ctx c1, c2;
+        int rc;
+        limbs128[0] = 0xffffffffffffffffULL; limbs128[1] = 0xffffffffffffffffULL;
+        limbs256[0] = 0; limbs256[1] = 0; limbs256[2] = 0; limbs256[3] = 0; limbs256[4] = 1ULL;
+
+        ob_init(&b, 0x74000000ULL, 1);
+        m1 = ob_mpz_gmp(&b, limbs128, 2, 0);
+        m2 = ob_mpz_gmp(&b, limbs256, 5, 0);
+        n1 = ob_name_str(&b, anon, "Big128");
+        n2 = ob_name_str(&b, anon, "Big256");
+        cnames[0] = n1; consts[0] = ob_ci_axiom(&b, n1, nil, ob_natlit(&b, m1), 0);
+        cnames[1] = n2; consts[1] = ob_ci_axiom(&b, n2, nil, ob_natlit(&b, m2), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 2), ob_arr(&b, consts, 2)));
+
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        c1.needle = "\"340282366920938463463374607431768211455\""; c1.found = 0;
+        if (rc == 0) lo_stream(mpz_capture_emit, &c1);
+        tk_ok(rc == 0 && c1.found, "good-mpz-exact-2pow128-minus-1");
+        lo_close();
+
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        c2.needle = "\"115792089237316195423570985008687907853269984665640564039457584007913129639936\""; c2.found = 0;
+        if (rc == 0) lo_stream(mpz_capture_emit, &c2);
+        tk_ok(rc == 0 && c2.found, "good-mpz-exact-2pow256");
+        lo_close();
+        ob_free(&b);
+    }
+
+    /* 1b. Exact Karatsuba path verification: 2^2048 - 1 (32 limbs = 64 words) */
+    {
+        uint64_t limbs2048[32];
+        uint64_t m1, n1, cnames[1], consts[1];
+        mpz_cap_ctx c1;
+        int i, rc;
+        for (i = 0; i < 32; i++) limbs2048[i] = 0xffffffffffffffffULL;
+        ob_init(&b, 0x74050000ULL, 1);
+        m1 = ob_mpz_gmp(&b, limbs2048, 32, 0);
+        n1 = ob_name_str(&b, anon, "Big2048");
+        cnames[0] = n1; consts[0] = ob_ci_axiom(&b, n1, nil, ob_natlit(&b, m1), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        c1.needle = "\"32317006071311007300714876688669951960444102669715484032130345427524655138867890893197201411522913463688717960921898019494119559150490921095088152386448283120630877367300996091750197750389652106796057638384067568276792218642619756161838094338476170470581645852036305042887575891541065808607552399123930385521914333389668342420684974786564569494856176035326322058077805659331026192708460314150258592864177116725943603718461857357598351152301645904403697613233287231227125684710820209725157101726931323469678542580656697935045997268352998638215525166389437335543602135433229604645318478604952148193555853611059596230655\"";
+        c1.found = 0;
+        if (rc == 0) lo_stream(mpz_capture_emit, &c1);
+        tk_ok(rc == 0 && c1.found, "good-mpz-exact-2pow2048-minus-1");
+        lo_close();
+        ob_free(&b);
+    }
+
+    /* 1c. Exact Karatsuba odd-carry regression: ((10^(9*137) - 1) << 4096) + 1 (2,467 digits) */
+    {
+        uint32_t w[320];
+        uint64_t limbs[160];
+        uint32_t tmp[320], chunks[320];
+        char *want;
+        long wn = 1, twn, cn = 0, dlen, i, j;
+        int nlimbs, rc;
+        uint64_t m1, n1, cnames[1], consts[1];
+        mpz_cap_ctx c1;
+
+        memset(w, 0, sizeof w);
+        /* Build 10^(9*137) in base 2^32, then subtract 1 */
+        w[0] = 1u;
+        for (i = 0; i < 137; i++) {
+            uint64_t carry = 0;
+            for (j = 0; j < wn; j++) {
+                uint64_t v = (uint64_t)w[j] * 1000000000ULL + carry;
+                w[j] = (uint32_t)(v & 0xffffffffULL);
+                carry = v >> 32;
+            }
+            if (carry) w[wn++] = (uint32_t)carry;
+        }
+        /* Subtract 1 */
+        for (j = 0; j < wn; j++) {
+            if (w[j] > 0) { w[j]--; break; }
+            w[j] = 0xffffffffu;
+        }
+        while (wn > 0 && w[wn - 1] == 0) wn--;
+        /* Shift left by 4096 bits (128 32-bit words) and add 1 */
+        memmove(w + 128, w, (size_t)wn * sizeof(uint32_t));
+        memset(w, 0, 128 * sizeof(uint32_t));
+        w[0] = 1u;
+        wn += 128;
+
+        /* Compute exact expected decimal string by slow schoolbook base-2^32 -> base-10^9 division */
+        memcpy(tmp, w, (size_t)wn * sizeof(uint32_t));
+        twn = wn;
+        while (twn > 0) {
+            uint64_t rem = 0;
+            for (j = twn - 1; j >= 0; j--) {
+                rem = (rem << 32) | (uint64_t)tmp[j];
+                tmp[j] = (uint32_t)(rem / 1000000000ULL);
+                rem = rem % 1000000000ULL;
+            }
+            while (twn > 0 && tmp[twn - 1] == 0) twn--;
+            chunks[cn++] = (uint32_t)rem;
+        }
+        want = (char *)malloc((size_t)(cn * 9 + 32));
+        want[0] = '"';
+        dlen = 1 + snprintf(want + 1, 16, "%u", (unsigned int)chunks[cn - 1]);
+        for (j = cn - 2; j >= 0; j--) {
+            dlen += snprintf(want + dlen, 16, "%09u", (unsigned int)chunks[j]);
+        }
+        want[dlen++] = '"';
+        want[dlen] = 0;
+
+        /* Pack into 64-bit GMP limbs */
+        nlimbs = (int)((wn + 1) / 2);
+        for (i = 0; i < nlimbs; i++) {
+            uint64_t lo = (uint64_t)w[2 * i];
+            uint64_t hi = (2 * i + 1 < wn) ? (uint64_t)w[2 * i + 1] : 0ULL;
+            limbs[i] = lo | (hi << 32);
+        }
+        ob_init(&b, 0x74060000ULL, 1);
+        m1 = ob_mpz_gmp(&b, limbs, nlimbs, 0);
+        n1 = ob_name_str(&b, anon, "BigOddCarry137");
+        cnames[0] = n1; consts[0] = ob_ci_axiom(&b, n1, nil, ob_natlit(&b, m1), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        c1.needle = want;
+        c1.found = 0;
+        if (rc == 0) lo_stream(mpz_capture_emit, &c1);
+        tk_ok(rc == 0 && c1.found, "good-mpz-exact-odd-karatsuba-carry");
+        if (rc != 0 || !c1.found) printf("INFO\todd-karatsuba-137: rc=%d found=%d digits=%ld\n", rc, c1.found, dlen - 2);
+        lo_close();
+        ob_free(&b);
+        free(want);
+    }
+
+    /* 1d. Differential cross-check of Karatsuba lo_b1e9_mul vs slow schoolbook across 3,000
+     * random and carry-saturated operand pairs at many odd and even sizes. */
+    {
+        uint64_t rng = 0x9e3779b97f4a7c15ULL;
+        uint32_t *a = (uint32_t *)malloc(300 * sizeof(uint32_t));
+        uint32_t *bb = (uint32_t *)malloc(300 * sizeof(uint32_t));
+        uint32_t *out_k = (uint32_t *)malloc(620 * sizeof(uint32_t));
+        uint32_t *out_s = (uint32_t *)malloc(620 * sizeof(uint32_t));
+        int t, mismatches = 0;
+        int first_na = 0, first_nb = 0;
+
+        for (t = 0; t < 3000; t++) {
+            long na, nb, i, j, nk, ns;
+            int mode = t % 6;
+
+            /* Advance xorshift64* */
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            if (t < 400) {
+                /* Dense sweep of odd/even sizes around Karatsuba thresholds (25..110) */
+                na = 25 + (t % 86);
+                nb = 25 + ((t * 7 + 13) % 86);
+            } else if (t < 1000) {
+                /* Equal odd sizes (especially carry-prone Karatsuba splits) */
+                na = 25 + 2 * (t % 70);
+                nb = na;
+            } else if (t < 1600) {
+                /* Asymmetric sizes including small-x-large and unbalanced branches */
+                na = 1 + (long)(rng % 140);
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                nb = 1 + (long)(rng % 140);
+            } else if (t < 2600) {
+                /* General random odd/even sizes 0..160 */
+                na = (long)(rng % 161);
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                nb = (long)(rng % 161);
+            } else {
+                /* Larger sizes 120..260 to exercise deeper Karatsuba recursion */
+                na = 120 + (long)(rng % 141);
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                nb = 120 + (long)(rng % 141);
+            }
+
+            for (i = 0; i < na; i++) {
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                if (mode == 0) a[i] = 999999999u;
+                else if (mode == 1) a[i] = (rng & 3u) ? 999999999u : (uint32_t)(rng % 1000000000ULL);
+                else if (mode == 2) a[i] = (rng & 7u) ? 0u : 999999999u;
+                else if (mode == 3) a[i] = (uint32_t)(rng % 1000000000ULL);
+                else if (mode == 4) a[i] = (i & 1) ? 999999999u : (uint32_t)(rng % 100u);
+                else a[i] = (rng & 1u) ? 999999999u : 500000000u + (uint32_t)(rng % 500000000ULL);
+            }
+            for (i = 0; i < nb; i++) {
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                if (mode == 0) bb[i] = 999999999u;
+                else if (mode == 1) bb[i] = (rng & 3u) ? 999999999u : (uint32_t)(rng % 1000000000ULL);
+                else if (mode == 2) bb[i] = (rng & 7u) ? 0u : 999999999u;
+                else if (mode == 3) bb[i] = (uint32_t)(rng % 1000000000ULL);
+                else if (mode == 4) bb[i] = (i & 1) ? 999999999u : (uint32_t)(rng % 100u);
+                else bb[i] = (rng & 1u) ? 999999999u : 500000000u + (uint32_t)(rng % 500000000ULL);
+            }
+
+            /* Slow schoolbook base-10^9 reference */
+            for (i = 0; i < na + nb; i++) out_s[i] = 0;
+            for (i = 0; i < na; i++) {
+                uint64_t ai = (uint64_t)a[i], carry = 0;
+                for (j = 0; j < nb; j++) {
+                    uint64_t v = (uint64_t)out_s[i + j] + ai * (uint64_t)bb[j] + carry;
+                    out_s[i + j] = (uint32_t)(v % 1000000000ULL);
+                    carry = v / 1000000000ULL;
+                }
+                out_s[i + nb] = (uint32_t)carry;
+            }
+            ns = na + nb;
+            while (ns > 0 && out_s[ns - 1] == 0) ns--;
+
+            /* Karatsuba multiplier under test */
+            memset(out_k, 0xaa, (size_t)(na + nb + 4) * sizeof(uint32_t));
+            nk = lo_test_b1e9_mul(a, na, bb, nb, out_k);
+
+            if (nk != ns || (ns > 0 && memcmp(out_k, out_s, (size_t)ns * sizeof(uint32_t)) != 0)) {
+                if (mismatches == 0) { first_na = (int)na; first_nb = (int)nb; }
+                mismatches++;
+            }
+        }
+        tk_ok(mismatches == 0, "good-mpz-b1e9-mul-random-crosscheck");
+        if (mismatches > 0) {
+            printf("INFO\tb1e9-mul-crosscheck: mismatches=%d/3000 first=(na=%d,nb=%d)\n", mismatches, first_na, first_nb);
+        }
+        free(a); free(bb); free(out_k); free(out_s);
+    }
+
+    /* 1e. End-to-end random multi-limb MPZ conversion (both GMP and native) vs schoolbook */
+    {
+        uint64_t rng = 0x243f6a8885a308d3ULL;
+        uint32_t w[280], tmp[280], chunks[320];
+        uint64_t limbs[140];
+        char *want = (char *)malloc(3200);
+        int t, mismatches = 0;
+
+        for (t = 0; t < 120; t++) {
+            long wn, twn, cn = 0, dlen, i, j;
+            int use_gmp = (t & 1) == 0;
+            int rc;
+            uint64_t m1, n1, cnames[1], consts[1];
+            mpz_cap_ctx c1;
+
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            wn = 5 + (long)(rng % 256);
+            if (use_gmp && (wn & 1)) wn++; /* GMP has even 32-bit word count */
+            for (i = 0; i < wn; i++) {
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                if ((t % 4) == 0) w[i] = 0xffffffffu;
+                else if ((t % 4) == 1) w[i] = (rng & 3u) ? 0xffffffffu : (uint32_t)rng;
+                else w[i] = (uint32_t)rng;
+            }
+            w[wn - 1] |= 1u;
+
+            /* Schoolbook base-2^32 -> base-10^9 reference */
+            memcpy(tmp, w, (size_t)wn * sizeof(uint32_t));
+            twn = wn;
+            while (twn > 0) {
+                uint64_t rem = 0;
+                for (j = twn - 1; j >= 0; j--) {
+                    rem = (rem << 32) | (uint64_t)tmp[j];
+                    tmp[j] = (uint32_t)(rem / 1000000000ULL);
+                    rem = rem % 1000000000ULL;
+                }
+                while (twn > 0 && tmp[twn - 1] == 0) twn--;
+                chunks[cn++] = (uint32_t)rem;
+            }
+            want[0] = '"';
+            dlen = 1 + snprintf(want + 1, 16, "%u", (unsigned int)chunks[cn - 1]);
+            for (j = cn - 2; j >= 0; j--) {
+                dlen += snprintf(want + dlen, 16, "%09u", (unsigned int)chunks[j]);
+            }
+            want[dlen++] = '"';
+            want[dlen] = 0;
+
+            ob_init(&b, 0x74070000ULL, use_gmp ? 1 : 0);
+            if (use_gmp) {
+                int nl = (int)(wn / 2);
+                for (i = 0; i < nl; i++) limbs[i] = (uint64_t)w[2 * i] | ((uint64_t)w[2 * i + 1] << 32);
+                m1 = ob_mpz_gmp(&b, limbs, nl, 0);
+            } else {
+                m1 = ob_mpz_native(&b, w, (int)wn, 0);
+            }
+            n1 = ob_name_str(&b, anon, "RndMpz");
+            cnames[0] = n1; consts[0] = ob_ci_axiom(&b, n1, nil, ob_natlit(&b, m1), 0);
+            ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+            lo_open();
+            rc = lo_load_buffer(b.buf, b.len);
+            c1.needle = want;
+            c1.found = 0;
+            if (rc == 0) lo_stream(mpz_capture_emit, &c1);
+            if (rc != 0 || !c1.found) mismatches++;
+            lo_close();
+            ob_free(&b);
+        }
+        tk_ok(mismatches == 0, "good-mpz-words-random-crosscheck");
+        if (mismatches > 0) printf("INFO\tmpz-words-crosscheck: mismatches=%d/120\n", mismatches);
+        free(want);
+    }
+
+    /* 2. Large 10,000-limb MPZ (~192,659 digits) shared across 200 distinct Expr.lit nodes:
+     * must decode fast (non-quadratic + memoized) without hanging. */
+    {
+        uint64_t *limbs = (uint64_t *)malloc(10000 * sizeof(uint64_t));
+        uint64_t mpz_ptr, cur, nm, cnames[1], consts[1];
+        int i, rc;
+        for (i = 0; i < 10000; i++) limbs[i] = 0x123456789abcdef0ULL ^ (uint64_t)i;
+        ob_init(&b, 0x74100000ULL, 1);
+        mpz_ptr = ob_mpz_gmp(&b, limbs, 10000, 0);
+        cur = ob_natlit(&b, mpz_ptr);
+        for (i = 1; i < 200; i++) cur = ob_app(&b, cur, ob_natlit(&b, mpz_ptr));
+        nm = ob_name_str(&b, anon, "SharedHugeMpz");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, cur, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        tk_ok(rc == 0, "good-mpz-10k-limbs-200-refs-fast");
+        if (rc != 0) printf("INFO\tmpz-10k: err='%s'\n", lo_error());
+        lo_close();
+        ob_free(&b);
+        free(limbs);
+    }
+
+    /* 3. Over 200,000 decimal digits (10,390 limbs with high bits set ~ 200,173 digits) -> rejected */
+    {
+        uint64_t *limbs = (uint64_t *)malloc(10390 * sizeof(uint64_t));
+        uint64_t mpz_ptr, nm, cnames[1], consts[1];
+        int i;
+        for (i = 0; i < 10390; i++) limbs[i] = 0xffffffffffffffffULL;
+        ob_init(&b, 0x74200000ULL, 1);
+        mpz_ptr = ob_mpz_gmp(&b, limbs, 10390, 0);
+        nm = ob_name_str(&b, anon, "Over200kDigits");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_natlit(&b, mpz_ptr), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-mpz-over-200k-digits", "digit limit");
+        ob_free(&b);
+        free(limbs);
+    }
+
+    /* 4. Memoized MPZ decoded as Expr.lit (> 4096 digits) still rejected if reused in Name.num */
+    {
+        uint64_t *limbs = (uint64_t *)malloc(300 * sizeof(uint64_t));
+        uint64_t mpz_ptr, n1, n2, cnames[2], consts[2];
+        int i;
+        for (i = 0; i < 300; i++) limbs[i] = 0xffffffffffffffffULL;
+        ob_init(&b, 0x74300000ULL, 1);
+        mpz_ptr = ob_mpz_gmp(&b, limbs, 300, 0);
+        n1 = ob_name_str(&b, anon, "FirstLit");
+        n2 = ob_name_num(&b, anon, mpz_ptr);
+        cnames[0] = n1; consts[0] = ob_ci_axiom(&b, n1, nil, ob_natlit(&b, mpz_ptr), 0);
+        cnames[1] = n2; consts[1] = ob_ci_axiom(&b, n2, nil, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 2), ob_arr(&b, consts, 2)));
+        expect_bad_buf(b.buf, b.len, "bad-mpz-memo-still-checks-name-num-limit", "digit limit");
+        ob_free(&b);
+        free(limbs);
+    }
+
+    /* 5. Global MPZ conversion work budget across distinct huge MPZs */
+    {
+        uint64_t *limbs = (uint64_t *)malloc(8000 * sizeof(uint64_t));
+        uint64_t cur, nm, cnames[1], consts[1];
+        int i;
+        for (i = 0; i < 8000; i++) limbs[i] = 0xabcdef0123456789ULL;
+        ob_init(&b, 0x74400000ULL, 1);
+        cur = ob_bvar(&b, 0);
+        for (i = 0; i < 20; i++) {
+            limbs[0] = (uint64_t)(i + 1);
+            cur = ob_app(&b, cur, ob_natlit(&b, ob_mpz_gmp(&b, limbs, 8000, 0)));
+        }
+        nm = ob_name_str(&b, anon, "ManyHugeMpzs");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, cur, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-mpz-total-work-budget", "MPZ");
+        ob_free(&b);
+        free(limbs);
+    }
+
+    /* 6. Many distinct tiny wn<=4 MPZs (25,000 * 3 words = 75,000 > 65,536) must NOT hit
+     * the multi-limb Karatsuba MPZ budget, since wn<=4 uses O(1) small-word division. */
+    {
+        uint64_t limbs[2];
+        uint64_t cur, nm, cnames[1], consts[1];
+        int i, rc;
+        ob_init(&b, 0x74480000ULL, 1);
+        cur = ob_bvar(&b, 0);
+        for (i = 0; i < 25000; i++) {
+            limbs[0] = (uint64_t)(i + 1);
+            limbs[1] = 1ULL; /* 2^64 + (i + 1): 3 non-zero 32-bit words (wn = 3 <= 4) */
+            cur = ob_app(&b, cur, ob_natlit(&b, ob_mpz_gmp(&b, limbs, 2, 0)));
+        }
+        nm = ob_name_str(&b, anon, "ManySmallMpzs");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, cur, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        tk_ok(rc == 0, "good-mpz-many-small-wn-le4-not-budgeted");
+        if (rc != 0) printf("INFO\tmany-small-mpz: err='%s'\n", lo_error());
+        lo_close();
+        ob_free(&b);
+    }
+}
+
+static void test_list_and_rules_caps(void) {
+    ob_t b;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0), l0 = ob_scalar(0);
+
+    /* 1. 2,000 distinct cons heads sharing one 5,000-element List Level tail (10M ints > 8M cap) */
+    {
+        uint64_t tail = nil, cur, nm, c_nm, lv_i, cnames[1], consts[1];
+        int i;
+        ob_init(&b, 0x75000000ULL, 1);
+        for (i = 0; i < 5000; i++) {
+            char nb[32];
+            snprintf(nb, sizeof nb, "u%d", i);
+            tail = ob_cons(&b, ob_lparam(&b, ob_name_str(&b, anon, nb)), tail);
+        }
+        c_nm = ob_name_str(&b, anon, "C");
+        cur = ob_bvar(&b, 0);
+        for (i = 0; i < 2000; i++) {
+            char nb[32];
+            uint64_t head_list;
+            snprintf(nb, sizeof nb, "h%d", i);
+            lv_i = ob_lparam(&b, ob_name_str(&b, anon, nb));
+            head_list = ob_cons(&b, lv_i, tail);
+            cur = ob_app(&b, cur, ob_const(&b, c_nm, head_list));
+        }
+        nm = ob_name_str(&b, anon, "ListTailBomb");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, cur, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-shared-list-tail-exceeds-cap", "list elements");
+        ob_free(&b);
+    }
+
+    /* 1b. K=15,000 distinct cons heads with IDENTICAL head element sharing one L=50,000 tail:
+     * lo_intern_list deduplicates all K lists to one entry (lo_ibn = 50,001), so only the
+     * step budget on memoized tail hits prevents O(K*L) = 750M copies/hashes/memcmps. */
+    {
+        uint64_t tail = nil, cur, nm, c_nm, cnames[1], consts[1];
+        int i;
+        ob_init(&b, 0x75080000ULL, 1);
+        for (i = 0; i < 50000; i++) {
+            tail = ob_cons(&b, l0, tail);
+        }
+        c_nm = ob_name_str(&b, anon, "C");
+        cur = ob_bvar(&b, 0);
+        for (i = 0; i < 15000; i++) {
+            uint64_t head_list = ob_cons(&b, l0, tail);
+            cur = ob_app(&b, cur, ob_const(&b, c_nm, head_list));
+        }
+        nm = ob_name_str(&b, anon, "SameHeadListBomb");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, cur, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-shared-list-same-head-tail-step-budget", "list decode steps");
+        ob_free(&b);
+    }
+
+    /* 2. 500 RecursorVal constants with distinct cons heads sharing one 5,000-element rules tail (2.5M > 2M cap) */
+    {
+        uint64_t tail = nil, rhs, cn_ctor, ind_nm, all_ind, e_prop;
+        uint64_t *cnames = (uint64_t *)malloc(500 * sizeof(uint64_t));
+        uint64_t *consts = (uint64_t *)malloc(500 * sizeof(uint64_t));
+        int i;
+        ob_init(&b, 0x75100000ULL, 1);
+        e_prop = ob_sort(&b, l0);
+        rhs = ob_bvar(&b, 0);
+        cn_ctor = ob_name_str(&b, anon, "Mk");
+        ind_nm = ob_name_str(&b, anon, "Ind");
+        all_ind = ob_cons(&b, ind_nm, nil);
+        for (i = 0; i < 5000; i++) {
+            tail = ob_cons(&b, ob_rec_rule(&b, cn_ctor, 0, rhs), tail);
+        }
+        for (i = 0; i < 500; i++) {
+            char nb[32];
+            uint64_t rnm, rlist;
+            snprintf(nb, sizeof nb, "RecT%d", i);
+            rnm = ob_name_str(&b, anon, nb);
+            rlist = ob_cons(&b, ob_rec_rule(&b, cn_ctor, i, rhs), tail);
+            cnames[i] = rnm;
+            consts[i] = ob_ci_rec(&b, rnm, nil, e_prop, all_ind, 0, 0, 1, 1, rlist, 0, 0);
+        }
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 500), ob_arr(&b, consts, 500)));
+        expect_bad_buf(b.buf, b.len, "bad-shared-rec-rules-tail-exceeds-cap", "recursor rules");
+        ob_free(&b);
+        free(cnames);
+        free(consts);
+    }
+
+    /* 3. 500 RecursorVal constants sharing the EXACT SAME 5,000-element rules list pointer:
+     * memoized to O(1) per reuse (only 5,000 lo_rules entries total, well under cap) */
+    {
+        uint64_t shared = nil, rhs, cn_ctor, ind_nm, all_ind, e_prop;
+        uint64_t *cnames = (uint64_t *)malloc(500 * sizeof(uint64_t));
+        uint64_t *consts = (uint64_t *)malloc(500 * sizeof(uint64_t));
+        int i, rc;
+        ob_init(&b, 0x75200000ULL, 1);
+        e_prop = ob_sort(&b, l0);
+        rhs = ob_bvar(&b, 0);
+        cn_ctor = ob_name_str(&b, anon, "Mk");
+        ind_nm = ob_name_str(&b, anon, "Ind");
+        all_ind = ob_cons(&b, ind_nm, nil);
+        for (i = 0; i < 5000; i++) {
+            shared = ob_cons(&b, ob_rec_rule(&b, cn_ctor, 0, rhs), shared);
+        }
+        for (i = 0; i < 500; i++) {
+            char nb[32];
+            uint64_t rnm;
+            snprintf(nb, sizeof nb, "RecS%d", i);
+            rnm = ob_name_str(&b, anon, nb);
+            cnames[i] = rnm;
+            consts[i] = ob_ci_rec(&b, rnm, nil, e_prop, all_ind, 0, 0, 1, 1, shared, 0, 0);
+        }
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 500), ob_arr(&b, consts, 500)));
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        tk_ok(rc == 0, "good-shared-rec-rules-ptr-memoized");
+        if (rc != 0) printf("INFO\tshared-rec-rules: err='%s'\n", lo_error());
+        lo_close();
+        ob_free(&b);
+        free(cnames);
+        free(consts);
+    }
+
+    /* 4. Cyclic RecursorVal.rules list */
+    {
+        uint64_t cn_ctor, ind_nm, all_ind, rnm, rlist, cnames[1], consts[1];
+        long loff;
+        ob_init(&b, 0x75300000ULL, 1);
+        cn_ctor = ob_name_str(&b, anon, "Mk");
+        ind_nm = ob_name_str(&b, anon, "Ind");
+        all_ind = ob_cons(&b, ind_nm, nil);
+        rlist = ob_cons(&b, ob_rec_rule(&b, cn_ctor, 0, ob_bvar(&b, 0)), nil);
+        loff = (long)(rlist - 0x75300000ULL);
+        ob_w64(b.buf + loff + 16, rlist); /* tail = self */
+        rnm = ob_name_str(&b, anon, "CycRecRules");
+        cnames[0] = rnm;
+        consts[0] = ob_ci_rec(&b, rnm, nil, ob_sort(&b, l0), all_ind, 0, 0, 1, 1, rlist, 0, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-cyclic-rec-rules", "cyclic reference in RecursorVal.rules");
+        ob_free(&b);
+    }
+}
+
+static void test_ind_all_duplicates(void) {
+    ob_t b;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0), l0 = ob_scalar(0);
+
+    /* 1. Duplicate name in InductiveVal.all (2,000 repeats of T with 100 ctors) */
+    {
+        uint64_t n_T, e_prop, ctors = nil, all_dup = nil;
+        uint64_t cnames[101], consts[101];
+        int i;
+        ob_init(&b, 0x76000000ULL, 1);
+        e_prop = ob_sort(&b, l0);
+        n_T = ob_name_str(&b, anon, "DupInd");
+        for (i = 0; i < 100; i++) {
+            char nb[32];
+            uint64_t cnm;
+            snprintf(nb, sizeof nb, "c%d", i);
+            cnm = ob_name_str(&b, n_T, nb);
+            ctors = ob_cons(&b, cnm, ctors);
+            cnames[i + 1] = cnm;
+            consts[i + 1] = ob_ci_ctor(&b, cnm, nil, ob_const(&b, n_T, nil), n_T, i, 0, 0, 0);
+        }
+        for (i = 0; i < 2000; i++) all_dup = ob_cons(&b, n_T, all_dup);
+        cnames[0] = n_T;
+        consts[0] = ob_ci_ind(&b, n_T, nil, e_prop, 0, 0, all_dup, ctors, 0, 0, 0, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 101), ob_arr(&b, consts, 101)));
+        expect_bad_buf(b.buf, b.len, "bad-ind-all-duplicate", "duplicate name in InductiveVal.all");
+        ob_free(&b);
+    }
+
+    /* 2. Duplicate name in InductiveVal.ctors */
+    {
+        uint64_t n_T, n_c, e_prop, ctors, all_l, cnames[2], consts[2];
+        ob_init(&b, 0x76100000ULL, 1);
+        e_prop = ob_sort(&b, l0);
+        n_T = ob_name_str(&b, anon, "DupCtorInd");
+        n_c = ob_name_str(&b, n_T, "mk");
+        all_l = ob_cons(&b, n_T, nil);
+        ctors = ob_cons(&b, n_c, ob_cons(&b, n_c, nil));
+        cnames[0] = n_T; consts[0] = ob_ci_ind(&b, n_T, nil, e_prop, 0, 0, all_l, ctors, 0, 0, 0, 0);
+        cnames[1] = n_c; consts[1] = ob_ci_ctor(&b, n_c, nil, ob_const(&b, n_T, nil), n_T, 0, 0, 0, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 2), ob_arr(&b, consts, 2)));
+        expect_bad_buf(b.buf, b.len, "bad-ind-ctors-duplicate", "duplicate name in InductiveVal.ctors");
+        ob_free(&b);
+    }
+
+    /* 3. Mutual inductive group size exceeding cap (4,100 distinct names > 4,096) */
+    {
+        uint64_t n_T, e_prop, all_big = nil, cnames[1], consts[1];
+        int i;
+        ob_init(&b, 0x76200000ULL, 1);
+        e_prop = ob_sort(&b, l0);
+        n_T = ob_name_str(&b, anon, "HugeGrp0");
+        all_big = ob_cons(&b, n_T, nil);
+        for (i = 1; i < 4100; i++) {
+            char nb[32];
+            snprintf(nb, sizeof nb, "HugeGrp%d", i);
+            all_big = ob_cons(&b, ob_name_str(&b, anon, nb), all_big);
+        }
+        cnames[0] = n_T;
+        consts[0] = ob_ci_ind(&b, n_T, nil, e_prop, 0, 0, all_big, nil, 0, 0, 0, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-ind-all-over-group-limit", "mutual group");
+        ob_free(&b);
+    }
+
+    /* 4. Duplicate name in RecursorVal.all */
+    {
+        uint64_t n_T, n_R, e_prop, all_dup, cnames[1], consts[1];
+        ob_init(&b, 0x76300000ULL, 1);
+        e_prop = ob_sort(&b, l0);
+        n_T = ob_name_str(&b, anon, "RecDupInd");
+        n_R = ob_name_str(&b, n_T, "rec");
+        all_dup = ob_cons(&b, n_T, ob_cons(&b, n_T, nil));
+        cnames[0] = n_R;
+        consts[0] = ob_ci_rec(&b, n_R, nil, e_prop, all_dup, 0, 0, 1, 0, nil, 0, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-rec-all-duplicate", "duplicate name in RecursorVal.all");
+        ob_free(&b);
+    }
+}
+
+static void test_expr_memo_depth(void) {
+    ob_t b;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0);
+
+    /* 1. Single Expr app(chain1_50k, chain2_50k_to_chain1): actual depth 100,001 > 65,536 */
+    {
+        uint64_t leaf, c1, c2, top, nm, cnames[1], consts[1];
+        int i;
+        ob_init(&b, 0x77000000ULL, 1);
+        leaf = ob_bvar(&b, 0);
+        c1 = leaf;
+        for (i = 0; i < 50000; i++) c1 = ob_app(&b, c1, leaf);
+        c2 = c1;
+        for (i = 0; i < 50000; i++) c2 = ob_app(&b, c2, leaf);
+        top = ob_app(&b, c1, c2);
+        nm = ob_name_str(&b, anon, "BypassDepth");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, top, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-deep-expr-memo-bypass", "maximum recursion depth");
+        ob_free(&b);
+    }
+
+    /* 2. Two constants in same module: C1 has depth 50k, C2 adds 50k on top of C1 */
+    {
+        uint64_t leaf, c1, c2, n1, n2, cnames[2], consts[2];
+        int i;
+        ob_init(&b, 0x77100000ULL, 1);
+        leaf = ob_bvar(&b, 0);
+        c1 = leaf;
+        for (i = 0; i < 50000; i++) c1 = ob_app(&b, c1, leaf);
+        c2 = c1;
+        for (i = 0; i < 50000; i++) c2 = ob_app(&b, c2, leaf);
+        n1 = ob_name_str(&b, anon, "DepthPart1");
+        n2 = ob_name_str(&b, anon, "DepthPart2");
+        cnames[0] = n1; consts[0] = ob_ci_axiom(&b, n1, nil, c1, 0);
+        cnames[1] = n2; consts[1] = ob_ci_axiom(&b, n2, nil, c2, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 2), ob_arr(&b, consts, 2)));
+        expect_bad_buf(b.buf, b.len, "bad-deep-expr-two-consts-memo-bypass", "maximum recursion depth");
+        ob_free(&b);
+    }
+
+    /* 3. Memoized subtree staying under limit (20k + 20k = 40,002 <= 65,536) succeeds */
+    {
+        uint64_t leaf, c1, c2, top, nm, cnames[1], consts[1];
+        int i, rc;
+        ob_init(&b, 0x77200000ULL, 1);
+        leaf = ob_bvar(&b, 0);
+        c1 = leaf;
+        for (i = 0; i < 20000; i++) c1 = ob_app(&b, c1, leaf);
+        c2 = c1;
+        for (i = 0; i < 20000; i++) c2 = ob_app(&b, c2, leaf);
+        top = ob_app(&b, c1, c2);
+        nm = ob_name_str(&b, anon, "OkMemoDepth");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, top, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        tk_ok(rc == 0, "good-expr-memo-depth-under-limit");
+        if (rc != 0) printf("INFO\tok-memo-depth: err='%s'\n", lo_error());
+        lo_close();
+        ob_free(&b);
+    }
+}
+
+static void test_shared_string_memo(void) {
+    ob_t b;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0);
+
+    /* 1. One 4 MB string referenced by 500 distinct Expr.lit(strVal) nodes */
+    {
+        long slen = 4 * 1024 * 1024;
+        char *big = (char *)malloc((size_t)(slen + 1));
+        uint64_t sptr, cur, nm, cnames[1], consts[1];
+        int i, rc;
+        memset(big, 'A', (size_t)slen);
+        big[slen] = 0;
+        ob_init(&b, 0x78000000ULL, 1);
+        sptr = ob_str(&b, big);
+        free(big);
+        cur = ob_strlit(&b, sptr);
+        for (i = 1; i < 500; i++) cur = ob_app(&b, cur, ob_strlit(&b, sptr));
+        nm = ob_name_str(&b, anon, "SharedBigStr");
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, cur, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        lo_open();
+        rc = lo_load_buffer(b.buf, b.len);
+        tk_ok(rc == 0, "good-shared-4mb-string-500-refs-fast");
+        if (rc != 0) printf("INFO\tshared-big-str: err='%s'\n", lo_error());
+        lo_close();
+        ob_free(&b);
+    }
+
+    /* 2. Memoized string (> 10,000 bytes) decoded in Expr.lit still rejected if reused in Name.str */
+    {
+        long slen = 12000;
+        char *big = (char *)malloc((size_t)(slen + 1));
+        uint64_t sptr, n1, n2, cnames[2], consts[2];
+        memset(big, 'B', (size_t)slen);
+        big[slen] = 0;
+        ob_init(&b, 0x78500000ULL, 1);
+        sptr = ob_str(&b, big);
+        free(big);
+        n1 = ob_name_str(&b, anon, "StrLitFirst");
+        {
+            uint64_t o[2]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+            o[0] = anon; o[1] = sptr;
+            n2 = ob_ctor(&b, 1, o, 2, sc, 8);
+        }
+        cnames[0] = n1; consts[0] = ob_ci_axiom(&b, n1, nil, ob_strlit(&b, sptr), 0);
+        cnames[1] = n2; consts[1] = ob_ci_axiom(&b, n2, nil, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 2), ob_arr(&b, consts, 2)));
+        expect_bad_buf(b.buf, b.len, "bad-string-memo-still-checks-name-limit", "length limit");
+        ob_free(&b);
+    }
+}
+
+#ifdef __linux__
+static long test_rss_kb(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    long sz = 0, rss = 0;
+    if (!f) return -1;
+    if (fscanf(f, "%ld %ld", &sz, &rss) != 2) { fclose(f); return -1; }
+    fclose(f);
+    return rss * 4; /* 4 KiB pages on x86_64/arm64 Linux */
+}
+#endif
+
+static void test_validate_region_no_leak(void) {
+    char dir[512], pbad[600];
+    unsigned char *raw;
+    long raw_len = 1024 * 1024;
+    int i, ok = 1;
+#ifdef __linux__
+    long rss0, rss1;
+#endif
+
+    if (sy_mkdtemp(sy_tmpdir(), "lean-leak-", dir, (int)sizeof dir) != 0) {
+        tk_ok(0, "leak-mkdtemp");
+        return;
+    }
+    snprintf(pbad, sizeof pbad, "%s/BadBig.olean", dir);
+    raw = (unsigned char *)calloc(1, (size_t)raw_len);
+    memcpy(raw, "XXXXX", 5); /* fails header magic immediately */
+    write_bin(pbad, raw, raw_len);
+    free(raw);
+
+    /* Warm up once */
+    lo_open();
+    if (lo_load_file(pbad) == 0) ok = 0;
+    lo_close();
+
+#ifdef __linux__
+    rss0 = test_rss_kb();
+#endif
+    for (i = 0; i < 64; i++) {
+        lo_open();
+        if (lo_load_file(pbad) == 0) ok = 0;
+        lo_close();
+    }
+#ifdef __linux__
+    rss1 = test_rss_kb();
+    if (rss0 > 0 && rss1 > 0 && rss1 - rss0 > 16384) {
+        ok = 0;
+        printf("INFO\tvalidate-region-leak: rss grew from %ld KiB to %ld KiB (+%ld KiB)\n", rss0, rss1, rss1 - rss0);
+    }
+#endif
+    tk_ok(ok, "good-validate-region-error-no-leak");
+
+    sy_unlink(pbad);
+    sy_rmdir(dir);
+}
+
+static void test_schema_and_header_strictness(void) {
+    ob_t b;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0);
+    long off;
+
+    /* 1. LO_TAG_ARRAY with other = 0x80 (bit 7 set) -> rejected */
+    ob_init(&b, 0x79000000ULL, 1);
+    off = ob_alloc(&b, 24);
+    ob_hdr(&b, off, 0, 0x80, 246);
+    ob_w64(b.buf + off + 8, 0); ob_w64(b.buf + off + 16, 0);
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-array-other-bit7", "array header");
+    ob_free(&b);
+
+    /* 2. LO_TAG_STRING with other = 0x80 (bit 7 set) -> rejected */
+    ob_init(&b, 0x79100000ULL, 1);
+    off = ob_alloc(&b, 40);
+    ob_hdr(&b, off, 0, 0x80, 249);
+    ob_w64(b.buf + off + 8, 4); ob_w64(b.buf + off + 16, 4); ob_w64(b.buf + off + 24, 3);
+    memcpy(b.buf + off + 32, "abc", 4);
+    ob_finish(&b, ob_ptr(&b, off));
+    expect_bad_buf(b.buf, b.len, "bad-string-other-bit7", "string header");
+    ob_free(&b);
+
+    /* 3. LO_TAG_STRING with sulen != UTF-8 codepoint count -> rejected */
+    {
+        uint64_t sptr, nm, cnames[1], consts[1];
+        ob_init(&b, 0x79200000ULL, 1);
+        off = ob_alloc(&b, 40);
+        ob_hdr(&b, off, 0, 0, 249);
+        ob_w64(b.buf + off + 8, 4); ob_w64(b.buf + off + 16, 4); ob_w64(b.buf + off + 24, 2); /* wrong sulen! */
+        memcpy(b.buf + off + 32, "abc", 4);
+        sptr = ob_ptr(&b, off);
+        {
+            uint64_t o[2]; unsigned char sc[8]; memset(sc, 0, sizeof sc);
+            o[0] = anon; o[1] = sptr;
+            nm = ob_ctor(&b, 1, o, 2, sc, 8);
+        }
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-string-sulen-mismatch", "codepoint");
+        ob_free(&b);
+    }
+
+    /* 4. Trailing non-NUL padding after "4.37.1\0" produces clear message */
+    {
+        build_min_valid(&b, 0x79300000ULL);
+        b.buf[20] = 'Z';
+        expect_bad_buf(b.buf, b.len, "bad-lean-ver-trailing-distinct-msg", "non-NUL padding");
+        ob_free(&b);
+    }
+
+    /* 5. Non-standard QuotVal name -> rejected */
+    {
+        uint64_t nm, cnames[1], consts[1];
+        ob_init(&b, 0x79400000ULL, 1);
+        nm = ob_name_str(&b, anon, "FakeQuot");
+        cnames[0] = nm; consts[0] = ob_ci_quot(&b, nm, nil, ob_sort(&b, ob_scalar(0)), 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-nonstandard-quot-name", "non-standard QuotVal");
+        ob_free(&b);
+    }
+}
+
+static void test_coverage_gaps(void) {
+    ob_t b;
+    uint64_t anon = ob_scalar(0), nil = ob_scalar(0), l0 = ob_scalar(0);
+    long off;
+
+    /* 1. Trailer with nlibs > 0 (relocation library entry) -> refused */
+    {
+        ob_t base;
+        unsigned char *m;
+        long dlen;
+        build_min_valid(&base, 0x7a000000ULL);
+        dlen = base.len - 8; /* up to trailer start */
+        m = (unsigned char *)calloc(1, (size_t)(dlen + 32));
+        memcpy(m, base.buf, (size_t)dlen);
+        ob_w32(m + dlen, 0);      /* nclos = 0 */
+        ob_w32(m + dlen + 4, 1);  /* nlibs = 1 */
+        ob_w64(m + dlen + 8, 0);  /* lib sym_off */
+        ob_w32(m + dlen + 16, 3); /* idlen = 3 */
+        memcpy(m + dlen + 20, "foo", 3);
+        expect_bad_buf(m, dlen + 23, "bad-trailer-nlibs-nonzero", "closures");
+        free(m);
+        ob_free(&base);
+    }
+
+    /* 2. Tags 244 (Promise), 251 (Thunk), 252 (Task null & non-null m_imp), 253 (Ref) */
+    {
+        /* Valid Task (null m_imp) passes Pass 1/2 and fails cleanly at ModuleData decode */
+        ob_init(&b, 0x7a100000ULL, 1);
+        off = ob_alloc(&b, 24);
+        ob_hdr(&b, off, 24, 0, 252);
+        ob_w64(b.buf + off + 8, ob_scalar(0));
+        ob_w64(b.buf + off + 16, 0);
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "edge-tag-task-null-imp", "expected constructor");
+        ob_free(&b);
+
+        /* Task with non-null m_imp -> refused in Pass 1 */
+        ob_init(&b, 0x7a110000ULL, 1);
+        off = ob_alloc(&b, 24);
+        ob_hdr(&b, off, 24, 0, 252);
+        ob_w64(b.buf + off + 8, ob_scalar(0));
+        ob_w64(b.buf + off + 16, 1);
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "bad-tag-task-nonnull-imp", "non-null implementation");
+        ob_free(&b);
+
+        /* Promise (244), Thunk (251), Ref (253) with wrong cs_sz -> refused in Pass 1 */
+        ob_init(&b, 0x7a120000ULL, 1);
+        off = ob_alloc(&b, 24);
+        ob_hdr(&b, off, 24, 0, 244);
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "bad-tag-promise-size", "ref/promise");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a130000ULL, 1);
+        off = ob_alloc(&b, 16);
+        ob_hdr(&b, off, 16, 0, 251);
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "bad-tag-thunk-size", "thunk");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a140000ULL, 1);
+        off = ob_alloc(&b, 24);
+        ob_hdr(&b, off, 24, 0, 253);
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "bad-tag-ref-size", "ref/promise");
+        ob_free(&b);
+    }
+
+    /* 3. MPZ edge cases: mp_size = INT32_MIN, mp_alloc != |mp_size|, cs_sz mismatch, native m_sign > 1 */
+    {
+        ob_init(&b, 0x7a200000ULL, 1);
+        off = ob_alloc(&b, 24);
+        ob_hdr(&b, off, 24, 0, 250);
+        ob_w32(b.buf + off + 8, 0); ob_w32(b.buf + off + 12, 0x80000000u);
+        ob_w64(b.buf + off + 16, ob_ptr(&b, off + 24));
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "bad-mpz-int32-min", "invalid GMP MPZ size");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a210000ULL, 1);
+        off = ob_alloc(&b, 32);
+        ob_hdr(&b, off, 32, 0, 250);
+        ob_w32(b.buf + off + 8, 2); ob_w32(b.buf + off + 12, 1);
+        ob_w64(b.buf + off + 16, ob_ptr(&b, off + 24));
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "bad-mpz-alloc-mismatch", "limb count");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a220000ULL, 1);
+        off = ob_alloc(&b, 32);
+        ob_hdr(&b, off, 40, 0, 250); /* wrong cs_sz */
+        ob_w32(b.buf + off + 8, 1); ob_w32(b.buf + off + 12, 1);
+        ob_w64(b.buf + off + 16, ob_ptr(&b, off + 24));
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "bad-mpz-cssz-mismatch", "header size mismatch");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a230000ULL, 0);
+        off = ob_alloc(&b, 40);
+        ob_hdr(&b, off, 36, 0, 250);
+        b.buf[off + 8] = 2; /* invalid m_sign > 1 */
+        ob_w64(b.buf + off + 16, 1);
+        ob_w64(b.buf + off + 24, ob_ptr(&b, off + 32));
+        ob_finish(&b, ob_ptr(&b, off));
+        expect_bad_buf(b.buf, b.len, "bad-native-mpz-sign-2", "invalid or oversized native MPZ");
+        ob_free(&b);
+    }
+
+    /* 4. Schema edge cases: Expr.mvar, invalid BinderInfo, invalid DefinitionSafety, invalid QuotKind, invalid ReducibilityHints */
+    {
+        uint64_t o[1], ex, nm, cnames[1], consts[1];
+        unsigned char sc[8]; memset(sc, 0, sizeof sc);
+        ob_init(&b, 0x7a300000ULL, 1);
+        nm = ob_name_str(&b, anon, "HasMVar");
+        o[0] = nm;
+        ex = ob_ctor(&b, 2, o, 1, sc, 8); /* Expr.mvar */
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ex, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-expr-mvar", "metavariable");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a310000ULL, 1);
+        nm = ob_name_str(&b, anon, "BadBI");
+        ex = ob_lam(&b, anon, ob_sort(&b, l0), ob_bvar(&b, 0), 4); /* BinderInfo 4 > 3 */
+        cnames[0] = nm; consts[0] = ob_ci_axiom(&b, nm, nil, ex, 0);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-binder-info", "BinderInfo");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a320000ULL, 1);
+        nm = ob_name_str(&b, anon, "BadSafety");
+        cnames[0] = nm; consts[0] = ob_ci_def(&b, nm, nil, ob_sort(&b, l0), ob_sort(&b, l0), ob_scalar(0), 3, ob_cons(&b, nm, nil));
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-def-safety", "DefinitionSafety");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a330000ULL, 1);
+        nm = ob_name_str(&b, anon, "Quot");
+        cnames[0] = nm; consts[0] = ob_ci_quot(&b, nm, nil, ob_sort(&b, l0), 4);
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-quot-kind", "QuotKind");
+        ob_free(&b);
+
+        ob_init(&b, 0x7a340000ULL, 1);
+        nm = ob_name_str(&b, anon, "BadHints");
+        cnames[0] = nm; consts[0] = ob_ci_def(&b, nm, nil, ob_sort(&b, l0), ob_sort(&b, l0), ob_scalar(2), 1, ob_cons(&b, nm, nil));
+        ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, (const uint64_t *)0, 0), ob_arr(&b, cnames, 1), ob_arr(&b, consts, 1)));
+        expect_bad_buf(b.buf, b.len, "bad-reducibility-hints", "ReducibilityHints");
+        ob_free(&b);
+    }
+
+    /* 5. Path traversal and malformed module names in imports (.., ., /, \, empty, numeric) */
+    {
+        static const char *const bad_segs[5] = { "..", ".", "a/b", "a\\b", "" };
+        static const char *const labels[5] = {
+            "bad-import-dotdot", "bad-import-dot", "bad-import-slash", "bad-import-backslash", "bad-import-empty-seg"
+        };
+        int i;
+        for (i = 0; i < 5; i++) {
+            uint64_t empty, imps[1];
+            ob_init(&b, 0x7a400000ULL + (uint64_t)i * 0x10000ULL, 1);
+            empty = ob_arr(&b, (const uint64_t *)0, 0);
+            imps[0] = ob_import(&b, ob_name_str(&b, anon, bad_segs[i]));
+            ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, imps, 1), empty, empty));
+            expect_bad_buf(b.buf, b.len, labels[i], "module name");
+            ob_free(&b);
+        }
+        /* Numeric module name in import */
+        {
+            uint64_t empty, imps[1];
+            ob_init(&b, 0x7a460000ULL, 1);
+            empty = ob_arr(&b, (const uint64_t *)0, 0);
+            imps[0] = ob_import(&b, ob_name_num(&b, anon, ob_scalar(42)));
+            ob_finish(&b, ob_moddata(&b, 0, ob_arr(&b, imps, 1), empty, empty));
+            expect_bad_buf(b.buf, b.len, "bad-import-numeric-mod", "numeric module name");
+            ob_free(&b);
+        }
+    }
+
+    /* 6. Multi-directory search path precedence: first directory shadows second */
+    {
+        char base[512], d1[600], d2[600], p1[700], p2[700], pmain[700];
+        ob_t m1, m2, mmain;
+        uint64_t cn[1], cv[1], imps[1], empty;
+        int rc1, rc2;
+        if (sy_mkdtemp(sy_tmpdir(), "lean-prec-", base, (int)sizeof base) == 0) {
+            snprintf(d1, sizeof d1, "%s/first", base);
+            snprintf(d2, sizeof d2, "%s/second", base);
+            sy_mkdir(d1, 0700); sy_mkdir(d2, 0700);
+            snprintf(p1, sizeof p1, "%s/Target.olean", d1);
+            snprintf(p2, sizeof p2, "%s/Target.olean", d2);
+            snprintf(pmain, sizeof pmain, "%s/Main.olean", base);
+
+            /* first/Target.olean defines FirstAx */
+            ob_init(&m1, 0x7a500000ULL, 1);
+            cn[0] = ob_name_str(&m1, anon, "FirstAx");
+            cv[0] = ob_ci_axiom(&m1, cn[0], nil, ob_sort(&m1, l0), 0);
+            ob_finish(&m1, ob_moddata(&m1, 0, ob_arr(&m1, (const uint64_t *)0, 0), ob_arr(&m1, cn, 1), ob_arr(&m1, cv, 1)));
+            write_bin(p1, m1.buf, m1.len);
+
+            /* second/Target.olean defines SecondAx */
+            ob_init(&m2, 0x7a510000ULL, 1);
+            cn[0] = ob_name_str(&m2, anon, "SecondAx");
+            cv[0] = ob_ci_axiom(&m2, cn[0], nil, ob_sort(&m2, l0), 0);
+            ob_finish(&m2, ob_moddata(&m2, 0, ob_arr(&m2, (const uint64_t *)0, 0), ob_arr(&m2, cn, 1), ob_arr(&m2, cv, 1)));
+            write_bin(p2, m2.buf, m2.len);
+
+            /* Main.olean imports Target */
+            ob_init(&mmain, 0x7a520000ULL, 1);
+            empty = ob_arr(&mmain, (const uint64_t *)0, 0);
+            imps[0] = ob_import(&mmain, ob_name_str(&mmain, anon, "Target"));
+            ob_finish(&mmain, ob_moddata(&mmain, 0, ob_arr(&mmain, imps, 1), empty, empty));
+            write_bin(pmain, mmain.buf, mmain.len);
+
+            lo_open(); lk_open(0, 1);
+            lo_add_search_path(d1);
+            lo_add_search_path(d2);
+            rc1 = lo_load_file(pmain);
+            rc2 = (rc1 == 0) ? lo_stream(emit_to_kernel, (void *)0) : -1;
+            tk_ok(rc1 == 0 && rc2 == 0 && lk_kind("FirstAx") != 0 && lk_kind("SecondAx") == 0, "good-search-path-precedence");
+            lk_close(); lo_close();
+
+            ob_free(&m1); ob_free(&m2); ob_free(&mmain);
+            sy_unlink(p1); sy_unlink(p2); sy_unlink(pmain);
+            sy_rmdir(d1); sy_rmdir(d2); sy_rmdir(base);
+        }
+    }
+}
+
+int main(void) {
+    tk_begin("lean-olean.");
+    test_good_cases();
+    test_header_and_trailer_errors();
+    test_object_and_pointer_errors();
+    test_cycles_and_deep_recursion();
+    test_disk_imports_and_cycles();
+    test_search_path_confinement();
+    test_symlink_containment();
+    test_mpz_scaling_and_bounds();
+    test_list_and_rules_caps();
+    test_ind_all_duplicates();
+    test_expr_memo_depth();
+    test_shared_string_memo();
+    test_validate_region_no_leak();
+    test_schema_and_header_strictness();
+    test_coverage_gaps();
+    return tk_end("LEAN_OLEAN", (const char *)0);
+}
