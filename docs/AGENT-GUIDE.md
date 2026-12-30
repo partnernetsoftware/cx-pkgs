@@ -89,7 +89,7 @@ Depend downward only. Prefer std, then a pkg, then your own module.
 | `cx pkg fetch\|check\|update [DIR]` | `cx.toml` workspace commands; refuses without `./cx.toml` |
 
 Targets for `-b`: `lnx/x86_64`, `lnx/arm64`, `osx/x86_64`, `osx/arm64`, `win/x86_64`,
-`win/arm64` (exactly these spellings; `linux-x86_64` or `win` exit 2). Default is the host.
+`win/arm64` (exactly these spellings; `linux-x86_64` or `win` exit 2). Default is the host; on arm64 Windows it is `win/x86_64` (run under emulation): name `-b win/arm64` there.
 
 Run options: `--check` adds heap checks (use-after-free, double free -> exit 120), `-D NAME=V`, `-I DIR`.
 `-c`, `-S` and `-include` are refused; `-O*`, `-g`, `-W*`, `-std=c99` are accepted and ignored.
