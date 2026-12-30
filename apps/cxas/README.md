@@ -15,6 +15,7 @@ cxas -a x86_64|arm64 [--base ADDR] [-o OUT] FILE
   file, 2 usage.
 - Nothing is guessed: a mnemonic or operand shape that is not covered is an error. Coverage is
   listed in `pkgs/asm/README.md`.
-- No labels, directives or sections yet: this is the instruction encoder as a program.
+- Arm64 `name:` labels on their own line are accepted as `adr`/`adrp` address operands. Other
+  directives and sections are not supported: this is the instruction encoder as a program.
 
 Test: `cx apps/cxas/tests/check-cxas.cx --`.
