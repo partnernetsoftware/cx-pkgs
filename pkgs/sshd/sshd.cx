@@ -37,6 +37,7 @@
 #pragma cx use crypto.b64
 #pragma cx use crypto.sha256
 #pragma cx use proxy.ssh
+#pragma cx use sshd.pass
 #pragma cx use sshd.sftp
 
 #if defined(_WIN32)
@@ -84,6 +85,14 @@ typedef struct {
     long rekey_bytes;            /* bytes between key exchanges, 0 = 1 GiB (tests use small values) */
     char fwd_rules[512];         /* port forwarding (direct-tcpip) to these targets only: "ADDR:PORT,ADDR:LOW-HIGH,*:PORT"; "" = none (default) */
     long fwd_connect_ms;         /* a forwarded connection that is not made in this time is closed (default 10000) */
+    char pass_from[512];         /* CIDR[,CIDR...] allowed to use password/keyboard-interactive; "" = off (default) */
+    char passhash_path[512];     /* salted scrypt hash file (re-read per connection); required when pass_from is set */
+    int pass_max_tries;          /* failed password attempts per connection before disconnect (0 = 3) */
+    long pass_fail_delay_ms;     /* non-blocking delay after each failed password attempt (0 = 1000 ms) */
+    int pass_rate_max;           /* failed password attempts from one source in window before block (0 = 10) */
+    long pass_rate_window_ms;    /* per-source failure window (0 = 300000 ms) */
+    long pass_rate_block_ms;     /* per-source lockout duration (0 = 300000 ms) */
+    int pass_min_log2n;          /* minimum scrypt log2(N) accepted (0 = 14) */
     int verbose;                 /* lines on stderr: 0 none, 1 connections, logins, commands and transfers, 2 also every
                                     file operation and forward, 3 also the loop's own steps. Command lines and paths
                                     are written as given; keys, passwords and file contents never. */
@@ -157,6 +166,11 @@ typedef struct {
     unsigned no;                 /* numbered in the order accepted: ties log lines together */
     char from[72];               /* the peer as text, for the log */
     const char *why;             /* why it is being dropped, when not the peer's own leaving */
+    void *owner;                 /* sshd_t * back-pointer for pass_check */
+    sshd_passhash_t pass_hash;   /* loaded per connection when peer matches pass_cidrs */
+    int pass_allowed;
+    int pass_fails;
+    long auth_hold_until;        /* non-blocking delay deadline after a failed password attempt */
 } sshd_conn_t;
 
 enum { SSHD_MAX_LOOSE = 64 };    /* shells starting a detached job whose session ended before they did */
@@ -174,6 +188,9 @@ typedef struct {
     unsigned char loose_used[SSHD_MAX_LOOSE];
     int out_rounds_max;          /* most chunks of output one session got before the next was served, for tests */
     unsigned conn_no;
+    sshd_cidr_list_t pass_cidrs;
+    int pass_enabled;
+    sshd_rate_t pass_rate;
 } sshd_t;
 
 /* bytes of the UTF-8 character at S, 0 when S does not start a well-formed one */
@@ -319,7 +336,19 @@ int sshd_open(sshd_t *d, const sshd_cfg_t *cfg) {
     d->cfg = *cfg;
     d->lfd = -1;
     sweep_inherited();
-    if (!cfg->hostkey_path[0] || !cfg->authkeys_path[0] || !cfg->shell[0]) return -EINVAL;
+    if (!cfg->hostkey_path[0] || (!cfg->authkeys_path[0] && !cfg->pass_from[0]) || !cfg->shell[0]) return -EINVAL;
+    if (cfg->pass_from[0]) {
+        if (!cfg->passhash_path[0]) {
+            note(d, 1, 0, "password-from set without a password hash path");
+            return -EINVAL;
+        }
+        if (sshd_cidr_parse_list(cfg->pass_from, &d->pass_cidrs) != 0 || d->pass_cidrs.count <= 0) {
+            note(d, 1, 0, "invalid --password-from CIDR list: refusing to start");
+            return -EINVAL;
+        }
+        d->pass_enabled = 1;
+        sshd_rate_init(&d->pass_rate);
+    }
     rc = px_ssh_load_or_gen_hostkey(cfg->hostkey_path, d->host_priv, d->host_pub, d->host_fp, &gen);
     if (rc != 0) return rc;
     if (mode_bad(cfg->hostkey_path, 077)) {
@@ -1205,6 +1234,55 @@ static void conn_service(sshd_t *d, sshd_conn_t *c) {
     conn_flush(c);
 }
 
+static int sshd_pass_hook(void *ctx, const unsigned char *user, long ulen,
+                          const unsigned char *pass, long plen) {
+    sshd_conn_t *c = (sshd_conn_t *)ctx;
+    sshd_t *d = (sshd_t *)c->owner;
+    sy_addr_t peer;
+    long now = sy_now_ms();
+    unsigned char u_got[128], u_want[128];
+    long want_ulen = tx_len(d->cfg.user, 127);
+    int user_ok, pass_ok, ok, max_tries, blocked;
+    long delay_ms, until;
+
+    mm_fill(&peer, (long)sizeof peer, 0, (long)sizeof peer);
+    peer.family = c->pfam;
+    mm_copy(peer.ip, 16, c->pip, 16);
+
+    if (sshd_rate_blocked(&d->pass_rate, &peer, now)) return -1;
+
+    mm_fill(u_got, 128, 0, 128);
+    mm_fill(u_want, 128, 0, 128);
+    if (user && ulen > 0 && ulen <= 127) mm_copy(u_got, 128, user, ulen);
+    if (want_ulen > 0) mm_copy(u_want, 128, d->cfg.user, want_ulen);
+    user_ok = (want_ulen == 0) ? (ulen >= 0 && ulen <= 127)
+                               : (ulen == want_ulen && cs_ct_eq(u_got, u_want, 128));
+    cs_ct_wipe(u_got, 128);
+    cs_ct_wipe(u_want, 128);
+
+    /* Always run scrypt regardless of user_ok so wrong user and wrong password match in timing */
+    pass_ok = sshd_pass_verify(&c->pass_hash, pass, plen);
+    ok = user_ok & pass_ok;
+    if (ok) {
+        sshd_rate_reset(&d->pass_rate, &peer);
+        return 1;
+    }
+
+    c->pass_fails++;
+    max_tries = d->cfg.pass_max_tries > 0 ? d->cfg.pass_max_tries : 3;
+    delay_ms = d->cfg.pass_fail_delay_ms > 0 ? d->cfg.pass_fail_delay_ms : 1000;
+    blocked = sshd_rate_fail(&d->pass_rate, &peer, sy_now_ms(),
+                             d->cfg.pass_rate_max, d->cfg.pass_rate_window_ms, d->cfg.pass_rate_block_ms);
+    until = sy_now_ms() + delay_ms;
+    if (until > c->auth_hold_until) c->auth_hold_until = until;
+    if (blocked) {
+        char msg[160];
+        tx_fmt(msg, sizeof msg, "%s password login rate-limited after repeated failures", c->from);
+        note(d, 1, c->no, msg);
+    }
+    return (c->pass_fails >= max_tries || blocked) ? -1 : 0;
+}
+
 static void accept_conn(sshd_t *d) {
     sy_addr_t peer;
     int fd, i;
@@ -1260,15 +1338,34 @@ static void accept_conn(sshd_t *d) {
     sy_fd_nonblock(fd, 1);
     sy_fd_cloexec(fd, 1);
     for (i = 0; i < SSHD_MAX_FWD; i++) c->fwd[i].fd = -1;
-    c->nkeys = sshd_load_authkeys(d->cfg.authkeys_path, c->keys, SSHD_MAX_KEYS);
-    if (c->nkeys <= 0) {
+    c->nkeys = d->cfg.authkeys_path[0] ? sshd_load_authkeys(d->cfg.authkeys_path, c->keys, SSHD_MAX_KEYS) : 0;
+    c->pass_allowed = 0;
+    if (d->pass_enabled && sshd_cidr_match(&d->pass_cidrs, &peer)) {
+        if (sshd_rate_blocked(&d->pass_rate, &peer, c->born)) {
+            char msg[160];
+            tx_fmt(msg, sizeof msg, "%s password login temporarily blocked (rate limit)", c->from);
+            note(d, 1, c->no, msg);
+        } else {
+            int prc = sshd_pass_load_file(d->cfg.passhash_path, d->cfg.pass_min_log2n, &c->pass_hash);
+            if (prc == 0) {
+                c->pass_allowed = 1;
+            } else {
+                char msg[200];
+                if (prc == -EACCES) tx_fmt(msg, sizeof msg, "password.hash is readable by group or others: password login disabled");
+                else tx_fmt(msg, sizeof msg, "password.hash cannot be loaded (error %d): password login disabled", prc);
+                note(d, 1, c->no, msg);
+            }
+        }
+    }
+    if (c->nkeys <= 0 && !c->pass_allowed) {
         sy_stat_t sb;
         char msg[200];
         if (c->nkeys == -EACCES) {
             int m = sy_stat(d->cfg.authkeys_path, &sb) == 0 ? (int)(sb.mode & 0777) : 0;
             tx_fmt(msg, sizeof msg, "authorized_keys is writable by group or others (mode %d%d%d): connection refused", (m >> 6) & 7, (m >> 3) & 7, m & 7);
-        } else if (c->nkeys < 0) tx_fmt(msg, sizeof msg, "authorized_keys cannot be read (error %d): connection refused", c->nkeys);
-        else tx_fmt(msg, sizeof msg, "authorized_keys has no ssh-ed25519 key line that can be read: connection refused");
+        } else if (c->nkeys < 0 && !d->pass_enabled) tx_fmt(msg, sizeof msg, "authorized_keys cannot be read (error %d): connection refused", c->nkeys);
+        else if (!d->pass_enabled) tx_fmt(msg, sizeof msg, "authorized_keys has no ssh-ed25519 key line that can be read: connection refused");
+        else tx_fmt(msg, sizeof msg, "no authentication method available for %s: connection refused", c->from);
         note(d, 1, c->no, msg);
         conn_drop(d, c);
         return;
@@ -1286,8 +1383,13 @@ static void accept_conn(sshd_t *d) {
     mm_copy(cfg.host_priv, 32, d->host_priv, 32);
     mm_copy(cfg.host_pub, 32, d->host_pub, 32);
     cfg.has_hostkey = 1;
-    cfg.auth_keys = c->keys;
-    cfg.n_auth_keys = c->nkeys;
+    cfg.auth_keys = c->nkeys > 0 ? c->keys : 0;
+    cfg.n_auth_keys = c->nkeys > 0 ? c->nkeys : 0;
+    if (c->pass_allowed) {
+        c->owner = d;
+        cfg.pass_check = sshd_pass_hook;
+        cfg.pass_ctx = c;
+    }
     if (px_ssh_init(&c->ssh, &cfg) != 0) { cs_ct_wipe(&cfg, (long)sizeof cfg); conn_drop(d, c); return; }
     cs_ct_wipe(&cfg, (long)sizeof cfg);
     c->ssh_up = 1;
@@ -1330,22 +1432,32 @@ int sshd_step(sshd_t *d, long ms) {
     long now;
     if (!d->conns) return -EINVAL;   /* never opened, or already closed */
     reap_loose(d);
+    now = sy_now_ms();
     pf[n].fd = d->lfd; pf[n].events = SY_POLLIN; pf[n].revents = 0; idx[n] = -1; n++;
     for (i = 0; i < SSHD_MAX_CONNS; i++) {
         sshd_conn_t *c = &d->conns[i];
-        int j;
+        int j, holding;
         if (!c->used) continue;
         live++;
         for (j = 0; j < c->nsess; j++) if (c->sess[j].used && c->sess[j].started) active = 1;
         for (j = 0; j < SSHD_MAX_FWD; j++) if (c->fwd[j].used) active = 1;
+        holding = (!c->ssh.authed && c->auth_hold_until > 0 && now < c->auth_hold_until);
         pf[n].fd = c->fd;
-        pf[n].events = px_ssh_can_read_wire(&c->ssh) ? SY_POLLIN : 0;
-        if (c->tx_off < c->tx_len || c->ssh.tx_len > 0) pf[n].events |= SY_POLLOUT;
+        if (holding) {
+            long rem = c->auth_hold_until - now;
+            if (rem < ms) ms = rem;
+            pf[n].events = 0;
+        } else {
+            if (c->auth_hold_until > 0 && now >= c->auth_hold_until) c->auth_hold_until = 0;
+            pf[n].events = px_ssh_can_read_wire(&c->ssh) ? SY_POLLIN : 0;
+            if (c->tx_off < c->tx_len || c->ssh.tx_len > 0) pf[n].events |= SY_POLLOUT;
+        }
         pf[n].revents = 0;
         idx[n] = i;
         n++;
     }
     if (active && ms > 5) ms = 5;
+    if (ms < 0) ms = 0;
     np = n;
     np = poll_outputs(d, pf, n);
     sy_poll(pf, np, ms);
@@ -1354,6 +1466,11 @@ int sshd_step(sshd_t *d, long ms) {
     for (i = 1; i < n; i++) {
         sshd_conn_t *c = &d->conns[idx[i]];
         if (!c->used) continue;
+        if (!c->ssh.authed && c->auth_hold_until > 0 && now < c->auth_hold_until) {
+            if (pf[i].revents & (SY_POLLHUP | SY_POLLERR)) conn_drop(d, c);
+            continue;
+        }
+        if (c->auth_hold_until > 0 && now >= c->auth_hold_until) c->auth_hold_until = 0;
         if (!px_ssh_can_read_wire(&c->ssh) && (pf[i].revents & (SY_POLLHUP | SY_POLLERR))) {
             conn_drop(d, c);   /* the peer is gone while input was held back: do not wait for a command to take it */
             continue;
@@ -1373,19 +1490,31 @@ int sshd_step(sshd_t *d, long ms) {
                     d->logins++;
                     if (d->cfg.verbose >= 1) {
                         char msg[300], fp[80];
-                        key_fp(c->ssh.authed_pub, fp, (long)sizeof fp);
-                        tx_fmt(msg, sizeof msg, "%s logged in as %s with key %s", c->from, c->ssh.authed_user, fp);
+                        if (c->ssh.auth.method == 2) {
+                            tx_fmt(msg, sizeof msg, "%s logged in as %s with password", c->from, c->ssh.authed_user);
+                        } else if (c->ssh.auth.method == 3) {
+                            tx_fmt(msg, sizeof msg, "%s logged in as %s with keyboard-interactive", c->from, c->ssh.authed_user);
+                        } else {
+                            key_fp(c->ssh.authed_pub, fp, (long)sizeof fp);
+                            tx_fmt(msg, sizeof msg, "%s logged in as %s with key %s", c->from, c->ssh.authed_user, fp);
+                        }
                         sshd_line(c->no, msg);
                     }
                 }
-                if (fr < 0 && c->ssh.closed) { conn_flush(c); conn_drop(d, c); continue; }
+                if (fr < 0 && c->ssh.closed) {
+                    if (!c->ssh.authed && c->auth_hold_until > 0 && sy_now_ms() < c->auth_hold_until) continue;
+                    conn_flush(c); conn_drop(d, c); continue;
+                }
             }
         }
     }
+    now = sy_now_ms();
     for (i = 0; i < SSHD_MAX_CONNS; i++) {
         sshd_conn_t *c = &d->conns[i];
         if (!c->used) continue;
         if (!c->ssh.authed && now - c->born > SSHD_GRACE_MS) { c->why = "no login in time"; conn_drop(d, c); continue; }
+        if (!c->ssh.authed && c->auth_hold_until > 0 && now < c->auth_hold_until) continue;
+        if (c->auth_hold_until > 0 && now >= c->auth_hold_until) c->auth_hold_until = 0;
         if (c->ssh.closed) { conn_flush(c); conn_drop(d, c); continue; }
         if (d->cfg.keepalive_ms > 0 && c->ssh.authed && keepalive(d, c, now)) continue;
         conn_service(d, c);

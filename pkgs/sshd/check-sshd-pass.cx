@@ -1,0 +1,646 @@
+/* Checks for sshd password and keyboard-interactive login (sshd.pass + sshd.sshd):
+ *   - scrypt hashing, random salt, parameter floor, strict 0600 mode check;
+ *   - CIDR allowlist parsing/matching (IPv4, IPv6, IPv4-mapped IPv6, invalid inputs);
+ *   - per-source rate limiter (IPv4 /32 and IPv6 /64 grouping, window, block, reset);
+ *   - interactive no-echo password reading over a real POSIX pty (and pipe refusal);
+ *   - live loopback TCP sshd: off by default, source outside CIDR, right/wrong/empty/over-long
+ *     passwords for both "password" and "keyboard-interactive", wrong user timing & behavior,
+ *     non-blocking failure delay, per-connection attempt cap, per-source rate limit while
+ *     keeping publickey working, password-only mode, hot reload, and zero password in logs.
+ * Prints SSHD_PASS failed=N.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.io
+#pragma cx use sys.net
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.fd
+#pragma cx use sys.time
+#pragma cx use sys.poll
+#pragma cx use crypto.ct
+#pragma cx use crypto.ed25519sign
+#pragma cx use proxy.ssh
+#pragma cx use sshd.pass
+#pragma cx use sshd.sshd
+
+typedef struct {
+    px_ssh_t ssh;
+    int fd;
+    long ch;
+    char out[16384];
+    long out_len;
+    int closed;
+} pcli_t;
+
+static unsigned char g_upriv[32], g_upub[32];
+static char g_dir[600], g_hk[700], g_ak[700], g_ph[700];
+static sshd_t g_d;
+static int g_port_seq;
+
+static void hex32(const unsigned char *in, char *out) {
+    static const char hx[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 32; i++) { out[i * 2] = hx[in[i] >> 4]; out[i * 2 + 1] = hx[in[i] & 15]; }
+    out[64] = 0;
+}
+
+static int has_sub(const char *hay, long hl, const char *needle) {
+    long nl = tx_len(needle, 256), i;
+    if (nl <= 0 || nl > hl) return 0;
+    for (i = 0; i + nl <= hl; i++) if (mm_same(hay + i, needle, nl)) return 1;
+    return 0;
+}
+
+/* Bind inside 42000..42999 when available (respects loopback test port policies), else port 0. */
+static int open_srv(sshd_t *d, sshd_cfg_t *cfg) {
+    int k, base = 42000 + (((int)sy_pid() * 13 + (++g_port_seq) * 29) & 0x7fffffff) % 900;
+    for (k = 0; k < 32; k++) {
+        cfg->port = 42000 + (base - 42000 + k * 7) % 1000;
+        if (sshd_open(d, cfg) == 0) return 0;
+    }
+    cfg->port = 0;
+    return sshd_open(d, cfg);
+}
+
+static void put_u32(unsigned char *b, long *p, unsigned v) {
+    b[*p] = (unsigned char)(v >> 24); b[*p + 1] = (unsigned char)(v >> 16);
+    b[*p + 2] = (unsigned char)(v >> 8); b[*p + 3] = (unsigned char)v;
+    *p += 4;
+}
+
+static void put_str(unsigned char *b, long *p, const void *s, long n) {
+    put_u32(b, p, (unsigned)n);
+    if (n > 0) mm_copy(b + *p, 4096, s, n);
+    *p += n;
+}
+
+static void put_cstr(unsigned char *b, long *p, const char *s) {
+    put_str(b, p, s, tx_len(s, 4000));
+}
+
+static void io_round(pcli_t *c, long ms) {
+    unsigned char b[8192];
+    long n;
+    sshd_step(&g_d, ms);
+    while ((n = px_ssh_take_tx(&c->ssh, b, (long)sizeof b)) > 0) sy_send(c->fd, b, n);
+    n = sy_recv(c->fd, b, (long)sizeof b);
+    if (n == 0 || (n < 0 && n != -EAGAIN && n != -EINTR)) c->closed = 1;
+    if (n > 0 && px_ssh_feed(&c->ssh, b, n) < 0 && c->ssh.closed) c->closed = 1;
+    if (c->ssh.closed) c->closed = 1;
+    if (c->ch > 0) {
+        for (;;) {
+            n = px_ssh_chan_read(&c->ssh, (unsigned)c->ch, (unsigned char *)c->out + c->out_len,
+                                 (long)sizeof c->out - 1 - c->out_len);
+            if (n <= 0) break;
+            c->out_len += n;
+        }
+    }
+    c->out[c->out_len] = 0;
+}
+
+static void cli_end(pcli_t *c) {
+    px_ssh_free(&c->ssh);
+    if (c->fd >= 0) sy_close(c->fd);
+    c->fd = -1;
+}
+
+/* mode: 0=pubkey, 1=password, 2=keyboard-interactive */
+static int connect_mode(pcli_t *c, const char *user, const char *pass, int mode, int stay_fail, long *elapsed_ms) {
+    px_ssh_cfg_t cfg;
+    sy_addr_t a;
+    long t0 = sy_now_ms();
+    int i;
+    mm_fill(c, (long)sizeof *c, 0, (long)sizeof *c);
+    c->fd = -1;
+    sy_addr_parse(&a, "127.0.0.1", sshd_port(&g_d));
+    c->fd = sy_tcp_connect_to(&a, 5000);
+    if (c->fd < 0) return 0;
+    sy_fd_nonblock(c->fd, 1);
+    px_ssh_cfg_init(&cfg);
+    cfg.is_server = 0;
+    cfg.secure = 1;
+    cfg.allow_session = 1;
+    cfg.stay_on_auth_fail = stay_fail;
+    mm_copy(cfg.hostkey_pin, 65, sshd_hostkey_fp(&g_d), 65);
+    tx_fmt(cfg.user, sizeof cfg.user, "%s", user);
+    if (mode == 0) {
+        mm_copy(cfg.cli_priv, 32, g_upriv, 32);
+        mm_copy(cfg.cli_pub, 32, g_upub, 32);
+        cfg.has_cli_key = 1;
+    } else {
+        tx_fmt(cfg.pass, sizeof cfg.pass, "%s", pass ? pass : "");
+        cfg.has_pass = 1;
+        if (mode == 2) cfg.use_kbdint = 1;
+    }
+    if (px_ssh_init(&c->ssh, &cfg) != 0) return 0;
+    for (i = 0; i < 600 && !c->ssh.authed && !c->closed && !(stay_fail && c->ssh.auth_fails > 0); i++) {
+        io_round(c, 5);
+    }
+    if (elapsed_ms) *elapsed_ms = sy_now_ms() - t0;
+    return c->ssh.authed;
+}
+
+static int send_raw_pass(pcli_t *c, const char *user, const unsigned char *pw, long pwlen) {
+    unsigned char pl[512];
+    long p = 0;
+    int base = c->ssh.auth_fails, i;
+    pl[p++] = PX_SSH_MSG_USERAUTH_REQUEST;
+    put_cstr(pl, &p, user);
+    put_cstr(pl, &p, "ssh-connection");
+    put_cstr(pl, &p, "password");
+    pl[p++] = 0;
+    put_str(pl, &p, pw, pwlen);
+    px_ssh_send_raw_msg(&c->ssh, pl, p);
+    for (i = 0; i < 600 && !c->ssh.authed && !c->closed && c->ssh.auth_fails == base; i++) io_round(c, 5);
+    return c->ssh.authed;
+}
+
+static int send_raw_none(pcli_t *c, const char *user) {
+    unsigned char pl[128];
+    long p = 0;
+    int base = c->ssh.auth_fails, i;
+    pl[p++] = PX_SSH_MSG_USERAUTH_REQUEST;
+    put_cstr(pl, &p, user);
+    put_cstr(pl, &p, "ssh-connection");
+    put_cstr(pl, &p, "none");
+    px_ssh_send_raw_msg(&c->ssh, pl, p);
+    for (i = 0; i < 300 && !c->closed && c->ssh.auth_fails == base; i++) io_round(c, 5);
+    return c->ssh.auth_fails > base;
+}
+
+static int run_exec(pcli_t *c, const char *cmd) {
+    unsigned char d[256];
+    long p = 0;
+    int i;
+    c->ch = px_ssh_open_session(&c->ssh);
+    for (i = 0; i < 200; i++) {
+        px_ssh_chan_t *ch;
+        io_round(c, 3);
+        ch = px_ssh_get_channel(&c->ssh, (unsigned)c->ch);
+        if (ch && ch->state == PX_SSH_CH_OPEN) break;
+    }
+    if (i >= 200) return 0;
+    put_cstr(d, &p, cmd);
+    px_ssh_chan_request(&c->ssh, (unsigned)c->ch, "exec", 1, d, p);
+    for (i = 0; i < 400; i++) {
+        px_ssh_chan_t *ch = px_ssh_get_channel(&c->ssh, (unsigned)c->ch);
+        io_round(c, 5);
+        if (ch && ch->has_exit) {
+            int k;
+            for (k = 0; k < 10; k++) io_round(c, 2);
+            return 1;
+        }
+        if (c->closed) return 0;
+    }
+    return 0;
+}
+
+static void init_base_cfg(sshd_cfg_t *cfg) {
+    sshd_cfg_init(cfg);
+    tx_fmt(cfg->hostkey_path, sizeof cfg->hostkey_path, "%s", g_hk);
+    tx_fmt(cfg->authkeys_path, sizeof cfg->authkeys_path, "%s", g_ak);
+    tx_fmt(cfg->user, sizeof cfg->user, "dev");
+#if defined(_WIN32)
+    tx_fmt(cfg->shell, sizeof cfg->shell, "cmd");
+    tx_fmt(cfg->shell_flag, sizeof cfg->shell_flag, "/c");
+#else
+    tx_fmt(cfg->shell, sizeof cfg->shell, "/bin/sh");
+    tx_fmt(cfg->shell_flag, sizeof cfg->shell_flag, "-c");
+#endif
+}
+
+static void test_unit_pass_cidr_rate(void) {
+    char h1[SSHD_PASS_LINE_MAX], h2[SSHD_PASS_LINE_MAX];
+    sshd_passhash_t p1, p2;
+    unsigned char longpw[200];
+    int i;
+    for (i = 0; i < 200; i++) longpw[i] = 'A';
+
+    /* Default strong scrypt hash (ln=15, r=8, p=1) */
+    tk_ok(sshd_pass_hash((const unsigned char *)"phone-pass-123", 14, h1, (long)sizeof h1) == 0, "scrypt-default-hash-created");
+    tk_ok(sshd_pass_hash((const unsigned char *)"phone-pass-123", 14, h2, (long)sizeof h2) == 0, "scrypt-second-hash-created");
+    tk_ok(!tx_eqz(h1, h2), "scrypt-random-salt-differs");
+    tk_ok(has_sub(h1, tx_len(h1, 256), "cxsshd-scrypt-v1$ln=15$r=8$p=1$"), "scrypt-format-strong-params");
+    tk_ok(sshd_pass_parse(h1, 0, &p1) == 0 && p1.log2n == 15 && p1.r == 8 && p1.p == 1, "scrypt-parse-strong");
+    tk_ok(sshd_pass_verify(&p1, (const unsigned char *)"phone-pass-123", 14) == 1, "scrypt-verify-right");
+    tk_ok(sshd_pass_verify(&p1, (const unsigned char *)"wrong-pass-123", 14) == 0, "scrypt-verify-wrong");
+    tk_ok(sshd_pass_verify(&p1, (const unsigned char *)"", 0) == 0, "scrypt-verify-empty-rejected");
+    tk_ok(sshd_pass_verify(&p1, longpw, 129) == 0, "scrypt-verify-overlong-rejected");
+
+    /* Hash creation rejects empty and over-long passwords */
+    tk_ok(sshd_pass_hash((const unsigned char *)"", 0, h2, (long)sizeof h2) != 0, "hash-rejects-empty");
+    tk_ok(sshd_pass_hash(longpw, 129, h2, (long)sizeof h2) != 0, "hash-rejects-overlong");
+
+    /* Parser rejects weak parameters under default floor (14) and malformed lines */
+    tk_ok(sshd_pass_hash_params((const unsigned char *)"fast", 4, 10, 8, 1, h2, (long)sizeof h2) == 0, "scrypt-low-param-for-test");
+    tk_ok(sshd_pass_parse(h2, 0, &p2) != 0, "parse-rejects-weak-log2n-by-default");
+    tk_ok(sshd_pass_parse(h2, 10, &p2) == 0 && sshd_pass_verify(&p2, (const unsigned char *)"fast", 4) == 1, "parse-accepts-explicit-floor");
+    tk_ok(sshd_pass_parse("bad-prefix$ln=15$r=8$p=1$aa$bb", 0, &p2) != 0, "parse-rejects-bad-prefix");
+    tk_ok(sshd_pass_parse("cxsshd-scrypt-v1$ln=15$r=8$p=1$short$short", 0, &p2) != 0, "parse-rejects-short-b64");
+
+    /* File write & strict mode enforcement */
+    tk_ok(sshd_pass_write_file(g_ph, h1, 0) == 0, "write-hash-file");
+    tk_ok(sshd_pass_load_file(g_ph, 0, &p2) == 0 && sshd_pass_verify(&p2, (const unsigned char *)"phone-pass-123", 14) == 1, "load-hash-file-and-verify");
+#if !defined(_WIN32)
+    {
+        sy_stat_t sb;
+        tk_ok(sy_stat(g_ph, &sb) == 0 && (sb.mode & 077) == 0, "posix-hash-file-mode-0600");
+        sy_chmod(g_ph, 0640);
+        tk_ok(sshd_pass_load_file(g_ph, 0, &p2) == -EACCES, "posix-rejects-group-readable-hash");
+        sy_chmod(g_ph, 0600);
+        tk_ok(sshd_pass_load_file(g_ph, 0, &p2) == 0, "posix-accepts-0600-again");
+    }
+#endif
+
+    /* CIDR allowlist */
+    {
+        sshd_cidr_list_t cl;
+        sy_addr_t a;
+        tk_ok(sshd_cidr_parse_list("100.64.0.0/10,fd7a:115c:a1e0::/48", &cl) == 0 && cl.count == 2, "cidr-parse-tailscale-v4-v6");
+        sy_addr_parse(&a, "100.64.0.1", 0); tk_ok(sshd_cidr_match(&cl, &a) == 1, "cidr-v4-start-match");
+        sy_addr_parse(&a, "100.127.255.254", 0); tk_ok(sshd_cidr_match(&cl, &a) == 1, "cidr-v4-end-match");
+        sy_addr_parse(&a, "100.63.255.255", 0); tk_ok(sshd_cidr_match(&cl, &a) == 0, "cidr-v4-below-reject");
+        sy_addr_parse(&a, "100.128.0.0", 0); tk_ok(sshd_cidr_match(&cl, &a) == 0, "cidr-v4-above-reject");
+        sy_addr_parse(&a, "127.0.0.1", 0); tk_ok(sshd_cidr_match(&cl, &a) == 0, "cidr-v4-loopback-reject");
+        sy_addr_parse(&a, "::ffff:100.64.1.2", 0); tk_ok(sshd_cidr_match(&cl, &a) == 1, "cidr-v4-mapped-v6-match");
+        sy_addr_parse(&a, "fd7a:115c:a1e0::1", 0); tk_ok(sshd_cidr_match(&cl, &a) == 1, "cidr-v6-match");
+        sy_addr_parse(&a, "fd7a:115c:a1e0:ffff::9", 0); tk_ok(sshd_cidr_match(&cl, &a) == 1, "cidr-v6-end-match");
+        sy_addr_parse(&a, "fd7a:115c:a1e1::1", 0); tk_ok(sshd_cidr_match(&cl, &a) == 0, "cidr-v6-outside-reject");
+        sy_addr_parse(&a, "::1", 0); tk_ok(sshd_cidr_match(&cl, &a) == 0, "cidr-v6-loopback-reject");
+
+        tk_ok(sshd_cidr_parse_list("127.0.0.1,::1", &cl) == 0 && cl.count == 2, "cidr-bare-ip-defaults");
+        sy_addr_parse(&a, "127.0.0.1", 0); tk_ok(sshd_cidr_match(&cl, &a) == 1, "cidr-bare-v4-match");
+        sy_addr_parse(&a, "127.0.0.2", 0); tk_ok(sshd_cidr_match(&cl, &a) == 0, "cidr-bare-v4-other-reject");
+        sy_addr_parse(&a, "::1", 0); tk_ok(sshd_cidr_match(&cl, &a) == 1, "cidr-bare-v6-match");
+
+        tk_ok(sshd_cidr_parse_list("", &cl) != 0, "cidr-reject-empty");
+        tk_ok(sshd_cidr_parse_list("100.64.0.0/33", &cl) != 0, "cidr-reject-v4-prefix-33");
+        tk_ok(sshd_cidr_parse_list("fd7a::/129", &cl) != 0, "cidr-reject-v6-prefix-129");
+        tk_ok(sshd_cidr_parse_list("100.64.0.0/10,", &cl) != 0, "cidr-reject-trailing-comma");
+        tk_ok(sshd_cidr_parse_list("not-an-ip/10", &cl) != 0, "cidr-reject-hostname");
+    }
+
+    /* Rate limiter unit tests (IPv4 /32, IPv6 /64, IPv4-mapped) */
+    {
+        sshd_rate_t rt;
+        sy_addr_t a1, a2, a3, v4m;
+        sshd_rate_init(&rt);
+        sy_addr_parse(&a1, "fd7a:115c:a1e0:1::10", 0);
+        sy_addr_parse(&a2, "fd7a:115c:a1e0:1::20", 0);
+        sy_addr_parse(&a3, "fd7a:115c:a1e0:2::10", 0);
+        tk_ok(sshd_rate_fail(&rt, &a1, 1000, 3, 60000, 30000) == 0, "rate-v6-fail-1");
+        tk_ok(sshd_rate_fail(&rt, &a2, 2000, 3, 60000, 30000) == 0, "rate-v6-same-64-fail-2");
+        tk_ok(sshd_rate_fail(&rt, &a1, 3000, 3, 60000, 30000) == 1, "rate-v6-same-64-blocks-at-3");
+        tk_ok(sshd_rate_blocked(&rt, &a2, 4000) == 1, "rate-v6-same-64-is-blocked");
+        tk_ok(sshd_rate_blocked(&rt, &a3, 4000) == 0, "rate-v6-other-64-not-blocked");
+        tk_ok(sshd_rate_blocked(&rt, &a1, 34000) == 0, "rate-v6-unblocked-after-block-ms");
+
+        sy_addr_parse(&a1, "100.64.1.5", 0);
+        sy_addr_parse(&v4m, "::ffff:100.64.1.5", 0);
+        tk_ok(sshd_rate_fail(&rt, &a1, 1000, 2, 60000, 30000) == 0, "rate-v4-fail-1");
+        tk_ok(sshd_rate_fail(&rt, &v4m, 2000, 2, 60000, 30000) == 1, "rate-v4-mapped-same-source-blocks");
+        sshd_rate_reset(&rt, &a1);
+        tk_ok(sshd_rate_blocked(&rt, &v4m, 2500) == 0, "rate-reset-clears-block");
+    }
+
+#if !defined(_WIN32)
+    /* Interactive no-echo password reading over a real POSIX pty */
+    {
+        int pfd[2];
+        char got[SSHD_PASS_MAX + 2];
+        long glen = 0;
+        if (sy_pipe2_sys(pfd, 0) == 0) {
+            tk_ok(sshd_pass_read_twice_fd(pfd[0], got, (long)sizeof got, &glen) == -ENOTTY, "passwd-refuses-non-tty-pipe");
+            sy_close(pfd[0]); sy_close(pfd[1]);
+        }
+        {
+            int m = -1, s = -1;
+            char pname[128], echoed[512];
+            long en = 0;
+            if (sy_pty_open(&m, pname, (int)sizeof pname) == 0) {
+                s = sy_pty_slave(pname);
+                if (s >= 0) {
+                    sy_fd_nonblock(m, 1);
+                    sy_write_all(m, "MySecret99\nMySecret99\n", 22);
+                    tk_ok(sshd_pass_read_twice_fd(s, got, (long)sizeof got, &glen) == 0 && glen == 10 && tx_eqz(got, "MySecret99"), "pty-read-twice-matches");
+                    en = sy_read(m, echoed, (long)sizeof echoed - 1);
+                    if (en < 0) en = 0;
+                    echoed[en] = 0;
+                    tk_ok(!has_sub(echoed, en, "MySecret99"), "pty-no-echo-hides-password");
+
+                    sy_write_all(m, "first123\nsecond123\n", 19);
+                    tk_ok(sshd_pass_read_twice_fd(s, got, (long)sizeof got, &glen) == -EACCES, "pty-mismatch-rejected");
+
+                    sy_write_all(m, "\n", 1);
+                    tk_ok(sshd_pass_read_twice_fd(s, got, (long)sizeof got, &glen) == -EINVAL, "pty-empty-rejected");
+
+                    {
+                        char big[150];
+                        for (i = 0; i < 140; i++) big[i] = 'Z';
+                        big[140] = '\n';
+                        sy_write_all(m, big, 141);
+                        tk_ok(sshd_pass_read_twice_fd(s, got, (long)sizeof got, &glen) == -E2BIG, "pty-overlong-rejected");
+                    }
+                    sy_close(s);
+                }
+                sy_close(m);
+            }
+        }
+    }
+#endif
+}
+
+int main(void) {
+    sshd_cfg_t cfg;
+    pcli_t c, c2;
+    char keyline[80], h_strong[SSHD_PASS_LINE_MAX], h_fast[SSHD_PASS_LINE_MAX];
+    int i, rc;
+
+    tk_begin("sshd-pass.");
+    for (i = 0; i < 32; i++) g_upriv[i] = (unsigned char)(0x21 + i);
+    cs_ed25519_pubkey(g_upriv, g_upub);
+    tx_fmt(g_dir, sizeof g_dir, "%s/sshd-pass-%d", sy_tmpdir(), (int)sy_pid());
+    sy_mkdir_all(g_dir, 0700);
+    tx_fmt(g_hk, sizeof g_hk, "%s/host.pem", g_dir);
+    tx_fmt(g_ak, sizeof g_ak, "%s/authorized_keys", g_dir);
+    tx_fmt(g_ph, sizeof g_ph, "%s/password.hash", g_dir);
+    hex32(g_upub, keyline);
+    keyline[64] = '\n'; keyline[65] = 0;
+    sy_write_file(g_ak, keyline, 65, 0600);
+
+    test_unit_pass_cidr_rate();
+
+    /* Prepare strong hash (ln=15) and fast test hash (ln=10) */
+    sshd_pass_hash((const unsigned char *)"S3cr3t-P@ss-NoLog-9876", 22, h_strong, (long)sizeof h_strong);
+    sshd_pass_hash_params((const unsigned char *)"S3cr3t-P@ss-NoLog-9876", 22, 10, 8, 1, h_fast, (long)sizeof h_fast);
+    sshd_pass_write_file(g_ph, h_strong, 0);
+
+    /* (1) Invalid --password-from refuses to start */
+    init_base_cfg(&cfg);
+    tx_fmt(cfg.pass_from, sizeof cfg.pass_from, "bad-cidr");
+    tx_fmt(cfg.passhash_path, sizeof cfg.passhash_path, "%s", g_ph);
+    tk_ok(open_srv(&g_d, &cfg) == -EINVAL, "invalid-pass-from-refuses-open");
+
+    /* (2) Off by default: password.hash exists, pass_from is empty */
+    init_base_cfg(&cfg);
+    tx_fmt(cfg.passhash_path, sizeof cfg.passhash_path, "%s", g_ph);
+    rc = open_srv(&g_d, &cfg);
+    tk_ok(rc == 0, "open-off-by-default");
+    if (rc == 0) {
+        tk_ok(!connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 1, 0, 0), "off-by-default-refuses-password");
+        tk_ok(tx_eqz(c.ssh.auth.methods, "publickey"), "off-by-default-offers-only-publickey");
+        cli_end(&c);
+        tk_ok(!connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 2, 0, 0), "off-by-default-refuses-kbdint");
+        cli_end(&c);
+        tk_ok(connect_mode(&c, "dev", 0, 0, 0, 0), "off-by-default-key-works");
+        cli_end(&c);
+        sshd_close(&g_d);
+    }
+
+    /* (3) Source NOT in --password-from (Tailscale CIDRs while connecting from 127.0.0.1) */
+    init_base_cfg(&cfg);
+    tx_fmt(cfg.pass_from, sizeof cfg.pass_from, "100.64.0.0/10,fd7a:115c:a1e0::/48");
+    tx_fmt(cfg.passhash_path, sizeof cfg.passhash_path, "%s", g_ph);
+    rc = open_srv(&g_d, &cfg);
+    tk_ok(rc == 0, "open-tailscale-cidr");
+    if (rc == 0) {
+        tk_ok(!connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 1, 0, 0), "outside-cidr-refuses-password");
+        tk_ok(tx_eqz(c.ssh.auth.methods, "publickey"), "outside-cidr-offers-only-publickey");
+        cli_end(&c);
+        tk_ok(!connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 2, 0, 0), "outside-cidr-refuses-kbdint");
+        cli_end(&c);
+        tk_ok(connect_mode(&c, "dev", 0, 0, 0, 0), "outside-cidr-key-still-works");
+        cli_end(&c);
+        sshd_close(&g_d);
+    }
+
+    /* (4) Source IN --password-from (127.0.0.1/32,::1/128): strong scrypt first, then hot-reload fast hash */
+    init_base_cfg(&cfg);
+    tx_fmt(cfg.pass_from, sizeof cfg.pass_from, "127.0.0.1/32,::1/128");
+    tx_fmt(cfg.passhash_path, sizeof cfg.passhash_path, "%s", g_ph);
+    cfg.pass_fail_delay_ms = 200;
+    cfg.pass_max_tries = 3;
+    cfg.pass_rate_max = 12;
+    cfg.pass_rate_window_ms = 60000;
+    cfg.pass_rate_block_ms = 60000;
+    rc = open_srv(&g_d, &cfg);
+    tk_ok(rc == 0, "open-loopback-cidr");
+    if (rc == 0) {
+        long dt_wrong_pw = 0, dt_wrong_user = 0;
+
+        /* Verify default strong hash (ln=15) works end-to-end */
+        tk_ok(connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 1, 0, 0), "strong-scrypt-password-login");
+        tk_ok(run_exec(&c, "echo ok-strong") && has_sub(c.out, c.out_len, "ok-strong"), "strong-scrypt-exec");
+        cli_end(&c);
+
+        /* Switch hash file in place (no restart!) to ln=10 for fast comprehensive auth tests */
+        g_d.cfg.pass_min_log2n = 10;
+        sshd_pass_write_file(g_ph, h_fast, 0);
+
+        /* Capture stderr to verify no password appears in logs */
+        {
+            char logp[700];
+            int saved_err = -1, lfd = -1;
+            tx_fmt(logp, sizeof logp, "%s/srv.log", g_dir);
+            g_d.cfg.verbose = 2;
+#if !defined(_WIN32)
+            saved_err = sy_dup(2);
+            lfd = sy_open(logp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (lfd >= 0) { sy_dup2(lfd, 2); sy_close(lfd); }
+#endif
+            /* Password login right */
+            tk_ok(connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 1, 0, 0), "password-right-logs-in");
+            tk_ok(run_exec(&c, "echo ok-pw") && has_sub(c.out, c.out_len, "ok-pw"), "password-exec-works");
+            cli_end(&c);
+
+            /* Keyboard-interactive login right */
+            tk_ok(connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 2, 0, 0), "kbdint-right-logs-in");
+            tk_ok(run_exec(&c, "echo ok-ki") && has_sub(c.out, c.out_len, "ok-ki"), "kbdint-exec-works");
+            cli_end(&c);
+
+            /* Publickey login still works alongside password-from */
+            tk_ok(connect_mode(&c, "dev", 0, 0, 0, 0), "key-login-still-works-with-pass-from");
+            cli_end(&c);
+
+            /* Wrong password (password method) + offered methods + failure delay */
+            tk_ok(!connect_mode(&c, "dev", "wrong-pass", 1, 0, &dt_wrong_pw), "password-wrong-refused");
+            tk_ok(tx_eqz(c.ssh.auth.methods, "publickey,password,keyboard-interactive"), "in-cidr-offers-all-three-methods");
+            tk_ok(dt_wrong_pw >= 150, "wrong-password-has-delay");
+            cli_end(&c);
+
+            /* Wrong user with RIGHT password: identical response and delay */
+            tk_ok(!connect_mode(&c, "nobody", "S3cr3t-P@ss-NoLog-9876", 1, 0, &dt_wrong_user), "wrong-user-password-refused");
+            tk_ok(tx_eqz(c.ssh.auth.methods, "publickey,password,keyboard-interactive"), "wrong-user-same-methods");
+            tk_ok(dt_wrong_user >= 150, "wrong-user-runs-hash-and-delay");
+            cli_end(&c);
+
+            /* Wrong password & wrong user via keyboard-interactive */
+            tk_ok(!connect_mode(&c, "dev", "wrong-ki", 2, 0, 0), "kbdint-wrong-refused");
+            cli_end(&c);
+            tk_ok(!connect_mode(&c, "nobody", "S3cr3t-P@ss-NoLog-9876", 2, 0, 0), "kbdint-wrong-user-refused");
+            cli_end(&c);
+
+            /* Empty password via both password and keyboard-interactive */
+            tk_ok(!connect_mode(&c, "dev", "", 1, 0, 0), "password-empty-refused");
+            cli_end(&c);
+            tk_ok(!connect_mode(&c, "dev", "", 2, 0, 0), "kbdint-empty-refused");
+            cli_end(&c);
+
+#if !defined(_WIN32)
+            if (saved_err >= 0) { sy_dup2(saved_err, 2); sy_close(saved_err); }
+            {
+                unsigned char *lb = 0;
+                int64_t ln = 0;
+                if (sy_read_file(logp, &lb, &ln, 1 << 16) == 0) {
+                    tk_ok(has_sub((const char *)lb, ln, "with password"), "log-records-password-login");
+                    tk_ok(has_sub((const char *)lb, ln, "with keyboard-interactive"), "log-records-kbdint-login");
+                    tk_ok(!has_sub((const char *)lb, ln, "S3cr3t-P@ss-NoLog-9876"), "log-never-contains-right-password");
+                    tk_ok(!has_sub((const char *)lb, ln, "wrong-pass"), "log-never-contains-wrong-password");
+                    tk_ok(!has_sub((const char *)lb, ln, "wrong-ki"), "log-never-contains-wrong-kbdint");
+                    mm_free(lb);
+                } else {
+                    tk_ok(0, "log-readable");
+                }
+            }
+#endif
+            g_d.cfg.verbose = 0;
+        }
+
+        /* Over-long password (200 bytes) via raw password packet & per-connection attempt cap (3) */
+        {
+            unsigned char over[200];
+            for (i = 0; i < 200; i++) over[i] = 'X';
+            /* Connect with stay_on_auth_fail=1; first attempt is wrong password "bad1" */
+            tk_ok(!connect_mode(&c, "dev", "bad1", 1, 1, 0) && !c.closed && c.ssh.auth_fails == 1, "cap-fail-1-stays-open");
+            /* Also check "none" does not count as a failure */
+            tk_ok(send_raw_none(&c, "dev") && tx_eqz(c.ssh.auth.methods, "publickey,password,keyboard-interactive"), "none-query-advertises-methods");
+            /* 2nd fail: 200-byte over-long password */
+            tk_ok(!send_raw_pass(&c, "dev", over, 200) && !c.closed, "overlong-password-refused");
+            /* 3rd fail hits per-connection cap (3) and disconnects */
+            tk_ok(!send_raw_pass(&c, "dev", (const unsigned char *)"bad3", 4) && c.closed, "cap-fail-3-disconnects");
+            cli_end(&c);
+
+            /* Over-long password (200 bytes) via raw keyboard-interactive INFO_RESPONSE */
+            {
+                unsigned char kreq[128], kresp[256], txbuf[4096];
+                long p = 0, tn;
+                int before_logins = sshd_logins(&g_d), before_pf = 0, after_pf = 0, slot = -1;
+                tk_ok(!connect_mode(&c, "dev", "bad-pre-ki", 1, 1, 0) && !c.closed, "kbdint-overlong-setup");
+                for (i = 0; i < SSHD_MAX_CONNS; i++) {
+                    if (g_d.conns[i].used && !g_d.conns[i].ssh.authed) { slot = i; before_pf = g_d.conns[i].pass_fails; break; }
+                }
+                kreq[p++] = PX_SSH_MSG_USERAUTH_REQUEST;
+                put_cstr(kreq, &p, "dev");
+                put_cstr(kreq, &p, "ssh-connection");
+                put_cstr(kreq, &p, "keyboard-interactive");
+                put_cstr(kreq, &p, "");
+                put_cstr(kreq, &p, "");
+                px_ssh_send_raw_msg(&c.ssh, kreq, p);
+                p = 0;
+                kresp[p++] = 61; /* SSH_MSG_USERAUTH_INFO_RESPONSE */
+                put_u32(kresp, &p, 1U);
+                put_str(kresp, &p, over, 200);
+                px_ssh_send_raw_msg(&c.ssh, kresp, p);
+                for (i = 0; i < 120; i++) {
+                    while ((tn = px_ssh_take_tx(&c.ssh, txbuf, (long)sizeof txbuf)) > 0) sy_send(c.fd, txbuf, tn);
+                    sshd_step(&g_d, 5);
+                    if (slot >= 0 && g_d.conns[slot].pass_fails > before_pf) { after_pf = g_d.conns[slot].pass_fails; break; }
+                }
+                tk_ok(sshd_logins(&g_d) == before_logins && after_pf > before_pf, "overlong-kbdint-refused");
+                cli_end(&c);
+            }
+        }
+
+        /* Non-blocking delay: while c waits out a 500 ms failure delay, c2 logs in with key quickly */
+        {
+            px_ssh_cfg_t ccfg;
+            sy_addr_t a;
+            long t0, dt_key;
+            g_d.cfg.pass_fail_delay_ms = 500;
+            mm_fill(&c, (long)sizeof c, 0, (long)sizeof c);
+            sy_addr_parse(&a, "127.0.0.1", sshd_port(&g_d));
+            c.fd = sy_tcp_connect_to(&a, 5000);
+            sy_fd_nonblock(c.fd, 1);
+            px_ssh_cfg_init(&ccfg);
+            ccfg.is_server = 0; ccfg.secure = 1; ccfg.allow_session = 1;
+            mm_copy(ccfg.hostkey_pin, 65, sshd_hostkey_fp(&g_d), 65);
+            tx_fmt(ccfg.user, sizeof ccfg.user, "dev");
+            tx_fmt(ccfg.pass, sizeof ccfg.pass, "wrong-nonblock");
+            ccfg.has_pass = 1;
+            px_ssh_init(&c.ssh, &ccfg);
+            /* Pump until c sends its auth request and enters server hold (not closed yet) */
+            for (i = 0; i < 40 && !c.closed; i++) io_round(&c, 5);
+            tk_ok(!c.closed, "delay-holds-failed-conn");
+            t0 = sy_now_ms();
+            tk_ok(connect_mode(&c2, "dev", 0, 0, 0, 0), "key-login-succeeds-during-pass-delay");
+            dt_key = sy_now_ms() - t0;
+            tk_ok(dt_key < 350, "key-login-not-blocked-by-pass-delay");
+            cli_end(&c2);
+            /* Let c finish its hold and close */
+            for (i = 0; i < 200 && !c.closed; i++) io_round(&c, 5);
+            tk_ok(c.closed, "held-conn-eventually-gets-failure");
+            cli_end(&c);
+            g_d.cfg.pass_fail_delay_ms = 50;
+        }
+
+        sshd_close(&g_d);
+    }
+
+    /* (5) Per-source rate limit: after pass_rate_max failures, even RIGHT password is blocked,
+       while publickey login from the same source still works */
+    init_base_cfg(&cfg);
+    tx_fmt(cfg.pass_from, sizeof cfg.pass_from, "127.0.0.1/32");
+    tx_fmt(cfg.passhash_path, sizeof cfg.passhash_path, "%s", g_ph);
+    cfg.pass_min_log2n = 10;
+    cfg.pass_fail_delay_ms = 20;
+    cfg.pass_max_tries = 3;
+    cfg.pass_rate_max = 4;
+    cfg.pass_rate_window_ms = 60000;
+    cfg.pass_rate_block_ms = 60000;
+    rc = open_srv(&g_d, &cfg);
+    tk_ok(rc == 0, "open-rate-limit");
+    if (rc == 0) {
+        for (i = 0; i < 4; i++) {
+            tk_ok(!connect_mode(&c, "dev", "bad-guess", 1, 0, 0), "rate-limit-trigger-fail");
+            cli_end(&c);
+        }
+        /* Source 127.0.0.1 is now rate-limited: even the RIGHT password must be refused */
+        tk_ok(!connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 1, 0, 0), "rate-limited-refuses-right-password");
+        tk_ok(tx_eqz(c.ssh.auth.methods, "publickey"), "rate-limited-offers-publickey-only");
+        cli_end(&c);
+        tk_ok(!connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 2, 0, 0), "rate-limited-refuses-right-kbdint");
+        cli_end(&c);
+        /* Publickey login from the same source MUST still work */
+        tk_ok(connect_mode(&c, "dev", 0, 0, 0, 0), "rate-limited-key-still-works");
+        cli_end(&c);
+        sshd_close(&g_d);
+    }
+
+    /* (6) Password-only setup (no authorized keys): matching source logs in, non-matching refused */
+    sy_write_file(g_ak, "# no keys\n", 10, 0600);
+    init_base_cfg(&cfg);
+    tx_fmt(cfg.pass_from, sizeof cfg.pass_from, "127.0.0.1/32");
+    tx_fmt(cfg.passhash_path, sizeof cfg.passhash_path, "%s", g_ph);
+    cfg.pass_min_log2n = 10;
+    cfg.pass_fail_delay_ms = 20;
+    rc = open_srv(&g_d, &cfg);
+    tk_ok(rc == 0, "open-password-only");
+    if (rc == 0) {
+        tk_ok(!connect_mode(&c, "dev", "wrong", 1, 0, 0), "password-only-wrong-refused");
+        tk_ok(tx_eqz(c.ssh.auth.methods, "password,keyboard-interactive"), "password-only-offers-pass-and-kbdint");
+        cli_end(&c);
+        tk_ok(connect_mode(&c, "dev", "S3cr3t-P@ss-NoLog-9876", 2, 0, 0), "password-only-kbdint-logs-in");
+        tk_ok(run_exec(&c, "echo ok-pwonly") && has_sub(c.out, c.out_len, "ok-pwonly"), "password-only-exec");
+        cli_end(&c);
+        sshd_close(&g_d);
+    }
+
+    sy_remove_all(g_dir);
+    return tk_end("SSHD_PASS", 0);
+}
