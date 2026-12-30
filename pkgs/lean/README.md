@@ -317,3 +317,12 @@ LEAN_PATH=. leanexport Basics -- CxFix.two_add_two ... > basics.txt
 
 `leanexport` is part of the Lean toolchain since the exporter moved into it.
 A whole library: `leanexport Init > Init.ndjson`.
+
+## Roadmap
+
+Plans only. None of these is implemented yet.
+
+1. Read Lean `.olean` files directly, with the same verdicts as the text export.
+2. Build and check a small `.lean` file with cx alone.
+3. Build Lean `Init` and `Std` from source with cx.
+4. Build and check mathlib from source with cx.
