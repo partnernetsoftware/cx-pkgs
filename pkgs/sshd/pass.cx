@@ -1,0 +1,1583 @@
+/* sshd.pass -- Password hashing (scrypt), CIDR source allowlist, per-source rate limit,
+ * and interactive password prompt / strict-permission file storage for sshd and cxsshd.
+ *
+ * Pure cx, zero #include. Hash line format (single ASCII line):
+ *   cxsshd-scrypt-v1$ln=<log2n>$r=<r>$p=<p>$<base64-salt>$<base64-dk>
+ */
+#pragma cx module pass
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sig
+#pragma cx use sys.syscall
+#pragma cx use sys.time
+#pragma cx use sys.tty
+#pragma cx use sys.winbridge
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+#pragma cx use crypto.scrypt
+
+enum {
+    SSHD_PASS_MAX = 128,
+    SSHD_PASS_SALT_LEN = 16,
+    SSHD_PASS_DK_LEN = 32,
+    SSHD_PASS_LINE_MAX = 256,
+    SSHD_SCRYPT_LOG2N = 15,         /* N = 32768 (32 MiB with r=8, p=1) */
+    SSHD_SCRYPT_R = 8,
+    SSHD_SCRYPT_P = 1,
+    SSHD_SCRYPT_MIN_LOG2N = 14,     /* minimum N = 16384 accepted by default */
+    SSHD_SCRYPT_MAX_LOG2N = 20,
+    SSHD_SCRYPT_MAX_MEM = 268435456, /* 256 MiB */
+    SSHD_CIDR_MAX = 32,
+    SSHD_RATE_SLOTS = 64
+};
+
+typedef struct {
+    int valid;
+    int log2n;
+    long r;
+    long p;
+    unsigned char salt[SSHD_PASS_SALT_LEN];
+    int salt_len;
+    unsigned char dk[SSHD_PASS_DK_LEN];
+} sshd_passhash_t;
+
+typedef struct {
+    int family;
+    unsigned char ip[16];
+    int prefix;
+} sshd_cidr_t;
+
+typedef struct {
+    int count;
+    sshd_cidr_t items[SSHD_CIDR_MAX];
+} sshd_cidr_list_t;
+
+typedef struct {
+    int used;
+    int fam;
+    unsigned char key[16];          /* canonical address: IPv4 /32 in [0..3], IPv6 /128 in [0..15] */
+    int fails;
+    long win_start;
+    long blocked_until;
+    long last_seen;
+} sshd_rate_entry_t;
+
+typedef struct {
+    sshd_rate_entry_t slots[SSHD_RATE_SLOTS];
+    long saturated_until;           /* aggregate lockout deadline when all slots hold active blocks */
+} sshd_rate_t;
+
+/* ---- Password hashing and verification (scrypt) ---- */
+
+int sshd_pass_hash_params(const unsigned char *pw, long pwlen, int log2n, long r, long p, char *out, long cap) {
+    unsigned char salt[SSHD_PASS_SALT_LEN], dk[SSHD_PASS_DK_LEN];
+    char sb64[48], db64[64];
+    long sl, dl;
+    int rc;
+    if (!pw || !out || cap < 128) return -EINVAL;
+    if (pwlen <= 0 || pwlen > SSHD_PASS_MAX) return -EINVAL;
+    if (log2n < 1 || log2n > SSHD_SCRYPT_MAX_LOG2N || r < 1 || r > 32 || p < 1 || p > 16) return -EINVAL;
+    if (cs_scrypt_mem(log2n, r, p) < 0 || cs_scrypt_mem(log2n, r, p) > SSHD_SCRYPT_MAX_MEM) return -E2BIG;
+    if (sy_random(salt, SSHD_PASS_SALT_LEN) != 0) return -EIO;
+    rc = cs_scrypt(pw, pwlen, salt, SSHD_PASS_SALT_LEN, log2n, r, p, SSHD_SCRYPT_MAX_MEM, dk, SSHD_PASS_DK_LEN);
+    if (rc != 0) {
+        cs_ct_wipe(salt, (long)sizeof salt);
+        cs_ct_wipe(dk, (long)sizeof dk);
+        return rc;
+    }
+    sl = cs_b64_encode(salt, SSHD_PASS_SALT_LEN, sb64, (long)sizeof sb64);
+    dl = cs_b64_encode(dk, SSHD_PASS_DK_LEN, db64, (long)sizeof db64);
+    cs_ct_wipe(salt, (long)sizeof salt);
+    cs_ct_wipe(dk, (long)sizeof dk);
+    if (sl <= 0 || dl <= 0) {
+        cs_ct_wipe(sb64, (long)sizeof sb64);
+        cs_ct_wipe(db64, (long)sizeof db64);
+        return -EIO;
+    }
+    tx_fmt(out, (size_t)cap, "cxsshd-scrypt-v1$ln=%d$r=%ld$p=%ld$%s$%s", log2n, r, p, sb64, db64);
+    cs_ct_wipe(sb64, (long)sizeof sb64);
+    cs_ct_wipe(db64, (long)sizeof db64);
+    return 0;
+}
+
+int sshd_pass_hash(const unsigned char *pw, long pwlen, char *out, long cap) {
+    return sshd_pass_hash_params(pw, pwlen, SSHD_SCRYPT_LOG2N, SSHD_SCRYPT_R, SSHD_SCRYPT_P, out, cap);
+}
+
+static int parse_u_field(const char *s, long *pos, long end, const char *pfx, long *val) {
+    long pl = tx_len(pfx, 16), v = 0, digits = 0;
+    if (pl < 0 || *pos + pl > end || !mm_same(s + *pos, pfx, pl)) return -1;
+    *pos += pl;
+    while (*pos < end && s[*pos] != '$') {
+        int c = (unsigned char)s[*pos];
+        if (c < '0' || c > '9') return -1;
+        v = v * 10 + (c - '0');
+        if (v > 1000000) return -1;
+        digits++;
+        (*pos)++;
+    }
+    if (digits == 0 || *pos >= end || s[*pos] != '$') return -1;
+    (*pos)++;
+    *val = v;
+    return 0;
+}
+
+int sshd_pass_parse(const char *line, int min_log2n, sshd_passhash_t *out) {
+    long len, pos = 0, ln_v = 0, r_v = 0, p_v = 0, s_b, s_e, d_b, d_e, mem;
+    int floor_ln = min_log2n > 0 ? min_log2n : SSHD_SCRYPT_MIN_LOG2N;
+    if (!line || !out) return -EINVAL;
+    mm_fill(out, (long)sizeof *out, 0, (long)sizeof *out);
+    len = tx_len(line, SSHD_PASS_LINE_MAX);
+    if (len < 0) return -EINVAL;
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+    if (len <= 17 || !mm_same(line, "cxsshd-scrypt-v1$", 17)) return -EINVAL;
+    pos = 17;
+    if (parse_u_field(line, &pos, len, "ln=", &ln_v) != 0) return -EINVAL;
+    if (parse_u_field(line, &pos, len, "r=", &r_v) != 0) return -EINVAL;
+    if (parse_u_field(line, &pos, len, "p=", &p_v) != 0) return -EINVAL;
+    if (ln_v < floor_ln || ln_v > SSHD_SCRYPT_MAX_LOG2N) return -EINVAL;
+    if (r_v < 1 || r_v > 32 || p_v < 1 || p_v > 16) return -EINVAL;
+    mem = cs_scrypt_mem((int)ln_v, r_v, p_v);
+    if (mem < 0 || mem > SSHD_SCRYPT_MAX_MEM) return -E2BIG;
+    s_b = pos;
+    while (pos < len && line[pos] != '$') pos++;
+    s_e = pos;
+    if (pos >= len || line[pos] != '$' || s_e <= s_b) return -EINVAL;
+    pos++;
+    d_b = pos;
+    while (pos < len && line[pos] != '$') pos++;
+    d_e = pos;
+    if (pos != len || d_e <= d_b) return -EINVAL;
+    if (cs_b64_decode(line + s_b, s_e - s_b, out->salt, SSHD_PASS_SALT_LEN) != SSHD_PASS_SALT_LEN) {
+        cs_ct_wipe(out, (long)sizeof *out);
+        return -EINVAL;
+    }
+    if (cs_b64_decode(line + d_b, d_e - d_b, out->dk, SSHD_PASS_DK_LEN) != SSHD_PASS_DK_LEN) {
+        cs_ct_wipe(out, (long)sizeof *out);
+        return -EINVAL;
+    }
+    out->log2n = (int)ln_v;
+    out->r = r_v;
+    out->p = p_v;
+    out->salt_len = SSHD_PASS_SALT_LEN;
+    out->valid = 1;
+    return 0;
+}
+
+/* Constant-time password verification. Always runs scrypt (using a fixed dummy input when the
+ * supplied password is empty or over-long) so timing cannot distinguish bad length or wrong user
+ * from a wrong password. Returns 1 on match, 0 otherwise. */
+int sshd_pass_verify(const sshd_passhash_t *h, const unsigned char *pw, long pwlen) {
+    static const unsigned char dummy[16] = {
+        0x5a, 0xa5, 0x33, 0xcc, 0x19, 0x82, 0x47, 0xe1,
+        0x6b, 0x0d, 0xf4, 0x28, 0x9e, 0x71, 0x3c, 0x05
+    };
+    unsigned char dk[SSHD_PASS_DK_LEN];
+    const unsigned char *in;
+    long inlen;
+    int len_ok, rc, eq;
+    if (!h || !h->valid) return 0;
+    len_ok = (pw != 0 && pwlen > 0 && pwlen <= SSHD_PASS_MAX) ? 1 : 0;
+    in = len_ok ? pw : dummy;
+    inlen = len_ok ? pwlen : (long)sizeof dummy;
+    rc = cs_scrypt(in, inlen, h->salt, h->salt_len, h->log2n, h->r, h->p, SSHD_SCRYPT_MAX_MEM, dk, SSHD_PASS_DK_LEN);
+    eq = cs_ct_eq(dk, h->dk, SSHD_PASS_DK_LEN);
+    cs_ct_wipe(dk, (long)sizeof dk);
+    return (rc == 0) & len_ok & eq;
+}
+
+int sshd_utf8_to_utf16(const char *s, unsigned short *w, int cap);
+int sshd_win_norm_path(const char *path, char *out, long cap);
+int sshd_win_path_to_utf16(const char *path, unsigned short *w, int cap);
+long sshd_utf16_to_utf8(const unsigned short *ws, char *out, long cap);
+void sshd_win_acl_format_err(const char *path, const char *account, const char *reason,
+                             char *err, long err_cap);
+int sshd_win_dacl_check_read(const unsigned char *dacl, unsigned dacl_cap,
+                             const unsigned char *owner_sid, unsigned owner_len,
+                             const unsigned char *proc_sid, unsigned proc_len,
+                             unsigned char *bad_sid, unsigned *bad_sid_len);
+static int pass_win_sid_len(const unsigned char *sid, unsigned cap);
+typedef unsigned long long sshd_u64;
+#if defined(_WIN32)
+static sshd_u64 pass_wfn(const char *dll, const char *fn);
+static int pass_win_current_sid_bin(unsigned char *out, unsigned cap, unsigned *out_len);
+static void pass_win_sid_to_name(const void *sid, char *out, long cap);
+#endif
+
+static char g_pass_last_err[1024];
+
+const char *sshd_pass_last_error(void) {
+    return g_pass_last_err;
+}
+
+static int pass_load_line_os(const char *path, char *line, long cap, char *err, long err_cap) {
+#if defined(_WIN32)
+    sshd_u64 fcfw = pass_wfn("kernel32.dll", "CreateFileW");
+    sshd_u64 fgft = pass_wfn("kernel32.dll", "GetFileType");
+    sshd_u64 frf = pass_wfn("kernel32.dll", "ReadFile");
+    sshd_u64 fcl = pass_wfn("kernel32.dll", "CloseHandle");
+    sshd_u64 fgle = pass_wfn("kernel32.dll", "GetLastError");
+    sshd_u64 fgkos = pass_wfn("advapi32.dll", "GetKernelObjectSecurity");
+    sshd_u64 fgsdo = pass_wfn("advapi32.dll", "GetSecurityDescriptorOwner");
+    sshd_u64 fgsdd = pass_wfn("advapi32.dll", "GetSecurityDescriptorDacl");
+    unsigned short wpath[1024];
+    sshd_u64 a[12], hf, sd_stack[512];
+    unsigned char *sd_heap = 0, *sd_ptr = (unsigned char *)sd_stack;
+    unsigned sd_cap = (unsigned)sizeof sd_stack;
+    unsigned int sd_need = 0U, gle = 0U;
+    sshd_u64 owner_ptr = 0ULL, dacl_ptr = 0ULL;
+    int owner_def = 0, dacl_pres = 0, dacl_def = 0;
+    unsigned char proc_sid[80], bad_sid[80];
+    unsigned proc_sid_len = 0U, bad_sid_len = (unsigned)sizeof bad_sid;
+    const unsigned char *owner_sid;
+    int owner_len, rc;
+    unsigned char buf[1024];
+    long n = 0, e;
+    if (err && err_cap > 0) err[0] = 0;
+    if (!fcfw || !fgft || !frf || !fcl || !fgkos || !fgsdo || !fgsdd) {
+        sshd_win_acl_format_err(path, 0, "Windows security API unavailable", err, err_cap);
+        return -ENOSYS;
+    }
+    rc = sshd_win_path_to_utf16(path, wpath, 1024);
+    if (rc != 0) return rc;
+    mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+    a[0] = (sshd_u64)(void *)wpath;
+    a[1] = 0x80020000ULL; /* GENERIC_READ | READ_CONTROL */
+    a[2] = 5ULL;          /* FILE_SHARE_READ | FILE_SHARE_DELETE */
+    a[3] = 0ULL;
+    a[4] = 3ULL;          /* OPEN_EXISTING */
+    a[5] = 0x80ULL;       /* FILE_ATTRIBUTE_NORMAL */
+    a[6] = 0ULL;
+    hf = sy_win_hostcall12(fcfw, a, 7);
+    if (hf == (sshd_u64)-1) {
+        gle = fgle ? (unsigned int)sy_win_call4(fgle, 0, 0, 0, 0) : 0U;
+        if (gle == 2U || gle == 3U) return -ENOENT;
+        if (gle == 5U) return -EACCES;
+        return -EIO;
+    }
+    if ((unsigned int)sy_win_call4(fgft, hf, 0, 0, 0) != 1U /* FILE_TYPE_DISK */) {
+        sy_win_call4(fcl, hf, 0, 0, 0);
+        return -EINVAL;
+    }
+    /* Query OWNER + DACL on the same open handle before reading any bytes */
+    mm_fill(sd_stack, (long)sizeof sd_stack, 0, (long)sizeof sd_stack);
+    mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+    a[0] = hf;
+    a[1] = 0x5ULL; /* OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION */
+    a[2] = (sshd_u64)(void *)sd_ptr;
+    a[3] = (sshd_u64)sd_cap;
+    a[4] = (sshd_u64)(void *)&sd_need;
+    if (!(unsigned int)sy_win_hostcall12(fgkos, a, 5)) {
+        gle = fgle ? (unsigned int)sy_win_call4(fgle, 0, 0, 0, 0) : 0U;
+        if (gle == 122U /* ERROR_INSUFFICIENT_BUFFER */ && sd_need > sd_cap && sd_need <= 65536U) {
+            sd_heap = (unsigned char *)mm_zalloc((long)sd_need);
+            if (!sd_heap) {
+                sy_win_call4(fcl, hf, 0, 0, 0);
+                sshd_win_acl_format_err(path, 0, "out of memory reading access list", err, err_cap);
+                return -ENOMEM;
+            }
+            sd_ptr = sd_heap;
+            sd_cap = sd_need;
+            a[2] = (sshd_u64)(void *)sd_ptr;
+            a[3] = (sshd_u64)sd_cap;
+            if (!(unsigned int)sy_win_hostcall12(fgkos, a, 5)) {
+                char rsn[96];
+                gle = fgle ? (unsigned int)sy_win_call4(fgle, 0, 0, 0, 0) : 0U;
+                tx_fmt(rsn, sizeof rsn, "cannot read access list (error %u)", gle);
+                sshd_win_acl_format_err(path, 0, rsn, err, err_cap);
+                mm_free(sd_heap);
+                sy_win_call4(fcl, hf, 0, 0, 0);
+                return -EACCES;
+            }
+        } else {
+            char rsn[96];
+            tx_fmt(rsn, sizeof rsn, "cannot read access list (error %u)", gle);
+            sshd_win_acl_format_err(path, 0, rsn, err, err_cap);
+            sy_win_call4(fcl, hf, 0, 0, 0);
+            return -EACCES;
+        }
+    }
+    if (!(unsigned int)sy_win_call4(fgsdo, (sshd_u64)(void *)sd_ptr, (sshd_u64)(void *)&owner_ptr, (sshd_u64)(void *)&owner_def, 0) ||
+        !owner_ptr) {
+        sshd_win_acl_format_err(path, 0, "cannot read file owner from access list", err, err_cap);
+        if (sd_heap) mm_free(sd_heap);
+        sy_win_call4(fcl, hf, 0, 0, 0);
+        return -EACCES;
+    }
+    {
+        uintptr_t base = (uintptr_t)sd_ptr;
+        uintptr_t op = (uintptr_t)owner_ptr;
+        unsigned ocap = (op >= base && op < base + (uintptr_t)sd_cap) ? (sd_cap - (unsigned)(op - base)) : 0U;
+        owner_sid = (const unsigned char *)op;
+        owner_len = pass_win_sid_len(owner_sid, ocap);
+    }
+    if (owner_len < 0) {
+        sshd_win_acl_format_err(path, 0, "invalid file owner SID in access list", err, err_cap);
+        if (sd_heap) mm_free(sd_heap);
+        sy_win_call4(fcl, hf, 0, 0, 0);
+        return -EACCES;
+    }
+    if (pass_win_current_sid_bin(proc_sid, (unsigned)sizeof proc_sid, &proc_sid_len) != 0) {
+        sshd_win_acl_format_err(path, 0, "cannot read service account SID", err, err_cap);
+        if (sd_heap) mm_free(sd_heap);
+        sy_win_call4(fcl, hf, 0, 0, 0);
+        return -EACCES;
+    }
+    if (!(unsigned int)sy_win_call4(fgsdd, (sshd_u64)(void *)sd_ptr, (sshd_u64)(void *)&dacl_pres, (sshd_u64)(void *)&dacl_ptr, (sshd_u64)(void *)&dacl_def)) {
+        sshd_win_acl_format_err(path, 0, "cannot read DACL from access list", err, err_cap);
+        if (sd_heap) mm_free(sd_heap);
+        sy_win_call4(fcl, hf, 0, 0, 0);
+        return -EACCES;
+    }
+    if (!dacl_pres || !dacl_ptr) {
+        sshd_win_acl_format_err(path, "Everyone (no DACL)", 0, err, err_cap);
+        if (sd_heap) mm_free(sd_heap);
+        sy_win_call4(fcl, hf, 0, 0, 0);
+        return -EACCES;
+    }
+    {
+        uintptr_t base = (uintptr_t)sd_ptr;
+        uintptr_t dp = (uintptr_t)dacl_ptr;
+        unsigned dcap = (dp >= base && dp < base + (uintptr_t)sd_cap) ? (sd_cap - (unsigned)(dp - base)) : 0U;
+        rc = sshd_win_dacl_check_read((const unsigned char *)dp, dcap,
+                                      owner_sid, (unsigned)owner_len,
+                                      proc_sid, proc_sid_len,
+                                      bad_sid, &bad_sid_len);
+    }
+    if (sd_heap) { mm_free(sd_heap); sd_heap = 0; }
+    if (rc != 0) {
+        if (rc == -EACCES && bad_sid_len > 0U) {
+            char acct[320];
+            pass_win_sid_to_name(bad_sid, acct, (long)sizeof acct);
+            sshd_win_acl_format_err(path, acct, 0, err, err_cap);
+        } else {
+            sshd_win_acl_format_err(path, 0, "access list is invalid or contains unsupported entries", err, err_cap);
+        }
+        sy_win_call4(fcl, hf, 0, 0, 0);
+        return -EACCES;
+    }
+    while (n < (long)sizeof buf) {
+        unsigned int got = 0U;
+        mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+        a[0] = hf;
+        a[1] = (sshd_u64)(void *)(buf + n);
+        a[2] = (sshd_u64)((long)sizeof buf - n);
+        a[3] = (sshd_u64)(void *)&got;
+        a[4] = 0ULL;
+        if (!(unsigned int)sy_win_hostcall12(frf, a, 5)) {
+            cs_ct_wipe(buf, n);
+            sy_win_call4(fcl, hf, 0, 0, 0);
+            return -EIO;
+        }
+        if (got == 0U) break;
+        n += (long)got;
+    }
+    sy_win_call4(fcl, hf, 0, 0, 0);
+    for (e = 0; e < n && buf[e] != '\n'; e++) {}
+    while (e > 0 && buf[e - 1] == '\r') e--;
+    if (e <= 0 || e >= cap) {
+        cs_ct_wipe(buf, n);
+        return -EINVAL;
+    }
+    mm_copy(line, cap, buf, e);
+    line[e] = 0;
+    cs_ct_wipe(buf, n);
+    return 0;
+#else
+    int fd = sy_open(path, O_RDONLY | O_NONBLOCK, 0);
+    sy_stat_t sb;
+    unsigned char buf[1024];
+    long n = 0, e;
+    if (err && err_cap > 0) err[0] = 0;
+    if (fd < 0) return fd;
+    if (sy_fstat(fd, &sb) != 0) { sy_close(fd); return -EIO; }
+    if (sb.kind != 'f') { sy_close(fd); return -EINVAL; }
+    if ((sb.mode & 077) != 0) {
+        if (err && err_cap > 0) {
+            int m = (int)(sb.mode & 0777);
+            tx_fmt(err, (size_t)err_cap,
+                   "refusing password file %s: mode %d%d%d allows group or others; "
+                   "fix with chmod 0600 or re-run 'cxsshd passwd'",
+                   path, (m >> 6) & 7, (m >> 3) & 7, m & 7);
+        }
+        sy_close(fd);
+        return -EACCES;
+    }
+    while (n < (long)sizeof buf) {
+        long r = sy_read(fd, buf + n, (long)sizeof buf - n);
+        if (r == -EINTR) continue;
+        if (r < 0) { cs_ct_wipe(buf, n); sy_close(fd); return (int)r; }
+        if (r == 0) break;
+        n += r;
+    }
+    sy_close(fd);
+    for (e = 0; e < n && buf[e] != '\n'; e++) {}
+    while (e > 0 && buf[e - 1] == '\r') e--;
+    if (e <= 0 || e >= cap) {
+        cs_ct_wipe(buf, n);
+        return -EINVAL;
+    }
+    mm_copy(line, cap, buf, e);
+    line[e] = 0;
+    cs_ct_wipe(buf, n);
+    return 0;
+#endif
+}
+
+/* Load and parse a password hash file, storing any detailed permission/ACL refusal message in ERR.
+ * On POSIX, opens with O_NONBLOCK and verifies via fstat that the open descriptor is a regular
+ * file with no group/other permission bits (no TOCTOU).
+ * On Windows, opens one handle with CreateFileW and verifies via GetKernelObjectSecurity that
+ * only the file owner, the account the service runs as, SYSTEM, and Administrators have read or
+ * write access before reading from the same handle. */
+int sshd_pass_load_file_err(const char *path, int min_log2n, sshd_passhash_t *out, char *err, long err_cap) {
+    char line[SSHD_PASS_LINE_MAX];
+    char *ebuf = (err && err_cap > 0) ? err : g_pass_last_err;
+    long ecap = (err && err_cap > 0) ? err_cap : (long)sizeof g_pass_last_err;
+    int rc;
+    g_pass_last_err[0] = 0;
+    if (err && err_cap > 0) err[0] = 0;
+    if (!path || !path[0] || !out) return -EINVAL;
+    mm_fill(out, (long)sizeof *out, 0, (long)sizeof *out);
+    rc = pass_load_line_os(path, line, (long)sizeof line, ebuf, ecap);
+    if (rc != 0) {
+        if (err && err_cap > 0 && err[0]) tx_fmt(g_pass_last_err, sizeof g_pass_last_err, "%s", err);
+        return rc;
+    }
+    rc = sshd_pass_parse(line, min_log2n, out);
+    cs_ct_wipe(line, (long)sizeof line);
+    return rc;
+}
+
+int sshd_pass_load_file(const char *path, int min_log2n, sshd_passhash_t *out) {
+    return sshd_pass_load_file_err(path, min_log2n, out, 0, 0);
+}
+
+/* ---- Platform-strict file write & Windows account/service helpers ---- */
+
+static int pass_ieq(const char *a, const char *b) {
+    long i;
+    for (i = 0;; i++) {
+        int x = (unsigned char)a[i], y = (unsigned char)b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+}
+
+/* Normalize a Windows account name before LookupAccountNameW: maps "LocalSystem" (case-insensitive)
+ * to "SYSTEM" and strips a leading ".\" local-machine prefix. Rejects empty names and overflow. */
+int sshd_win_norm_account(const char *acct, char *out, long cap) {
+    long n;
+    if (!acct || !acct[0] || !out || cap < 8) return -EINVAL;
+    if (pass_ieq(acct, "LocalSystem")) {
+        tx_fmt(out, (size_t)cap, "SYSTEM");
+        return 0;
+    }
+    if (acct[0] == '.' && acct[1] == '\\') acct += 2;
+    if (!acct[0]) return -EINVAL;
+    n = tx_len(acct, cap);
+    if (n <= 0 || n >= cap) return -E2BIG;
+    mm_copy(out, cap, acct, n);
+    out[n] = 0;
+    return 0;
+}
+
+/* Convert NUL-terminated UTF-8 S to UTF-16 in W (capacity CAP code units including NUL).
+ * Strict RFC 3629: rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), code points
+ * above U+10FFFF, invalid bytes, and truncated sequences with -EINVAL. Returns 0 on success,
+ * -E2BIG if W would overflow, -EINVAL on invalid args or UTF-8. Never truncates. */
+int sshd_utf8_to_utf16(const char *s, unsigned short *w, int cap) {
+    int i = 0, o = 0;
+    if (!s || !w || cap < 1) return -EINVAL;
+    while (s[i]) {
+        unsigned c = (unsigned char)s[i++];
+        unsigned cp;
+        if (c < 0x80U) {
+            cp = c;
+        } else if (c >= 0xc2U && c <= 0xdfU) {
+            unsigned c1 = (unsigned char)s[i];
+            if ((c1 & 0xc0U) != 0x80U) { w[0] = 0; return -EINVAL; }
+            i++;
+            cp = ((c & 0x1fU) << 6) | (c1 & 0x3fU);
+        } else if (c >= 0xe0U && c <= 0xefU) {
+            unsigned c1 = (unsigned char)s[i], c2;
+            if ((c1 & 0xc0U) != 0x80U) { w[0] = 0; return -EINVAL; }
+            c2 = (unsigned char)s[i + 1];
+            if ((c2 & 0xc0U) != 0x80U) { w[0] = 0; return -EINVAL; }
+            i += 2;
+            cp = ((c & 0x0fU) << 12) | ((c1 & 0x3fU) << 6) | (c2 & 0x3fU);
+            if (cp < 0x800U || (cp >= 0xd800U && cp <= 0xdfffU)) { w[0] = 0; return -EINVAL; }
+        } else if (c >= 0xf0U && c <= 0xf4U) {
+            unsigned c1 = (unsigned char)s[i], c2, c3;
+            if ((c1 & 0xc0U) != 0x80U) { w[0] = 0; return -EINVAL; }
+            c2 = (unsigned char)s[i + 1];
+            if ((c2 & 0xc0U) != 0x80U) { w[0] = 0; return -EINVAL; }
+            c3 = (unsigned char)s[i + 2];
+            if ((c3 & 0xc0U) != 0x80U) { w[0] = 0; return -EINVAL; }
+            i += 3;
+            cp = ((c & 0x07U) << 18) | ((c1 & 0x3fU) << 12) | ((c2 & 0x3fU) << 6) | (c3 & 0x3fU);
+            if (cp < 0x10000U || cp > 0x10ffffU) { w[0] = 0; return -EINVAL; }
+        } else {
+            w[0] = 0;
+            return -EINVAL;
+        }
+        if (cp <= 0xffffU) {
+            if (o + 1 >= cap) { w[0] = 0; return -E2BIG; }
+            w[o++] = (unsigned short)cp;
+        } else {
+            if (o + 2 >= cap) { w[0] = 0; return -E2BIG; }
+            cp -= 0x10000U;
+            w[o++] = (unsigned short)(0xd800U | (cp >> 10));
+            w[o++] = (unsigned short)(0xdc00U | (cp & 0x3ffU));
+        }
+    }
+    w[o] = 0;
+    return 0;
+}
+
+/* Normalize a Windows file path before Win32 wide-char file calls so paths exceeding MAX_PATH (260)
+ * succeed without requiring LongPathsEnabled:
+ *   - Already device-prefixed paths (\\?\... or \\.\...) stay unchanged.
+ *   - Drive-letter absolute paths (X:\... or X:/...) become \\?\X:\... with '/' converted to '\',
+ *     repeated separators collapsed, and '.' / '..' components resolved (never popping past root).
+ *   - UNC paths (\\server\share... or //server/share...) become \\?\UNC\server\share... with the
+ *     same separator and '.' / '..' normalization (never popping past \\?\UNC\server\share).
+ *   - Relative, drive-relative (C:foo), and rooted-without-drive (/foo) paths stay unchanged.
+ * Returns 0 on success, -EINVAL on null/empty input, -E2BIG on overflow. Never truncates. */
+int sshd_win_norm_path(const char *path, char *out, long cap) {
+    long len, i = 0, o = 0, root_end = 0;
+    int is_drive = 0, is_unc = 0, trailing = 0;
+    if (!path || !path[0] || !out || cap < 2) return -EINVAL;
+    len = tx_len(path, 32768);
+    if (len <= 0) return -EINVAL;
+    if (len >= 4 && path[0] == '\\' && path[1] == '\\' && (path[2] == '?' || path[2] == '.') && path[3] == '\\') {
+        if (len >= cap) { out[0] = 0; return -E2BIG; }
+        mm_copy(out, cap, path, len);
+        out[len] = 0;
+        return 0;
+    }
+    if (len >= 3 &&
+        ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+        path[1] == ':' && (path[2] == '\\' || path[2] == '/')) {
+        is_drive = 1;
+    } else if (len >= 3 &&
+               (path[0] == '\\' || path[0] == '/') &&
+               (path[1] == '\\' || path[1] == '/') &&
+               !(path[2] == '\\' || path[2] == '/') &&
+               !(len >= 4 && (path[2] == '?' || path[2] == '.') && (path[3] == '\\' || path[3] == '/'))) {
+        is_unc = 1;
+    } else {
+        if (len >= cap) { out[0] = 0; return -E2BIG; }
+        mm_copy(out, cap, path, len);
+        out[len] = 0;
+        return 0;
+    }
+
+    trailing = (path[len - 1] == '\\' || path[len - 1] == '/');
+    if (is_drive) {
+        if (7 >= cap) { out[0] = 0; return -E2BIG; }
+        out[o++] = '\\'; out[o++] = '\\'; out[o++] = '?'; out[o++] = '\\';
+        out[o++] = path[0]; out[o++] = ':'; out[o++] = '\\';
+        root_end = o;
+        i = 3;
+    } else {
+        static const char pfx[] = "\\\\?\\UNC\\";
+        long srv_b, srv_e, sh_b, sh_e;
+        if (8 >= cap) { out[0] = 0; return -E2BIG; }
+        mm_copy(out, cap, pfx, 8);
+        o = 8;
+        i = 2;
+        srv_b = i;
+        while (i < len && path[i] != '\\' && path[i] != '/') i++;
+        srv_e = i;
+        if (srv_e <= srv_b) { out[0] = 0; return -EINVAL; }
+        if (o + (srv_e - srv_b) >= cap) { out[0] = 0; return -E2BIG; }
+        mm_copy(out + o, cap - o, path + srv_b, srv_e - srv_b);
+        o += srv_e - srv_b;
+        while (i < len && (path[i] == '\\' || path[i] == '/')) i++;
+        if (i < len) {
+            sh_b = i;
+            while (i < len && path[i] != '\\' && path[i] != '/') i++;
+            sh_e = i;
+            if (o + 1 + (sh_e - sh_b) >= cap) { out[0] = 0; return -E2BIG; }
+            out[o++] = '\\';
+            mm_copy(out + o, cap - o, path + sh_b, sh_e - sh_b);
+            o += sh_e - sh_b;
+        }
+        root_end = o;
+    }
+
+    while (i < len) {
+        long sb, se, slen;
+        while (i < len && (path[i] == '\\' || path[i] == '/')) i++;
+        if (i >= len) break;
+        sb = i;
+        while (i < len && path[i] != '\\' && path[i] != '/') i++;
+        se = i;
+        slen = se - sb;
+        if (slen == 1 && path[sb] == '.') continue;
+        if (slen == 2 && path[sb] == '.' && path[sb + 1] == '.') {
+            if (o > root_end) {
+                while (o > root_end && out[o - 1] != '\\') o--;
+                if (o > root_end && out[o - 1] == '\\') o--;
+            }
+            continue;
+        }
+        if (o > root_end || !is_drive) {
+            if (o + 1 >= cap) { out[0] = 0; return -E2BIG; }
+            out[o++] = '\\';
+        }
+        if (o + slen >= cap) { out[0] = 0; return -E2BIG; }
+        mm_copy(out + o, cap - o, path + sb, slen);
+        o += slen;
+    }
+
+    if (trailing && o > 0 && out[o - 1] != '\\') {
+        if (o + 1 >= cap) { out[0] = 0; return -E2BIG; }
+        out[o++] = '\\';
+    }
+    if (o >= cap) { out[0] = 0; return -E2BIG; }
+    out[o] = 0;
+    return 0;
+}
+
+/* Normalize Windows absolute/UNC paths to \\?\ / \\?\UNC\ form and convert strictly from UTF-8
+ * to UTF-16 in W (capacity CAP code units including NUL). */
+int sshd_win_path_to_utf16(const char *path, unsigned short *w, int cap) {
+    char norm[1024];
+    int rc;
+    if (!path || !w || cap < 1) return -EINVAL;
+    rc = sshd_win_norm_path(path, norm, (long)sizeof norm);
+    if (rc != 0) { w[0] = 0; return rc; }
+    return sshd_utf8_to_utf16(norm, w, cap);
+}
+
+/* Convert NUL-terminated UTF-16 WS to UTF-8 in OUT (capacity CAP bytes including NUL).
+ * Returns UTF-8 byte length (>= 0) on success, -E2BIG on overflow, -EINVAL on invalid args. Never truncates. */
+long sshd_utf16_to_utf8(const unsigned short *ws, char *out, long cap) {
+    long i = 0, o = 0;
+    if (!ws || !out || cap < 1) return -EINVAL;
+    while (ws[i]) {
+        unsigned cp = ws[i++];
+        if (cp >= 0xd800U && cp <= 0xdbffU && ws[i] >= 0xdc00U && ws[i] <= 0xdfffU) {
+            cp = 0x10000U + (((cp - 0xd800U) << 10) | ((unsigned)ws[i++] - 0xdc00U));
+        }
+        if (cp < 0x80U) {
+            if (o + 1 >= cap) { out[0] = 0; return -E2BIG; }
+            out[o++] = (char)cp;
+        } else if (cp < 0x800U) {
+            if (o + 2 >= cap) { out[0] = 0; return -E2BIG; }
+            out[o++] = (char)(0xc0U | (cp >> 6));
+            out[o++] = (char)(0x80U | (cp & 0x3fU));
+        } else if (cp < 0x10000U) {
+            if (o + 3 >= cap) { out[0] = 0; return -E2BIG; }
+            out[o++] = (char)(0xe0U | (cp >> 12));
+            out[o++] = (char)(0x80U | ((cp >> 6) & 0x3fU));
+            out[o++] = (char)(0x80U | (cp & 0x3fU));
+        } else if (cp <= 0x10ffffU) {
+            if (o + 4 >= cap) { out[0] = 0; return -E2BIG; }
+            out[o++] = (char)(0xf0U | (cp >> 18));
+            out[o++] = (char)(0x80U | ((cp >> 12) & 0x3fU));
+            out[o++] = (char)(0x80U | ((cp >> 6) & 0x3fU));
+            out[o++] = (char)(0x80U | (cp & 0x3fU));
+        } else {
+            out[0] = 0;
+            return -EINVAL;
+        }
+    }
+    out[o] = 0;
+    return o;
+}
+
+static unsigned pass_le16(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static unsigned pass_le32(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+/* Verify that a binary Win32 DACL GOT has the exact same explicit non-inherited ACCESS_ALLOWED ACEs
+ * (type, access mask, and SID) as WANT, with no extra or inherited ACEs. Returns 1 on match, 0 otherwise. */
+int sshd_win_dacl_matches(const unsigned char *want, const unsigned char *got) {
+    unsigned w_size, w_cnt, g_size, g_cnt, i, j;
+    unsigned w_off[16], g_off[16];
+    unsigned char matched[16];
+    if (!want || !got) return 0;
+    w_size = pass_le16(want + 2);
+    w_cnt = pass_le16(want + 4);
+    g_size = pass_le16(got + 2);
+    g_cnt = pass_le16(got + 4);
+    if (w_size < 8U || g_size < 8U || w_cnt == 0U || w_cnt > 16U || g_cnt != w_cnt) return 0;
+    {
+        unsigned off = 8U;
+        for (i = 0; i < w_cnt; i++) {
+            unsigned asz;
+            if (off + 8U > w_size) return 0;
+            asz = pass_le16(want + off + 2);
+            if (asz < 16U || off + asz > w_size) return 0;
+            if (want[off] != 0) return 0;
+            w_off[i] = off;
+            off += asz;
+        }
+        off = 8U;
+        for (i = 0; i < g_cnt; i++) {
+            unsigned asz;
+            if (off + 8U > g_size) return 0;
+            asz = pass_le16(got + off + 2);
+            if (asz < 16U || off + asz > g_size) return 0;
+            if (got[off] != 0) return 0;
+            if ((got[off + 1] & 0x10U) != 0U) return 0;
+            g_off[i] = off;
+            off += asz;
+        }
+    }
+    mm_fill(matched, (long)sizeof matched, 0, (long)sizeof matched);
+    for (i = 0; i < w_cnt; i++) {
+        const unsigned char *wa = want + w_off[i];
+        unsigned wasz = pass_le16(wa + 2);
+        unsigned wmask = pass_le32(wa + 4);
+        unsigned wsid_len;
+        int found = 0;
+        if (wa[8] != 1 || wa[9] > 15) return 0;
+        wsid_len = 8U + 4U * (unsigned)wa[9];
+        if (wsid_len > wasz - 8U) return 0;
+        for (j = 0; j < g_cnt; j++) {
+            const unsigned char *ga;
+            unsigned gasz, gmask, gsid_len;
+            if (matched[j]) continue;
+            ga = got + g_off[j];
+            gasz = pass_le16(ga + 2);
+            gmask = pass_le32(ga + 4);
+            if (ga[8] != 1 || ga[9] > 15) return 0;
+            gsid_len = 8U + 4U * (unsigned)ga[9];
+            if (gsid_len > gasz - 8U) return 0;
+            if (gmask == wmask && gsid_len == wsid_len && mm_same(wa + 8, ga + 8, (long)wsid_len)) {
+                matched[j] = 1;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return 0;
+    }
+    return 1;
+}
+
+/* Format a clear refusal error naming the password file, the offending account (or reason),
+ * and how to fix it. */
+void sshd_win_acl_format_err(const char *path, const char *account, const char *reason,
+                             char *err, long err_cap) {
+    if (!err || err_cap < 1) return;
+    err[0] = 0;
+    if (account && account[0]) {
+        tx_fmt(err, (size_t)err_cap,
+               "refusing password file %s: account %s has extra access; "
+               "fix by re-running 'cxsshd passwd' or restricting permissions with icacls",
+               path ? path : "(null)", account);
+    } else {
+        tx_fmt(err, (size_t)err_cap,
+               "refusing password file %s: %s; "
+               "fix by re-running 'cxsshd passwd' or restricting permissions with icacls",
+               path ? path : "(null)", (reason && reason[0]) ? reason : "access list cannot be read");
+    }
+}
+
+static int pass_win_sid_len(const unsigned char *sid, unsigned cap) {
+    unsigned nsub, len;
+    if (!sid || cap < 8U) return -1;
+    if (sid[0] != 1U) return -1;
+    nsub = sid[1];
+    if (nsub > 15U) return -1;
+    len = 8U + 4U * nsub;
+    if (len > cap) return -1;
+    return (int)len;
+}
+
+static int pass_win_sid_allowed(const unsigned char *sid, unsigned sid_len,
+                                const unsigned char *owner_sid, unsigned owner_len,
+                                const unsigned char *proc_sid, unsigned proc_len) {
+    /* SYSTEM: S-1-5-18 */
+    static const unsigned char sid_system[12] = {
+        1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0
+    };
+    /* BUILTIN\Administrators: S-1-5-32-544 (544 = 0x0220) */
+    static const unsigned char sid_admins[16] = {
+        1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0
+    };
+    if (sid_len == 12U && mm_same(sid, sid_system, 12)) return 1;
+    if (sid_len == 16U && mm_same(sid, sid_admins, 16)) return 1;
+    if (owner_sid && owner_len == sid_len &&
+        pass_win_sid_len(owner_sid, owner_len) == (int)owner_len &&
+        mm_same(sid, owner_sid, (long)sid_len)) return 1;
+    if (proc_sid && proc_len == sid_len &&
+        pass_win_sid_len(proc_sid, proc_len) == (int)proc_len &&
+        mm_same(sid, proc_sid, (long)sid_len)) return 1;
+    return 0;
+}
+
+/* Check whether a Win32 binary DACL grants read, write, or permission-change rights ONLY to
+ * OWNER_SID, PROC_SID (the account the server/service runs as), SYSTEM (S-1-5-18), or
+ * Administrators (S-1-5-32-544).
+ * Returns 0 if safe, -EACCES if another account has read/write/modify rights (copying the
+ * offending binary SID into BAD_SID when provided) or if an unsupported ACE type appears,
+ * or -EINVAL if DACL is NULL or malformed. */
+int sshd_win_dacl_check_read(const unsigned char *dacl, unsigned dacl_cap,
+                             const unsigned char *owner_sid, unsigned owner_len,
+                             const unsigned char *proc_sid, unsigned proc_len,
+                             unsigned char *bad_sid, unsigned *bad_sid_len) {
+    /* FILE_READ_DATA|FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_READ_EA|FILE_WRITE_EA|
+     * FILE_WRITE_ATTRIBUTES|DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_ALL|GENERIC_WRITE|GENERIC_READ */
+    unsigned bad_mask = 0xd00d011fU;
+    unsigned rev, sz, cnt, off, i;
+    unsigned bad_cap = (bad_sid && bad_sid_len) ? *bad_sid_len : 0U;
+    if (bad_sid_len) *bad_sid_len = 0U;
+    if (!dacl || dacl_cap < 8U) return -EINVAL;
+    rev = dacl[0];
+    sz = pass_le16(dacl + 2);
+    cnt = pass_le16(dacl + 4);
+    if ((rev != 2U && rev != 4U) || sz < 8U || sz > dacl_cap) return -EINVAL;
+    off = 8U;
+    for (i = 0; i < cnt; i++) {
+        unsigned atype, aflags, asz;
+        if (off + 4U > sz) return -EINVAL;
+        atype = dacl[off];
+        aflags = dacl[off + 1];
+        asz = pass_le16(dacl + off + 2);
+        if (asz < 4U || off + asz > sz) return -EINVAL;
+        if ((aflags & 0x08U) != 0U) { off += asz; continue; } /* INHERIT_ONLY_ACE */
+        if (atype == 1U || atype == 6U) { off += asz; continue; } /* ACCESS_DENIED_* */
+        if (atype == 0U) {
+            unsigned mask;
+            int slen;
+            const unsigned char *sid;
+            if (asz < 16U) return -EINVAL;
+            mask = pass_le32(dacl + off + 4);
+            sid = dacl + off + 8;
+            slen = pass_win_sid_len(sid, asz - 8U);
+            if (slen < 0) return -EINVAL;
+            if ((mask & bad_mask) != 0U &&
+                !pass_win_sid_allowed(sid, (unsigned)slen, owner_sid, owner_len, proc_sid, proc_len)) {
+                if (bad_sid && bad_sid_len && (unsigned)slen <= bad_cap) {
+                    mm_copy(bad_sid, (long)bad_cap, sid, slen);
+                    *bad_sid_len = (unsigned)slen;
+                }
+                return -EACCES;
+            }
+        } else {
+            return -EACCES;
+        }
+        off += asz;
+    }
+    return 0;
+}
+
+#if defined(_WIN32)
+
+static sshd_u64 pass_wfn(const char *dll, const char *fn) {
+    sshd_u64 h = sy_win_call4(sy_win_addr0(), (sshd_u64)(void *)dll, 0, 0, 0);
+    if (!h) return 0;
+    return sy_win_call4(sy_win_addr1(), h, (sshd_u64)(void *)fn, 0, 0);
+}
+
+static int pass_win_sid_to_str(const void *sid, char *out, long cap) {
+    sshd_u64 f2s = pass_wfn("advapi32.dll", "ConvertSidToStringSidA");
+    sshd_u64 ffree = pass_wfn("kernel32.dll", "LocalFree");
+    sshd_u64 sptr = 0;
+    const char *ps;
+    long n = 0;
+    if (!f2s || !ffree || !sid || !out || cap < 8) return -ENOSYS;
+    if (!(unsigned int)sy_win_call4(f2s, (sshd_u64)sid, (sshd_u64)(void *)&sptr, 0, 0) || !sptr) return -EACCES;
+    ps = (const char *)(uintptr_t)sptr;
+    while (ps[n] && n < cap - 1) { out[n] = ps[n]; n++; }
+    out[n] = 0;
+    if (ps[n] != 0) {
+        sy_win_call4(ffree, sptr, 0, 0, 0);
+        out[0] = 0;
+        return -E2BIG;
+    }
+    sy_win_call4(ffree, sptr, 0, 0, 0);
+    return n > 0 ? 0 : -EACCES;
+}
+
+static void pass_win_sid_to_name(const void *sid, char *out, long cap) {
+    sshd_u64 flas = pass_wfn("advapi32.dll", "LookupAccountSidW");
+    unsigned short wname[256], wdom[256];
+    char name[256], dom[256];
+    unsigned int cname = 256U, cdom = 256U, use = 0U;
+    sshd_u64 a[12];
+    if (!out || cap < 2) return;
+    out[0] = 0;
+    if (flas && sid) {
+        mm_fill(wname, (long)sizeof wname, 0, (long)sizeof wname);
+        mm_fill(wdom, (long)sizeof wdom, 0, (long)sizeof wdom);
+        mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+        a[0] = 0ULL;
+        a[1] = (sshd_u64)(uintptr_t)sid;
+        a[2] = (sshd_u64)(void *)wname;
+        a[3] = (sshd_u64)(void *)&cname;
+        a[4] = (sshd_u64)(void *)wdom;
+        a[5] = (sshd_u64)(void *)&cdom;
+        a[6] = (sshd_u64)(void *)&use;
+        if ((unsigned int)sy_win_hostcall12(flas, a, 7)) {
+            long nl = sshd_utf16_to_utf8(wname, name, (long)sizeof name);
+            long dl = sshd_utf16_to_utf8(wdom, dom, (long)sizeof dom);
+            if (nl > 0) {
+                if (dl > 0) tx_fmt(out, (size_t)cap, "%s\\%s", dom, name);
+                else tx_fmt(out, (size_t)cap, "%s", name);
+                if (out[0]) return;
+            }
+        }
+    }
+    if (!sid || pass_win_sid_to_str(sid, out, cap) != 0) {
+        tx_fmt(out, (size_t)cap, "unknown account");
+    }
+}
+
+static int pass_win_current_sid_bin(unsigned char *out, unsigned cap, unsigned *out_len) {
+    sshd_u64 fgcp = pass_wfn("kernel32.dll", "GetCurrentProcess");
+    sshd_u64 fcl = pass_wfn("kernel32.dll", "CloseHandle");
+    sshd_u64 fopt = pass_wfn("advapi32.dll", "OpenProcessToken");
+    sshd_u64 fgti = pass_wfn("advapi32.dll", "GetTokenInformation");
+    sshd_u64 proc, tok = 0, a[12], buf[32], usid = 0;
+    unsigned int need = 0;
+    int slen;
+    if (!fgcp || !fcl || !fopt || !fgti || !out || !out_len || cap < 8U) return -ENOSYS;
+    *out_len = 0U;
+    proc = sy_win_call4(fgcp, 0, 0, 0, 0);
+    if (!(unsigned int)sy_win_call4(fopt, proc, 8ULL, (sshd_u64)(void *)&tok, 0) || !tok) return -EACCES;
+    mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+    mm_fill(buf, (long)sizeof buf, 0, (long)sizeof buf);
+    a[0] = tok; a[1] = 1ULL; a[2] = (sshd_u64)(void *)buf; a[3] = (sshd_u64)sizeof buf; a[4] = (sshd_u64)(void *)&need;
+    if (!(unsigned int)sy_win_hostcall12(fgti, a, 5)) {
+        sy_win_call4(fcl, tok, 0, 0, 0);
+        return -EACCES;
+    }
+    sy_win_call4(fcl, tok, 0, 0, 0);
+    usid = buf[0];
+    if (!usid) return -EACCES;
+    {
+        uintptr_t base = (uintptr_t)buf;
+        uintptr_t sp = (uintptr_t)usid;
+        unsigned scap = (sp >= base && sp < base + (uintptr_t)sizeof buf) ? ((unsigned)sizeof buf - (unsigned)(sp - base)) : 0U;
+        slen = pass_win_sid_len((const unsigned char *)sp, scap);
+        if (slen < 0 || (unsigned)slen > cap) return -EACCES;
+        mm_copy(out, (long)cap, (const unsigned char *)sp, slen);
+        *out_len = (unsigned)slen;
+    }
+    return 0;
+}
+
+static int pass_win_current_sid_str(char *out, long cap) {
+    unsigned char sid[80];
+    unsigned slen = 0U;
+    int rc = pass_win_current_sid_bin(sid, (unsigned)sizeof sid, &slen);
+    if (rc != 0) return rc;
+    return pass_win_sid_to_str(sid, out, cap);
+}
+
+static int pass_win_account_sid_str_os(const char *acct, char *out, long cap) {
+    sshd_u64 flk = pass_wfn("advapi32.dll", "LookupAccountNameW");
+    char norm[512];
+    unsigned short wn[512], dom[256];
+    unsigned char sid[80];
+    unsigned int cb = 80, cd = 256, use = 0;
+    sshd_u64 a[12];
+    int rc;
+    if (!flk || !acct || !acct[0] || !out || cap < 16) return -EINVAL;
+    rc = sshd_win_norm_account(acct, norm, (long)sizeof norm);
+    if (rc != 0) return rc;
+    rc = sshd_utf8_to_utf16(norm, wn, 512);
+    if (rc != 0) return rc;
+    mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+    a[0] = 0; a[1] = (sshd_u64)(void *)wn; a[2] = (sshd_u64)(void *)sid; a[3] = (sshd_u64)(void *)&cb;
+    a[4] = (sshd_u64)(void *)dom; a[5] = (sshd_u64)(void *)&cd; a[6] = (sshd_u64)(void *)&use;
+    if (!(unsigned int)sy_win_hostcall12(flk, a, 7)) return -ENOENT;
+    return pass_win_sid_to_str(sid, out, cap);
+}
+
+static int pass_win_service_account_os(const char *svc_name, char *out, long cap) {
+    sshd_u64 fo = pass_wfn("advapi32.dll", "OpenSCManagerW");
+    sshd_u64 fs = pass_wfn("advapi32.dll", "OpenServiceW");
+    sshd_u64 fq = pass_wfn("advapi32.dll", "QueryServiceConfigW");
+    sshd_u64 fx = pass_wfn("advapi32.dll", "CloseServiceHandle");
+    sshd_u64 fgle = pass_wfn("kernel32.dll", "GetLastError");
+    unsigned short wn[260];
+    unsigned char buf[8192];
+    unsigned int need = 0;
+    sshd_u64 scm, svc, wptr = 0;
+    const unsigned short *ws;
+    long n = 0;
+    int rc;
+    if (!fo || !fs || !fq || !fx || !svc_name || !svc_name[0] || !out || cap < 8) return -EINVAL;
+    rc = sshd_utf8_to_utf16(svc_name, wn, 260);
+    if (rc != 0) return rc;
+    scm = sy_win_call4(fo, 0, 0, 1ULL /* SC_MANAGER_CONNECT */, 0);
+    if (!scm) return -EACCES;
+    svc = sy_win_call4(fs, scm, (sshd_u64)(void *)wn, 1ULL /* SERVICE_QUERY_CONFIG */, 0);
+    if (!svc) {
+        unsigned int err = fgle ? (unsigned int)sy_win_call4(fgle, 0, 0, 0, 0) : 0U;
+        sy_win_call4(fx, scm, 0, 0, 0);
+        if (err == 1060U) return -ENOENT; /* ERROR_SERVICE_DOES_NOT_EXIST */
+        if (err == 5U) return -EACCES;    /* ERROR_ACCESS_DENIED */
+        return -EIO;
+    }
+    mm_fill(buf, (long)sizeof buf, 0, (long)sizeof buf);
+    if (!(unsigned int)sy_win_call4(fq, svc, (sshd_u64)(void *)buf, (sshd_u64)sizeof buf, (sshd_u64)(void *)&need)) {
+        sy_win_call4(fx, svc, 0, 0, 0);
+        sy_win_call4(fx, scm, 0, 0, 0);
+        return -EIO;
+    }
+    sy_win_call4(fx, svc, 0, 0, 0);
+    sy_win_call4(fx, scm, 0, 0, 0);
+    /* QUERY_SERVICE_CONFIGW on Win64: lpServiceStartName is at byte offset 48 */
+    mm_copy(&wptr, 8, buf + 48, 8);
+    if (!wptr) return -EIO;
+    ws = (const unsigned short *)(uintptr_t)wptr;
+    n = sshd_utf16_to_utf8(ws, out, cap);
+    if (n < 0) return (int)n;
+    return n > 0 ? 0 : -EIO;
+}
+#else
+static int pass_win_account_sid_str_os(const char *acct, char *out, long cap) { (void)acct; (void)out; (void)cap; return -ENOSYS; }
+static int pass_win_service_account_os(const char *svc_name, char *out, long cap) { (void)svc_name; (void)out; (void)cap; return -ENOSYS; }
+#endif
+
+int sshd_win_account_sid_str(const char *acct, char *out, long cap) {
+    return pass_win_account_sid_str_os(acct, out, cap);
+}
+
+/* Query the Windows service account name (lpServiceStartName) for an installed service.
+ * Returns 0 and writes the name into OUT, -ENOENT if the service does not exist,
+ * -E2BIG on buffer overflow, or -EACCES/-EIO on query failure. */
+int sshd_win_service_account(const char *svc_name, char *out, long cap) {
+    return pass_win_service_account_os(svc_name, out, cap);
+}
+
+static int pass_write_file_os(const char *path, const char *tmp, const char *body, long blen, const char *win_account) {
+#if defined(_WIN32)
+    sshd_u64 fsddl = pass_wfn("advapi32.dll", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
+    sshd_u64 fskos = pass_wfn("advapi32.dll", "SetKernelObjectSecurity");
+    sshd_u64 fgkos = pass_wfn("advapi32.dll", "GetKernelObjectSecurity");
+    sshd_u64 fgsdc = pass_wfn("advapi32.dll", "GetSecurityDescriptorControl");
+    sshd_u64 fgsdd = pass_wfn("advapi32.dll", "GetSecurityDescriptorDacl");
+    sshd_u64 fcf = pass_wfn("kernel32.dll", "CreateFileW");
+    sshd_u64 fwf = pass_wfn("kernel32.dll", "WriteFile");
+    sshd_u64 ffl = pass_wfn("kernel32.dll", "FlushFileBuffers");
+    sshd_u64 fcl = pass_wfn("kernel32.dll", "CloseHandle");
+    sshd_u64 fmv = pass_wfn("kernel32.dll", "MoveFileExW");
+    sshd_u64 fdl = pass_wfn("kernel32.dll", "DeleteFileW");
+    sshd_u64 ffree = pass_wfn("kernel32.dll", "LocalFree");
+    sshd_u64 fgle = pass_wfn("kernel32.dll", "GetLastError");
+    unsigned short wpath[1024], wtmp[1024];
+    char sid_str[160], sddl[512];
+    sshd_u64 sd = 0, want_dacl = 0, sa[3], hf, a[12];
+    unsigned int wrote = 0;
+    int wp = 0, wd = 0, rc;
+    if (!fsddl || !fskos || !fgkos || !fgsdc || !fgsdd || !fcf || !fwf || !ffl || !fcl || !fmv || !fdl || !ffree) {
+        return -ENOSYS;
+    }
+    rc = sshd_win_path_to_utf16(path, wpath, 1024);
+    if (rc != 0) return rc;
+    rc = sshd_win_path_to_utf16(tmp, wtmp, 1024);
+    if (rc != 0) return rc;
+    if (win_account && win_account[0]) {
+        rc = pass_win_account_sid_str_os(win_account, sid_str, (long)sizeof sid_str);
+        if (rc != 0) return rc;
+        tx_fmt(sddl, sizeof sddl, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%s)", sid_str);
+    } else {
+        rc = pass_win_current_sid_str(sid_str, (long)sizeof sid_str);
+        if (rc != 0) return rc;
+        tx_fmt(sddl, sizeof sddl, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)", sid_str);
+    }
+    if (!(unsigned int)sy_win_call4(fsddl, (sshd_u64)(void *)sddl, 1ULL, (sshd_u64)(void *)&sd, 0) || !sd) {
+        return -EACCES;
+    }
+    if (!(unsigned int)sy_win_call4(fgsdd, sd, (sshd_u64)(void *)&wp, (sshd_u64)(void *)&want_dacl, (sshd_u64)(void *)&wd) ||
+        !wp || !want_dacl || wd) {
+        sy_win_call4(ffree, sd, 0, 0, 0);
+        return -EACCES;
+    }
+    sa[0] = 24ULL; sa[1] = sd; sa[2] = 0ULL;
+    mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+    /* GENERIC_WRITE | WRITE_DAC | READ_CONTROL so we can enforce and verify the DACL on the handle */
+    a[0] = (sshd_u64)(void *)wtmp; a[1] = 0x40060000ULL; a[2] = 0ULL; a[3] = (sshd_u64)(void *)sa;
+    a[4] = 1ULL; /* CREATE_NEW: must be new; guarantees SECURITY_ATTRIBUTES is applied on creation */
+    a[5] = 0x80ULL; a[6] = 0ULL;
+    hf = sy_win_hostcall12(fcf, a, 7);
+    if (hf == (sshd_u64)-1) {
+        unsigned int gle = fgle ? (unsigned int)sy_win_call4(fgle, 0, 0, 0, 0) : 0U;
+        sy_win_call4(ffree, sd, 0, 0, 0);
+        if (gle == 80U || gle == 183U) return -EEXIST;
+        return -EACCES;
+    }
+    mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+    a[0] = hf; a[1] = (sshd_u64)(void *)body; a[2] = (sshd_u64)blen;
+    a[3] = (sshd_u64)(void *)&wrote; a[4] = 0ULL;
+    rc = ((unsigned int)sy_win_hostcall12(fwf, a, 5) && (long)wrote == blen) ? 0 : -EIO;
+    if (rc == 0 && !(unsigned int)sy_win_call4(ffl, hf, 0, 0, 0)) rc = -EIO;
+    /* Establish and verify protected DACL on the temporary file BEFORE publishing */
+    if (rc == 0 && !(unsigned int)sy_win_call4(fskos, hf, 0x4ULL, sd, 0)) rc = -EACCES;
+    if (rc == 0) {
+        sshd_u64 sd_buf[128], got_dacl = 0;
+        unsigned int sd_need = 0, rev = 0;
+        unsigned short ctrl = 0;
+        int dp = 0, dd = 0;
+        mm_fill(sd_buf, (long)sizeof sd_buf, 0, (long)sizeof sd_buf);
+        mm_fill(a, (long)sizeof a, 0, (long)sizeof a);
+        a[0] = hf; a[1] = 0x4ULL; a[2] = (sshd_u64)(void *)sd_buf;
+        a[3] = (sshd_u64)sizeof sd_buf; a[4] = (sshd_u64)(void *)&sd_need;
+        if (!(unsigned int)sy_win_hostcall12(fgkos, a, 5) ||
+            !(unsigned int)sy_win_call4(fgsdc, (sshd_u64)(void *)sd_buf, (sshd_u64)(void *)&ctrl, (sshd_u64)(void *)&rev, 0) ||
+            (ctrl & 0x1004U) != 0x1004U ||
+            !(unsigned int)sy_win_call4(fgsdd, (sshd_u64)(void *)sd_buf, (sshd_u64)(void *)&dp, (sshd_u64)(void *)&got_dacl, (sshd_u64)(void *)&dd) ||
+            !dp || !got_dacl || dd ||
+            !sshd_win_dacl_matches((const unsigned char *)(uintptr_t)want_dacl, (const unsigned char *)(uintptr_t)got_dacl)) {
+            rc = -EACCES;
+        }
+    }
+    if (!(unsigned int)sy_win_call4(fcl, hf, 0, 0, 0) && rc == 0) rc = -EIO;
+    if (rc != 0) {
+        /* Pre-publication failure: remove temporary file only, preserve existing destination */
+        sy_win_call4(fdl, (sshd_u64)(void *)wtmp, 0, 0, 0);
+        sy_win_call4(ffree, sd, 0, 0, 0);
+        return rc;
+    }
+    if (!(unsigned int)sy_win_call4(fmv, (sshd_u64)(void *)wtmp, (sshd_u64)(void *)wpath, 1ULL, 0)) {
+        sy_win_call4(fdl, (sshd_u64)(void *)wtmp, 0, 0, 0);
+        sy_win_call4(ffree, sd, 0, 0, 0);
+        return -EACCES;
+    }
+    sy_win_call4(ffree, sd, 0, 0, 0);
+    return 0;
+#else
+    int fd, rc;
+    (void)win_account;
+    fd = sy_open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return fd;
+    sy_fchmod(fd, 0600);
+    rc = sy_write_all(fd, body, blen);
+    if (rc == 0) sy_fsync(fd);
+    sy_close(fd);
+    if (rc != 0) { sy_unlink(tmp); return rc; }
+    rc = sy_rename(tmp, path);
+    if (rc != 0) { sy_unlink(tmp); return rc; }
+    return 0;
+#endif
+}
+
+/* Atomically write a password hash line to PATH with restrictive permissions:
+ *   POSIX: mode 0600 (random temp name with O_CREAT|O_EXCL + fchmod + fsync + rename).
+ *   Windows: protected DACL D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;<service_sid>) when WIN_ACCOUNT
+ *            is given, or (A;;FA;;;<current_user_sid>) otherwise, set and verified on a random
+ *            CREATE_NEW temporary file via CreateFileW before MoveFileExW; any failure leaves
+ *            the existing destination untouched. */
+int sshd_pass_write_file(const char *path, const char *line, const char *win_account) {
+    static const char hx[] = "0123456789abcdef";
+    char tmp[656], body[SSHD_PASS_LINE_MAX + 4], rhex[17];
+    unsigned char rnd[8];
+    long blen;
+    int attempt, k, rc = -EIO;
+    if (!path || !path[0] || !line || !line[0]) return -EINVAL;
+    if (tx_len(path, 600) < 0) return -E2BIG;
+    blen = tx_len(line, SSHD_PASS_LINE_MAX);
+    if (blen <= 0 || blen >= SSHD_PASS_LINE_MAX) return -EINVAL;
+    mm_copy(body, (long)sizeof body, line, blen);
+    body[blen++] = '\n';
+    body[blen] = 0;
+    for (attempt = 0; attempt < 4; attempt++) {
+        if (sy_random(rnd, (long)sizeof rnd) != 0) { rc = -EIO; break; }
+        for (k = 0; k < 8; k++) {
+            rhex[k * 2] = hx[rnd[k] >> 4];
+            rhex[k * 2 + 1] = hx[rnd[k] & 15];
+        }
+        rhex[16] = 0;
+        if (tx_fmt(tmp, sizeof tmp, "%s.tmp.%d.%s", path, (int)sy_pid(), rhex) < 0) {
+            rc = -E2BIG;
+            break;
+        }
+        rc = pass_write_file_os(path, tmp, body, blen, win_account);
+        if (rc != -EEXIST) break;
+    }
+    cs_ct_wipe(body, (long)sizeof body);
+    cs_ct_wipe(rnd, (long)sizeof rnd);
+    return rc;
+}
+
+/* ---- Interactive password reading (no echo, twice, never from CLI or env) ---- */
+
+#if !defined(_WIN32)
+static volatile int g_pass_interrupted;
+static void pass_on_sig(int sig) { (void)sig; g_pass_interrupted = 1; }
+#endif
+
+static int pass_read_fd_os(int fd, const char *prompt, char *out, long cap, long *out_len) {
+#if defined(_WIN32)
+    sshd_u64 fgs = sy_win_sym("GetStdHandle");
+    sshd_u64 fgm = sy_win_sym("GetConsoleMode");
+    sshd_u64 fsm = sy_win_sym("SetConsoleMode");
+    sshd_u64 h;
+    unsigned int mode = 0;
+    long n = 0;
+    int overflow = 0, bad = 0, got_eol = 0;
+    char ch;
+    (void)fd;
+    h = fgs ? sy_win_call4(fgs, (sshd_u64)(unsigned int)-10, 0, 0, 0) : 0;
+    if (!h || !fgm || !fsm || !(unsigned int)sy_win_call4(fgm, h, (sshd_u64)(void *)&mode, 0, 0))
+        return -ENOTTY;
+    if (prompt && prompt[0]) { printf("%s", prompt); fflush(stdout); }
+    sy_win_call4(fsm, h, (sshd_u64)(mode & ~4u), 0, 0);
+    for (;;) {
+        long r = sy_read(0, &ch, 1);
+        if (r <= 0) break;
+        if (ch == '\n') { got_eol = 1; break; }
+        if (ch == '\r') continue;
+        if (ch == 0) { bad = 1; continue; }
+        if (n < cap - 1 && n < SSHD_PASS_MAX) out[n++] = ch;
+        else overflow = 1;
+    }
+    sy_win_call4(fsm, h, (sshd_u64)mode, 0, 0);
+    printf("\n"); fflush(stdout);
+    out[n] = 0;
+    if (!got_eol && n == 0) { cs_ct_wipe(out, cap); return -EIO; }
+    if (overflow) { cs_ct_wipe(out, cap); return -E2BIG; }
+    if (bad || n <= 0) { cs_ct_wipe(out, cap); return -EINVAL; }
+    *out_len = n;
+    return 0;
+#else
+    sy_tty_t saved;
+    int use_fd = fd < 0 ? 0 : fd;
+    long n = 0;
+    int overflow = 0, bad = 0, got_eol = 0, interrupted = 0;
+    char ch;
+    if (sy_tty_get(use_fd, &saved) != 0) return -ENOTTY;
+    g_pass_interrupted = 0;
+    sy_sig_handle(SIGINT, pass_on_sig);
+    sy_sig_handle(SIGTERM, pass_on_sig);
+    if (sy_tty_noecho(use_fd, 1) != 0) {
+        sy_sig_default(SIGINT);
+        sy_sig_default(SIGTERM);
+        return -ENOTTY;
+    }
+    if (prompt && prompt[0]) {
+        long plen = tx_len(prompt, 128);
+        if (plen > 0) sy_write_all(2, prompt, plen);
+    }
+    for (;;) {
+        sy_pollfd_t pfd;
+        int pr;
+        long r;
+        if (g_pass_interrupted) { interrupted = 1; break; }
+        pfd.fd = use_fd;
+        pfd.events = SY_POLLIN;
+        pfd.revents = 0;
+        pr = sy_poll(&pfd, 1, 200);
+        if (g_pass_interrupted || pr == -EINTR) { interrupted = 1; break; }
+        if (pr == 0) continue;
+        if (pr < 0) break;
+        r = sy_read(use_fd, &ch, 1);
+        if (r == -EINTR || g_pass_interrupted) { interrupted = 1; break; }
+        if (r <= 0) break;
+        if (ch == '\n') { got_eol = 1; break; }
+        if (ch == '\r') continue;
+        if (ch == 0) { bad = 1; continue; }
+        if (n < cap - 1 && n < SSHD_PASS_MAX) out[n++] = ch;
+        else overflow = 1;
+    }
+    for (int tries = 0; tries < 8 && sy_tty_set(use_fd, &saved, 0) == -EINTR; tries++) {}
+    sy_sig_default(SIGINT);
+    sy_sig_default(SIGTERM);
+    sy_write_all(2, "\n", 1);
+    out[n] = 0;
+    if (interrupted) { cs_ct_wipe(out, cap); return -EINTR; }
+    if (!got_eol && n == 0) { cs_ct_wipe(out, cap); return -EIO; }
+    if (overflow) { cs_ct_wipe(out, cap); return -E2BIG; }
+    if (bad || n <= 0) { cs_ct_wipe(out, cap); return -EINVAL; }
+    *out_len = n;
+    return 0;
+#endif
+}
+
+int sshd_pass_read_fd(int fd, const char *prompt, char *out, long cap, long *out_len) {
+    if (!out || cap < 2 || !out_len) return -EINVAL;
+    *out_len = 0;
+    out[0] = 0;
+    return pass_read_fd_os(fd, prompt, out, cap, out_len);
+}
+
+/* Read a password twice interactively on FD (or -1 for stdin / /dev/tty).
+ * Returns 0 on match, -ENOTTY if not interactive, -E2BIG if > SSHD_PASS_MAX,
+ * -EINVAL if empty or invalid, -EACCES if the two entries differ, -EIO on EOF. */
+int sshd_pass_read_twice_fd(int fd, char *out, long cap, long *out_len) {
+    char p1[SSHD_PASS_MAX + 2], p2[SSHD_PASS_MAX + 2];
+    long n1 = 0, n2 = 0;
+    int rc, eq;
+    if (!out || cap < SSHD_PASS_MAX + 1 || !out_len) return -EINVAL;
+    *out_len = 0;
+    mm_fill(p1, (long)sizeof p1, 0, (long)sizeof p1);
+    mm_fill(p2, (long)sizeof p2, 0, (long)sizeof p2);
+    rc = sshd_pass_read_fd(fd, "New password: ", p1, (long)sizeof p1, &n1);
+    if (rc != 0) { cs_ct_wipe(p1, (long)sizeof p1); return rc; }
+    rc = sshd_pass_read_fd(fd, "Retype new password: ", p2, (long)sizeof p2, &n2);
+    if (rc != 0) {
+        cs_ct_wipe(p1, (long)sizeof p1);
+        cs_ct_wipe(p2, (long)sizeof p2);
+        return rc;
+    }
+    eq = (n1 == n2) & cs_ct_eq(p1, p2, SSHD_PASS_MAX);
+    cs_ct_wipe(p2, (long)sizeof p2);
+    if (!eq) {
+        cs_ct_wipe(p1, (long)sizeof p1);
+        return -EACCES;
+    }
+    mm_copy(out, cap, p1, n1);
+    out[n1] = 0;
+    *out_len = n1;
+    cs_ct_wipe(p1, (long)sizeof p1);
+    return 0;
+}
+
+int sshd_pass_read_twice(char *out, long cap, long *out_len) {
+    return sshd_pass_read_twice_fd(-1, out, cap, out_len);
+}
+
+/* ---- CIDR source allowlist (IPv4 and IPv6, IPv4-mapped canonicalized to IPv4) ---- */
+
+static void canon_addr(const sy_addr_t *in, int *fam, unsigned char ip[16]) {
+    static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    mm_fill(ip, 16, 0, 16);
+    *fam = in->family;
+    if (in->family == SY_AF_INET4) {
+        mm_copy(ip, 16, in->ip, 4);
+    } else if (in->family == SY_AF_INET6) {
+        if (mm_same(in->ip, mapped, 12)) {
+            *fam = SY_AF_INET4;
+            mm_copy(ip, 16, in->ip + 12, 4);
+        } else {
+            mm_copy(ip, 16, in->ip, 16);
+        }
+    }
+}
+
+static int parse_one_cidr(const char *tok, long len, sshd_cidr_t *out) {
+    long slash = -1, k;
+    char host[64];
+    sy_addr_t a;
+    int pfx = -1, maxp;
+    if (len <= 0 || len >= 64) return -EINVAL;
+    for (k = 0; k < len; k++) {
+        if (tok[k] == '%') return -EINVAL;
+        if (tok[k] == '/') {
+            if (slash >= 0) return -EINVAL;
+            slash = k;
+        }
+    }
+    if (slash == 0 || slash == len - 1) return -EINVAL;
+    {
+        long hlen = slash >= 0 ? slash : len;
+        if (hlen <= 0 || hlen >= (long)sizeof host) return -EINVAL;
+        mm_copy(host, (long)sizeof host, tok, hlen);
+        host[hlen] = 0;
+    }
+    if (sy_addr_parse(&a, host, 0) != 0 || a.scope != 0) return -EINVAL;
+    if (a.family != SY_AF_INET4 && a.family != SY_AF_INET6) return -EINVAL;
+    maxp = a.family == SY_AF_INET4 ? 32 : 128;
+    if (slash >= 0) {
+        pfx = 0;
+        for (k = slash + 1; k < len; k++) {
+            int c = (unsigned char)tok[k];
+            if (c < '0' || c > '9') return -EINVAL;
+            pfx = pfx * 10 + (c - '0');
+            if (pfx > 128) return -EINVAL;
+        }
+        if (pfx < 0 || pfx > maxp) return -EINVAL;
+    } else {
+        pfx = maxp;
+    }
+    /* Canonicalize ::ffff:a.b.c.d/N (N >= 96) to IPv4 a.b.c.d/(N-96) */
+    if (a.family == SY_AF_INET6 && pfx >= 96) {
+        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (mm_same(a.ip, mapped, 12)) {
+            unsigned char v4[4];
+            mm_copy(v4, 4, a.ip + 12, 4);
+            mm_fill(a.ip, 16, 0, 16);
+            mm_copy(a.ip, 4, v4, 4);
+            a.family = SY_AF_INET4;
+            pfx -= 96;
+        }
+    }
+    out->family = a.family;
+    mm_fill(out->ip, 16, 0, 16);
+    mm_copy(out->ip, 16, a.ip, a.family == SY_AF_INET4 ? 4 : 16);
+    out->prefix = pfx;
+    return 0;
+}
+
+/* Parse a comma-separated list of IPv4/IPv6 CIDRs (or bare IPs). Strict: rejects empty entries,
+ * trailing commas, malformed addresses, zone IDs, or out-of-range prefixes. */
+int sshd_cidr_parse_list(const char *spec, sshd_cidr_list_t *out) {
+    long i = 0;
+    if (!spec || !out) return -EINVAL;
+    mm_fill(out, (long)sizeof *out, 0, (long)sizeof *out);
+    while (spec[i] == ' ' || spec[i] == '\t') i++;
+    if (!spec[i]) return -EINVAL;
+    for (;;) {
+        long b, e;
+        if (out->count >= SSHD_CIDR_MAX) return -E2BIG;
+        while (spec[i] == ' ' || spec[i] == '\t') i++;
+        b = i;
+        while (spec[i] && spec[i] != ',') i++;
+        e = i;
+        while (e > b && (spec[e - 1] == ' ' || spec[e - 1] == '\t')) e--;
+        if (e <= b) return -EINVAL;
+        if (parse_one_cidr(spec + b, e - b, &out->items[out->count]) != 0) return -EINVAL;
+        out->count++;
+        if (!spec[i]) break;
+        i++; /* skip ',' */
+        if (!spec[i]) return -EINVAL; /* trailing comma */
+    }
+    return 0;
+}
+
+static int cidr_bits_eq(const unsigned char *a, const unsigned char *b, int prefix) {
+    int full = prefix / 8;
+    int rem = prefix % 8;
+    int i;
+    for (i = 0; i < full; i++) if (a[i] != b[i]) return 0;
+    if (rem > 0) {
+        unsigned char mask = (unsigned char)(0xffU << (8 - rem));
+        if ((a[full] & mask) != (b[full] & mask)) return 0;
+    }
+    return 1;
+}
+
+int sshd_cidr_match(const sshd_cidr_list_t *list, const sy_addr_t *addr) {
+    int fam = 0, i;
+    unsigned char ip[16];
+    if (!list || !addr || list->count <= 0) return 0;
+    canon_addr(addr, &fam, ip);
+    for (i = 0; i < list->count; i++) {
+        const sshd_cidr_t *c = &list->items[i];
+        if (c->family == fam && cidr_bits_eq(c->ip, ip, c->prefix)) return 1;
+    }
+    return 0;
+}
+
+/* ---- Per-source password failure rate limiter (canonical 16-byte key: IPv4 /32, IPv6 /128) ---- */
+
+static int rate_key(const sy_addr_t *peer, int *fam, unsigned char key[16]) {
+    unsigned char ip[16];
+    mm_fill(key, 16, 0, 16);
+    if (!peer) return -1;
+    canon_addr(peer, fam, ip);
+    if (*fam == SY_AF_INET4) { mm_copy(key, 16, ip, 4); return 0; }
+    if (*fam == SY_AF_INET6) { mm_copy(key, 16, ip, 16); return 0; }
+    return -1;
+}
+
+void sshd_rate_init(sshd_rate_t *rt) {
+    if (rt) mm_fill(rt, (long)sizeof *rt, 0, (long)sizeof *rt);
+}
+
+int sshd_rate_blocked(sshd_rate_t *rt, const sy_addr_t *peer, long now_ms) {
+    int fam = 0, i;
+    unsigned char key[16];
+    if (!rt || rate_key(peer, &fam, key) != 0) return 0;
+    if (rt->saturated_until > 0 && now_ms < rt->saturated_until) return 1;
+    for (i = 0; i < SSHD_RATE_SLOTS; i++) {
+        sshd_rate_entry_t *e = &rt->slots[i];
+        if (e->used && e->fam == fam && mm_same(e->key, key, 16)) {
+            if (e->blocked_until > 0 && now_ms < e->blocked_until) return 1;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* Record one failed password attempt from PEER. Returns 1 if PEER is now rate-limited, 0 otherwise.
+ * Slot eviction prefers unused slots, then unblocked expired-window slots, then unblocked LRU slots.
+ * If all SSHD_RATE_SLOTS hold active live blocks, live blocks are preserved and an aggregate lockout
+ * (saturated_until) is applied until the earliest active block expires (public-key login unaffected). */
+int sshd_rate_fail(sshd_rate_t *rt, const sy_addr_t *peer, long now_ms,
+                   int max_fails, long window_ms, long block_ms) {
+    int fam = 0, i;
+    unsigned char key[16];
+    sshd_rate_entry_t *e = 0, *free_slot = 0, *lru_expired = 0, *lru_open = 0;
+    long earliest_blocked = 0;
+    if (!rt || rate_key(peer, &fam, key) != 0) return 0;
+    if (max_fails <= 0) max_fails = 10;
+    if (window_ms <= 0) window_ms = 300000;
+    if (block_ms <= 0) block_ms = 300000;
+    if (rt->saturated_until > 0 && now_ms >= rt->saturated_until) rt->saturated_until = 0;
+    for (i = 0; i < SSHD_RATE_SLOTS; i++) {
+        sshd_rate_entry_t *s = &rt->slots[i];
+        if (!s->used) { if (!free_slot) free_slot = s; continue; }
+        if (s->fam == fam && mm_same(s->key, key, 16)) { e = s; break; }
+        if (s->blocked_until <= now_ms) {
+            if (now_ms - s->win_start >= window_ms) {
+                if (!lru_expired || s->last_seen < lru_expired->last_seen) lru_expired = s;
+            }
+            if (!lru_open || s->last_seen < lru_open->last_seen) lru_open = s;
+        } else {
+            if (earliest_blocked == 0 || s->blocked_until < earliest_blocked) earliest_blocked = s->blocked_until;
+        }
+    }
+    if (!e) {
+        e = free_slot ? free_slot : (lru_expired ? lru_expired : lru_open);
+        if (!e) {
+            long sat = earliest_blocked > now_ms ? earliest_blocked : now_ms + block_ms;
+            if (sat > now_ms + block_ms) sat = now_ms + block_ms;
+            if (sat > rt->saturated_until) rt->saturated_until = sat;
+            return 1;
+        }
+        mm_fill(e, (long)sizeof *e, 0, (long)sizeof *e);
+        e->used = 1;
+        e->fam = fam;
+        mm_copy(e->key, 16, key, 16);
+        e->win_start = now_ms;
+    }
+    e->last_seen = now_ms;
+    if (e->blocked_until > 0 && now_ms < e->blocked_until) return 1;
+    if (e->blocked_until > 0 && now_ms >= e->blocked_until) {
+        e->blocked_until = 0;
+        e->fails = 0;
+        e->win_start = now_ms;
+    } else if (now_ms - e->win_start >= window_ms) {
+        e->fails = 0;
+        e->win_start = now_ms;
+    }
+    e->fails++;
+    if (e->fails >= max_fails) {
+        e->blocked_until = now_ms + block_ms;
+        return 1;
+    }
+    return 0;
+}
+
+/* Clear PEER's rate-limit slot after a verified password login.
+ * The global lock (saturated_until) is set only when every slot is filled by an active block;
+ * a success from a source that really holds a slot clears that slot and lifts the global lock
+ * because the table is no longer full, while all other sources' active blocks stay in place.
+ * A source that does not hold a slot returns early without lifting the global lock. */
+void sshd_rate_reset(sshd_rate_t *rt, const sy_addr_t *peer) {
+    int fam = 0, i;
+    unsigned char key[16];
+    if (!rt || rate_key(peer, &fam, key) != 0) return;
+    for (i = 0; i < SSHD_RATE_SLOTS; i++) {
+        sshd_rate_entry_t *e = &rt->slots[i];
+        if (e->used && e->fam == fam && mm_same(e->key, key, 16)) {
+            mm_fill(e, (long)sizeof *e, 0, (long)sizeof *e);
+            rt->saturated_until = 0;
+            return;
+        }
+    }
+}

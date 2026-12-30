@@ -77,6 +77,8 @@ static const int PX_SSH_MSG_KEX_ECDH_INIT      = 30;
 static const int PX_SSH_MSG_KEX_ECDH_REPLY     = 31;
 static const int PX_SSH_MSG_USERAUTH_FAILURE   = 51;
 static const int PX_SSH_MSG_USERAUTH_SUCCESS   = 52;
+static const int PX_SSH_MSG_USERAUTH_INFO_REQ  = 60;
+static const int PX_SSH_MSG_USERAUTH_INFO_RESP = 61;
 static const int PX_SSH_MSG_GLOBAL_REQUEST     = 80;
 static const int PX_SSH_MSG_REQUEST_SUCCESS    = 81;
 static const int PX_SSH_MSG_REQUEST_FAILURE    = 82;
@@ -188,6 +190,15 @@ typedef struct {
        function (default) = no forwarding. Tunnel mode (allow_session 0) never calls it: unchanged. */
     int (*fwd_check)(const void *ctx, const char *host, int port);
     const void *fwd_ctx;
+    /* Password and keyboard-interactive verification in session mode (cxsshd). Off by default: tunnel mode
+       (allow_session 0) never calls it and keeps cfg.has_pass/cfg.pass unchanged. Returns 1 accept, 0 reject,
+       < 0 reject and disconnect immediately (e.g. per-connection cap or rate limit). */
+    int (*pass_check)(void *ctx, const unsigned char *user, long ulen,
+                      const unsigned char *pass, long plen);
+    void *pass_ctx;
+    int *pass_budget;                /* server (allow_session): optional authoritative per-step verifier budget */
+    int use_kbdint;                  /* client (allow_session): use keyboard-interactive instead of password */
+    int stay_on_auth_fail;           /* client (allow_session): keep connection open on USERAUTH_FAILURE */
 } px_ssh_cfg_t;
 
 typedef struct {
@@ -200,6 +211,16 @@ typedef struct {
     long kex_bytes;
     long n_rekeys;
 } px_ssh_rk_t;
+
+typedef struct {
+    int method;                   /* server: 0=none, 1=publickey, 2=password, 3=keyboard-interactive */
+    char methods[64];             /* client: method list from last USERAUTH_FAILURE */
+    int kbd_pending;              /* server: waiting for SSH_MSG_USERAUTH_INFO_RESPONSE (RFC 4256) */
+    int kbd_user_bad;
+    char kbd_user[128];
+    long kbd_ulen;
+    int pass_deferred;            /* server: packet requiring pass_check left queued in rx_wire (budget=0) */
+} px_ssh_auth_t;
 
 typedef struct {
     int is_server;
@@ -215,6 +236,7 @@ typedef struct {
     char peer_hostkey_fp[65];
     char authed_user[64];         /* server: the name and public key that logged in, for the server's log */
     unsigned char authed_pub[32];
+    px_ssh_auth_t auth;
     char err_msg[256];
 
     px_ssh_cfg_t cfg;
@@ -335,7 +357,9 @@ static int pxsh_put_str(unsigned char *buf, long cap, long *pos, const void *s, 
 }
 
 static int pxsh_put_cstr(unsigned char *buf, long cap, long *pos, const char *s) {
-    return pxsh_put_str(buf, cap, pos, s, tx_len(s, 4096));
+    long n = tx_len(s, 4096);
+    if (n < 0) return -EINVAL;
+    return pxsh_put_str(buf, cap, pos, s, n);
 }
 
 static int pxsh_get_u32(const unsigned char *buf, long len, long *pos, unsigned *out) {
@@ -573,7 +597,8 @@ static void pxsh_set_err(px_ssh_t *s, int code, const char *msg) {
     s->state = PX_SSH_ST_CLOSED;
     if (!s->close_err) s->close_err = code;
     if (msg && !s->err_msg[0]) {
-        long n = tx_len(msg, (long)sizeof(s->err_msg) - 1);
+        long n = tx_len(msg, (long)sizeof s->err_msg);
+        if (n < 0) n = (long)sizeof(s->err_msg) - 1;
         mm_copy(s->err_msg, (long)sizeof s->err_msg, msg, n);
         s->err_msg[n] = 0;
     }
@@ -950,6 +975,15 @@ static int pxsh_send_userauth_req(px_ssh_t *s) {
         pxsh_put_cstr(pl, (long)sizeof pl, &pos, "ssh-ed25519");
         pxsh_put_str(pl, (long)sizeof pl, &pos, pubblob, 51);
         pxsh_put_str(pl, (long)sizeof pl, &pos, sigblob, spos);
+        return pxsh_send_pkt(s, pl, pos);
+    }
+    if (s->cfg.allow_session && s->cfg.use_kbdint) {
+        pl[pos++] = PX_SSH_MSG_USERAUTH_REQUEST;
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, s->cfg.user);
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, "ssh-connection");
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, "keyboard-interactive");
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, "");
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, "");
         return pxsh_send_pkt(s, pl, pos);
     }
     /* Password auth */
@@ -1374,16 +1408,71 @@ static const unsigned char *pxsh_find_authkey(const px_ssh_t *s, const unsigned 
     return found;
 }
 
+static const char *pxsh_auth_methods(const px_ssh_t *s) {
+    int has_pk = (s->cfg.has_auth_pub || s->cfg.n_auth_keys > 0);
+    if (s->cfg.allow_session && s->cfg.pass_check != 0)
+        return has_pk ? "publickey,password,keyboard-interactive" : "password,keyboard-interactive";
+    if (has_pk && s->cfg.has_pass) return "publickey,password";
+    return has_pk ? "publickey" : "password";
+}
+
+static int pxsh_auth_fail(px_ssh_t *s, int hard) {
+    unsigned char rep[96];
+    long rpos = 0;
+    s->auth_fails++;
+    if (hard || s->auth_fails >= (s->cfg.max_auth_tries > 0 ? s->cfg.max_auth_tries : PX_SSH_MAX_AUTH_FAILS)) {
+        pxsh_send_disconnect(s, 14, "too many authentication failures");
+        pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh too many auth failures");
+        return PX_SSH_ERR_AUTH;
+    }
+    rep[rpos++] = PX_SSH_MSG_USERAUTH_FAILURE;
+    pxsh_put_cstr(rep, (long)sizeof rep, &rpos, pxsh_auth_methods(s));
+    rep[rpos++] = 0; /* partial_success = FALSE */
+    pxsh_send_pkt(s, rep, rpos);
+    return 0;
+}
+
+static int pxsh_pkt_needs_pass_check(const px_ssh_t *s, const unsigned char *pl, long plen) {
+    if (!s->is_server || !s->cfg.allow_session || s->cfg.pass_check == 0 ||
+        s->state != PX_SSH_ST_USERAUTH || plen <= 0) return 0;
+    if (pl[0] == PX_SSH_MSG_USERAUTH_INFO_RESP) return s->auth.kbd_pending ? 1 : 0;
+    if (pl[0] == PX_SSH_MSG_USERAUTH_REQUEST) {
+        long pos = 1, ulen, svcl, ml, pwl;
+        const unsigned char *user, *svc, *meth, *pw;
+        if (pxsh_get_str(pl, plen, &pos, &user, &ulen) != 0 ||
+            pxsh_get_str(pl, plen, &pos, &svc, &svcl) != 0 ||
+            pxsh_get_str(pl, plen, &pos, &meth, &ml) != 0) return 0;
+        if (svcl == 14 && mm_same(svc, "ssh-connection", 14) &&
+            ml == 8 && mm_same(meth, "password", 8) && pos < plen) {
+            int chg = (int)pl[pos++];
+            if (chg == 0 && pxsh_get_str(pl, plen, &pos, &pw, &pwl) == 0 && pos == plen)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void pxsh_record_authed_user(px_ssh_t *s, const unsigned char *user, long ulen) {
+    long nl = ulen > 0 ? (ulen < (long)sizeof s->authed_user - 1 ? ulen : (long)sizeof s->authed_user - 1) : 0;
+    if (nl > 0) mm_copy(s->authed_user, (long)sizeof s->authed_user, user, nl);
+    s->authed_user[nl] = 0;
+}
+
 static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long plen) {
     long pos = 1;
     const unsigned char *user, *svc, *meth;
     long ulen, svcl, ml;
-    int ok = 0;
+    int ok = 0, hard_fail = 0, was_kbd;
 
     if (!s->is_server || s->state != PX_SSH_ST_USERAUTH) {
         pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh unexpected USERAUTH_REQUEST");
         return PX_SSH_ERR_PROTO;
     }
+    was_kbd = s->auth.kbd_pending;
+    s->auth.kbd_pending = 0;
+    cs_ct_wipe(s->auth.kbd_user, (long)sizeof s->auth.kbd_user);
+    s->auth.kbd_ulen = 0;
+    s->auth.kbd_user_bad = 0;
     if (pxsh_get_str(pl, plen, &pos, &user, &ulen) != 0 ||
         pxsh_get_str(pl, plen, &pos, &svc, &svcl) != 0 ||
         pxsh_get_str(pl, plen, &pos, &meth, &ml) != 0) {
@@ -1393,25 +1482,80 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
     if (svcl == 14 && mm_same(svc, "ssh-connection", 14)) {
         /* Constant-time username comparison against padded fixed buffers */
         unsigned char u_got[128], u_want[128];
-        long want_ulen = tx_len(s->cfg.user, 127);
+        long want_ulen = tx_len(s->cfg.user, (long)sizeof s->cfg.user);
         int user_ok;
         pxsh_zero(u_got, 128); pxsh_zero(u_want, 128);
         if (ulen > 0 && ulen <= 127) mm_copy(u_got, 128, user, ulen);
         if (want_ulen > 0) mm_copy(u_want, 128, s->cfg.user, want_ulen);
-        user_ok = (want_ulen == 0) ? 1 : (ulen == want_ulen && cs_ct_eq(u_got, u_want, 128));
+        user_ok = (want_ulen < 0) ? 0 : ((want_ulen == 0) ? 1 : (ulen == want_ulen && cs_ct_eq(u_got, u_want, 128)));
         cs_ct_wipe(u_got, 128); cs_ct_wipe(u_want, 128);
 
-        if (ml == 8 && mm_same(meth, "password", 8) && s->cfg.has_pass && pos < plen) {
+        if (ml == 8 && mm_same(meth, "password", 8) && s->cfg.allow_session && s->cfg.pass_check != 0 && pos < plen) {
+            int chg = (int)pl[pos++];
+            const unsigned char *pw;
+            long pwl;
+            if (chg == 0 && pxsh_get_str(pl, plen, &pos, &pw, &pwl) == 0 && pos == plen) {
+                int prc = s->cfg.pass_check(s->cfg.pass_ctx, user, ulen, pw, pwl);
+                if (prc == 1) {
+                    ok = 1;
+                    s->auth.method = 2;
+                    pxsh_record_authed_user(s, user, ulen);
+                } else if (prc < 0) {
+                    hard_fail = 1;
+                }
+            }
+        } else if (ml == 20 && mm_same(meth, "keyboard-interactive", 20) &&
+                   s->cfg.allow_session && s->cfg.pass_check != 0) {
+            const unsigned char *lang, *subm;
+            long langl, subml;
+            if (pxsh_get_str(pl, plen, &pos, &lang, &langl) == 0 &&
+                pxsh_get_str(pl, plen, &pos, &subm, &subml) == 0 && pos == plen) {
+                unsigned char req[96];
+                long rpos = 0;
+                (void)lang; (void)langl; (void)subm; (void)subml;
+                if (was_kbd) {
+                    /* abandoned previous kbdint prompt counts toward failure cap */
+                    s->auth_fails++;
+                    if (s->auth_fails >= (s->cfg.max_auth_tries > 0 ? s->cfg.max_auth_tries : PX_SSH_MAX_AUTH_FAILS)) {
+                        pxsh_send_disconnect(s, 14, "too many authentication failures");
+                        pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh too many auth failures");
+                        return PX_SSH_ERR_AUTH;
+                    }
+                }
+                if (ulen >= 0 && ulen <= 127) {
+                    if (ulen > 0) mm_copy(s->auth.kbd_user, (long)sizeof s->auth.kbd_user, user, ulen);
+                    s->auth.kbd_user[ulen] = 0;
+                    s->auth.kbd_ulen = ulen;
+                    s->auth.kbd_user_bad = 0;
+                } else {
+                    s->auth.kbd_ulen = 0;
+                    s->auth.kbd_user_bad = 1;
+                }
+                s->auth.kbd_pending = 1;
+                req[rpos++] = (unsigned char)PX_SSH_MSG_USERAUTH_INFO_REQ;
+                pxsh_put_cstr(req, (long)sizeof req, &rpos, "");           /* name */
+                pxsh_put_cstr(req, (long)sizeof req, &rpos, "");           /* instruction */
+                pxsh_put_cstr(req, (long)sizeof req, &rpos, "");           /* language tag */
+                pxsh_put_be32(req + rpos, 1U); rpos += 4;                  /* num-prompts = 1 */
+                pxsh_put_cstr(req, (long)sizeof req, &rpos, "Password: "); /* prompt[0] */
+                req[rpos++] = 0;                                           /* echo[0] = FALSE */
+                return pxsh_send_pkt(s, req, rpos);
+            }
+        } else if (ml == 8 && mm_same(meth, "password", 8) && s->cfg.has_pass && pos < plen) {
             int chg = (int)pl[pos++];
             const unsigned char *pw;
             long pwl;
             if (chg == 0 && pxsh_get_str(pl, plen, &pos, &pw, &pwl) == 0) {
                 unsigned char p_got[128], p_want[128];
-                long want_plen = tx_len(s->cfg.pass, 127);
+                long want_plen = tx_len(s->cfg.pass, (long)sizeof s->cfg.pass);
                 pxsh_zero(p_got, 128); pxsh_zero(p_want, 128);
                 if (pwl > 0 && pwl <= 127) mm_copy(p_got, 128, pw, pwl);
                 if (want_plen > 0) mm_copy(p_want, 128, s->cfg.pass, want_plen);
-                if (user_ok && pwl == want_plen && cs_ct_eq(p_got, p_want, 128)) ok = 1;
+                if (user_ok && want_plen >= 0 && pwl == want_plen && cs_ct_eq(p_got, p_want, 128)) {
+                    ok = 1;
+                    s->auth.method = 2;
+                    pxsh_record_authed_user(s, user, ulen);
+                }
                 cs_ct_wipe(p_got, 128); cs_ct_wipe(p_want, 128);
             }
         } else if (ml == 9 && mm_same(meth, "publickey", 9) &&
@@ -1428,6 +1572,14 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
                 if (user_ok && kp) {
                     unsigned char okp[96];
                     long opos = 0;
+                    if (was_kbd) {
+                        s->auth_fails++;
+                        if (s->auth_fails >= (s->cfg.max_auth_tries > 0 ? s->cfg.max_auth_tries : PX_SSH_MAX_AUTH_FAILS)) {
+                            pxsh_send_disconnect(s, 14, "too many authentication failures");
+                            pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh too many auth failures");
+                            return PX_SSH_ERR_AUTH;
+                        }
+                    }
                     okp[opos++] = 60; /* SSH_MSG_USERAUTH_PK_OK */
                     pxsh_put_str(okp, (long)sizeof okp, &opos, alg, algl);
                     pxsh_put_str(okp, (long)sizeof okp, &opos, pblob, pbl);
@@ -1456,10 +1608,9 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
                     pxsh_put_str(tosign, (long)sizeof tosign, &tpos, alg, algl);
                     pxsh_put_str(tosign, (long)sizeof tosign, &tpos, pblob, pbl);
                     if (cs_ed25519_verify(kp, tosign, tpos, sraw) == 0) {
-                        long nl = ulen < (long)sizeof s->authed_user - 1 ? ulen : (long)sizeof s->authed_user - 1;
                         ok = 1;
-                        mm_copy(s->authed_user, (long)sizeof s->authed_user, user, nl);
-                        s->authed_user[nl] = 0;
+                        s->auth.method = 1;
+                        pxsh_record_authed_user(s, user, ulen);
                         mm_copy(s->authed_pub, 32, kp, 32);
                     }
                 }
@@ -1474,32 +1625,53 @@ static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long p
         return pxsh_send_pkt(s, &b, 1);
     }
 
-    if (s->cfg.allow_session && ml == 4 && mm_same(meth, "none", 4)) {
+    if (s->cfg.allow_session && !was_kbd && ml == 4 && mm_same(meth, "none", 4)) {
         /* the client's method query is no failed attempt */
-        unsigned char rep[64];
+        unsigned char rep[96];
         long rpos = 0;
         rep[rpos++] = PX_SSH_MSG_USERAUTH_FAILURE;
-        pxsh_put_cstr(rep, (long)sizeof rep, &rpos, "publickey");
+        pxsh_put_cstr(rep, (long)sizeof rep, &rpos, s->cfg.pass_check != 0 ? pxsh_auth_methods(s) : "publickey");
         rep[rpos++] = 0;
         return pxsh_send_pkt(s, rep, rpos);
     }
-    s->auth_fails++;
-    if (s->auth_fails >= (s->cfg.max_auth_tries > 0 ? s->cfg.max_auth_tries : PX_SSH_MAX_AUTH_FAILS)) {
-        pxsh_send_disconnect(s, 14, "too many authentication failures");
-        pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh too many auth failures");
-        return PX_SSH_ERR_AUTH;
+    return pxsh_auth_fail(s, hard_fail);
+}
+
+static int pxsh_handle_userauth_info_resp(px_ssh_t *s, const unsigned char *pl, long plen) {
+    long pos = 1;
+    unsigned nresp = 0;
+    const unsigned char *pw = (const unsigned char *)"";
+    long pwl = 0;
+    int prc = 0;
+
+    if (!s->is_server || s->state != PX_SSH_ST_USERAUTH ||
+        !s->cfg.allow_session || s->cfg.pass_check == 0 || !s->auth.kbd_pending) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh unexpected USERAUTH_INFO_RESPONSE");
+        return PX_SSH_ERR_PROTO;
     }
-    {
-        unsigned char rep[64];
-        long rpos = 0;
-        rep[rpos++] = PX_SSH_MSG_USERAUTH_FAILURE;
-        pxsh_put_cstr(rep, (long)sizeof rep, &rpos,
-                      (s->cfg.has_auth_pub || s->cfg.n_auth_keys > 0) && s->cfg.has_pass ? "publickey,password" :
-                      ((s->cfg.has_auth_pub || s->cfg.n_auth_keys > 0) ? "publickey" : "password"));
-        rep[rpos++] = 0; /* partial_success = FALSE */
-        pxsh_send_pkt(s, rep, rpos);
+    s->auth.kbd_pending = 0;
+    if (pxsh_get_u32(pl, plen, &pos, &nresp) == 0 && nresp == 1U &&
+        pxsh_get_str(pl, plen, &pos, &pw, &pwl) == 0 && pos == plen) {
+        prc = s->cfg.pass_check(s->cfg.pass_ctx, (const unsigned char *)s->auth.kbd_user,
+                                s->auth.kbd_user_bad ? -1 : s->auth.kbd_ulen, pw, pwl);
+    } else {
+        prc = s->cfg.pass_check(s->cfg.pass_ctx, (const unsigned char *)s->auth.kbd_user, -1,
+                                (const unsigned char *)"", 0);
     }
-    return 0;
+    if (prc == 1 && !s->auth.kbd_user_bad) {
+        pxsh_record_authed_user(s, (const unsigned char *)s->auth.kbd_user, s->auth.kbd_ulen);
+    }
+    cs_ct_wipe(s->auth.kbd_user, (long)sizeof s->auth.kbd_user);
+    s->auth.kbd_ulen = 0;
+    s->auth.kbd_user_bad = 0;
+    if (prc == 1) {
+        unsigned char b = PX_SSH_MSG_USERAUTH_SUCCESS;
+        s->authed = 1;
+        s->auth.method = 3;
+        s->state = PX_SSH_ST_READY;
+        return pxsh_send_pkt(s, &b, 1);
+    }
+    return pxsh_auth_fail(s, prc < 0);
 }
 
 static void pxsh_send_chan_open_fail(px_ssh_t *s, unsigned peer_cid, unsigned code, const char *desc) {
@@ -1749,6 +1921,30 @@ static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
     }
 
     if (mtype == PX_SSH_MSG_USERAUTH_REQUEST) return pxsh_handle_userauth_req(s, pl, plen);
+    if (mtype == PX_SSH_MSG_USERAUTH_INFO_RESP && s->is_server &&
+        s->cfg.allow_session && s->cfg.pass_check != 0)
+        return pxsh_handle_userauth_info_resp(s, pl, plen);
+
+    if (mtype == PX_SSH_MSG_USERAUTH_INFO_REQ && !s->is_server && s->state == PX_SSH_ST_USERAUTH &&
+        s->cfg.allow_session && s->cfg.use_kbdint) {
+        long pos = 1;
+        const unsigned char *ign;
+        long il;
+        unsigned np = 0;
+        if (pxsh_get_str(pl, plen, &pos, &ign, &il) == 0 &&
+            pxsh_get_str(pl, plen, &pos, &ign, &il) == 0 &&
+            pxsh_get_str(pl, plen, &pos, &ign, &il) == 0 &&
+            pxsh_get_u32(pl, plen, &pos, &np) == 0 && np == 1U) {
+            unsigned char rep[256];
+            long rpos = 0;
+            rep[rpos++] = (unsigned char)PX_SSH_MSG_USERAUTH_INFO_RESP;
+            pxsh_put_be32(rep + rpos, 1U); rpos += 4;
+            pxsh_put_cstr(rep, (long)sizeof rep, &rpos, s->cfg.pass);
+            return pxsh_send_pkt(s, rep, rpos);
+        }
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh malformed USERAUTH_INFO_REQUEST");
+        return PX_SSH_ERR_PROTO;
+    }
 
     if (mtype == PX_SSH_MSG_USERAUTH_SUCCESS && !s->is_server && s->state == PX_SSH_ST_USERAUTH) {
         s->authed = 1;
@@ -1757,6 +1953,18 @@ static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
     }
 
     if (mtype == PX_SSH_MSG_USERAUTH_FAILURE && !s->is_server && s->state == PX_SSH_ST_USERAUTH) {
+        long pos = 1;
+        const unsigned char *ms;
+        long ml;
+        if (pxsh_get_str(pl, plen, &pos, &ms, &ml) == 0) {
+            long cl = ml < (long)sizeof s->auth.methods - 1 ? ml : (long)sizeof s->auth.methods - 1;
+            if (cl > 0) mm_copy(s->auth.methods, (long)sizeof s->auth.methods, ms, cl);
+            s->auth.methods[cl] = 0;
+        }
+        if (s->cfg.allow_session && s->cfg.stay_on_auth_fail) {
+            s->auth_fails++;
+            return 0;
+        }
         pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh authentication rejected by server");
         return PX_SSH_ERR_AUTH;
     }
@@ -2034,7 +2242,10 @@ static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
    Call it again after reading a channel: when a channel's buffer is full, the packets behind it stay here unhandled
    (rx_len > 0, rx_paused). Reading the channel only clears rx_paused; px_ssh_feed(s, 0, 0) handles the rest. Do it
    whenever rx_len > 0 and not rx_paused, not only when new bytes arrive: the peer may be waiting for an answer to
-   one of the held packets (a KEXINIT) and send nothing more, and both sides then wait for ever. */
+   one of the held packets (a KEXINIT) and send nothing more, and both sides then wait for ever.
+   The same applies when cfg.pass_budget holds back a verifier packet (rx_len > 0, auth.pass_deferred == 1): do not
+   spin calling px_ssh_feed(s, 0, 0) while *cfg.pass_budget <= 0; once the caller replenishes *cfg.pass_budget > 0,
+   call px_ssh_feed(s, 0, 0) even if no new wire bytes have arrived. */
 int px_ssh_feed(px_ssh_t *s, const unsigned char *wire, long len) {
     long pos = 0;
     int last_soft = 0;
@@ -2047,6 +2258,10 @@ int px_ssh_feed(px_ssh_t *s, const unsigned char *wire, long len) {
         mm_copy(s->rx_wire + s->rx_len, PX_SSH_RX_CAP - s->rx_len, wire, len);
         s->rx_len += len;
     }
+    if (s->auth.pass_deferred && s->cfg.pass_budget != 0 && *s->cfg.pass_budget <= 0) {
+        return 0;
+    }
+    s->auth.pass_deferred = 0;
 
     /* 1. Version banner exchange (RFC 4253 sec.4.2) */
     if (s->state == PX_SSH_ST_BANNER) {
@@ -2179,14 +2394,30 @@ int px_ssh_feed(px_ssh_t *s, const unsigned char *wire, long len) {
             }
         }
 
+        /* Authoritative password-verifier budget check BEFORE advancing seq/IV/pos or dispatching */
+        {
+            int need_pass = pxsh_pkt_needs_pass_check(s, payload, plen);
+            if (need_pass && s->cfg.pass_budget != 0) {
+                if (*s->cfg.pass_budget <= 0) {
+                    if (payload == dec_buf + 1) cs_ct_wipe(dec_buf, plen + 1);
+                    s->auth.pass_deferred = 1;
+                    break;
+                }
+                (*s->cfg.pass_budget)--;
+            }
+        }
+
         if (s->rx_ciph.alg == PX_SSH_CIPH_AES256GCM) pxsh_inc_gcm_iv(s->rx_ciph.iv);
         s->rx_ciph.seq++;
         s->rk.kex_bytes += plen;
         pos += wire_need;
         {
+            int is_auth = plen > 0 && (payload[0] == PX_SSH_MSG_USERAUTH_REQUEST || payload[0] == PX_SSH_MSG_USERAUTH_INFO_RESP);
             int rc = pxsh_handle_pkt(s, payload, plen);
+            if (is_auth && payload == dec_buf + 1) cs_ct_wipe(dec_buf, plen + 1);
             if (s->closed) return s->close_err;
             if (rc < 0) last_soft = rc;
+            if (is_auth && s->is_server && s->cfg.allow_session && s->cfg.pass_check != 0 && !s->authed) break;
         }
     }
 
@@ -2231,7 +2462,7 @@ long px_ssh_open_direct_tcpip(px_ssh_t *s, const char *dst_host, int dst_port,
     ch->state = PX_SSH_CH_OPENING;
     ch->accepted = 1;
     pxsh_copy_cstr(ch->target_host, (long)sizeof ch->target_host,
-                   (const unsigned char *)dst_host, tx_len(dst_host, 255));
+                   (const unsigned char *)dst_host, tx_len(dst_host, (long)sizeof ch->target_host));
     ch->target_port = dst_port;
 
     pl[pos++] = PX_SSH_MSG_CHANNEL_OPEN;
