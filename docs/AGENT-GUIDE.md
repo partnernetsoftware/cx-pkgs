@@ -91,8 +91,7 @@ Depend downward only. Prefer std, then a pkg, then your own module.
 Targets for `-b`: `lnx/x86_64`, `lnx/arm64`, `osx/x86_64`, `osx/arm64`, `win/x86_64`,
 `win/arm64` (exactly these spellings; `linux-x86_64` or `win` exit 2). Default is the host.
 
-Run options: `--via-tape` uses the Tape backend (the second backend; run both when a result
-matters), `--check` adds heap checks (use-after-free, double free -> exit 120), `-D NAME=V`, `-I DIR`.
+Run options: `--check` adds heap checks (use-after-free, double free -> exit 120), `-D NAME=V`, `-I DIR`.
 `-c`, `-S` and `-include` are refused; `-O*`, `-g`, `-W*`, `-std=c99` are accepted and ignored.
 
 Exit codes: 0 ok, 1 program or source failure, 2 usage or refusal, 124 timeout, 125 Tape stack
@@ -225,8 +224,7 @@ Named refusals: `CXM-arity`, `CXM-implicit-function-declaration`, `CXM-unimpleme
 
 ```sh
 cx check app.cx                          # resolves and compiles
-cx run app.cx ARGS                       # default backend
-cx run --via-tape app.cx ARGS            # Tape backend: same output expected
+cx run app.cx ARGS                       # the output you expect
 cx test tests                            # every *_test.cx
 for t in lnx/x86_64 lnx/arm64 osx/x86_64 osx/arm64 win/x86_64 win/arm64; do
   cx build app.cx -o /tmp/app -b $t || echo "FAIL $t"

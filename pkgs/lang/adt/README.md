@@ -29,8 +29,7 @@ static int never_zero(level l) {
 
 **What is not checked.** The translator does not know the type of an expression. Each declared
 type is a struct of its own (`struct { int i; }`), so that a C compiler refuses a `level` where an
-`expr` is wanted. cx 0.5.157 refuses that only with `--via-tape`; its default back end accepts the
-call, and then a match on a value of the wrong type takes a wrong arm or stops the program.
+`expr` is wanted. cx v0.5.160 refuses the call.
 A match itself is tied to a type only by the constructors named in its arms.
 
 ## What it gives

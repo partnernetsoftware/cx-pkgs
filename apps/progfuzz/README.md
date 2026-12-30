@@ -10,7 +10,7 @@ progfuzz gen sql --seed N
 progfuzz run --ref EXE --test EXE --dir DIR [--gen sql] [--seed S] [--start K] [--cases N]
              [--time-ms T] [--keep N]
 progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
-progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags "--via-tape"] [--skip-refused] ...
+progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags F] [--skip-refused] ...
 progfuzz run --gen intops --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen layout --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen ptrinc --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
@@ -118,8 +118,8 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   wrapper that forwards its `va_list` to a helper. On v0.5.148 and v0.5.149 the default x86_64
   backend reports wrong values when the lead is the 24-byte struct (the second `va_arg` is lost);
   `--via-tape` and arm64 are clean. The nightly runs it report-only until that is fixed.
-- `locate`: builds one C case with every variant (default, Tape, Tape without the bounds check,
-  and arm64 under qemu-user when `--qemu-a64` is given) and prints which layer the pattern of
+- `locate`: builds one C case with every variant (x86_64, x86_64 without the bounds check, and
+  arm64 under qemu-user when `--qemu-a64` is given) and prints which layer the pattern of
   failures points to. A pointer for the reader, not a proof.
 - `prep-sqlite`: writes the digest driver and builds it with the SQLite amalgamation twice, so no
   C driver is kept in this repository.
@@ -147,7 +147,7 @@ and build it twice:
 gcc -O1 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_WAL \
     -DSQLITE_DISABLE_INTRINSIC -DSQLITE_OS_OTHER=1 \
     pkgs/sqlite/amalg/sqlite-cx.c digest.c -o digest-ref
-cx build --via-tape digest.c pkgs/sqlite/amalg/sqlite-cx.c -o digest-test
+cx build digest.c pkgs/sqlite/amalg/sqlite-cx.c -o digest-test
 cx build apps/progfuzz/progfuzz.cx -o progfuzz
 ./progfuzz run --ref $PWD/digest-ref --test $PWD/digest-test --dir /tmp/pf --seed 1 --cases 4000
 ```
@@ -172,9 +172,14 @@ a segmentation fault that reduced (`progfuzz reduce`) to two statements, a table
 ## Nightly
 
 `progfuzz-nightly` in `.github/workflows/ports-native.yml` (schedule and manual only) runs 400
-C-idiom cases per backend and 400 SQLite seeds against gcc on the latest release, reduces and
+C-idiom cases and 400 SQLite seeds against gcc on the latest release, reduces and
 locates the first finding, and writes it to the run summary and a 14-day artifact. Findings never
 turn the job red (a red night mails the owner); the reduced case is what goes to the compiler owners.
+
+## Results by back end
+
+Results above that name the default back end or `--via-tape` are for the version they state. From cx v0.5.160
+on Tape is the only back end and the option has no effect.
 
 ## Verification
 
