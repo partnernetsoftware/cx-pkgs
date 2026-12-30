@@ -88,6 +88,10 @@ the software CPU (`--accel auto` picks it; a mismatch is refused with a message 
 | x86_64 PC, WHP (Windows hosts) | planned: `WHvGetVirtualProcessorRegisters` + `WHvGetVirtualProcessorState` (LAPIC, XSAVE) | same | after #29 merges |
 | macOS / Linux guests, VZ (M4) | vm.vz `vz_save` / `vz_restore` (macOS 14+, PR #34) | planned: APFS `clonefile` of disk + state file per fork | see below |
 
+**Not with virtio over PCI:** `cxemu fw --arch arm64` with `--vblk`, `--virtio-net` or `--gpu` refuses `--snapshot`,
+`--restore` and the MCP snapshot tool with a message; no directory is written. NVMe disks and the USB devices are
+saved. Check: `run-fw-virtio` (the two options).
+
 ## macOS: Virtualization.framework save/restore (plan)
 
 VZ cannot hand out guest memory, so a VZ snapshot is VZ's own state file, not the records above:
