@@ -291,6 +291,8 @@ macOS has no `/etc/ssl/certs/ca-certificates.crt`; `/etc/ssl/cert.pem` exists on
 
 ## One job (`once`)
 
+Whoever starts a guest with `once` (a hand-started canary guest included) is responsible for making sure it is shut down when the work is done. The macOS guests (`osx-arm64`, `osx-x64`) are given 4096 MB each.
+
 1. JIT config: `POST generate-jitconfig` with
    `{"name":N,"runner_group_id":1,"labels":[...],"work_folder":"_work"}` and headers
    `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`,
