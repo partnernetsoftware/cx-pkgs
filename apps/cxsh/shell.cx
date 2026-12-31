@@ -6825,6 +6825,7 @@ static int le_read(sb_t *out, int ps1, const sb_t *prompt) {
  * (0x1A) in the input suspends the utility (the kill -STOP path) and turns it into a Stopped job. */
 
 static int g_fgpty_test;   /* --test-fg-pty: use the pump with any standard input */
+static int g_fgfail_test;  /* --test-fg-con-fail=setup|read: simulate console setup or read failure */
 
 static int fg_size_opt(const char *a) {
     const char *p = "--test-fg-size=";
@@ -7132,26 +7133,96 @@ static int fg_winsize(int *rows, int *cols) {
     return *rows > 0 && *cols > 0;
 }
 
+typedef struct {
+    unsigned long long h0;
+    unsigned long long f_scm;
+    unsigned int oldmode;
+    int console;
+    int modeset;
+} fg_in_mode_t;
+
+static void fg_console_restore(fg_in_mode_t *m) {
+    if (m && m->modeset && m->f_scm && m->h0) {
+        sy_win_call4(m->f_scm, m->h0, (unsigned long long)m->oldmode, 0, 0);
+        m->modeset = 0;
+    }
+}
+
+/* Validate the foreground console reader and switch stdin into raw mode BEFORE spawning or resuming a PTY child.
+ * Returns 0 on success (console configured, or non-console stdin), or < 0 with *REASON set on failure. */
+static int fg_console_setup(fg_in_mode_t *m, const char **reason) {
+    unsigned long long h0 = sy_win_fd_handle(0), f_gcm = sy_win_sym("GetConsoleMode");
+    unsigned long long f_scm = sy_win_sym("SetConsoleMode"), f_type = sy_win_sym("GetFileType");
+    unsigned int oldmode = 0;
+    memset(m, 0, sizeof *m);
+    if (reason) *reason = 0;
+    if (g_fgfail_test == 1) {
+        if (reason) *reason = "cannot set console raw mode";
+        return -EIO;
+    }
+    if (h0 && f_gcm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&oldmode, 0, 0))) {
+        m->console = 1;
+        m->h0 = h0;
+        m->f_scm = f_scm;
+        m->oldmode = oldmode;
+        if (!sy_win_sym("ReadConsoleInputExW")) {
+            if (reason) *reason = "nonblocking console input unavailable";
+            return -ENOSYS;
+        }
+        if (!f_scm ||
+            (!wk_ok(sy_win_call4(f_scm, h0, (unsigned long long)((oldmode & ~0x7U) | 0x200U), 0, 0)) &&
+             !wk_ok(sy_win_call4(f_scm, h0, (unsigned long long)(oldmode & ~0x7U), 0, 0)))) {
+            if (reason) *reason = "cannot set console raw mode";
+            return -EIO;
+        }
+        m->modeset = 1;
+        return 0;
+    }
+    if (h0 && !f_gcm && f_type && (sy_win_call4(f_type, h0, 0, 0, 0) & 0xFFFFFFFFULL) == 2ULL) {
+        if (reason) *reason = "console mode API unavailable";
+        return -ENOSYS;
+    }
+    return 0;
+}
+
+static int fg_pump_fail(int master, int pid, job_t *j, fg_in_mode_t *im, const char *reason, int *status) {
+    int s = 0, v = 0, r, k;
+    fg_console_restore(im);
+    sh_error("foreground input failed: %s", reason ? reason : "console read error", 0);
+    if (j) j->pty = -1;
+    sy_close(master);
+    r = pw_wait_job(pid, 1, &s, &v);
+    if (r != pid) {
+        (void)pw_signal(pid, 15);
+        for (k = 0; k < 20; k++) {
+            r = pw_wait_job(pid, 1, &s, &v);
+            if (r == pid || r < 0) break;
+            sy_sleep_ms(10);
+        }
+        if (r != pid && r >= 0) {
+            (void)pw_signal(pid, 9);
+            for (k = 0; k < 20; k++) {
+                r = pw_wait_job(pid, 1, &s, &v);
+                if (r == pid || r < 0) break;
+                sy_sleep_ms(10);
+            }
+        }
+    }
+    *status = r == pid ? (s == 'e' ? v : 128 + v) : 128 + 9;
+    g_in_fg_wait--;
+    return 0;
+}
+
 /* Move the bytes between the console and the pseudo console MASTER until the process PID ends or ^Z suspends it.
  * J is the job it already belongs to (a resumed one), else 0. STATUS gets the shell status of the command. */
-static int fg_pump(int master, int pid, job_t *j, const char *text, int *status) {
+static int fg_pump(int master, int pid, job_t *j, const char *text, fg_in_mode_t *im, int *status) {
     char buf[4096];
     fg_con_t cin;
-    int r, i, k, eof = 0, console = 0, idle, rows = 0, cols = 0, lr = -1, lc = -1;
-    unsigned long long f_gcm = sy_win_sym("GetConsoleMode"), f_scm = sy_win_sym("SetConsoleMode"), h0 = sy_win_fd_handle(0);
-    unsigned int oldmode = 0;
-    int modeset = 0;
+    int r, i, k, eof = 0, console = im->console, idle, rows = 0, cols = 0, lr = -1, lc = -1;
     memset(&cin, 0, sizeof cin);
-    if (h0 && f_gcm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&oldmode, 0, 0))) {
-        console = 1;
-        if (f_scm) {
-            if (wk_ok(sy_win_call4(f_scm, h0, (unsigned long long)((oldmode & ~0x7U) | 0x200U), 0, 0)) ||
-                wk_ok(sy_win_call4(f_scm, h0, (unsigned long long)(oldmode & ~0x7U), 0, 0)))   /* no line input, no echo, no ^C event; VT input forwarded to child ConPTY */
-                modeset = 1;
-        }
-        if (!modeset) eof = 1;   /* raw mode setup failed on console: never call a blocking read */
-    }
     g_in_fg_wait++;
+    if (console && !im->modeset)
+        return fg_pump_fail(master, pid, j, im, "cannot set console raw mode", status);
     for (idle = 0;; ) {
         sy_pollfd_t pf;
         int s = 0, v = 0, got = 0;
@@ -7166,17 +7237,18 @@ static int fg_pump(int master, int pid, job_t *j, const char *text, int *status)
         }
         if (!eof) {
             long n = 0;
+            if (g_fgfail_test == 2)
+                return fg_pump_fail(master, pid, j, im, "console input read failed", status);
             if (console) {
-                if (modeset) {
-                    n = fg_console_read(h0, &cin, buf, (long)sizeof buf);
-                    if (n < 0) { eof = 1; n = 0; }
-                } else {
-                    eof = 1;
-                }
-            } else if (fg_stdin_ready(0, &console)) {
-                if (console) {
-                    eof = 1;   /* console without raw setup: never call blocking sy_read */
-                } else {
+                n = fg_console_read(im->h0, &cin, buf, (long)sizeof buf);
+                if (n < 0)
+                    return fg_pump_fail(master, pid, j, im,
+                        n == -1 ? "console disconnected" : "nonblocking console input unavailable", status);
+            } else {
+                int rdy = fg_stdin_ready(0, &console);
+                if (console)
+                    return fg_pump_fail(master, pid, j, im, "console raw mode not configured", status);
+                if (rdy) {
                     n = sy_read(0, buf, sizeof buf);
                     if (n <= 0) eof = 1;
                 }
@@ -7186,7 +7258,7 @@ static int fg_pump(int master, int pid, job_t *j, const char *text, int *status)
                 if (i < n) {   /* ^Z: what came before goes in, then the utility is suspended */
                     if (i > 0) (void)sy_write_all(master, buf, i);
                     sh_signal(pid, 20);
-                    if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0);
+                    fg_console_restore(im);
                     if (!j) {
                         j = job_new(text);
                         job_add_pid(j, pid);
@@ -7219,7 +7291,7 @@ static int fg_pump(int master, int pid, job_t *j, const char *text, int *status)
                 n = fg_strip(buf, n);
                 put_fd(1, buf, n);
             }
-            if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0);
+            fg_console_restore(im);
             if (j) j->pty = -1;
             sy_close(master);
             *status = s == 'e' ? v : 128 + v;
@@ -7228,7 +7300,7 @@ static int fg_pump(int master, int pid, job_t *j, const char *text, int *status)
             return 0;
         }
         if (r < 0 && r != 0) {
-            if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0);
+            fg_console_restore(im);
             if (j) j->pty = -1;
             sy_close(master);
             *status = 127;
@@ -7239,23 +7311,19 @@ static int fg_pump(int master, int pid, job_t *j, const char *text, int *status)
     }
 }
 
+static void job_continue(job_t *j);
+
 static int fg_pty_run(char **argv, int *status) {
     sy_spawn_t o;
     sy_child_t c;
+    fg_in_mode_t im;
     char **env, nm[32];
     int master = -1, r;
     if (g_nkids == KID_MAX) return -EAGAIN;
-    {
-        unsigned long long h0 = sy_win_fd_handle(0), f_gcm = sy_win_sym("GetConsoleMode"), f_type = sy_win_sym("GetFileType");
-        unsigned int cm = 0;
-        if (h0 && f_gcm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&cm, 0, 0))) {
-            if (!sy_win_sym("ReadConsoleInputExW")) return -ENOSYS;
-        } else if (h0 && !f_gcm && f_type && (sy_win_call4(f_type, h0, 0, 0, 0) & 0xFFFFFFFFULL) == 2ULL) {
-            return -ENOSYS;
-        }
-    }
-    r = sy_win_pty_open(&master, nm, sizeof nm);
+    r = fg_console_setup(&im, 0);
     if (r < 0) return r;
+    r = sy_win_pty_open(&master, nm, sizeof nm);
+    if (r < 0) { fg_console_restore(&im); return r; }
     {
         /* the size goes in before the utility starts: one that asks for it at once must not
            see the size the pseudo console was made with (fg_pump follows later changes) */
@@ -7270,17 +7338,24 @@ static int fg_pty_run(char **argv, int *status) {
     o.pty_fd = master;
     r = sy_proc_spawn(&o, &c);
     env_free(env);
-    if (r < 0) { sy_close(master); return r; }
+    if (r < 0) { sy_close(master); fg_console_restore(&im); return r; }
     g_kids[g_nkids].pid = c.pid;
     g_kids[g_nkids].c = c;
     g_nkids++;
-    return fg_pump(master, c.pid, 0, g_jobtext ? g_jobtext : argv[0], status);
+    return fg_pump(master, c.pid, 0, g_jobtext ? g_jobtext : argv[0], &im, status);
 }
 
 /* fg of a job that runs on a pseudo console: the pump takes over its input and output again. */
 static int fg_pty_resume(job_t *j) {
+    fg_in_mode_t im;
+    const char *reason = 0;
     int st = 0;
-    fg_pump(j->pty, j->pids[0], j, j->cmd, &st);
+    if (fg_console_setup(&im, &reason) < 0) {
+        bi_error("fg", reason ? reason : "console setup failed", 0);
+        return 1;
+    }
+    job_continue(j);
+    fg_pump(j->pty, j->pids[0], j, j->cmd, &im, &st);
     if (j->pty >= 0) return st;   /* stopped again: the job stays */
     job_free(j);
     return st;
@@ -7376,6 +7451,7 @@ static const char *const g_state_transient[] = {
     "g_killed_sig", "Windows: kills this shell made; per shell",
     "g_nkilled", "Windows: kills this shell made; per shell",
     "g_fgpty_test", "test-only option of this process",
+    "g_fgfail_test", "test-only option of this process",
     "g_edit_test", "test-only option of this process",
     "g_con_restore_test", "test-only option of this process",
     "g_pxns", "set at start from the environment, same in a re-executed subshell",
@@ -11350,8 +11426,8 @@ static int bi_fg(int argc, char **argv) {
     put_fd(1, "\n", 1);
     if (j->pgid) sy_tcsetpgrp(g_ttyfd, j->pgid);
     if (j->has_modes) sy_tty_set(g_ttyfd, &j->modes, 0);
-    job_continue(j);
     if (j->pty >= 0 && g_posixexec) return fg_pty_resume(j);
+    job_continue(j);
     return wait_fg(j->pids, j->n, j->pgid, j);
 }
 
@@ -12529,6 +12605,8 @@ int cxsh_run(int argc, char **argv) {
         if (eq(a, "--test-win-rules")) { g_winrules = 1; continue; }   /* test only, see README */
         if (eq(a, "--test-posix-layer")) { g_winrules = 1; g_posixexec = 1; continue; }   /* test only */
         if (eq(a, "--test-fg-pty")) { g_fgpty_test = 1; continue; }   /* test only */
+        if (eq(a, "--test-fg-con-fail=setup")) { g_fgfail_test = 1; continue; }   /* test only */
+        if (eq(a, "--test-fg-con-fail=read")) { g_fgfail_test = 2; continue; }   /* test only */
         if (eq(a, "--test-edit")) { g_edit_test = 1; continue; }   /* test only */
         if (eq(a, "--test-edit-u16")) { g_edit_test = 2; continue; }   /* test only: UTF-16LE input through surrogate decoder */
         if (eq(a, "--test-con-restore")) { g_con_restore_test = 1; continue; }   /* test only */
