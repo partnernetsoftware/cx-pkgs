@@ -1,24 +1,34 @@
-/* Test-only loader over the vendored SQLite, including its declarations. */
-#include "../amalg/sqlite-cx.c"
+#pragma cx module sq_resolver
+#pragma cx export sq_test_dlopen, sq_test_dlsym, sq_test_dlclose, sq_test_hide, sq_test_refs
+#include "../../pkgs/sqlite/amalg/sqlite-cx.c"
 
-const char *sq_test_hidden;
-int sq_test_refs;
+/* Test-only loader over the vendored SQLite. */
+static const char *sq_test_hidden;
+static int sq_test_ref_count;
+
+void sq_test_hide(const char *name) {
+    sq_test_hidden = name;
+}
+
+int sq_test_refs(void) {
+    return sq_test_ref_count;
+}
 
 void *sq_test_dlopen(const char *path, int mode) {
     (void)path;
     (void)mode;
-    sq_test_refs++;
-    return &sq_test_refs;
+    sq_test_ref_count++;
+    return &sq_test_ref_count;
 }
 
 int sq_test_dlclose(void *handle) {
-    if (handle != &sq_test_refs || sq_test_refs <= 0) return -1;
-    sq_test_refs--;
+    if (handle != &sq_test_ref_count || sq_test_ref_count <= 0) return -1;
+    sq_test_ref_count--;
     return 0;
 }
 
 void *sq_test_dlsym(void *handle, const char *name) {
-    if (handle != &sq_test_refs || sq_test_refs <= 0) return 0;
+    if (handle != &sq_test_ref_count || sq_test_ref_count <= 0) return 0;
     if (sq_test_hidden && strcmp(name, sq_test_hidden) == 0) return 0;
 #define RESOLVE(sym) if (strcmp(name, #sym) == 0) return (void *)sym
     RESOLVE(sqlite3_open_v2);
