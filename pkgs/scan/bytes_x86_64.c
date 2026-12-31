@@ -1,5 +1,10 @@
+#pragma cx module bytes_x86_64
+#pragma cx export scn_x86_on
+#pragma cx export scn_x86_byte
+#pragma cx export scn_x86_count
+#pragma cx export scn_x86_pair
 /* scan/bytes_x86_64.c -- AVX2 routines for scan.bytes.
-   Instruction unit: read by scan/bytes.cx only (docs/INSTRUCTION-UNITS.md), which calls these only
+   Instruction unit: used by scan/bytes.cx only (docs/INSTRUCTION-UNITS.md), which calls these only
    when scn_x86_on says that cpu.feat's mask has CF_AVX2, and has a portable twin of each.  On other
    targets scn_x86_on is 0 and scan.bytes runs its own code.  One entry for both x86_64 conventions: the wrapper passes a frame
    (arguments at 0, 8, 16; room for rbx, rdi, rsi at 48..64), which arrives in rcx as argument 1 on
@@ -8,6 +13,9 @@
    rax, rcx, rdx, rsi, rdi, r8-r10 and ymm0-ymm5, and end with vzeroupper.  The listing beside the
    bytes is the source. */
 #if defined(__x86_64__)
+/* cpu.feat feature bits (pkgs/cpu/feat.cx); repeated here so this unit compiles on its own */
+enum { CF_AVX2 = 128 };
+
 /* byte(s, n, c): offset of the first byte c, or -1.  128 bytes a step while none of them is c, then
    32, then single bytes. */
 __attribute__((section(".text"))) static const unsigned char scn_x86_byte_code[] = {
@@ -200,16 +208,16 @@ static long scn_x86_call(const unsigned char *code, const unsigned char *s, long
     return f[0];
 }
 
-static long scn_x86_byte(const unsigned char *s, long n, long c) { return scn_x86_call(scn_x86_byte_code, s, n, c); }
-static long scn_x86_count(const unsigned char *s, long n, long c) { return scn_x86_call(scn_x86_count_code, s, n, c); }
-static long scn_x86_pair(const unsigned char *s, long n, long k) { return scn_x86_call(scn_x86_pair_code, s, n, k); }
+long scn_x86_byte(const unsigned char *s, long n, long c) { return scn_x86_call(scn_x86_byte_code, s, n, c); }
+long scn_x86_count(const unsigned char *s, long n, long c) { return scn_x86_call(scn_x86_count_code, s, n, c); }
+long scn_x86_pair(const unsigned char *s, long n, long k) { return scn_x86_call(scn_x86_pair_code, s, n, k); }
 
 /* 1 when FEAT, cpu.feat's mask, has what the routines need */
-static int scn_x86_on(long feat) { return (feat & CF_AVX2) != 0; }
+int scn_x86_on(long feat) { return (feat & CF_AVX2) != 0; }
 #else
 /* other targets: scan.bytes runs its portable code */
-static int scn_x86_on(long feat) { (void)feat; return 0; }
-static long scn_x86_byte(const unsigned char *s, long n, long c) { (void)s; (void)n; (void)c; return -1; }
-static long scn_x86_count(const unsigned char *s, long n, long c) { (void)s; (void)n; (void)c; return 0; }
-static long scn_x86_pair(const unsigned char *s, long n, long k) { (void)s; (void)n; (void)k; return -1; }
+int scn_x86_on(long feat) { (void)feat; return 0; }
+long scn_x86_byte(const unsigned char *s, long n, long c) { (void)s; (void)n; (void)c; return -1; }
+long scn_x86_count(const unsigned char *s, long n, long c) { (void)s; (void)n; (void)c; return 0; }
+long scn_x86_pair(const unsigned char *s, long n, long k) { (void)s; (void)n; (void)k; return -1; }
 #endif
