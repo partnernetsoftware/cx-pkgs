@@ -220,6 +220,30 @@ int main(void) {
 - `sqlite.db` has the same API over the system's libsqlite3 and returns `SQ_E_NOLIB` where there
   is none. Use one of the two in a program, not both.
 
+Both SQLite modules expose these statement APIs.
+
+| Function | SQLite operation and result |
+| --- | --- |
+| `int sq_col_decltype(sq_stmt *st, int c, const char **out)` | [Declared column type](https://www.sqlite.org/c3ref/column_decltype.html), with a valid zero-based column index for a live statement. Writes NULL for expressions, columns and subquery results without a declared type, and a null statement. |
+| `int sq_param_count(sq_stmt *st)` | [Largest parameter index](https://www.sqlite.org/c3ref/bind_parameter_count.html), or 0 for no parameters or a null statement. Numbered parameters can leave gaps. |
+| `int sq_param_name(sq_stmt *st, int idx, const char **out)` | [Parameter name](https://www.sqlite.org/c3ref/bind_parameter_name.html) at a one-based index, including its prefix, such as `@name`. Writes NULL for anonymous `?`, an out-of-range index, or a null statement. Match the name to its index to bind it. |
+| `int sq_col_f64(sq_stmt *st, int c, double *out)` | Writes a double using SQLite's conversion. For a live statement, pass a valid zero-based column index and obtain a current row from `sq_step` first. Writes 0.0 for SQL NULL or a null statement. |
+| `int sq_bind_f64(sq_stmt *st, int idx, double v)` | Binds a double at a one-based parameter index. Returns 0 on success or a negative `SQ_E_*` error, including `SQ_E_ARG` for a null statement or an out-of-range index. |
+
+The three getters with an output parameter return 0 on success or `SQ_E_ARG` if the output
+pointer is NULL. They leave the output unchanged on error.
+
+In `sqlite.db`, the original SQLite symbols are required to open the database. The five
+operations above resolve their symbols independently. If a symbol is unavailable, its operation
+on a live statement returns `SQ_E_NOLIB` (-1). The database and other operations remain usable.
+
+Treat the declared type and parameter name as borrowed UTF-8 strings. Do not free them or use
+them after finalization or automatic re-prepare.
+SQLite can [automatically reprepare on step](https://www.sqlite.org/c3ref/prepare.html).
+
+A direct `SELECT` of a bound `-0.0` preserves the sign bit. SQLite can store `-0.0` as
+`+0.0` in a `REAL` column, so a round trip through a table can lose the sign bit.
+
 ## crypto.tls13, http.tlsconn
 
 For a TLS connection use `http.tlsconn` (or `http.httpc` above it). It runs the handshake and
