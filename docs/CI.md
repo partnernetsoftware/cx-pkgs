@@ -257,6 +257,6 @@ page, the WebSocket upgrade) can break that product while every check in this re
 Before such a pull request merges, run the downstream browser viewer tests against the pull request's
 commit: the product pins this repository by commit, so point its pin at the pull request head and run
 its end-to-end browser tests (the viewer connects, input reaches the page). This is done by hand on
-request and adds no workflow and no wait to other pull requests. A pull request that changes the
-web port's behaviour for such a viewer also adds an option that is off by default, so that an existing
-embedder keeps working until it opts in.
+request and adds no workflow and no wait to other pull requests. A change to the web port's behaviour that an existing embedder could notice keeps the old
+behaviour by default and adds an option that is off by default, so that the embedder keeps working until
+it opts in; this alone does not replace the downstream run.
