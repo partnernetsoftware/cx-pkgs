@@ -10,6 +10,8 @@
  *     header list <= 32 entries, single field <= 4096 bytes, strict RFC 7541 Huffman decoder
  *     (rejects EOS symbol, >7 pad bits, non-1 pad bits, and output overflow).
  *   - SETTINGS & PING flood: combined per-connection control frame rate cap (default 32/s) -> GOAWAY(ENHANCE_YOUR_CALM).
+ *     A PING is outside the cap when a DATA frame with payload, sent or received, pays for it: a gRPC
+ *     peer measures the path with one PING per burst of data, far more than 32 a second on a fast one.
  *   - Concurrency & Flow Control: strict MAX_CONCURRENT_STREAMS (default 16) and 31-bit
  *     WINDOW_UPDATE zero/overflow detection -> FLOW_CONTROL_ERROR.
  */
@@ -79,11 +81,14 @@ enum {
     PX_H2_MAX_HDR_FIELD    = 4096,
     PX_H2_MAX_RST_PER_SEC  = 32,
     PX_H2_MAX_CTRL_PER_SEC = 32,
+    PX_H2_MAX_PING_CREDIT  = 64,
     PX_H2_STREAM_BUF       = 65536,
     PX_H2_BIG_WIN          = 1048576,  /* receive window of a stream that has room for it */
     PX_H2_TX_CAP           = 131072,
     PX_H2_RX_CAP           = 65536,
     PX_GRPC_MAX_MSG        = 32768,
+    PX_GRPC_WHOLE_MAX      = 16384,
+    PX_GRPC_MAX_PEER_MSG   = 4194304,    /* what a peer may send, taken in parts (grpc-go's default) */
 
     /* Logical stream states */
     PX_H2S_FREE            = 0,
@@ -170,6 +175,7 @@ typedef struct {
     /* Rate limiters (1000ms windows; net.h2frame) */
     h2f_rate_t rst_rate;
     h2f_rate_t ctrl_rate;
+    int ping_credit;    /* DATA frames not yet answered by a PING, at most PX_H2_MAX_PING_CREDIT */
     /* CONTINUATION reassembly state */
     unsigned expect_cont_sid;
     int cont_count;
@@ -707,7 +713,8 @@ static int pxh2_handle_frame(px_h2_t *h, int ftype, unsigned flags, unsigned sid
     if (ftype == PX_H2_FT_PING) {
         if (sid != 0) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
         if (flen != 8) { pxh2_fail_goaway(h, PX_H2_EC_FRAME_SIZE, PX_H2_ERR_FRAME_SIZE); return PX_H2_ERR_FRAME_SIZE; }
-        if (pxh2_check_ctrl_rate(h, now_ms) != 0) return PX_H2_ERR_ENHANCE_CALM;
+        if (!(flags & PX_H2_FL_ACK) && h->ping_credit > 0) h->ping_credit--;
+        else if (pxh2_check_ctrl_rate(h, now_ms) != 0) return PX_H2_ERR_ENHANCE_CALM;
         if (flags & PX_H2_FL_ACK) {
             mm_copy(h->last_pong, 8, pl, 8);
             h->pongs_recvd++;
@@ -841,6 +848,7 @@ static int pxh2_handle_frame(px_h2_t *h, int ftype, unsigned flags, unsigned sid
             return PX_H2_ERR_FLOW;
         }
         st->recv_win -= flen;
+        if (dlen > 0 && h->ping_credit < PX_H2_MAX_PING_CREDIT) h->ping_credit++;   /* a live stream only */
         if (dlen > 0) {
             if (!st->rx) {
                 st->rx = (unsigned char *)mm_alloc(st->rx_cap);
@@ -1132,6 +1140,7 @@ long px_h2_stream_write(px_h2_t *h, unsigned sid, const unsigned char *data, lon
         if (px_h2_emit_frame(h, PX_H2_FT_DATA, fl, sid, data + sent, chunk) != 0) break;
         st->send_win -= chunk;
         h->conn_send_win -= chunk;
+        if (h->ping_credit < PX_H2_MAX_PING_CREDIT) h->ping_credit++;
         sent += chunk;
         if (fl & PX_H2_FL_END_STREAM) {
             st->local_eof = 1;
@@ -1211,7 +1220,7 @@ int px_grpc_chunk_whole(const unsigned char *in, long in_len) {
     long msg_len;
     if (!in || in_len < 5) return 0;
     msg_len = (long)pxh2_be32(in + 1);
-    if (msg_len < 0 || msg_len > PX_GRPC_MAX_MSG) return 1;   /* complete enough to be refused */
+    if (msg_len < 0 || msg_len > PX_GRPC_MAX_PEER_MSG) return 1;   /* complete enough to be refused */
     return in_len >= 5 + msg_len;
 }
 
@@ -1251,3 +1260,60 @@ int px_grpc_decode_chunk(const unsigned char *in, long in_len, unsigned char *ou
     *consumed = 5 + msg_len;
     return 1;
 }
+/* As px_grpc_decode_chunk, for a stream from a peer whose messages may be larger than any buffer
+ * here.  A message of at most PX_GRPC_WHOLE_MAX (px itself sends no larger one) is taken whole, exactly
+ * as there.  Of a larger one the
+ * payload that can be taken is taken and the prefix of a shorter message is written over IN just
+ * ahead of the rest.
+ * The caller drops *consumed bytes as before and needs no state of its own. */
+int px_grpc_decode_part(unsigned char *in, long in_len, unsigned char *out, long cap,
+                        long *out_len, long *consumed) {
+    long msg_len, pos = 5, plen = 0, n, left, v, nh;
+    int shift = 0;
+    if (!in || !out || !out_len || !consumed || in_len < 0) return -EINVAL;
+    *out_len = 0;
+    *consumed = 0;
+    if (in_len < 5) return 0;
+    if (in[0] != 0) return PX_H2_ERR_PROTO;
+    msg_len = (long)pxh2_be32(in + 1);
+    if (msg_len < 0 || msg_len > PX_GRPC_MAX_PEER_MSG) return PX_H2_ERR_FRAME_SIZE;
+    if (msg_len == 0) { *consumed = 5; return 1; }
+    for (;;) {
+        unsigned b;
+        if (pos >= 5 + msg_len || shift > 28) return PX_H2_ERR_PROTO;
+        if (pos >= in_len) return 0;
+        b = (unsigned)in[pos];
+        if (pos++ == 5) { if (b != 0x0a) return PX_H2_ERR_PROTO; continue; }
+        plen |= (long)(b & 0x7fU) << shift;
+        shift += 7;
+        if ((b & 0x80U) == 0) break;
+    }
+    if (plen < 0 || pos + plen != 5 + msg_len) return PX_H2_ERR_PROTO;
+    n = plen < cap ? plen : cap;
+    if (n > in_len - pos) n = in_len - pos;
+    if (n < 0) n = 0;
+    if (n < plen && msg_len <= PX_GRPC_WHOLE_MAX) return 0;    /* it soon fits: wait */
+    if (n == plen) {
+        if (n > 0) mm_copy(out, cap, in + pos, n);
+        *out_len = n;
+        *consumed = 5 + msg_len;
+        return 1;
+    }
+    if (n == 0) return 0;
+    mm_copy(out, cap, in + pos, n);
+    left = plen - n;
+    for (nh = 7, v = left; v >= 0x80; v >>= 7) nh++;    /* never longer than the prefix it replaces */
+    *out_len = n;
+    *consumed = pos + n - nh;
+    {
+        unsigned char *h = in + *consumed;
+        long i = 6;
+        h[0] = 0;
+        pxh2_put_be32(h + 1, (unsigned)(left + nh - 5));
+        h[5] = 0x0a;
+        for (v = left; v >= 0x80; v >>= 7) h[i++] = (unsigned char)(v | 0x80);
+        h[i] = (unsigned char)v;
+    }
+    return 1;
+}
+
