@@ -332,7 +332,32 @@ A whole library: `leanexport Init > Init.ndjson`.
 
 Plans only. None of these is implemented yet.
 
-1. (Done, see above.) Find out why the `.olean` route needs more time and memory than the text route.
+1. Find out why the `.olean` route needs more time and memory than the text route, and bring it down to the text route
+   (section "Memory plan").
 2. Build and check a small `.lean` file with cx alone.
 3. Build Lean `Init` and `Std` from source with cx.
 4. Build and check mathlib from source with cx.
+
+## Memory plan
+
+Goal: a large library is checked on a machine that has less memory than the library needs today. What can be read again from
+the disk does not stay in memory; the operating system keeps as much of it as there is room (`sy_map_file` and
+`sy_map_shared` of `sys.mem`).
+
+Where the memory goes on the `.olean` route, by reading the source; to be confirmed by measurement: each file is read into
+a buffer, and the buffer is given back after its module. What stays is a second copy of all expressions in the reader
+(`lo_e`: 36 bytes for each expression and its hash table), about 4.5 GB for the 110 million expressions of mathlib. The
+kernel keeps its own terms beside it. So mapping the input files alone saves a copy, but hardly lowers the peak.
+
+| Step | Change | Done when |
+| --- | --- | --- |
+| M0 | Measure `Init` and `Std`: time of reading, converting and checking apart; memory of each table | a report; no change of the source |
+| M1 | Input files are mapped, not copied | same verdicts, time not longer |
+| M2 | The reader keeps no second copy: an expression goes from the mapped file to the kernel, and only a table for the module in work remains | peak on mathlib not above the text route |
+| M3 | Large tables of the kernel that are seldom read live in a mapped file on the disk. Only after a measurement of which ones are seldom read: a table that is read at random becomes many times slower when it does not fit | mathlib is checked in a box with 4 GB of memory; the time is recorded |
+
+For every step: each case with a wrong proof is still refused, and the number of accepted declarations stays the same. A
+mapped file can change or get shorter while it is read, after it was validated. The reader must then refuse or stop, never
+accept; a test changes and cuts a file during the run. Windows maps files in its own way and is tested natively.
+
+M1 and M2 touch `olean.cx` only. M3 touches `kernel.cx` and waits until the open changes of it are merged.
