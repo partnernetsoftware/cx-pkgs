@@ -6482,7 +6482,7 @@ static void le_raw_on(le_mode_t *m) {
     if (g_edit_test) return;
     if (sy_os_name()[0] == 'w') {
         unsigned long long g = sy_win_sym("GetConsoleMode"), s = sy_win_sym("SetConsoleMode"), h0 = sy_win_fd_handle(0), h2 = sy_win_fd_handle(2);
-        if (!g || !s || !h0 || !wk_ok(sy_win_call4(g, h0, (unsigned long long)&m->in_mode, 0, 0))) return;
+        if (!g || !s || !h0 || !sy_win_sym("ReadConsoleInputExW") || !wk_ok(sy_win_call4(g, h0, (unsigned long long)&m->in_mode, 0, 0))) return;
         if (h2 && wk_ok(sy_win_call4(g, h2, (unsigned long long)&m->err_mode, 0, 0))) {
             m->has_err = 1;
             sy_win_call4(s, h2, (unsigned long long)(m->err_mode | 0x7U), 0, 0);   /* output: processed, wrap, VT sequences */
@@ -6519,6 +6519,9 @@ typedef struct {
     int pos, len;
     unsigned short pending_hi;   /* high surrogate waiting for a low surrogate */
     unsigned short push_wc;      /* non-low UTF-16 unit preserved after an unpaired high surrogate */
+    unsigned short q_wc[8];      /* queued UTF-16 units from an already-dequeued console record */
+    unsigned int q_rep;          /* additional repetitions of q_wc[0..q_len) */
+    unsigned char q_pos, q_len;
     unsigned char has_push_wc;
     unsigned char push_b;        /* pushed-back byte (e.g. non-escape byte following ESC) */
     unsigned char has_push_b;
@@ -6571,29 +6574,119 @@ static void le_u16_step(le_in_t *in, unsigned short wc) {
     le_push_utf8(in, (unsigned int)wc);
 }
 
-/* Windows console: wait up to WAIT_MS (-1: slice of 50 ms) for a key-down event producing a character,
- * draining non-character events (key-up, focus, resize, mouse).
- * Returns 1 when a character is ready, 0 on timeout or resize (*RESIZED=1), -1 on real console disconnect. */
-static int le_win_wait_char(unsigned long long h0, int wait_ms, int *resized) {
-    unsigned long long f_peek = sy_win_sym("PeekConsoleInputW"), f_read = sy_win_sym("ReadConsoleInputW");
-    unsigned long long f_wait = sy_win_sym("WaitForSingleObject"), f_gcm = sy_win_sym("GetConsoleMode");
-    long end = wait_ms >= 0 ? sy_now_ms() + wait_ms : 0;
-    if (!f_peek || !f_read) return sy_readable(0, wait_ms);
+static int fg_win_key_vt(const unsigned short *rec, char *seq);
+
+static int le_in_pop_wc(le_in_t *in, unsigned short *wc) {
+    if (in->has_push_wc) {
+        *wc = in->push_wc;
+        in->has_push_wc = 0;
+        return 1;
+    }
+    if (in->q_pos < in->q_len) {
+        *wc = in->q_wc[in->q_pos++];
+        if (in->q_pos == in->q_len) {
+            if (in->q_rep > 0U) {
+                in->q_rep--;
+                in->q_pos = 0;
+            } else {
+                in->q_pos = in->q_len = 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Classify one already-dequeued Windows INPUT_RECORD (10 shorts) for the prompt reader.
+ * Returns 1 with *WC set (queuing any remaining repeats or VT bytes in IN),
+ * 2 on a resize record (setting *RESIZED = 1 if non-null), or 0 for ignored events. */
+static int le_win_apply_rec(le_in_t *in, const unsigned short *rec, unsigned short *wc, int *resized) {
+    unsigned int ty = rec[0];
+    unsigned int down, rep, vk, ch, cs, cnt;
+    if (ty == 4U) {
+        if (resized) *resized = 1;
+        return 2;
+    }
+    if (ty != 1U) return 0;
+    down = (unsigned int)rec[2] | ((unsigned int)rec[3] << 16);
+    rep = rec[4];
+    vk = rec[5];
+    ch = rec[7];
+    cs = rec[8];
+    if (down == 0U) return 0;
+    cnt = rep ? rep : 1U;
+    if (ch == 0x03U) {
+        if ((cs & 0x0003U) != 0U) return 0;
+        in->q_wc[0] = 0x0003U;
+        in->q_pos = 0;
+        in->q_len = 1;
+        in->q_rep = cnt - 1U;
+        return le_in_pop_wc(in, wc);
+    }
+    if (ch == 0U && vk == 0x43U && (cs & 0x000CU) != 0U && (cs & 0x0003U) == 0U) {
+        in->q_wc[0] = 0x0003U;
+        in->q_pos = 0;
+        in->q_len = 1;
+        in->q_rep = cnt - 1U;
+        return le_in_pop_wc(in, wc);
+    }
+    if (rep == 0U) return 0;
+    if (ch != 0U) {
+        in->q_wc[0] = (unsigned short)ch;
+        in->q_pos = 0;
+        in->q_len = 1;
+        in->q_rep = rep - 1U;
+        return le_in_pop_wc(in, wc);
+    }
+    {
+        char seq[8];
+        int slen, k;
+        memset(seq, 0, sizeof seq);
+        slen = fg_win_key_vt(rec, seq);
+        if (slen > 0 && slen <= 8) {
+            for (k = 0; k < slen; k++) in->q_wc[k] = (unsigned short)(unsigned char)seq[k];
+            in->q_pos = 0;
+            in->q_len = (unsigned char)slen;
+            in->q_rep = rep - 1U;
+            return le_in_pop_wc(in, wc);
+        }
+    }
+    return 0;
+}
+
+/* Windows console prompt reader: atomically dequeue single INPUT_RECORDs with
+ * ReadConsoleInputExW(CONSOLE_READ_NOWAIT) and classify only the record actually dequeued.
+ * Never peeks then synchronously dequeues, and never calls blocking ReadConsoleW.
+ * Returns 1 with *WC set, 0 on timeout or resize (*RESIZED=1), -1 on console disconnect/error. */
+static int le_win_read_u16(le_in_t *in, unsigned long long h0, unsigned short *wc, int wait_ms, int *resized) {
+    unsigned long long f_readex = sy_win_sym("ReadConsoleInputExW");
+    unsigned long long f_wait = sy_win_sym("WaitForSingleObject");
+    unsigned long long f_gcm = sy_win_sym("GetConsoleMode");
+    long end = wait_ms > 0 ? sy_now_ms() + wait_ms : 0;
+    int drained = 0;
+    if (!h0 || !f_readex) return -1;
     for (;;) {
         unsigned short rec[10];
         unsigned int got = 0, cm = 0;
-        if (!wk_ok(sy_win_call4(f_peek, h0, (unsigned long long)rec, 1ULL, (unsigned long long)&got))) {
-            if (!f_gcm || !wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&cm, 0, 0))) return -1;
+        unsigned long long a[12];
+        memset(rec, 0, sizeof rec);
+        memset(a, 0, sizeof a);
+        a[0] = h0; a[1] = (unsigned long long)rec; a[2] = 1ULL; a[3] = (unsigned long long)&got; a[4] = 2ULL;   /* CONSOLE_READ_NOWAIT */
+        if (!wk_ok(sy_win_hostcall12(f_readex, a, 5))) {
+            unsigned int gle = (unsigned int)(sy_win_call4(sy_win_addr3(), 0, 0, 0, 0) & 0xFFFFFFFFULL);
+            if (gle == 995U && f_gcm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&cm, 0, 0))) {
+                if (wait_ms >= 0) return 0;
+                continue;
+            }
             return -1;
         }
         if (got > 0) {
-            unsigned int ty = rec[0];
-            unsigned int down = (unsigned int)rec[2] | ((unsigned int)rec[3] << 16);
-            unsigned int rep = rec[4];
-            unsigned int ch = rec[7];
-            if (ty == 1U && down != 0U && rep != 0U && ch != 0U) return 1;
-            if (!wk_ok(sy_win_call4(f_read, h0, (unsigned long long)rec, 1ULL, (unsigned long long)&got))) return -1;
-            if (ty == 4U && resized) { *resized = 1; return 0; }
+            int k = le_win_apply_rec(in, rec, wc, resized);
+            if (k == 1) return 1;
+            if (k == 2 && resized) return 0;
+            drained++;
+            if (wait_ms == 0 && drained >= 64) return 0;
+            if (wait_ms > 0 && sy_now_ms() >= end) return 0;
             continue;
         }
         if (wait_ms == 0) return 0;
@@ -6610,19 +6703,15 @@ static int le_win_wait_char(unsigned long long h0, int wait_ms, int *resized) {
             } else {
                 sy_sleep_ms(slice < 10U ? (long)slice : 10L);
             }
-            if (wait_ms < 0) return 0;
+            drained = 0;
         }
     }
 }
 
-/* Read one UTF-16 code unit from Windows console or --test-edit-u16 stream.
+/* Read one UTF-16 code unit from Windows console, --test-edit-u16, or --test-edit-rec stream.
  * Returns 1 with *WC set, 0 on timeout/resize, -1 on real EOF/disconnect. */
 static int le_u16_read_one(le_in_t *in, unsigned short *wc, int wait_ms, int win_con, int *resized) {
-    if (in->has_push_wc) {
-        *wc = in->push_wc;
-        in->has_push_wc = 0;
-        return 1;
-    }
+    if (le_in_pop_wc(in, wc)) return 1;
     if (g_edit_test == 2) {
         unsigned char raw[2];
         if (wait_ms >= 0 && sy_readable(0, wait_ms) <= 0) return 0;
@@ -6631,34 +6720,22 @@ static int le_u16_read_one(le_in_t *in, unsigned short *wc, int wait_ms, int win
         *wc = (unsigned short)((unsigned int)raw[0] | ((unsigned int)raw[1] << 8));
         return 1;
     }
-    if (win_con) {
-        unsigned long long fn = sy_win_sym("ReadConsoleW"), h0 = sy_win_fd_handle(0), f_gcm = sy_win_sym("GetConsoleMode");
-        if (fn && h0) {
-            for (;;) {
-                unsigned short u = 0;
-                unsigned int got = 0, cm = 0;
-                unsigned long long a[12];
-                int wr = le_win_wait_char(h0, wait_ms, resized);
-                if (wr <= 0) return wr;
-                memset(a, 0, sizeof a);
-                a[0] = h0; a[1] = (unsigned long long)&u; a[2] = 1ULL; a[3] = (unsigned long long)&got; a[4] = 0ULL;
-                if (wk_ok(sy_win_hostcall12(fn, a, 5))) {
-                    if (got > 0) { *wc = u; return 1; }
-                    /* ReadConsoleW success with 0 chars (Ctrl-C, Ctrl-Break, mode change): not EOF */
-                    if (f_gcm && !wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&cm, 0, 0))) return -1;
-                    if (wait_ms >= 0) return 0;
-                    continue;
-                }
-                {
-                    unsigned int gle = (unsigned int)(sy_win_call4(sy_win_addr3(), 0, 0, 0, 0) & 0xFFFFFFFFULL);
-                    if (gle == 995U && f_gcm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&cm, 0, 0))) {
-                        if (wait_ms >= 0) return 0;
-                        continue;
-                    }
-                }
-                return -1;
-            }
+    if (g_edit_test == 3) {
+        for (;;) {
+            unsigned char raw[20];
+            unsigned short rec[10];
+            int rk, k;
+            if (wait_ms >= 0 && sy_readable(0, wait_ms) <= 0) return 0;
+            if (sy_read_full(0, raw, 20) != 0) return -1;
+            for (rk = 0; rk < 10; rk++) rec[rk] = (unsigned short)((unsigned int)raw[2 * rk] | ((unsigned int)raw[2 * rk + 1] << 8));
+            k = le_win_apply_rec(in, rec, wc, resized);
+            if (k == 1) return 1;
+            if (k == 2 && resized) return 0;
         }
+    }
+    if (win_con) {
+        unsigned long long h0 = sy_win_fd_handle(0);
+        return le_win_read_u16(in, h0, wc, wait_ms, resized);
     }
     return -1;
 }
@@ -6674,11 +6751,11 @@ static int le_byte_in(le_in_t *in, unsigned char *c, int wait_ms, int win_con, i
         if (in->pos == in->len) in->pos = in->len = 0;
         return 1;
     }
-    if (win_con || g_edit_test == 2) {
+    if (win_con || g_edit_test == 2 || g_edit_test == 3) {
         for (;;) {
             unsigned short wc = 0;
             int w = in->pending_hi ? 40 : wait_ms;
-            int r = le_u16_read_one(in, &wc, w, win_con, resized);
+            int r = le_u16_read_one(in, &wc, w, win_con, in->pending_hi ? 0 : resized);
             if (r == 1) {
                 le_u16_step(in, wc);
                 if (in->pos < in->len) {
@@ -6722,7 +6799,7 @@ static int le_read(sb_t *out, int ps1, const sb_t *prompt) {
     for (;;) {
         unsigned char c;
         int r, resized = 0;
-        if (!g_edit_test && !in.has_push_b && !in.has_push_wc && in.pos >= in.len) {
+        if (!g_edit_test && !in.has_push_b && !in.has_push_wc && in.q_pos >= in.q_len && in.pos >= in.len) {
             for (;;) {
                 int nc = le_cols();
                 if (nc >= 1 && nc != e.cols) le_on_resize(&e, ps1, nc, mode.win);
@@ -12612,6 +12689,7 @@ int cxsh_run(int argc, char **argv) {
         if (eq(a, "--test-fg-con-fail=read")) { g_fgfail_test = 2; continue; }   /* test only */
         if (eq(a, "--test-edit")) { g_edit_test = 1; continue; }   /* test only */
         if (eq(a, "--test-edit-u16")) { g_edit_test = 2; continue; }   /* test only: UTF-16LE input through surrogate decoder */
+        if (eq(a, "--test-edit-rec")) { g_edit_test = 3; continue; }   /* test only: 20-byte Windows INPUT_RECORDs through prompt decoder */
         if (eq(a, "--test-con-restore")) { g_con_restore_test = 1; continue; }   /* test only */
         if (eq(a, "--test-con-restore-fail")) { g_con_restore_test = 2; continue; }   /* test only */
         if (eq(a, "--test-fg-probe")) {   /* test only: read-only probe over 20-byte Windows INPUT_RECORDs on stdin -> 0 or 1 */
