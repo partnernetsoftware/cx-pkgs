@@ -49,7 +49,7 @@ must pass Host through unchanged. Against DNS rebinding a browser's Host is chec
 default loopback bind it must be a loopback address or `localhost`, also with a password; with another
 bind it must be an IP address or `localhost`, or any name when there is a password. After five wrong
 passwords in a row the server looks at one attempt every five seconds until the right one comes. The
-page cannot be put in a frame. A client that stops reading gets no further updates, and is dropped
+page cannot be put in a frame; `rfb_opts.frame_same_origin = 1` lets a page of the same origin (and only that) frame it, for a viewer shown inside the host's own page. A client that stops reading gets no further updates, and is dropped
 when its other replies (acknowledgements, pongs, clipboard) pile up past 4 MiB.
 
 ## Checks
