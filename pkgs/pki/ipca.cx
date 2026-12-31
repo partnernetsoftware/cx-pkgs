@@ -1,0 +1,491 @@
+#pragma cx module ipca
+#pragma cx use mem.bytes
+#pragma cx use sys.syscall
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+#pragma cx use crypto.sha1
+#pragma cx use crypto.sha256
+#pragma cx use crypto.scrypt
+#pragma cx use crypto.gcm
+#pragma cx use crypto.p256ct
+#pragma cx use crypto.der
+#pragma cx use crypto.x509
+/* pki/ipca -- a private certificate authority for IP addresses (ECDSA P-256).
+ *
+ *   ipca_net_parse(text, &net)     "10.0.0.0/8", "192.0.2.7", "fd00::/8", "2001:db8::1": 0 or -EINVAL
+ *   ipca_root(...)                 a new self-signed root that may only certify the given networks
+ *   ipca_issue(...)                a server certificate for addresses inside those networks
+ *   ipca_cert_pem / ipca_key_pem   PEM text for a certificate and a PKCS#8 private key
+ *   ipca_pem_der(...)              the first certificate of a PEM text, as DER
+ *   ipca_key_seal / ipca_key_open  the root key encrypted under a passphrase (scrypt, AES-256-GCM)
+ *
+ * The root carries critical name constraints: permitted iPAddress = the given networks, and
+ * permitted dNSName = "invalid" so that no real domain name falls inside them. It is limited to TLS
+ * server authentication (extended key usage) and to leaf certificates (path length 0).
+ * Failures are negative errno: -EINVAL bad input, -EPERM an address outside the root's networks or
+ * a wrong passphrase, -ENOSPC output too small. */
+
+enum { IPCA_MAX_NETS = 32, IPCA_MAX_IPS = 32, IPCA_MAX_DER = 4096, IPCA_SEALED = 8 + 16 + 12 + 32 + 16 };
+
+typedef struct {
+    int len;                  /* 4 or 16 */
+    int prefix;               /* 0..8*len */
+    unsigned char addr[16];
+} ipca_net;
+
+/* ---- addresses ---- */
+
+static int ipca_pton4(const char *s, const char *end, unsigned char *out) {
+    int i;
+    for (i = 0; i < 4; i++) {
+        int v = 0, d = 0;
+        while (s < end && *s >= '0' && *s <= '9') {
+            if (d && !v) return -EINVAL;   /* no leading zeros: they read as octal elsewhere */
+            v = v * 10 + (*s++ - '0');
+            if (++d > 3 || v > 255) return -EINVAL;
+        }
+        if (!d) return -EINVAL;
+        out[i] = (unsigned char)v;
+        if (i < 3) { if (s >= end || *s != '.') return -EINVAL; s++; }
+    }
+    return s == end ? 0 : -EINVAL;
+}
+
+static int ipca_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int ipca_pton6(const char *s, const char *end, unsigned char out[16]) {
+    unsigned char b[16];
+    int n = 0, gap = -1, i;
+    if (end - s >= 2 && s[0] == ':' && s[1] == ':') { gap = 0; s += 2; }
+    while (s < end) {
+        const char *q = s;
+        int v = 0, d = 0;
+        while (q < end && ipca_hex(*q) >= 0 && d < 5) { v = v * 16 + ipca_hex(*q++); d++; }
+        if (q < end && *q == '.') {                 /* trailing dotted quad */
+            if (n > 12 || ipca_pton4(s, end, b + n)) return -EINVAL;
+            n += 4;
+            break;
+        }
+        if (!d || d > 4 || n > 14) return -EINVAL;
+        b[n++] = (unsigned char)(v >> 8);
+        b[n++] = (unsigned char)v;
+        s = q;
+        if (s == end) break;
+        if (*s++ != ':' || s == end) return -EINVAL;
+        if (*s == ':') {
+            if (gap >= 0) return -EINVAL;
+            gap = n;
+            s++;
+        }
+    }
+    if (gap < 0) { if (n != 16) return -EINVAL; }
+    else if (n > 14) return -EINVAL;
+    for (i = 0; i < 16; i++) out[i] = 0;
+    if (gap < 0) gap = n;
+    for (i = 0; i < gap; i++) out[i] = b[i];
+    for (i = gap; i < n; i++) out[16 - n + i] = b[i];
+    return 0;
+}
+
+/* 1 when ADDR (LEN bytes) lies in network NET/MASK. */
+static int ipca_within(const unsigned char *addr, int len, const unsigned char *net, const unsigned char *mask) {
+    int i;
+    for (i = 0; i < len; i++)
+        if ((addr[i] & mask[i]) != (net[i] & mask[i])) return 0;
+    return 1;
+}
+
+int ipca_net_parse(const char *s, ipca_net *net) {
+    const char *end, *slash, *p;
+    int i, v6 = 0;
+    if (!s || !net) return -EINVAL;
+    slash = strchr(s, '/');
+    end = slash ? slash : s + strlen(s);
+    for (p = s; p < end; p++) if (*p == ':') v6 = 1;
+    mm_fill(net, sizeof *net, 0, sizeof *net);
+    net->len = v6 ? 16 : 4;
+    if (v6 ? ipca_pton6(s, end, net->addr) : ipca_pton4(s, end, net->addr)) return -EINVAL;
+    net->prefix = 8 * net->len;
+    if (slash) {
+        int v = 0, d = 0;
+        for (p = slash + 1; *p >= '0' && *p <= '9' && d < 4; p++, d++) v = v * 10 + (*p - '0');
+        if (!d || *p || v > 8 * net->len) return -EINVAL;
+        net->prefix = v;
+    }
+    for (i = net->prefix; i < 8 * net->len; i++)          /* host bits must be zero */
+        if (net->addr[i / 8] & (0x80 >> (i % 8))) return -EINVAL;
+    return 0;
+}
+
+/* ---- DER writer: one forward buffer; a constructed value is closed after its content ---- */
+
+typedef struct { unsigned char *p; long n, cap; int bad; } ipca_w;
+
+static void ipca_raw(ipca_w *w, const void *src, long n) {
+    if (w->bad || n < 0 || n > w->cap - w->n) { w->bad = 1; return; }
+    if (n) mm_copy(w->p + w->n, (unsigned long)n, src, (unsigned long)n);
+    w->n += n;
+}
+
+static void ipca_byte(ipca_w *w, int v) { unsigned char b = (unsigned char)v; ipca_raw(w, &b, 1); }
+
+static long ipca_open(ipca_w *w, int tag) {
+    ipca_byte(w, tag);
+    ipca_raw(w, "\0\0\0", 3);       /* room for 82 hi lo */
+    return w->n;
+}
+
+static void ipca_close(ipca_w *w, long start) {
+    long len, hdr, i;
+    unsigned char *at;
+    if (w->bad) return;
+    len = w->n - start;
+    if (len > 0xffff) { w->bad = 1; return; }
+    at = w->p + start - 3;
+    hdr = len < 128 ? 1 : len < 256 ? 2 : 3;
+    if (hdr == 1) at[0] = (unsigned char)len;
+    else if (hdr == 2) { at[0] = 0x81; at[1] = (unsigned char)len; }
+    else { at[0] = 0x82; at[1] = (unsigned char)(len >> 8); at[2] = (unsigned char)len; }
+    for (i = 0; i < len; i++) at[hdr + i] = w->p[start + i];
+    w->n = start - 3 + hdr + len;
+}
+
+static void ipca_tlv(ipca_w *w, int tag, const void *src, long n) {
+    long at = ipca_open(w, tag);
+    ipca_raw(w, src, n);
+    ipca_close(w, at);
+}
+
+static void ipca_oid(ipca_w *w, const char *oid, long n) { ipca_tlv(w, 0x06, oid, n); }
+#define IPCA_OID(w, s) ipca_oid(w, s, (long)sizeof(s) - 1)
+
+static void ipca_name(ipca_w *w, const char *org, const unsigned char *tag8) {
+    static const char hex[] = "0123456789abcdef";
+    char unit[17];
+    long name, set, atv;
+    int i;
+    for (i = 0; i < 8; i++) { unit[2 * i] = hex[tag8[i] >> 4]; unit[2 * i + 1] = hex[tag8[i] & 15]; }
+    name = ipca_open(w, 0x30);
+    set = ipca_open(w, 0x31); atv = ipca_open(w, 0x30);
+    IPCA_OID(w, "\x55\x04\x0a");                       /* organizationName */
+    ipca_tlv(w, 0x0c, org, (long)strlen(org));
+    ipca_close(w, atv); ipca_close(w, set);
+    set = ipca_open(w, 0x31); atv = ipca_open(w, 0x30);
+    IPCA_OID(w, "\x55\x04\x0b");                       /* organizationalUnitName: tells roots apart */
+    ipca_tlv(w, 0x0c, unit, 16);
+    ipca_close(w, atv); ipca_close(w, set);
+    ipca_close(w, name);
+}
+
+static void ipca_spki(ipca_w *w, const unsigned char pub[65]) {
+    long spki = ipca_open(w, 0x30), alg = ipca_open(w, 0x30), bits;
+    IPCA_OID(w, "\x2a\x86\x48\xce\x3d\x02\x01");       /* ecPublicKey */
+    IPCA_OID(w, "\x2a\x86\x48\xce\x3d\x03\x01\x07");   /* prime256v1 */
+    ipca_close(w, alg);
+    bits = ipca_open(w, 0x03);
+    ipca_byte(w, 0);
+    ipca_raw(w, pub, 65);
+    ipca_close(w, bits);
+    ipca_close(w, spki);
+}
+
+static void ipca_sigalg(ipca_w *w) {
+    long a = ipca_open(w, 0x30);
+    IPCA_OID(w, "\x2a\x86\x48\xce\x3d\x04\x03\x02");   /* ecdsa-with-SHA256 */
+    ipca_close(w, a);
+}
+
+/* Unix seconds as UTCTime (before 2050) or GeneralizedTime. */
+static void ipca_time(ipca_w *w, long t) {
+    long days = t / 86400, rem = t % 86400, z, era, doe, yoe, doy, mp, d, m, y;
+    char s[32];
+    z = days + 719468;
+    era = z / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    y = yoe + era * 400 + (m <= 2);
+    snprintf(s, sizeof s, "%04ld%02ld%02ld%02ld%02ld%02ldZ", y, m, d, rem / 3600, rem / 60 % 60, rem % 60);
+    if (y < 2050) ipca_tlv(w, 0x17, s + 2, 13);
+    else ipca_tlv(w, 0x18, s, 15);
+}
+
+static void ipca_ext(ipca_w *w, const char *oid, long olen, int critical, const unsigned char *val, long vlen) {
+    long e = ipca_open(w, 0x30);
+    ipca_oid(w, oid, olen);
+    if (critical) ipca_tlv(w, 0x01, "\xff", 1);
+    ipca_tlv(w, 0x04, val, vlen);
+    ipca_close(w, e);
+}
+#define IPCA_EXT(w, o, crit, v) ipca_ext(w, o, (long)sizeof(o) - 1, crit, (v).p, (v).n)
+
+/* Serial: 16 random bytes, positive and without a leading zero. */
+static int ipca_serial(ipca_w *w) {
+    unsigned char s[16];
+    if (sy_random(s, 16) != 0) return -EIO;
+    s[0] = (unsigned char)((s[0] & 0x3f) | 0x40);
+    ipca_tlv(w, 0x02, s, 16);
+    return 0;
+}
+
+/* Sign the TBS bytes and emit Certificate ::= SEQUENCE { tbs, sigalg, signature }. */
+static long ipca_sign(const unsigned char *tbs, long n, const unsigned char priv[32],
+                      unsigned char *out, long cap) {
+    unsigned char hash[32], sig[80];
+    long slen = 0, cert, bits;
+    ipca_w w = {out, 0, cap, 0};
+    cs_sha256(tbs, n, hash);
+    if (cs_p256ct_sign_der(priv, hash, sig, (long)sizeof sig, &slen) != 0) return -EIO;
+    cert = ipca_open(&w, 0x30);
+    ipca_raw(&w, tbs, n);
+    ipca_sigalg(&w);
+    bits = ipca_open(&w, 0x03);
+    ipca_byte(&w, 0);
+    ipca_raw(&w, sig, slen);
+    ipca_close(&w, bits);
+    ipca_close(&w, cert);
+    return w.bad ? -ENOSPC : w.n;
+}
+
+static int ipca_newkey(unsigned char priv[32], unsigned char pub[65]) {
+    int i;
+    for (i = 0; i < 16; i++) {                       /* a draw outside [1, n-1] is refused: draw again */
+        if (sy_random(priv, 32) != 0) return -EIO;
+        if (cs_p256ct_pubkey(priv, pub) == 0) return 0;
+    }
+    return -EIO;
+}
+
+/* ---- the two certificates ---- */
+
+long ipca_root(const ipca_net *nets, int nnets, long now, long days, unsigned char priv[32],
+               unsigned char *out, long cap) {
+    unsigned char pub[65], id[20], tbsb[IPCA_MAX_DER], vb[2048];
+    ipca_w t = {tbsb, 0, (long)sizeof tbsb, 0}, v;
+    long tbs, x, exts, list;
+    int i, k, rc;
+    if (!nets || nnets < 1 || nnets > IPCA_MAX_NETS || days < 1 || days > 7305 || !priv || !out) return -EINVAL;
+    for (i = 0; i < nnets; i++)
+        if ((nets[i].len != 4 && nets[i].len != 16) || nets[i].prefix < 0 || nets[i].prefix > 8 * nets[i].len)
+            return -EINVAL;
+    rc = ipca_newkey(priv, pub);
+    if (rc) return rc;
+    cs_sha1(pub, 65, id);
+
+    tbs = ipca_open(&t, 0x30);
+    x = ipca_open(&t, 0xa0); ipca_tlv(&t, 0x02, "\x02", 1); ipca_close(&t, x);
+    if (ipca_serial(&t)) return -EIO;
+    ipca_sigalg(&t);
+    ipca_name(&t, "cx private IP CA", id);
+    x = ipca_open(&t, 0x30); ipca_time(&t, now - 3600); ipca_time(&t, now + days * 86400); ipca_close(&t, x);
+    ipca_name(&t, "cx private IP CA", id);
+    ipca_spki(&t, pub);
+    exts = ipca_open(&t, 0xa3);
+    list = ipca_open(&t, 0x30);
+
+    v = (ipca_w){vb, 0, (long)sizeof vb, 0};          /* basicConstraints: CA, pathLen 0 */
+    x = ipca_open(&v, 0x30); ipca_tlv(&v, 0x01, "\xff", 1); ipca_tlv(&v, 0x02, "\0", 1); ipca_close(&v, x);
+    IPCA_EXT(&t, "\x55\x1d\x13", 1, v);
+    v.n = 0; ipca_tlv(&v, 0x03, "\x01\x06", 2);        /* keyCertSign, cRLSign */
+    IPCA_EXT(&t, "\x55\x1d\x0f", 1, v);
+    v.n = 0; x = ipca_open(&v, 0x30); IPCA_OID(&v, "\x2b\x06\x01\x05\x05\x07\x03\x01"); ipca_close(&v, x);
+    IPCA_EXT(&t, "\x55\x1d\x25", 0, v);
+    v.n = 0; ipca_tlv(&v, 0x04, id, 20);
+    IPCA_EXT(&t, "\x55\x1d\x0e", 0, v);
+
+    v.n = 0;                                          /* nameConstraints */
+    x = ipca_open(&v, 0x30);
+    {
+        long perm = ipca_open(&v, 0xa0), sub;
+        sub = ipca_open(&v, 0x30); ipca_tlv(&v, 0x82, "invalid", 7); ipca_close(&v, sub);
+        for (i = 0; i < nnets; i++) {
+            unsigned char am[32];
+            int len = nets[i].len;
+            for (k = 0; k < len; k++) {
+                int bits = nets[i].prefix - 8 * k;
+                unsigned char m = bits >= 8 ? 0xff : bits <= 0 ? 0 : (unsigned char)(0xff << (8 - bits));
+                am[k] = nets[i].addr[k] & m;
+                am[len + k] = m;
+            }
+            sub = ipca_open(&v, 0x30); ipca_tlv(&v, 0x87, am, 2 * len); ipca_close(&v, sub);
+        }
+        ipca_close(&v, perm);
+    }
+    ipca_close(&v, x);
+    if (v.bad) return -ENOSPC;
+    IPCA_EXT(&t, "\x55\x1d\x1e", 1, v);
+
+    ipca_close(&t, list);
+    ipca_close(&t, exts);
+    ipca_close(&t, tbs);
+    return t.bad ? -ENOSPC : ipca_sign(tbsb, t.n, priv, out, cap);
+}
+
+/* Is ADDR inside one of the root's permitted iPAddress subtrees? */
+static int ipca_permitted(const cs_x509 *root, const ipca_net *ip) {
+    cs_der list = root->nc_permitted;
+    while (list.n > 0) {
+        cs_der sub, name;
+        unsigned tag;
+        if (cs_der_expect(&list, 0x30, &sub) || cs_der_next(&sub, &tag, &name)) return 0;
+        if (tag == 0x87 && name.n == 2 * ip->len && ipca_within(ip->addr, ip->len, name.p, name.p + ip->len))
+            return 1;
+    }
+    return 0;
+}
+
+long ipca_issue(const unsigned char *root_der, long root_len, const unsigned char root_priv[32],
+                const ipca_net *ips, int nips, long now, long days, unsigned char leaf_priv[32],
+                unsigned char *out, long cap) {
+    cs_x509 root;
+    unsigned char pub[65], rpub[65], id[20], rid[20], tbsb[IPCA_MAX_DER], vb[1024];
+    ipca_w t = {tbsb, 0, (long)sizeof tbsb, 0}, v;
+    long tbs, x, exts, list;
+    int i, rc;
+    if (!root_der || !root_priv || !ips || nips < 1 || nips > IPCA_MAX_IPS || days < 1 || days > 825 ||
+        !leaf_priv || !out) return -EINVAL;
+    if (cs_x509_parse(root_der, root_len, &root) != 0 || !cs_x509_ca(&root)) return -EINVAL;
+    for (i = 0; i < nips; i++)
+        if ((ips[i].len != 4 && ips[i].len != 16) || ips[i].prefix != 8 * ips[i].len ||
+            !ipca_permitted(&root, &ips[i])) return -EPERM;
+    if (!cs_x509_valid_at(&root, now)) return -EINVAL;
+    /* the key must be this root's: its public key appears in the certificate */
+    if (cs_p256ct_pubkey(root_priv, rpub) != 0) return -EINVAL;
+    for (x = 0; x + 65 <= root_len && !mm_same(root_der + x, rpub, 65); x++) {}
+    if (x + 65 > root_len) return -EPERM;
+    rc = ipca_newkey(leaf_priv, pub);
+    if (rc) return rc;
+    cs_sha1(pub, 65, id);
+    cs_sha1(rpub, 65, rid);
+
+    tbs = ipca_open(&t, 0x30);
+    x = ipca_open(&t, 0xa0); ipca_tlv(&t, 0x02, "\x02", 1); ipca_close(&t, x);
+    if (ipca_serial(&t)) return -EIO;
+    ipca_sigalg(&t);
+    ipca_name(&t, "cx private IP CA", rid);             /* byte-equal to the root's subject */
+    x = ipca_open(&t, 0x30); ipca_time(&t, now - 3600); ipca_time(&t, now - 3600 + days * 86400); ipca_close(&t, x);
+    ipca_name(&t, "cx IP server", id);                  /* no commonName: nothing to read as a DNS name */
+    ipca_spki(&t, pub);
+    exts = ipca_open(&t, 0xa3);
+    list = ipca_open(&t, 0x30);
+    v = (ipca_w){vb, 0, (long)sizeof vb, 0};
+    ipca_tlv(&v, 0x30, "", 0);
+    IPCA_EXT(&t, "\x55\x1d\x13", 1, v);
+    v.n = 0; ipca_tlv(&v, 0x03, "\x07\x80", 2);         /* digitalSignature */
+    IPCA_EXT(&t, "\x55\x1d\x0f", 1, v);
+    v.n = 0; x = ipca_open(&v, 0x30); IPCA_OID(&v, "\x2b\x06\x01\x05\x05\x07\x03\x01"); ipca_close(&v, x);
+    IPCA_EXT(&t, "\x55\x1d\x25", 0, v);
+    v.n = 0; ipca_tlv(&v, 0x04, id, 20);
+    IPCA_EXT(&t, "\x55\x1d\x0e", 0, v);
+    v.n = 0; x = ipca_open(&v, 0x30); ipca_tlv(&v, 0x80, rid, 20); ipca_close(&v, x);
+    IPCA_EXT(&t, "\x55\x1d\x23", 0, v);
+    v.n = 0; x = ipca_open(&v, 0x30);
+    for (i = 0; i < nips; i++) ipca_tlv(&v, 0x87, ips[i].addr, ips[i].len);
+    ipca_close(&v, x);
+    if (v.bad) return -ENOSPC;
+    IPCA_EXT(&t, "\x55\x1d\x11", 0, v);
+    ipca_close(&t, list);
+    ipca_close(&t, exts);
+    ipca_close(&t, tbs);
+    return t.bad ? -ENOSPC : ipca_sign(tbsb, t.n, root_priv, out, cap);
+}
+
+/* ---- PEM ---- */
+
+static long ipca_pem(const char *label, const unsigned char *der, long n, char *out, long cap) {
+    static char b64[2 * IPCA_MAX_DER];
+    long b, i, o;
+    b = cs_b64_encode(der, n, b64, (long)sizeof b64);
+    if (b < 0) return -ENOSPC;
+    if (b + b / 64 + 2 * (long)strlen(label) + 40 > cap) return -ENOSPC;
+    o = snprintf(out, (size_t)cap, "-----BEGIN %s-----\n", label);
+    for (i = 0; i < b; i++) {
+        out[o++] = b64[i];
+        if (i % 64 == 63 || i == b - 1) out[o++] = '\n';
+    }
+    o += snprintf(out + o, (size_t)(cap - o), "-----END %s-----\n", label);
+    cs_ct_wipe(b64, (long)sizeof b64);
+    return o;
+}
+
+long ipca_cert_pem(const unsigned char *der, long n, char *out, long cap) {
+    return ipca_pem("CERTIFICATE", der, n, out, cap);
+}
+
+long ipca_key_pem(const unsigned char priv[32], char *out, long cap) {
+    unsigned char pub[65], der[200];
+    ipca_w w = {der, 0, (long)sizeof der, 0};
+    long seq, alg, oct, ec, pubw, bits, r;
+    if (cs_p256ct_pubkey(priv, pub) != 0) return -EINVAL;
+    seq = ipca_open(&w, 0x30);
+    ipca_tlv(&w, 0x02, "\0", 1);
+    alg = ipca_open(&w, 0x30);
+    IPCA_OID(&w, "\x2a\x86\x48\xce\x3d\x02\x01");
+    IPCA_OID(&w, "\x2a\x86\x48\xce\x3d\x03\x01\x07");
+    ipca_close(&w, alg);
+    oct = ipca_open(&w, 0x04);
+    ec = ipca_open(&w, 0x30);
+    ipca_tlv(&w, 0x02, "\x01", 1);
+    ipca_tlv(&w, 0x04, priv, 32);
+    pubw = ipca_open(&w, 0xa1);
+    bits = ipca_open(&w, 0x03); ipca_byte(&w, 0); ipca_raw(&w, pub, 65); ipca_close(&w, bits);
+    ipca_close(&w, pubw);
+    ipca_close(&w, ec);
+    ipca_close(&w, oct);
+    ipca_close(&w, seq);
+    r = w.bad ? -ENOSPC : ipca_pem("PRIVATE KEY", der, w.n, out, cap);
+    cs_ct_wipe(der, (long)sizeof der);
+    return r;
+}
+
+/* The first certificate in PEM text as DER: its length, or -EINVAL. */
+long ipca_pem_der(const char *pem, unsigned char *out, long cap) {
+    static char b64[2 * IPCA_MAX_DER];
+    const char *p = pem ? strstr(pem, "-----BEGIN CERTIFICATE-----") : 0;
+    const char *end = p ? strstr(p, "-----END CERTIFICATE-----") : 0;
+    long k = 0, n;
+    if (!end) return -EINVAL;
+    for (p += 27; p < end; p++) {
+        if (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') continue;
+        if (k >= (long)sizeof b64) return -EINVAL;
+        b64[k++] = *p;
+    }
+    n = cs_b64_decode(b64, k, out, cap);
+    return n > 0 ? n : -EINVAL;
+}
+
+/* ---- the sealed root key: "IPCAKEY1" salt[16] nonce[12] ciphertext[32] tag[16] ---- */
+
+static int ipca_kdf(const char *pass, const unsigned char *salt, unsigned char key[32]) {
+    return cs_scrypt(pass, (long)strlen(pass), salt, 16, 17, 8, 1, 200L * 1024 * 1024, key, 32);
+}
+
+int ipca_key_seal(const unsigned char priv[32], const char *pass, unsigned char out[IPCA_SEALED]) {
+    unsigned char key[32];
+    int rc;
+    if (!pass || strlen(pass) < 8) return -EINVAL;
+    mm_copy(out, 8, "IPCAKEY1", 8);
+    if (sy_random(out + 8, 28) != 0) return -EIO;
+    if (ipca_kdf(pass, out + 8, key) != 0) return -ENOMEM;
+    rc = cs_gcm_seal(key, 32, out + 24, 12, out, 36, priv, 32, out + 36, out + 68);
+    cs_ct_wipe(key, 32);
+    return rc ? -EIO : 0;
+}
+
+int ipca_key_open(const unsigned char *in, long n, const char *pass, unsigned char priv[32]) {
+    unsigned char key[32];
+    int rc;
+    if (!in || n != IPCA_SEALED || !pass || !mm_same(in, "IPCAKEY1", 8)) return -EINVAL;
+    if (ipca_kdf(pass, in + 8, key) != 0) return -ENOMEM;
+    rc = cs_gcm_open(key, 32, in + 24, 12, in, 36, in + 36, 32, priv, in + 68);
+    cs_ct_wipe(key, 32);
+    return rc ? -EPERM : 0;
+}
