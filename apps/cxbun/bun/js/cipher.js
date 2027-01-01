@@ -10,7 +10,7 @@ put("bf-cbc", BF, 1, 91, 16, 8, 8); put("bf-cfb", BF, 3, 93, 16, 1, 8); put("bf-
 put("des-cbc", DES, 1, 31, 8, 8, 8); put("des-ecb", DES, 0, 29, 8, 8); put("des-ede", DES, 0, 32, 16, 8); put("des-ede-cbc", DES, 1, 43, 16, 8, 8); put("des-ede3", DES, 0, 33, 24, 8); put("des-ede3-cbc", DES, 1, 44, 24, 8, 8);
 put("rc2-cbc", RC2, 1, 37, 16, 8, 8); put("rc4", RC4, U, 5, 16, U, U);
 const LIST = [...all.keys()].sort();
-for (const [a, b] of [["aes128", "aes-128-cbc"], ["aes192", "aes-192-cbc"], ["aes256", "aes-256-cbc"]]) all.set(a, all.get(b));
+for (const [a, b] of [["aes128", "aes-128-cbc"], ["aes192", "aes-192-cbc"], ["aes256", "aes-256-cbc"], ["des3", "des-ede3-cbc"]]) all.set(a, all.get(b));
 const find = n => all.get(n.toLowerCase());
 const getCiphers = () => LIST.slice();
 const number = (v, name) => { if (typeof v !== "number") throw E("ERR_INVALID_ARG_TYPE", name, "number", v); return v; };
@@ -24,9 +24,9 @@ const getCipherInfo = (n, o) => {
     if (o.ivLength !== U) iv = number(o.ivLength, "options.ivLength");
   }
   if (!c || key !== U && key !== c.key || iv !== U && (c.mode === GCM ? !(iv > 0) : iv !== c.iv)) return U;
-  const r = { mode: MODES[c.mode] ?? "stream", name: c.name, nid: c.nid, keyLength: c.key };
-  if (c.block) r.blockSize = c.block;
-  if (c.iv) r.ivLength = iv ?? c.iv;
+  const r = { __proto__: null, mode: MODES[c.mode] ?? "stream", name: c.name, nid: c.nid, keyLength: c.key };
+  r.blockSize = c.block || U;
+  r.ivLength = c.iv ? iv ?? c.iv : U;
   return r;
 };
 const state = (what, e = Error) => coded(e, "ERR_CRYPTO_INVALID_STATE", "Invalid state" + (what ? " for operation " + what : ""));
@@ -57,7 +57,7 @@ class Cipher {
     const c = find(name);
     if (!c) throw coded(Error, "ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher");
     if (k.length !== c.key) throw coded(RangeError, "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length");
-    if (c.mode === GCM ? !v?.length : (v?.length ?? 0) !== (c.iv ?? 0)) throw coded(TE, "ERR_CRYPTO_INVALID_IV", "Invalid initialization vector");
+    if (c.mode === GCM ? !v?.length || v.length > 128 : (v?.length ?? 0) !== (c.iv ?? 0)) throw coded(TE, "ERR_CRYPTO_INVALID_IV", "Invalid initialization vector");
     if (c.mode === GCM) { if (want !== U && want !== null) { if (!tagSize(want)) throw badTag(want); this.#size = want; } }
     this.#c = c; this.#seal = !open;
     this.#k = C.make(c.alg, k, 8 * k.length);

@@ -354,7 +354,7 @@ const bitsOf = (a, k, n) => {
     if (n % 8) fail(OP, "length must be a multiple of 8");
     if (a.id === "PBKDF2") return a.rounds ? new Uint8Array(H.pbkdf2(HASH[a.h], k.data, a.salt, a.rounds, n / 8)) : fail(OP);
     if (a.info.length > 1024) fail(OP, "algorithm.info must be at most 1024 bytes");
-    return n / 8 > 255 * K.size(HASH[a.h]) ? fail(OP) : new Uint8Array(hkdfRaw(HASH[a.h], k.data, a.salt, a.info, n / 8));
+    return n / 8 > 255 * K.size(HASH[a.h]) ? fail(OP) : n ? new Uint8Array(hkdfRaw(HASH[a.h], k.data, a.salt, a.info, n / 8)) : new Uint8Array(0);
   }
   const q = a.peer;
   if (k.type !== "private" || q.type !== "public") fail(ACC);

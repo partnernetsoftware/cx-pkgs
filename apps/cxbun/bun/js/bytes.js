@@ -199,7 +199,7 @@ tag(Atomics, "Atomics");
 
 // ---- text
 const U8 = made.Uint8Array;
-const bytesOf = v => { if (v === undefined) return new U8(0); if (isBuf(v)) return new U8(v); if (N.viewInfo(v, 0) !== undefined) return new U8(N.viewInfo(v, 1), N.viewInfo(v, 2), N.viewInfo(v, 3)); throw new TE("Expected an ArrayBuffer or a view of one"); };
+const bytesOf = v => { if (v === undefined) return new U8(0); if (isBuf(v)) return N.bufInfo(v, 3) ? new U8(0) : new U8(v); if (N.viewInfo(v, 0) !== undefined) return N.viewInfo(v, 6) ? new U8(0) : new U8(N.viewInfo(v, 1), N.viewInfo(v, 2), N.viewInfo(v, 3)); throw new TE("Expected an ArrayBuffer or a view of one"); };
 class TextEncoder {
   get encoding() { return "utf-8"; }
   encode(s = "") { return new U8(N.encode(String(s), 0)); }

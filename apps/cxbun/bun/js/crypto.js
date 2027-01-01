@@ -9,11 +9,13 @@ const HASHES = "RSA-MD5 RSA-RIPEMD160 RSA-SHA1 RSA-SHA1-2 RSA-SHA224 RSA-SHA256 
 const size = a => Math.floor(H.info(a) / 1000), block = a => H.info(a) % 1000;
 const MD5SHA1 = -2;
 const find = s => {
-  s = String(s).toLowerCase();
+  s = String(s); if (/[^ -~]/.test(s)) return -1; s = s.toLowerCase();
   if (s === "md5-sha1") return MD5SHA1;
-  s = s.replace(/^(?:rsa-|ssl3-|id-rsassa-pkcs1-v1_5-with-)/, "").replace(/withrsa(?:encryption)?$/, "").replace(/^sha1-2$/, "sha1").replace(/^(?:ripemd|ripemd-160|rmd160)$/, "ripemd160").replace(/^blake2([bs])-/, "blake2$1").replace(/^sha2?-(1|224|256|384|512)/, "sha$1").replace("/", "-");
+  s = s.replace(/^sha128$/, "sha1").replace(/^shake-/, "shake").replace(/^sha-512_?(224|256)$/, "sha512-$1").replace(/^(?:rsa-|ssl3-|id-rsassa-pkcs1-v1_5-with-)/, "").replace(/withrsa(?:encryption)?$/, "").replace(/^sha1-2$/, "sha1").replace(/^(?:ripemd|ripemd-160|rmd160)$/, "ripemd160").replace(/^blake2([bs])-/, "blake2$1").replace(/^sha2?-(1|224|256|384|512)/, "sha$1").replace("/", "-");
   return NAMES.indexOf(s);
 };
+const keyed = s => { const n = find(s); return n === 14 || n === 15 || n === 18 ? -1 : n; };    // what HMAC and all that is built on it takes
+const bare = s => { if (!s) throw coded(TE, "ERR_INVALID_ARG_TYPE", "Invalid algorithm name"); return /^(?:rsa|ssl3|id)-|withrsa/i.test(s) ? -1 : find(s); };    // the names of Bun.CryptoHasher
 const data = (v, name, enc, also = []) => { if (typeof v === "string") return N.bytesOf(B.from(v, enc === "buffer" ? U : enc)); if (v instanceof ArrayBuffer && also.length || ArrayBuffer.isView(v)) return N.bytesOf(v); throw E("ERR_INVALID_ARG_TYPE", name, ["string", ...also, "Buffer", "TypedArray", "DataView"], v); };
 const buf = (ab) => B.from(ab), give = (b, enc) => enc === U || enc === null || enc === "buffer" ? b : b.toString(enc);
 
@@ -21,38 +23,54 @@ const buf = (ab) => B.from(ab), give = (b, enc) => enc === U || enc === null || 
 class Hash {
   #s; #a; #n; #done; #out;
   constructor(a, o) {
-    if (a instanceof Hash) { if (a.#done) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); this.#a = a.#a; this.#s = a.#s.map(s => s.slice(0)); this.#n = a.#n; }
+    if (a instanceof Hash) { if (a.#done || a.#out) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); this.#a = a.#a; this.#s = a.#s.map(s => s.slice(0)); this.#n = a.#n; }
     else { if (typeof a !== "string") throw E("ERR_INVALID_ARG_TYPE", "algorithm", "string", a); this.#a = find(a); if (this.#a === -1) throw new Error("Digest method not supported"); this.#s = this.#a === MD5SHA1 ? [H.make(1), H.make(3)] : [H.make(this.#a)]; }
     const n = o?.outputLength;
     if (n !== U) { u32(n, "options.outputLength"); if (this.#a < 14 || this.#a > 15) { if (n !== (this.#a === MD5SHA1 ? 36 : size(this.#a))) throw coded(Error, "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH", "error:06000087:public key routines:OPENSSL_internal:NOT_XOF_OR_INVALID_LENGTH"); } else this.#n = n; }
   }
-  update(self, v, enc) { if (this.#done) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); const d = data(v, "data", enc); for (const s of this.#s) H.update(s, d); return self; }
-  digest(enc, close = true) { if (this.#done) { if (!close && this.#out) return give(this.#out, enc); throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); } if (close) this.#done = true; if (!this.#out) { const p = this.#s.map(s => buf(H.final(s, this.#n))); this.#out = p.length > 1 ? B.concat(p) : p[0]; } return give(this.#out, enc); }
+  update(self, v, enc, strict) { if (!(#done in O(this))) throw E("ERR_INVALID_THIS", "Hash"); if (this.#done && strict === false) return self; if (this.#done) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); if (this.#out) throw coded(Error, "ERR_CRYPTO_HASH_UPDATE_FAILED", "Hash update failed"); const d = data(v, "data", enc); for (const s of this.#s) H.update(s, d); return self; }
+  digest(enc, close = true) { if (!(#done in O(this))) throw E("ERR_INVALID_THIS", "Hash"); if (this.#done) { if (!close && this.#out) return give(this.#out, enc); throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); } if (close) this.#done = true; if (!this.#out) { const p = this.#s.map(s => buf(H.final(s, this.#n))); this.#out = p.length > 1 ? B.concat(p) : p[0]; } return give(this.#out, enc); }
 }
 const keyBytes = (k, enc, name = "key") => isKeyObject(k) ? secretOf(k) : isCryptoKey(k) ? secretOf(asObject(k)) : typeof k === "string" ? N.bytesOf(B.from(k, enc)) : k instanceof ArrayBuffer || ArrayBuffer.isView(k) ? N.bytesOf(k) : bad(name, k);
 const bad = (name, k) => { throw E("ERR_INVALID_ARG_TYPE", name, ["ArrayBuffer", "Buffer", "TypedArray", "DataView", "string", "KeyObject", "CryptoKey"], k); };
 class Hmac {
   #s; #done; #two;
-  constructor(a, key, o) { if (typeof a !== "string") throw E("ERR_INVALID_ARG_TYPE", "hmac", "string", a); const k = keyBytes(key, o?.encoding), n = find(a); if (n === -1) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + a); if (n === MD5SHA1) { const [i, o] = pads(k); this.#two = [[H.make(1), H.make(3)], o]; for (const s of this.#two[0]) H.update(s, i); } else this.#s = H.make(n, k); }
-  update(self, v, enc) { if (this.#done) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); const d = data(v, "data", enc); if (this.#two) for (const s of this.#two[0]) H.update(s, d); else H.update(this.#s, d); return self; }
-  digest(enc) { if (this.#done) return give(B.alloc(0), enc); this.#done = true; if (this.#two) return give(B.from(both(this.#two[1], ...this.#two[0].map(s => new Uint8Array(H.final(s))))), enc); return give(buf(H.final(this.#s)), enc); }
+  constructor(a, key, o) { if (typeof a !== "string") throw E("ERR_INVALID_ARG_TYPE", "hmac", "string", a); const k = keyBytes(key, o?.encoding), n = keyed(a); if (n === -1) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + a); if (n === MD5SHA1) { const [i, o] = pads(k); this.#two = [[H.make(1), H.make(3)], o]; for (const s of this.#two[0]) H.update(s, i); } else this.#s = H.make(n, k); }
+  update(self, v, enc, strict) { if (!(#done in O(this))) throw E("ERR_INVALID_THIS", "Hash"); if (this.#done && strict === false) return self; if (this.#done) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); const d = data(v, "data", enc); if (this.#two) for (const s of this.#two[0]) H.update(s, d); else H.update(this.#s, d); return self; }
+  digest(enc) { if (!(#done in O(this))) throw E("ERR_INVALID_THIS", "Hmac"); if (this.#done) return give(B.alloc(0), enc); this.#done = true; if (this.#two) return give(B.from(both(this.#two[1], ...this.#two[0].map(s => new Uint8Array(H.final(s))))), enc); return give(buf(H.final(this.#s)), enc); }
 }
-const oneShotDigest = (a, v, enc, n, had) => { const h = new Hash(a, n === U ? U : { outputLength: n }); h.update(h, v); return h.digest(enc ?? "hex"); };
+const oneShotDigest = (a, v, enc, n, had) => {    // takes what Bun.CryptoHasher.hash() takes
+  const k = find(a), full = k === MD5SHA1 ? 36 : k < 0 ? 0 : size(k);
+  if (k === -1) throw new Error("Digest method " + a + " is not supported");
+  if (had) throw new Error("Digest options are not supported");
+  if (v instanceof String) v = String(v); else if (!isAny(v)) throw E("ERR_INVALID_ARG_TYPE", "input", ["string", "Buffer", "TypedArray", "DataView"], v);
+  if (n !== U && k !== 14 && k !== 15 && n !== full) throw new Error("Output length " + n + " is invalid for " + a + ", which does not support XOF");
+  const h = new Hash(a, n === U ? U : { outputLength: n }); h.update(h, any(v)); return h.digest(enc ?? "hex");
+};
 
 // ---- Bun.CryptoHasher and Bun.SHA256
-const any = v => { if (typeof v === "string") return N.bytesOf(B.from(v)); if (v instanceof Blob) { if (v[N.stored]) return N.bytesOf(v[N.stored]()); } else if (v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v)) return N.bytesOf(v); throw new TE("expected blob, string or buffer"); };
+const isAny = v => typeof v === "string" || v instanceof Blob || v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v);
+const wrong = m => coded(TE, "ERR_INVALID_ARG_TYPE", m);
+const any = v => { if (v instanceof String) v = String(v); if (typeof v === "string") return N.bytesOf(B.from(v)); if (v instanceof Blob) { if (typeof v.exists === "function") throw wrong("File blob cannot be used here"); if (v[N.stored]) return N.bytesOf(v[N.stored]()); } else if (isAny(v)) return N.bytesOf(v); throw wrong("input must be a string, ArrayBuffer, ArrayBufferView or Blob"); };
+const written = (v, enc) => {    // an unknown encoding is UTF-8 here, "buffer" is Latin-1
+  if (v instanceof String) v = String(v); if (typeof v !== "string") return any(v);
+  const e = typeof enc === "string" ? enc.toLowerCase() : "utf8";
+  if (e === "hex" && v.length % 2) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'encoding' is invalid for data of length " + v.length + ". Received '" + enc + "'");
+  return N.bytesOf(B.from(v, e === "buffer" ? "latin1" : ENC.has(e) ? e : "utf8"));
+};
 const ENC = new Set(["hex", "base64", "base64url", "latin1", "binary", "utf8", "utf-8", "ascii", "ucs2", "ucs-2", "utf16le", "utf-16le", "buffer"]);
-const finish = (b, to, n = b.length) => { if (to === U || to === null) return b; if (typeof to === "string") { if (!ENC.has(to.toLowerCase())) throw coded(TE, "ERR_INVALID_ARG_VALUE", "Unknown encoding: " + to); return give(b, to.toLowerCase()); } const d = N.bytesOf(to); if (d.length < n) throw new TE("TypedArray must be at least " + n + " bytes"); d.set(b.subarray(0, n)); return to; };
+const room = (to, n, a) => (a === 14 || a === 15) && (to instanceof ArrayBuffer || ArrayBuffer.isView(to)) && to.byteLength > n ? to.byteLength : U;    // SHAKE fills what it is given
+const finish = (b, to, n = b.length) => { if (to === U || to === null) return b; if (typeof to === "string") { if (!ENC.has(to.toLowerCase())) throw coded(TE, "ERR_INVALID_ARG_VALUE", "Unknown encoding: " + to); return give(b, to.toLowerCase()); } if (!(to instanceof ArrayBuffer || to instanceof SharedArrayBuffer || ArrayBuffer.isView(to))) throw wrong("output must be of type string or ArrayBuffer or ArrayBufferView"); const d = N.bytesOf(to); if (d.length < n) throw wrong("TypedArray must be at least " + n + " bytes"); d.set(b); return to; };
 const unsupported = a => coded(TE, "ERR_INVALID_ARG_TYPE", "Unsupported algorithm " + a);
 class CryptoHasher {
   #s; #a; #mac; #over;
-  constructor(a, key) { if (a === KEEP) return; if (typeof a !== "string") throw new TE("algorithm must be a string"); const n = ALGS.includes(a.toLowerCase()) ? find(a) : find(a); if (n < 0) throw unsupported(a); this.#a = n; if (key !== U && key !== null) { if (n >= 14 && n <= 15) throw unsupported(a); this.#mac = true; this.#s = H.make(n, keyBytes(key)); } else this.#s = H.make(n); }
+  constructor(a, key) { if (a === KEEP) return; if (a instanceof String) a = String(a); if (typeof a !== "string") throw wrong("algorithm must be a string"); const n = bare(a); if (n < 0) throw unsupported(a); this.#a = n; if (key !== U && key !== null) { if (key instanceof String) key = String(key); if (typeof key !== "string" && !(key instanceof ArrayBuffer || ArrayBuffer.isView(key))) throw wrong("hmacKey must be a string, ArrayBuffer or ArrayBufferView"); if (n === 14 || n === 15) { const x = new Error("HMAC is not supported for this algorithm yet"); x.name = "TODOError"; throw x; } this.#mac = true; this.#s = H.make(n, keyBytes(key)); } else this.#s = H.make(n); }
   static get algorithms() { return ALGS.slice(); }
-  static hash(a, v, to) { const n = find(a); if (n < 0) throw unsupported(a); const s = H.make(n); H.update(s, any(v)); return finish(buf(H.final(s)), to); }
-  get algorithm() { return NAMES[this.#a]; } get byteLength() { return size(this.#a); }
+  static hash(a, v, to) { if (typeof a !== "string") throw wrong("algorithm must be a string"); const n = bare(a); if (n < 0) throw unsupported(JSON.stringify(a)); const s = H.make(n); H.update(s, any(v)); return finish(buf(H.final(s, room(to, size(n), n))), to, size(n)); }
+  get algorithm() { return NAMES[this.#a]; } get byteLength() { this.#live(); return size(this.#a); }
   #live() { if (this.#over) throw new Error("HMAC has been consumed and is no longer usable"); }
-  update(v, enc) { this.#live(); H.update(this.#s, typeof v === "string" ? N.bytesOf(B.from(v, enc)) : any(v)); return this; }
-  digest(to) { this.#live(); const b = buf(H.final(this.#s)); if (this.#mac) this.#over = true; else this.#s = H.make(this.#a); return finish(b, to); }
+  update(v, enc) { this.#live(); H.update(this.#s, written(v, enc)); return this; }
+  digest(to) { this.#live(); const n = size(this.#a), b = buf(H.final(this.#s, room(to, n, this.#a))); if (this.#mac) this.#over = true; else this.#s = H.make(this.#a); return finish(b, to, n); }
   copy() { this.#live(); const h = new CryptoHasher(KEEP); h.#a = this.#a; h.#mac = this.#mac; h.#s = this.#s.slice(0); return h; }
 }
 const KEEP = Symbol();
@@ -64,12 +82,12 @@ N.define(CryptoHasher.prototype, Symbol.toStringTag, { value: "CryptoHasher", co
 const fill = (v, at = 0, n) => { const b = N.bytesOf(v); H.random(b, at, n ?? b.length - at); return v; };
 const hex = b => { let s = ""; for (const x of b) s += (x < 16 ? "0" : "") + x.toString(16); return s; };
 const dash = h => h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
-const uuidOptions = o => { if (o !== U) { if (o === null || typeof o !== "object") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (o.disableEntropyCache !== U && typeof o.disableEntropyCache !== "boolean") throw E("ERR_INVALID_ARG_TYPE", "options.disableEntropyCache", "boolean", o.disableEntropyCache); } };
+const uuidOptions = o => { if (o !== U) { if (typeof o === "function") return; if (o === null || typeof o !== "object") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (Array.isArray(o)) throw wrong("options must be an object"); if (o.disableEntropyCache !== U && typeof o.disableEntropyCache !== "boolean") throw E("ERR_INVALID_ARG_TYPE", "options.disableEntropyCache", "boolean", o.disableEntropyCache); } };
 const randomUUID = o => { uuidOptions(o); const b = fill(new Uint8Array(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; return dash(hex(b)); };
 let last = 0, seq = 0;
 const uuid7 = (enc, t = Date.now()) => {
   if (enc !== null && typeof enc === "object") enc = U; if (t instanceof Date) t = +t; const b = fill(new Uint8Array(16)); if (t === last) seq = seq + 1 & 4095; else { last = t; seq = (b[6] & 7) << 8 | b[7]; } for (let i = 5, x = t; i >= 0; i--) { b[i] = x % 256; x = Math.floor(x / 256); } b[6] = 112 | seq >> 8; b[7] = seq & 255; b[8] = b[8] & 63 | 128; return enc === U || enc === "hex" ? dash(hex(b)) : enc === "buffer" ? B.from(b) : B.from(b).toString(enc); };
-const call = (cb, f) => { let r, e = null; try { r = f(); } catch (x) { e = x; } setImmediate(() => { if (e) cb(e); else cb(null, r); }); };
+const call = (cb, f, bare = false) => { let r, e; try { r = f(); } catch (x) { e = x; } setImmediate(() => { if (e) cb(e); else cb(bare ? U : null, r); }); };    // Bun gives some of them undefined for "no error"
 const cbIs = (f, name = "callback") => { if (typeof f !== "function") throw E("ERR_INVALID_ARG_TYPE", name, "function", f); };
 const randomBytes = (n, cb) => { if (typeof n !== "number") throw E("ERR_INVALID_ARG_TYPE", "size", "number", n); if (!(n >= 0 && n <= 2147483647)) throw E("ERR_OUT_OF_RANGE", "size", ">= 0 && <= 2147483647", n); if (cb !== U) { cbIs(cb); call(cb, () => fill(B.alloc(Math.trunc(n)))); return; } return fill(B.alloc(Math.trunc(n))); };
 const isBuf = (v, name) => { if (!(v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v))) throw E("ERR_INVALID_ARG_TYPE", name, ["ArrayBuffer", "ArrayBufferView"], v); };
@@ -86,21 +104,22 @@ const randomInt = (a, b, cb) => {
   if (n > 281474976710655) throw E("ERR_OUT_OF_RANGE", alone ? "max" : "max - min", "<= 281474976710655", n);
   const top = 281474976710656 - 281474976710656 % n, one = () => { for (;;) { const u = fill(new Uint8Array(6)); let x = 0; for (const c of u) x = x * 256 + c; if (x < top) return a + x % n; } };
   if (!cb) return one();
-  call(cb, one);
+  process.nextTick(cb, U, one());
 };
 
 // ---- derivation
-const text = (v, name) => typeof v === "string" ? N.bytesOf(B.from(v)) : v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v) ? N.bytesOf(v) : (() => { throw E("ERR_INVALID_ARG_TYPE", name, ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], v); })();
-const digestOf = d => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); const n = find(d); if (n === -1) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + d); return n; };
-const pbkdf2Args = (pw, salt, iter, len, d) => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); pw = text(pw, "password"); salt = text(salt, "salt"); whole(iter, "iterations", 1, 2147483647); whole(len, "keylen", 0, 2147483647); return [digestOf(d), pw.slice(), salt.slice(), iter, len]; };
+const text = (v, name) => typeof v === "string" || v instanceof String ? N.bytesOf(B.from(String(v))) : v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v) ? N.bytesOf(v) : (() => { throw E("ERR_INVALID_ARG_TYPE", name, ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], v); })();
+const digestOf = d => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); const n = keyed(d); if (n === -1) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + d); return n; };
+const pbkdf2Args = (pw, salt, iter, len, d, cb, later) => { pw = text(pw, "password"); salt = text(salt, "salt"); whole(iter, "iterations", 1, 2147483647); whole(len, "keylen", 0, 2147483647); if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); if (later) cbIs(cb); return [digestOf(d), pw.slice(), salt.slice(), iter, len]; };
 const derive = (a, pw, salt, iter, len) => {
+  if (!len) throw new Error("PBKDF2 derivation failed");
   if (a !== MD5SHA1) return buf(H.pbkdf2(a, pw, salt, iter, len));
   const r = B.alloc(len);
   for (let i = 1, at = 0; at < len; i++, at += 36) { const t = mac(a, pw, salt, new Uint8Array([i >>> 24, i >>> 16, i >>> 8, i])); let u = t; for (let j = 1; j < iter; j++) { u = mac(a, pw, u); for (let x = 0; x < 36; x++) t[x] ^= u[x]; } r.set(t.subarray(0, Math.min(36, len - at)), at); }
   return r;
 };
-const pbkdf2Sync = (...a) => derive(...pbkdf2Args(...a));
-const pbkdf2 = (pw, salt, iter, len, d, cb) => { if (typeof d === "function") { cb = d; d = U; } cbIs(cb); const a = pbkdf2Args(pw, salt, iter, len, d); call(cb, () => derive(...a)); };
+const pbkdf2Sync = (pw, salt, iter, len, d) => derive(...pbkdf2Args(pw, salt, iter, len, d));
+const pbkdf2 = (pw, salt, iter, len, d, cb) => { if (typeof d === "function") { cb = d; d = U; } const a = pbkdf2Args(pw, salt, iter, len, d, cb, true); call(cb, () => derive(...a)); };
 const scryptArgs = (pw, salt, len, o) => {
   pw = text(pw, "password"); salt = text(salt, "salt"); whole(len, "keylen", 0, 2147483647);
   let NN = 16384, r = 8, p = 1, max = 33554432;
@@ -112,13 +131,13 @@ const scryptArgs = (pw, salt, len, o) => {
 };
 const scryptRun = a => { if (a[6] === 0) return B.alloc(0); const r = H.scrypt(...a); if (typeof r === "number") throw N.sysError(r, "scrypt"); return buf(r); };
 const scryptSync = (pw, salt, len, o) => scryptRun(scryptArgs(pw, salt, len, o));
-const scrypt = (pw, salt, len, o, cb) => { if (typeof o === "function") { cb = o; o = U; } const a = scryptArgs(pw, salt, len, o); cbIs(cb); call(cb, () => scryptRun(a)); };
+const scrypt = (pw, salt, len, o, cb) => { if (typeof o === "function" && cb === U) { cb = o; o = U; } const a = scryptArgs(pw, salt, len, o); cbIs(cb); call(cb, () => scryptRun(a)); };
 // HMAC over MD5 and SHA-1 side by side: a hash of 36 bytes
 const both = (...d) => { const r = new Uint8Array(36); [1, 3].forEach((a, i) => { const s = H.make(a); for (const x of d) H.update(s, x); r.set(new Uint8Array(H.final(s)), 16 * i); }); return r; };
 const pads = k => { if (k.length > 64) k = both(k); return [0x36, 0x5c].map(x => { const p = new Uint8Array(64).fill(x); for (let i = 0; i < k.length; i++) p[i] ^= k[i]; return p; }); };
 const mac = (a, k, ...d) => { if (a === MD5SHA1) { const [i, o] = pads(k); return both(o, both(i, ...d)); } const s = H.make(a, k); for (const x of d) H.update(s, x); return new Uint8Array(H.final(s)); };
-const hkdfRaw = (a, key, salt, info, len) => { const n = a === MD5SHA1 ? 36 : size(a), prk = mac(a, salt.length ? salt : new Uint8Array(n), key), out = new Uint8Array(len); let t = new Uint8Array(0); for (let i = 1, at = 0; at < len; i++, at += n) { t = mac(a, prk, t, info, new Uint8Array([i])); out.set(t.subarray(0, Math.min(n, len - at)), at); } return out.buffer; };
-const hkdfArgs = (d, key, salt, info, len) => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); const k = keyBytes(key, U, "ikm").slice(), s = text(salt, "salt").slice(), i = text(info, "info").slice(); whole(len, "length", 0, 2147483647); if (i.length > 1024) throw coded(RangeError, "ERR_OUT_OF_RANGE", "The value of \"info\" is out of range. It must be must not contain more than 1024 bytes. Received " + i.length); const a = digestOf(d); if (len > (a === MD5SHA1 ? 36 : size(a)) * 255) throw coded(RangeError, "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length"); return [a, k, s, i, len]; };
+const hkdfRaw = (a, key, salt, info, len) => { if (!len) throw new Error("HKDF derivation failed"); const n = a === MD5SHA1 ? 36 : size(a), prk = mac(a, salt.length ? salt : new Uint8Array(n), key), out = new Uint8Array(len); let t = new Uint8Array(0); for (let i = 1, at = 0; at < len; i++, at += n) { t = mac(a, prk, t, info, new Uint8Array([i])); out.set(t.subarray(0, Math.min(n, len - at)), at); } return out.buffer; };
+const hkdfArgs = (d, key, salt, info, len) => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); const k = keyBytes(key, U, "ikm").slice(), s = text(salt, "salt").slice(), i = text(info, "info").slice(); whole(len, "length", 0, 4294967296); if (i.length > 1024) throw coded(RangeError, "ERR_OUT_OF_RANGE", "The value of \"info\" is out of range. It must be must not contain more than 1024 bytes. Received " + i.length); const a = digestOf(d); if (len > (a === MD5SHA1 ? 36 : size(a)) * 255) throw coded(RangeError, "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length"); return [a, k, s, i, len]; };
 const hkdfSync = (...a) => hkdfRaw(...hkdfArgs(...a)), hkdf = (d, k, s, i, n, cb) => { const a = hkdfArgs(d, k, s, i, n); cbIs(cb); call(cb, () => hkdfRaw(...a)); };
 const timingSafeEqual = (a, b) => { for (const [v, n] of [[a, "buf1"], [b, "buf2"]]) if (!(v instanceof ArrayBuffer || ArrayBuffer.isView(v))) throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + n + "\" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView."); a = N.bytesOf(a); b = N.bytesOf(b); if (a.length !== b.length) throw coded(RangeError, "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", "Input buffers must have the same byte length"); let d = 0; for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i]; return d === 0; };
 
@@ -147,7 +166,7 @@ class SecretKeyObject extends KeyObject {
   toCryptoKey(a, ext, uses) { return subtleParts().fromKeyObject("secret", secretOf(this), a, ext, uses); }
 }
 const secret = b => { const c = new Uint8Array(b.length); c.set(b); return new SecretKeyObject(c); };
-const createSecretKey = (k, enc) => secret(typeof k === "string" ? N.bytesOf(B.from(k, enc)) : k instanceof ArrayBuffer || ArrayBuffer.isView(k) ? N.bytesOf(k) : (() => { throw E("ERR_INVALID_ARG_TYPE", "key", ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], k); })());
+const createSecretKey = (k, enc) => secret(typeof k === "string" ? N.bytesOf(B.from(k, typeof enc !== "string" || enc === "buffer" ? U : enc)) : k instanceof ArrayBuffer || ArrayBuffer.isView(k) ? N.bytesOf(k) : (() => { throw E("ERR_INVALID_ARG_TYPE", "key", ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], k); })());
 const genSecret = (t, o) => { if (typeof t !== "string") throw E("ERR_INVALID_ARG_TYPE", "type", "string", t); if (o === null || typeof o !== "object" || Array.isArray(o)) throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (t === "hmac") whole(o.length, "options.length", 8, 2147483647); else if (t === "aes") { if (![128, 192, 256].includes(o.length)) throw E("ERR_INVALID_ARG_VALUE", "options.length", o.length, "must be one of: 128, 192, 256"); } else throw E("ERR_INVALID_ARG_VALUE", "type", t, "must be a supported key type"); return secret(fill(new Uint8Array(Math.floor(o.length / 8)))); };
 const illegal = () => { throw coded(TE, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); };
 const getterOf = n => new TE("The CryptoKey." + n + " getter can only be used on instances of CryptoKey");
@@ -191,7 +210,7 @@ const missing = name => N.named(name, function () { throw new Error("cxbun: cryp
 const binding = { getCurves: () => ["prime256v1", "secp224r1", "secp256k1", "secp384r1", "secp521r1"], getHashes: () => HASHES.slice(), oneShotDigest,  Hmac, Hash, hkdf, hkdfSync, KeyObject, createSecretKey, generateKey: (t, o, cb) => { cbIs(cb); const k = genSecret(t, o); setImmediate(() => cb(null, k)); }, generateKeySync: genSecret };
 let ciphers;
 N.cipherPart = () => ciphers ??= N.load("cipher")(N, G);
-N.cryptoParts = { data, keyBytes, coded, KeyObject, SecretKeyObject, CryptoKey, slot, isKeyObject, isCryptoKey, asObject, hkdfRaw, ME, find, NAMES, call, cbIs, secretOf };
+N.cryptoParts = { data, keyBytes, coded, KeyObject, SecretKeyObject, CryptoKey, slot, isKeyObject, isCryptoKey, asObject, hkdfRaw, ME, find, NAMES, call, cbIs, secretOf, keyed };
 let pairs;
 const asym = () => pairs ??= N.load("asym")(N, G);
 N.asymParts = () => asym().parts;

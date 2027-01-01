@@ -2,13 +2,13 @@
 // X509Certificate, over js/keys.js. Names, checks and texts are those of Bun 1.5.0.
 N.library();
 const O = Object, TE = TypeError, U = undefined, E = (...a) => N.codeError(...a), B = G.Buffer, K = N.keys ?? N.load("keys")(N, G), { coded, CURVES, P } = K;
-const { KeyObject, SecretKeyObject, CryptoKey, slot, isKeyObject, isCryptoKey, asObject, ME, find, NAMES, call, cbIs, secretOf } = N.cryptoParts;
+const { KeyObject, SecretKeyObject, CryptoKey, slot, isKeyObject, isCryptoKey, asObject, ME, find, NAMES, call, cbIs, secretOf, keyed } = N.cryptoParts;
 const buf = b => B.from(b.buffer, b.byteOffset, b.byteLength), give = (b, enc) => enc === U || enc === null || enc === "buffer" ? buf(b) : buf(b).toString(enc);
 const isObj = v => v !== null && typeof v === "object", isBytes = v => v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v);
 const big = b => { let s = "0x0"; for (const x of b) s += (x < 16 ? "0" : "") + x.toString(16); return BigInt(s); };
 const fromBig = (x, n) => { let s = x.toString(16); if (s.length & 1) s = "0" + s; const b = new Uint8Array(B.from(s, "hex")); return n === U ? b : K.wide(b, n); };
 const str = (v, name) => { if (typeof v !== "string") throw E("ERR_INVALID_ARG_TYPE", name, "string", v); return v; };
-const bytes = (v, name, enc) => { if (typeof v === "string") return new Uint8Array(B.from(v, enc === "buffer" ? U : enc)); if (isBytes(v)) return N.bytesOf(v); throw E("ERR_INVALID_ARG_TYPE", name, ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], v); };
+const bytes = (v, name, enc) => { if (v instanceof String) v = String(v); if (typeof v === "string") return new Uint8Array(B.from(v, enc === "buffer" ? U : enc)); if (isBytes(v)) return N.bytesOf(v); throw E("ERR_INVALID_ARG_TYPE", name, ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], v); };
 const obj = (v, name) => { if (!isObj(v) || Array.isArray(v)) throw E("ERR_INVALID_ARG_TYPE", name, "object", v); return v; };
 
 // ---- forms
@@ -17,8 +17,8 @@ const mismatch = (a, b) => coded(Error, "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS", "
 const KTY = { rsa: "RSA", ec: "EC", ed25519: "OKP", x25519: "OKP" }, url = b => B.from(b).toString("base64url");
 const jwk = k => {
   if (k.t === "rsa") { const r = { kty: "RSA", n: url(k.n), e: url(k.e) }; if (k.priv) for (const x of ["d", "p", "q", "dp", "dq", "qi"]) r[x] = url(k[x]); return r; }
-  if (k.t === "ec") { if (!CURVES[k.c][1]) throw coded(Error, "ERR_CRYPTO_JWK_UNSUPPORTED_CURVE", "Unsupported JWK EC curve: " + CURVES[k.c][0] + "."); const n = CURVES[k.c][3], r = { kty: "EC", crv: CURVES[k.c][1], x: url(k.pub.subarray(1, 1 + n)), y: url(k.pub.subarray(1 + n)) }; if (k.priv) r.d = url(k.k); return r; }
-  if (KTY[k.t]) { const r = { crv: k.t === "x25519" ? "X25519" : "Ed25519", x: url(k.pub) }; if (k.priv) r.d = url(k.k); r.kty = "OKP"; return r; }
+  if (k.t === "ec") { if (!CURVES[k.c][1]) throw coded(Error, "ERR_CRYPTO_JWK_UNSUPPORTED_CURVE", "Unsupported JWK EC curve: " + CURVES[k.c][0] + "."); const n = CURVES[k.c][3], r = { kty: "EC", x: url(k.pub.subarray(1, 1 + n)), y: url(k.pub.subarray(1 + n)), crv: CURVES[k.c][1] }; if (k.priv) r.d = url(k.k); return r; }
+  if (KTY[k.t]) { const r = { kty: "OKP", crv: k.t === "x25519" ? "X25519" : "Ed25519", x: url(k.pub) }; if (k.priv) r.d = url(k.k); return r; }
   if (K.PQ[k.t]) { const r = { kty: "AKP", alg: k.t.toUpperCase(), pub: url(k.pub) }; if (k.priv) r.priv = url(k.k); return r; }
   throw coded(Error, "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE", "Unsupported JWK Key Type.");
 };
@@ -27,15 +27,18 @@ const fromJwk = (j, want) => {
   obj(j, "key.key");
   const f = x => { str(j[x], "key." + x); return new Uint8Array(B.from(j[x], "base64url")); };
   str(j.kty, "key.kty");
-  const need = bad => { if (want === "private" && j.d === U) noJwk("JWK does not contain private key material"); if (j.d !== U && typeof j.d !== "string") noJwk(bad); };
+  const lacks = () => { if (want === "private" && j.d === U) noJwk("JWK does not contain private key material"); }, need = bad => { if (j.d !== U && typeof j.d !== "string") noJwk(bad); };
   if (j.kty === "RSA") {
     const bad = "Invalid JWK RSA key";
     if (typeof j.n !== "string" || typeof j.e !== "string") noJwk(bad);
     need(bad);
     const k = { t: "rsa", priv: false, n: K.cut(f("n")), e: K.cut(f("e")) };
+    if (!k.n.length || "oth" in j && j.oth !== U) noJwk(bad);
+    lacks();
     if (j.d === U) return k;
     for (const x of ["p", "q", "dp", "dq", "qi"]) if (typeof j[x] !== "string") noJwk(bad);
     for (const x of ["d", "p", "q", "dp", "dq", "qi"]) k[x] = K.cut(f(x));
+    if (big(k.p) * big(k.q) !== big(k.n)) noJwk(bad);
     k.priv = true;
     return k;
   }
@@ -47,6 +50,7 @@ const fromJwk = (j, want) => {
     need(bad);
     const n = CURVES[c][3], pub = K.num(P.whole(c, K.join([[4], K.wide(f("x"), n), K.wide(f("y"), n)])));
     if (!pub) noJwk(bad);
+    lacks();
     if (j.d === U) return { t: "ec", priv: false, c, pub };
     const k = K.wide(f("d"), n), own = K.num(P.point(c, k));
     if (!own || !K.same(own, pub)) noJwk(bad);
@@ -211,13 +215,13 @@ const sigOptions = (o, k) => {
   if (o.context !== U && !isBytes(o.context) && typeof o.context !== "string") throw E("ERR_INVALID_ARG_TYPE", "context", ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], o.context);
   return { far: o.context !== U, pss: pad === PSSPAD, salt, raw: d === "ieee-p1363" };
 };
-const algo = a => { const n = find(a); if (n < 3 || n > 7) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + a); return n; };
+const algo = a => { const n = keyed(a); if (n === -1) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + a); return n; };
 const started = m => { if (!m) throw coded(Error, "ERR_CRYPTO_INVALID_STATE", "Not initialised"); return m; };
 class Signer {
   #a; #s;
-  init(a) { if (typeof a !== "string") throw new TE("First argument must be a string specifying the hash function"); this.#a = algo(a); this.#s = N.hash.make(this.#a); }
-  update(self, d, enc) { if (typeof d !== "string" && !ArrayBuffer.isView(d)) throw E("ERR_INVALID_ARG_TYPE", "data", ["string", "Buffer", "TypedArray", "DataView"], d); if (enc === "hex" && typeof d === "string" && d.length % 2) throw E("ERR_INVALID_ARG_VALUE", "encoding", enc, "is invalid for data of length " + d.length); N.hash.update(started(this.#s), bytes(d, "data", enc)); return self; }
-  done() { const h = new Uint8Array(N.hash.final(started(this.#s))); this.#s = U; return [this.#a, h]; }
+  init(a) { if (typeof a !== "string") throw new TE("First argument must be a string specifying the hash function"); this.#a = algo(a); this.#s = (this.#a === -2 ? [1, 3] : [this.#a]).map(x => N.hash.make(x)); }
+  update(self, d, enc) { if (typeof d !== "string" && !ArrayBuffer.isView(d)) throw E("ERR_INVALID_ARG_TYPE", "data", ["string", "Buffer", "TypedArray", "DataView"], d); if (enc === "hex" && typeof d === "string" && d.length % 2) throw E("ERR_INVALID_ARG_VALUE", "encoding", enc, "is invalid for data of length " + d.length); for (const s of started(this.#s)) N.hash.update(s, bytes(d, "data", enc)); return self; }
+  done() { const h = K.join(started(this.#s).map(s => new Uint8Array(N.hash.final(s)))); this.#s = U; return [this.#a, h]; }
 }
 const twoStep = k => { if (k.t === "ed25519" || /^ml-dsa/.test(k.t)) throw coded(Error, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "Unsupported crypto operation"); return k; };
 class Sign extends Signer {
@@ -228,7 +232,9 @@ class Sign extends Signer {
   }
 }
 class Verify extends Signer {
-  verify(o, sig, enc) { const g = bytes(sig, "signature", enc), k = twoStep(keyIn(early(o), "public")), s = sigOptions(o, k), [a, h] = this.done(); return K.verify(k, a, h, g, { ...s, hashed: true }); }
+  verify(o, sig, enc) { const g = bytes(sig, "signature", enc), k = twoStep(keyIn(early(o), "public")), s = sigOptions(o, k), [a, h] = this.done();
+    if (s.raw && k.t === "ec" && g.length !== 2 * CURVES[k.c][3]) throw coded(Error, "ERR_CRYPTO_OPERATION_FAILED", "Malformed signature");
+    return K.verify(k, a, h, g, { ...s, hashed: true }); }
 }
 const failed = () => { throw coded(Error, "ERR_CRYPTO_OPERATION_FAILED", "The operation failed"); };
 const inOne = (a, data, o, want) => {
@@ -258,30 +264,34 @@ const verify = (a, data, key, sig, cb) => {
 };
 
 // ---- RSA encryption
-const rsaFail = (m = "error:04000089:RSA routines:OPENSSL_internal:OAEP_DECODING_ERROR", c = "ERR_OSSL_RSA_OAEP_DECODING_ERROR") => { throw coded(Error, c, m, { library: "RSA routines", function: "OPENSSL_internal", reason: c.slice(13) }); };
-const sized = (k, m) => { if (m < 0) rsaFail("error:0400007a:RSA routines:OPENSSL_internal:DATA_TOO_LARGE_FOR_KEY_SIZE", "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE"); };
+const rsaFail = (reason = "OAEP_DECODING_ERROR", n = "85") => { throw coded(Error, "ERR_OSSL_RSA_" + reason, "error:040000" + n + ":RSA routines:OPENSSL_internal:" + reason, { library: "RSA routines", function: "OPENSSL_internal", reason }); };
+const evpFail = (reason, n) => { throw coded(Error, "ERR_OSSL_EVP_" + reason, "error:060000" + n + ":public key routines:OPENSSL_internal:" + reason, { library: "public key routines", function: "OPENSSL_internal", reason }); };
+const sized = (k, m) => { if (m < 0) rsaFail("DATA_TOO_LARGE_FOR_KEY_SIZE", "72"); };
 const xor = (a, b) => { for (let i = 0; i < a.length; i++) a[i] ^= b[i]; };
 const oaep = (k, m, h, lab, g = h) => { const n = k.n.length, l = K.digest(h, lab), hl = l.length, room = n - 2 * hl - 2 - m.length; sized(k, room); const db = K.join([l, new Uint8Array(room), [1], m]), seed = K.random(hl); xor(db, K.mgf(g, seed, db.length)); xor(seed, K.mgf(g, db, hl)); return K.join([[0], seed, db]); };
 const unoaep = (k, em, h, lab, g = h) => { const l = K.digest(h, lab), hl = l.length, seed = em.slice(1, 1 + hl), db = em.slice(1 + hl); if (em.length < 2 * hl + 2) rsaFail(); xor(seed, K.mgf(g, db, hl)); xor(db, K.mgf(g, seed, db.length)); let bad = em[0], at = 0, seen = 0; for (let i = 0; i < hl; i++) bad |= db[i] ^ l[i]; for (let i = hl; i < db.length; i++) { const one = +(db[i] === 1), zero = +(db[i] === 0); if (!seen) { if (one) { seen = 1; at = i + 1; } else if (!zero) bad |= 1; } } if (bad || !seen) rsaFail(); return db.subarray(at); };
-const rsaArgs = (o, data, priv) => {
+const rsaArgs = (o, data, priv, pads) => {
   const p = isObj(o) && !isBytes(o) && !(isKeyObject(o)) ? o : {};
   let h = 3, g;
-  if (p.oaepHash !== U) { str(p.oaepHash, "key.oaepHash"); h = find(p.oaepHash); if (h < 0) throw coded(Error, "ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used"); }
-  if (p.mgf1Hash !== U) { str(p.mgf1Hash, "key.mgf1Hash"); g = find(p.mgf1Hash); if (g < 0) throw coded(Error, "ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used"); }
+  if (p.oaepHash !== U) { str(p.oaepHash, "key.oaepHash"); h = keyed(p.oaepHash); if (h === -1) throw coded(Error, "ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used"); }
+  if (p.mgf1Hash !== U) { str(p.mgf1Hash, "key.mgf1Hash"); g = keyed(p.mgf1Hash); if (g === -1) throw coded(Error, "ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used"); }
   const lab = p.oaepLabel === U ? K.NONE : isBytes(p.oaepLabel) || typeof p.oaepLabel === "string" ? bytes(p.oaepLabel) : (() => { throw E("ERR_INVALID_ARG_TYPE", "key.oaepLabel", ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], p.oaepLabel); })();
-  const k = keyIn(o, priv ? "private" : "public"), pad = p.padding ?? U, m = bytes(data, "buffer", p.encoding);
+  const k = keyIn(o, priv ? "private" : "public"), pad = Number(p.padding) | 0 || U, m = bytes(data, "buffer", p.encoding);
   if (k.dsa) noGen();
   if (k.t !== "rsa") throw coded(Error, "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "error:0600007d:public key routines:OPENSSL_internal:OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE");
-  if (![U, PKCS1, NOPAD, OAEP].includes(pad)) throw coded(Error, "ERR_OSSL_EVP_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "error:0600006d:public key routines:OPENSSL_internal:ILLEGAL_OR_UNSUPPORTED_PADDING_MODE");
+  if (pad !== U && !pads.includes(pad)) evpFail("ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "6d");
+  if (!pads.includes(OAEP) && (p.oaepHash !== U || p.mgf1Hash !== U || p.oaepLabel !== U)) evpFail("INVALID_OPERATION", "72");
   return [k, pad, m, h, lab, g ?? h];
 };
 const type2 = (k, m, one) => { const n = k.n.length - m.length - 3, r = new Uint8Array(k.n.length); sized(k, n - 8); r[1] = one ? 1 : 2; if (one) r.fill(255, 2, 2 + n); else { const x = K.random(n); for (let i = 0; i < n; i++) { while (!x[i]) x[i] = K.random(1)[0]; } r.set(x, 2); } r.set(m, n + 3); return r; };
-const untype = (em, t) => { let at = 2; while (at < em.length && (t === 1 ? em[at] === 255 : em[at])) at++; if (t === 1 && (em[0] || em[1] !== 1)) rsaFail("error:0400006b:RSA routines:OPENSSL_internal:BLOCK_TYPE_IS_NOT_01", "ERR_OSSL_RSA_BLOCK_TYPE_IS_NOT_01"); if (em[0] || em[1] !== t || at < 10 || em[at] !== 0) rsaFail("error:0400008a:RSA routines:OPENSSL_internal:PKCS_DECODING_ERROR", "ERR_OSSL_RSA_PKCS_DECODING_ERROR"); return em.subarray(at + 1); };
-const exact = (k, m) => { if (m.length !== k.n.length) rsaFail("error:0400007a:RSA routines:OPENSSL_internal:DATA_TOO_LARGE_FOR_KEY_SIZE", "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE"); return m; };
-const publicEncrypt = (o, d) => { const [k, pad = OAEP, m, h, lab, g] = rsaArgs(o, d); return buf(K.num(P.power(pad === OAEP ? oaep(k, m, h, lab, g) : pad === PKCS1 ? type2(k, m) : exact(k, m), k.e, k.n)) ?? rsaFail()); };
-const privateDecrypt = (o, d) => { const [k, pad = OAEP, m, h, lab, g] = rsaArgs(o, d, true); if (m.length !== k.n.length) rsaFail("error:04000074:RSA routines:OPENSSL_internal:DATA_LEN_NOT_EQUAL_TO_MOD_LEN", "ERR_OSSL_RSA_DATA_LEN_NOT_EQUAL_TO_MOD_LEN"); const em = K.rsaRaw(k, m) ?? rsaFail(); return buf((pad === OAEP ? unoaep(k, em, h, lab, g) : pad === PKCS1 ? untype(em, 2) : em).slice()); };
-const privateEncrypt = (o, d) => { const [k, pad = PKCS1, m] = rsaArgs(o, d, true); return buf(K.rsaRaw(k, pad === PKCS1 ? type2(k, m, true) : exact(k, m)) ?? rsaFail()); };
-const publicDecrypt = (o, d) => { const [k, pad = PKCS1, m] = rsaArgs(o, d), em = K.rsaOpen(k, m) ?? rsaFail("error:04000074:RSA routines:OPENSSL_internal:DATA_LEN_NOT_EQUAL_TO_MOD_LEN", "ERR_OSSL_RSA_DATA_LEN_NOT_EQUAL_TO_MOD_LEN"); return buf((pad === PKCS1 ? untype(em, 1) : em).slice()); };
+const untype = (em, t) => { let at = 2; while (at < em.length && (t === 1 ? em[at] === 255 : em[at])) at++; if (t === 1 && (em[0] || em[1] !== 1)) rsaFail("BLOCK_TYPE_IS_NOT_01", "6b"); if (em[0] || em[1] !== t || at < 10 || em[at] !== 0) rsaFail("PKCS_DECODING_ERROR", "8a"); return em.subarray(at + 1); };
+const exact = (k, m) => { if (m.length > k.n.length) rsaFail("DATA_TOO_LARGE_FOR_KEY_SIZE", "72"); if (m.length < k.n.length) rsaFail("DATA_TOO_SMALL", "74"); return m; };
+const whole1 = (k, m) => { if (m.length !== k.n.length) rsaFail("DATA_LEN_NOT_EQUAL_TO_MOD_LEN", "70"); return m; }, over = () => rsaFail("DATA_TOO_LARGE_FOR_MODULUS", "73");
+const fits = (k, m) => big(m) < big(k.n) ? m : over();
+const publicEncrypt = (o, d) => { const [k, pad = OAEP, m, h, lab, g] = rsaArgs(o, d, false, [PKCS1, NOPAD, OAEP]); return buf(K.num(P.power(pad === OAEP ? oaep(k, m, h, lab, g) : pad === PKCS1 ? type2(k, m) : fits(k, exact(k, m)), k.e, k.n)) ?? over()); };
+const privateDecrypt = (o, d) => { const [k, pad = OAEP, m, h, lab, g] = rsaArgs(o, d, true, [PKCS1, NOPAD, OAEP]); if (pad === PKCS1) throw coded(TE, "ERR_INVALID_ARG_VALUE", "RSA_PKCS1_PADDING is no longer supported for private decryption"); const em = K.rsaRaw(k, whole1(k, m)) ?? over(); return buf((pad === OAEP ? unoaep(k, em, h, lab, g) : em).slice()); };
+const privateEncrypt = (o, d) => { const [k, pad = PKCS1, m] = rsaArgs(o, d, true, [PKCS1, NOPAD, PSSPAD]); if (pad === PSSPAD) rsaFail("UNKNOWN_PADDING_TYPE", "8f"); if (pad === PKCS1 && m.length > k.n.length - 11) rsaFail("DIGEST_TOO_BIG_FOR_RSA_KEY", "76"); return buf(K.rsaRaw(k, pad === PKCS1 ? type2(k, m, true) : exact(k, m)) ?? over()); };
+const publicDecrypt = (o, d) => { const [k, pad = PKCS1, m] = rsaArgs(o, d, false, [PKCS1, NOPAD]), em = K.rsaOpen(k, fits(k, whole1(k, m))) ?? over(); return buf((pad === PKCS1 ? untype(em, 1) : em).slice()); };
 
 // ---- new keys
 const inverse = (a, m) => { let [x, y, u, v] = [a % m, m, 1n, 0n]; while (x > 1n) { const q = y / x; [x, y] = [y - q * x, x]; [u, v] = [v - q * u, u]; } return (u % m + m) % m; };
@@ -360,7 +370,7 @@ const generateKeyPair = (t, o, cb) => { if (typeof o === "function") { cb = o; o
 // ---- primes
 const numIn = (v, n) => { if (typeof v === "bigint") { if (v < 0n) throw E("ERR_OUT_OF_RANGE", n, ">= 0", v); return fromBig(v); } if (isBytes(v)) return N.bytesOf(v); throw E("ERR_INVALID_ARG_TYPE", n, ["ArrayBuffer", "TypedArray", "Buffer", "DataView", "bigint"], v); };
 const checkArgs = (v, o) => { const b = numIn(v, "candidate"); if (b.length > 67108856) throw coded(Error, "ERR_OSSL_BN_BIGNUM_TOO_LONG", "error:03000066:bignum routines:OPENSSL_internal:BIGNUM_TOO_LONG"); if (o !== U) obj(o, "options"); const c = o?.checks ?? 0; if (typeof c !== "number") throw E("ERR_INVALID_ARG_TYPE", "options.checks", "number", c); if (!Number.isInteger(c)) throw E("ERR_OUT_OF_RANGE", "options.checks", "an integer", c); if (c < 0 || c > 2147483647) throw E("ERR_OUT_OF_RANGE", "options.checks", ">= 0 && <= 2147483647", c); return () => P.isPrime(b, c || 64) === true; };
-const checkPrimeSync = (v, o = {}) => checkArgs(v, o)(), checkPrime = (v, o, cb) => { if (typeof o === "function") { cb = o; o = {}; } cbIs(cb); call(cb, checkArgs(v, o)); };
+const checkPrimeSync = (v, o = {}) => checkArgs(v, o)(), checkPrime = (v, o, cb) => { if (typeof o === "function") { cb = o; o = {}; } cbIs(cb); call(cb, checkArgs(v, o), true); };
 const primeArgs = (n, o = {}) => {
   if (typeof n !== "number") throw E("ERR_INVALID_ARG_TYPE", "size", "number", n); if (!Number.isInteger(n)) throw E("ERR_OUT_OF_RANGE", "size", "an integer", n); if (n < 1 || n > 2147483647) throw E("ERR_OUT_OF_RANGE", "size", ">= 1 && <= 2147483647", n);
   obj(o, "options");
@@ -376,14 +386,14 @@ const primeArgs = (n, o = {}) => {
         const b = K.random(Math.ceil(n / 8)); x = big(b) & (1n << BigInt(n)) - 1n;
         if (n > 2) x |= 3n << BigInt(n - 2); else x |= 2n >> BigInt(2 - n);
         if (a !== U) { x -= x % a; x += r ?? 1n; } else if (n > 2) x |= 1n;
-        if (x.toString(2).length !== n || !good(x)) { if (n <= 1) throw coded(Error, "ERR_OSSL_BN_BITS_TOO_SMALL", "error:03000076:bignum routines:OPENSSL_internal:BITS_TOO_SMALL"); continue; }
+        if (x.toString(2).length !== n || !good(x)) { if (n <= 1) throw coded(Error, "ERR_OSSL_BN_BITS_TOO_SMALL", "error:03000067:bignum routines:OPENSSL_internal:BITS_TOO_SMALL"); continue; }
       }
       if (o.safe && n > 3 && !good(x >> 1n)) continue;
       return out(x);
     }
   };
 };
-const generatePrimeSync = (n, o) => primeArgs(n, o)(), generatePrime = (n, o, cb) => { if (typeof o === "function") { cb = o; o = {}; } cbIs(cb); call(cb, primeArgs(n, o)); };
+const generatePrimeSync = (n, o) => primeArgs(n, o)(), generatePrime = (n, o, cb) => { if (typeof o === "function") { cb = o; o = {}; } cbIs(cb); call(cb, primeArgs(n, o), true); };
 
 // ---- key agreement
 const plain = (b, enc) => give(b, enc);
@@ -392,7 +402,9 @@ class ECDH {
   constructor(c) { str(c, "curve"); this.#c = curveNamed(c, () => coded(TE, "ERR_CRYPTO_INVALID_CURVE", "Invalid EC curve name")); }
   static convertKey(key, curve, inEnc, outEnc, form) {
     str(curve, "curve");
-    const c = curveNamed(curve), b = bytes(key, "key", inEnc), p = K.num(P.whole(c, b));
+    const c = curveNamed(curve), b = bytes(key, "key", inEnc);
+    if (!b.length) return plain(b, outEnc);
+    const p = K.num(P.whole(c, b));
     if (!p) throw coded(Error, "ERR_CRYPTO_OPERATION_FAILED", "Failed to convert Buffer to EC_POINT");
     return plain(shaped(p, form), outEnc);
   }
@@ -415,30 +427,32 @@ class ECDH {
 const shape = f => { if (f === U || f === null || f === "uncompressed" || f === 4) return 4; if (f === "compressed" || f === 2) return 2; if (f === "hybrid" || f === 6) return 6; throw coded(TE, "ERR_CRYPTO_ECDH_INVALID_FORMAT", "Invalid ECDH format: " + String(f)); };
 const shaped = (p, f) => { f = typeof f === "number" && f !== 4 && f !== 2 && f !== 6 ? shape(f) : shape(f); const n = (p.length - 1) / 2, odd = p[2 * n] & 1; if (f === 4) return p.slice(); const r = f === 2 ? p.slice(0, n + 1) : p.slice(); r[0] = f | odd; return r; };
 // the groups of RFC 2409 and 3526: 2^n - 2^(n-64) - 1 + 2^64 (floor(2^(n-130) pi) + c)
-const MODP = { modp1: [768, 149686n], modp2: [1024, 129093n], modp5: [1536, 741804n], modp14: [2048, 124476n], modp15: [3072, 1690314n], modp16: [4096, 240904n], modp17: [6144, 929484n], modp18: [8192, 4743158n] };
+const MODP = { modp2: [1024, 129093n], modp5: [1536, 741804n], modp14: [2048, 124476n], modp15: [3072, 1690314n], modp16: [4096, 240904n], modp17: [6144, 929484n], modp18: [8192, 4743158n] };
 const atan = (x, one) => { let t = one / x, s = t; const q = x * x; for (let n = 3n, sign = -1n; t; n += 2n, sign = -sign) { t /= q; s += sign * (t / n); } return s; };
 let pi;
 const group = name => { const g = MODP[name]; if (!g) throw coded(Error, "ERR_CRYPTO_UNKNOWN_DH_GROUP", "Unknown DH group"); pi ??= 4n * (4n * atan(5n, 1n << 8256n) - atan(239n, 1n << 8256n)); const n = BigInt(g[0]); return fromBig((1n << n) - (1n << n - 64n) - 1n + (1n << 64n) * ((pi >> 8256n - n + 130n) + g[1])); };
 const noDh = (c, m) => coded(Error, c, m);
+const dhArg = (name, v) => { throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be of type number, string, ArrayBuffer, Buffer, TypedArray, or DataView. Received " + E("ERR_INVALID_ARG_TYPE", name, "x", v).message.split(" Received ")[1]); };
 class DiffieHellman {
   #p; #g; #k; #y;
   constructor(size, keyEnc, gen, genEnc) {
     if (!new.target) return new DiffieHellman(size, keyEnc, gen, genEnc);
+    O.defineProperty(this, "verifyError", VERIFYERROR);
     if (size === NEW) { this.#p = keyEnc; this.#g = gen; return; }
-    if (typeof size !== "number" && typeof size !== "string" && !isBytes(size)) throw E("ERR_INVALID_ARG_TYPE", "sizeOrKey", ["number", "string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], size);
+    if (typeof size !== "number" && typeof size !== "string" && !isBytes(size)) dhArg("sizeOrKey", size);
     if (typeof size === "number" && ((size | 0) !== size)) throw E("ERR_OUT_OF_RANGE", "sizeOrKey", Number.isInteger(size) ? ">= -2147483648 && <= 2147483647" : "an integer", size);
     if (keyEnc !== U && !B.isEncoding(keyEnc) && keyEnc !== "buffer") { genEnc = gen; gen = keyEnc; keyEnc = U; }
-    if (!gen) gen = 2; else if (typeof size === "number" && typeof gen !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "Second argument must be an int32"); else if (typeof gen === "number") { if ((gen | 0) !== gen) throw E("ERR_OUT_OF_RANGE", "generator", Number.isInteger(gen) ? ">= -2147483648 && <= 2147483647" : "an integer", gen); } else if (typeof gen === "string") gen = bytes(gen, "generator", genEnc); else if (!isBytes(gen)) throw E("ERR_INVALID_ARG_TYPE", "generator", ["number", "string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], gen);
+    if (!gen) gen = 2; else if (typeof size === "number" && typeof gen !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "Second argument must be an int32"); else if (typeof gen === "number") { if ((gen | 0) !== gen) throw E("ERR_OUT_OF_RANGE", "generator", Number.isInteger(gen) ? ">= -2147483648 && <= 2147483647" : "an integer", gen); } else if (typeof gen === "string") gen = bytes(gen, "generator", genEnc); else if (!isBytes(gen)) dhArg("generator", gen);
     const g = typeof gen === "number" ? gen : big(N.bytesOf(gen)), low = () => { if (g < 2) throw coded(Error, "ERR_OSSL_DH_BAD_GENERATOR", "error:05000064:Diffie-Hellman routines:OPENSSL_internal:BAD_GENERATOR"); };
     if (typeof size === "number") {
-      if (size < 2) throw coded(Error, "ERR_OSSL_BN_BITS_TOO_SMALL", "error:03000076:bignum routines:OPENSSL_internal:BITS_TOO_SMALL", { library: "bignum routines", reason: "BITS_TOO_SMALL" });
+      if (size < 2) throw coded(Error, "ERR_OSSL_BN_BITS_TOO_SMALL", "error:03000067:bignum routines:OPENSSL_internal:BITS_TOO_SMALL", { library: "bignum routines", reason: "BITS_TOO_SMALL" });
       low();
       const [a, r] = g === 2 ? [24n, 23n] : g === 5 ? [60n, 59n] : [12n, 11n];     // such that g makes the large group, as OpenSSL does
       for (;;) { const q = size < 40 ? primeArgs(size, { bigint: true })() : big(new Uint8Array(P.prime(size - 1, Number(a / 2n), Number(r / 2n)))), x = size < 40 ? q : 2n * q + 1n; if (x.toString(2).length === size && P.isPrime(fromBig(x), 20) === true) { this.#p = fromBig(x); break; } }
-    } else { this.#p = bytes(size, "sizeOrKey", keyEnc).slice(); low(); if (!(this.#p[this.#p.length - 1] & 1)) throw noDh("ERR_CRYPTO_OPERATION_FAILED", "Checking DH parameters failed"); }
+    } else { this.#p = bytes(size, "sizeOrKey", keyEnc).slice(); low(); if (!(this.#p[this.#p.length - 1] & 1)) throw noDh("ERR_CRYPTO_OPERATION_FAILED", "Checking DH parameters failed"); if (BigInt(g) >= big(this.#p)) throw noDh("ERR_CRYPTO_OPERATION_FAILED", "Checking DH parameters failed"); }
     this.#g = typeof gen === "number" ? fromBig(BigInt(gen)) : N.bytesOf(gen).slice();
   }
-  get verifyError() { const p = this.#p; return (p[p.length - 1] & 1) && P.isPrime(p, 20) === true ? P.isPrime(fromBig(big(p) >> 1n), 20) === true ? 0 : 2 : 1; }
+  get $error() { if (!isObj(this) || !(#p in this)) throw E("ERR_INVALID_THIS", "DiffieHellman"); const p = this.#p; return (p[p.length - 1] & 1) && P.isPrime(p, 20) === true ? P.isPrime(fromBig(big(p) >> 1n), 20) === true ? 0 : 2 : 1; }
   generateKeys(enc) { const n = K.cut(this.#p); if (!this.#k) { const top = big(n); let k; do { k = K.random(n.length > 64 ? 64 : n.length); } while (big(k) < 2n || big(k) >= top - 1n); this.#k = k; } this.#y = K.num(P.power(this.#g, this.#k, n)); return plain(this.#y, enc); }
   computeSecret(other, inEnc, outEnc) {
     const b = bytes(other, "otherPublicKey", inEnc), n = K.cut(this.#p), y = big(b), p = big(n);
@@ -451,10 +465,15 @@ class DiffieHellman {
   getPrivateKey(enc) { if (!this.#k) throw noDh("ERR_CRYPTO_INVALID_STATE", "No private key - did you forget to generate one?"); return plain(this.#k.slice(), enc); }
   setPublicKey(k, enc) { this.#y = bytes(k, "key", enc).slice(); } setPrivateKey(k, enc) { this.#k = bytes(k, "key", enc).slice(); }
 }
-const NEW = Symbol();
-class DiffieHellmanGroup extends DiffieHellman { constructor(name) { str(name, "name"); super(NEW, group(name), new Uint8Array([2])); } }
-delete DiffieHellmanGroup.prototype.setPublicKey;
-for (const n of ["DiffieHellman", "DiffieHellmanGroup", "ECDH"]) void n;
+const NEW = Symbol(), VERIFYERROR = { get: O.getOwnPropertyDescriptor(DiffieHellman.prototype, "$error").get, enumerable: true, configurable: true };
+O.defineProperty(VERIFYERROR.get, "name", { value: "get verifyError", configurable: true });
+delete DiffieHellman.prototype.$error;
+class DiffieHellmanGroup { constructor(name) { str(name, "name"); return O.setPrototypeOf(new DiffieHellman(NEW, group(name), new Uint8Array([2])), DiffieHellmanGroup.prototype); } }
+for (const C of [DiffieHellmanGroup, DiffieHellman]) {    // the members can be listed, and the constructor is the last of them
+  const P = C.prototype;
+  for (const n of ["generateKeys", "computeSecret", "getPrime", "getGenerator", "getPublicKey", "getPrivateKey", "setPublicKey", "setPrivateKey"]) { if (C === DiffieHellmanGroup && n[0] === "s") continue; const value = DiffieHellman.prototype[n]; delete P[n]; O.defineProperty(P, n, { value, enumerable: true, writable: true, configurable: true }); }
+  N.shown.add(C); delete P.constructor; O.defineProperty(P, "constructor", { value: C, writable: true, configurable: true });
+}
 const loose = C => new Proxy(C, { apply: (_, t, a) => new C(...a) });
 const diffieHellman = (o, cb) => {
   obj(o, "options");

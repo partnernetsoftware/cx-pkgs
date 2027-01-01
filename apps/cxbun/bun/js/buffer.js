@@ -24,6 +24,8 @@ const S = {
     if (typeof v === "string") return ofText(v, a);
     if (v !== null && typeof v === "object") {
       const n = N.bufInfo(v, 0);
+      if (n !== undefined && N.bufInfo(v, 3)) throw new TE("Buffer is detached");
+      if (N.viewInfo(v, 6)) throw new RE("Buffer is detached");
       if (n !== undefined) { a = int(a, 0); if (a > n) throw coded(RE, "ERR_BUFFER_OUT_OF_BOUNDS", "\"offset\" is outside of buffer bounds"); b = b === undefined ? n - a : Math.max(0, int(b, 0)); if (b > n - a) throw coded(RE, "ERR_BUFFER_OUT_OF_BOUNDS", "\"length\" is outside of buffer bounds"); return wrap(v, a, b); }
       if (N.viewInfo(v, 0) === undefined) {
         const p = v.valueOf?.();

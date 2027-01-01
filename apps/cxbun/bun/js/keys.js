@@ -70,7 +70,8 @@ const pem = (label, b) => "-----BEGIN " + label + "-----\n" + B.from(b).toString
 // ---- digests
 const HASH = { sha1: 3, sha224: 4, sha256: 5, sha384: 6, sha512: 7 };
 const flat = x => x instanceof Uint8Array ? x : new Uint8Array(x);     // the natives take no plain array
-const digest = (a, ...l) => { const s = H.make(a); for (const x of l) H.update(s, flat(x)); return new Uint8Array(H.final(s)); };
+const digest = (a, ...l) => { if (a === -2) return join([digest(1, ...l), digest(3, ...l)]);    // md5-sha1
+  const s = H.make(a); for (const x of l) H.update(s, flat(x)); return new Uint8Array(H.final(s)); };
 const hmac = (a, k, ...l) => { const s = H.make(a, flat(k)); for (const x of l) H.update(s, flat(x)); return new Uint8Array(H.final(s)); };
 const random = n => { const b = new Uint8Array(n); H.random(b, 0, n); return b; };
 const size = a => Math.floor(H.info(a) / 1000);
@@ -265,11 +266,12 @@ const spki = k => seq(alg(k), put(3, [0], k.n ? pkcs1(open(k)) : k.t === "dsa" ?
 const pkcs8 = k => seq(int([0]), alg(k), put(4, k.n ? pkcs1(k) : k.t === "ec" ? sec1(k, false) : k.t === "dsa" ? int(k.k) : put(PQ[k.t] ? 0x80 : 4, k.k)));
 
 // ---- signatures
-const INFO = { 3: "1.3.14.3.2.26", ...HASHOID, 10: "2.16.840.1.101.3.4.2.7", 11: "2.16.840.1.101.3.4.2.8", 12: "2.16.840.1.101.3.4.2.9", 13: "2.16.840.1.101.3.4.2.10" }, modBits = k => k.n.length * 8 - Math.clz32(k.n[0]) + 24;
+const INFO = { 1: "1.2.840.113549.2.5", 2: "1.3.36.3.2.1", ...HASHOID, 8: "2.16.840.1.101.3.4.2.5", 9: "2.16.840.1.101.3.4.2.6", 10: "2.16.840.1.101.3.4.2.7", 11: "2.16.840.1.101.3.4.2.8", 12: "2.16.840.1.101.3.4.2.9", 13: "2.16.840.1.101.3.4.2.10" }, modBits = k => k.n.length * 8 - Math.clz32(k.n[0]) + 24;
 const mgf = (a, seed, n) => { const r = new Uint8Array(n); for (let i = 0, at = 0; at < n; i++) { const h = digest(a, seed, [i >>> 24, i >>> 16 & 255, i >>> 8 & 255, i & 255]); r.set(h.subarray(0, n - at), at); at += h.length; } return r; };
 const rsaRaw = (k, m) => num(P.rsa(m, k.n, k.e, k.d, k.p ?? NONE, k.q ?? NONE, k.dp ?? NONE, k.dq ?? NONE, k.qi ?? NONE)), rsaOpen = (k, s) => s.length === k.n.length ? num(P.power(s, k.e, k.n)) : null;
 const small = () => { throw coded(Error, "ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY", "error:04000073:RSA routines:OPENSSL_internal:DIGEST_TOO_BIG_FOR_RSA_KEY"); };
-const pad1 = (k, a, h) => { const t = a === null ? h : seq(seq(putOid(INFO[a]), put(5)), put(4, h)), n = k.n.length - t.length - 3; if (n < 8) small(); const r = new Uint8Array(k.n.length); r[1] = 1; r.fill(255, 2, 2 + n); r.set(t, n + 3); return r; };
+const noInfo = () => { throw coded(Error, "ERR_OSSL_RSA_UNKNOWN_ALGORITHM_TYPE", "error:0400008e:RSA routines:OPENSSL_internal:UNKNOWN_ALGORITHM_TYPE", { library: "RSA routines", function: "OPENSSL_internal", reason: "UNKNOWN_ALGORITHM_TYPE" }); };
+const pad1 = (k, a, h) => { const t = a === null || a === -2 ? h : !INFO[a] ? noInfo() : seq(seq(putOid(INFO[a]), put(5)), put(4, h)), n = k.n.length - t.length - 3; if (n < 8) small(); const r = new Uint8Array(k.n.length); r[1] = 1; r.fill(255, 2, 2 + n); r.set(t, n + 3); return r; };
 const padPss = (k, a, h, mg, sl) => {
   const eb = modBits(k) - 1, n = Math.ceil(eb / 8), hl = h.length;
   if (sl === -2 || sl === -3) sl = n - hl - 2; else if (sl === -1) sl = hl;
