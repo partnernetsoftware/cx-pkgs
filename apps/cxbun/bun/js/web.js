@@ -87,6 +87,7 @@ const structuredClone = (v, o) => {
 // ---- process
 const process = Object.create(Object.create(Object.prototype, { constructor: { value: { process: function () {} }.process, writable: true, configurable: true } }));
 N.early = { process };    // node:events puts its own prototype under that of process when it loads
+N.define(process, "mainModule", { get: () => N.mods.main(), set(v) { N.define(process, "mainModule", { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: true });
 const [plat, arch] = Y.host(), EventEmitter = N.builtin("events");
 if (!(process instanceof EventEmitter)) Object.setPrototypeOf(Object.getPrototypeOf(process), EventEmitter.prototype);
 const env = {};

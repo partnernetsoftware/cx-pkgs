@@ -30,7 +30,7 @@ late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G)
 let cjs;
 N.unfound = new WeakMap();    // what is printed of an error of a name that is not found
 N.cjs = () => cjs ??= N.load("cjs")(N, G);
-for (const k of ["missing", "moduleFor", "requireFor", "metaResolve"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
+for (const k of ["missing", "moduleFor", "requireFor", "metaResolve", "requireCache", "requireExtensions"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
 late(["ResolveMessage"], () => N.cjs());
 let client;
 N.client = () => client ??= N.load("client")(N, G);
