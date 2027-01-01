@@ -13,7 +13,7 @@ its examples run in CI with `cx test skills/write-cx/examples`.
 
 ## Minimum compiler version
 
-This tree needs **cx 0.5.161 or newer**. Older compilers cannot build current main (the last `#include` is gone from the packages). Check with `cx --version`.
+This tree needs **cx 0.5.164 or newer**. CI uses this version as its compatibility floor. Check with `cx --version`.
 
 ## Layers
 

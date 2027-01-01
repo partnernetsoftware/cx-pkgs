@@ -205,6 +205,14 @@ variable back is the way to fall back if the pool is down (no automatic fallback
 pool's state). An older pool of the same label ran fresh KVM machines and is not registered now; if it ever
 returns it needs a label of its own, because a job cannot tell the two apart by `cxq-lnx-x64`.
 
+## Where a macOS test runs
+
+The flow is: every change under cx-darwin on Linux, batches on the real M4 Mac (at once for what
+only a real Mac can test), GitHub CI at releases and as the fallback. The flow, the two conditions
+a batch of tests must meet before it stops running on a real Mac for each change, and the list of
+what stays on a real Mac are in `apps/cxemu/prd/305-5c-test-layers-and-macos-flow.md`. The rules
+above and below describe what CI does today; they change only together with `ci.yml`.
+
 ## Changed checks run on the Macs
 
 A pull request whose plan skips the macOS cells still runs every check it adds or changes
