@@ -7,6 +7,7 @@
 #pragma cx use jsvm
 #pragma cx use jsbytes
 #pragma cx use jszstd
+#pragma cx use jslz
 #pragma cx use brdict
 #pragma cx use crypto.crc32
 
@@ -643,43 +644,388 @@ static br_dec *br_dec_new(void) {
     return s;
 }
 
+/* ---- encoder ---- */
+
+typedef struct { unsigned ins, copy, dx; unsigned short sym, dsym; int dn; } br_cmd;    /* copy 0: the literals that end a meta-block */
+typedef struct { uint64_t acc; int cnt; unsigned char *op; } br_bw;
+typedef struct {
+    int tag, quality, lgwin, started, done, bad, nb, lazy, nice, rbi, nolit;
+    int rb[4];
+    uint64_t acc;
+    long total, bsize, npend, cpend, pendat, ccmd, ndbuf;
+    unsigned char *pend, *tmp, *dbuf;
+    br_cmd *cmd;
+    lz_win w;
+} br_enc;
+/* per quality: hash bits, depth of the search, lazy steps, a length that is good enough */
+static const short br_levels[12][4] = { { 14, 1, 0, 16 }, { 16, 1, 0, 24 }, { 17, 2, 0, 24 }, { 17, 4, 0, 32 }, { 17, 4, 1, 32 }, { 18, 16, 1, 64 },
+    { 19, 32, 2, 96 }, { 19, 64, 2, 128 }, { 20, 128, 2, 192 }, { 20, 256, 2, 384 }, { 20, 512, 2, 1024 }, { 20, 1024, 2, 4096 } };
+static const unsigned char br_cells[3][3] = { { 2, 3, 6 }, { 4, 5, 8 }, { 7, 9, 10 } };
+
+static int br_hb(unsigned long v) { int n = 0; if (v >> 16) { n += 16; v >>= 16; } if (v >> 8) { n += 8; v >>= 8; } if (v >> 4) { n += 4; v >>= 4; } if (v >> 2) { n += 2; v >>= 2; } return n + (int)(v >> 1); }
+static int br_icode(unsigned n) { int c = 23; if (n < 6) return (int)n; while (br_ins_base[c] > n) c--; return c; }
+static int br_ccode(unsigned n) { int c = 23; if (n < 10) return (int)n - 2; while (br_copy_base[c] > n) c--; return c; }
+static void br_w(br_bw *b, unsigned long v, int k) { b->acc |= (uint64_t)v << b->cnt; b->cnt += k; while (b->cnt >= 8) { *b->op++ = (unsigned char)b->acc; b->acc >>= 8; b->cnt -= 8; } }
+static void br_out(br_enc *s, const unsigned char *p, long n) {
+    if (s->npend + n > s->cpend) {
+        long c = (s->npend + n) * 2 + 4096;
+        unsigned char *q = (unsigned char *)br_mem(c);
+        if (!q) { s->bad = 1; return; }
+        if (s->npend) memcpy(q, s->pend, (unsigned long)s->npend);
+        s->pend = q; s->cpend = c;
+    }
+    memcpy(s->pend + s->npend, p, (unsigned long)n);
+    s->npend += n;
+}
+/* bits between the meta-blocks; PAD: up to the next whole byte */
+static void br_sbits(br_enc *s, unsigned long v, int k, int pad) {
+    unsigned char t[8];
+    int n = 0;
+    s->acc |= (uint64_t)v << s->nb;
+    s->nb += k;
+    if (pad) s->nb = (s->nb + 7) & ~7;
+    while (s->nb >= 8) { t[n++] = (unsigned char)s->acc; s->acc >>= 8; s->nb -= 8; }
+    if (n) br_out(s, t, n);
+}
+static void br_start(br_enc *s) {
+    int w = s->lgwin;
+    s->started = 1;
+    if (w == 16) br_sbits(s, 0, 1, 0);
+    else if (w == 17) br_sbits(s, 1, 7, 0);
+    else if (w > 17) br_sbits(s, 1 | (unsigned long)(w - 17) << 1, 4, 0);
+    else br_sbits(s, 1 | (unsigned long)(w - 8) << 4, 7, 0);
+}
+/* the codes of the lengths LEN, with the bits in the order of writing */
+static void br_codes(const unsigned char *len, unsigned short *code, int n) {
+    int count[16], next[16], i;
+    unsigned c = 0;
+    for (i = 0; i < 16; i++) count[i] = 0;
+    for (i = 0; i < n; i++) count[len[i]]++;
+    count[0] = 0;
+    next[0] = 0;
+    for (i = 1; i < 16; i++) { c = (c + (unsigned)count[i - 1]) << 1; next[i] = (int)c; }
+    for (i = 0; i < n; i++) code[i] = len[i] ? (unsigned short)br_rev((unsigned)next[len[i]]++, len[i]) : 0;
+}
+/* a prefix code for the counts FREQ is chosen and described (section 3.4 and 3.5 of the RFC) */
+static void br_put_code(br_bw *b, const unsigned *freq, int n, int abits, unsigned char *len, unsigned short *code) {
+    unsigned char seq[720], ext[720], cll[18];
+    unsigned short clc[18];
+    unsigned clf[18];
+    int sym[4], used = 0, i, j, m = 0, last = n, prev = 8, hskip = 0, clused, stop;
+    for (i = 0; i < n; i++) if (freq[i]) { if (used < 4) sym[used] = i; used++; }
+    if (used <= 1) {
+        for (i = 0; i < n; i++) { len[i] = 0; code[i] = 0; }
+        br_w(b, 1, 2); br_w(b, 0, 2); br_w(b, used ? (unsigned long)sym[0] : 0, abits);
+        return;
+    }
+    lz_huff(freq, n, 15, len);
+    if (used <= 4) {
+        for (i = 1; i < used; i++) for (j = i; j > 0 && (len[sym[j - 1]] > len[sym[j]] || (len[sym[j - 1]] == len[sym[j]] && sym[j - 1] > sym[j])); j--) { int t = sym[j]; sym[j] = sym[j - 1]; sym[j - 1] = t; }
+        br_w(b, 1, 2); br_w(b, (unsigned long)used - 1, 2);
+        for (i = 0; i < used; i++) br_w(b, (unsigned long)sym[i], abits);
+        if (used == 4) br_w(b, len[sym[0]] == 1, 1);
+        br_codes(len, code, n);
+        return;
+    }
+    while (last > 0 && !len[last - 1]) last--;
+    for (i = 0; i < last; ) {
+        int v = len[i], r = 1, st;
+        while (i + r < last && len[i + r] == v) r++;
+        i += r;
+        if (!v) {
+            if (r == 11) { seq[m] = 0; ext[m++] = 0; r--; }
+            if (r < 3) while (r-- > 0) { seq[m] = 0; ext[m++] = 0; }
+            else {
+                r -= 3; st = m;
+                for (;;) { seq[m] = 17; ext[m++] = (unsigned char)(r & 7); r >>= 3; if (!r) break; r--; }
+                for (j = m - 1; st < j; st++, j--) { unsigned char t = ext[st]; ext[st] = ext[j]; ext[j] = t; }
+            }
+        } else {
+            if (prev != v) { seq[m] = (unsigned char)v; ext[m++] = 0; r--; }
+            if (r == 7) { seq[m] = (unsigned char)v; ext[m++] = 0; r--; }
+            if (r < 3) while (r-- > 0) { seq[m] = (unsigned char)v; ext[m++] = 0; }
+            else {
+                r -= 3; st = m;
+                for (;;) { seq[m] = 16; ext[m++] = (unsigned char)(r & 3); r >>= 2; if (!r) break; r--; }
+                for (j = m - 1; st < j; st++, j--) { unsigned char t = ext[st]; ext[st] = ext[j]; ext[j] = t; }
+            }
+            prev = v;
+        }
+    }
+    for (i = 0; i < 18; i++) clf[i] = 0;
+    for (i = 0; i < m; i++) clf[seq[i]]++;
+    clused = lz_huff(clf, 18, 5, cll);
+    br_codes(cll, clc, 18);
+    if (!cll[1] && !cll[2]) hskip = cll[3] ? 2 : 3;
+    br_w(b, (unsigned long)hskip, 2);
+    stop = 18;
+    if (clused > 1) { stop = 0; for (i = 0; i < 18; i++) if (cll[br_cl_order[i]]) stop = i + 1; }
+    for (i = hskip; i < stop; i++) {
+        int v = cll[br_cl_order[i]];
+        for (j = 0; br_cl_value[j] != v; j++) {}
+        br_w(b, (unsigned long)j & ((1UL << br_cl_len[j]) - 1), br_cl_len[j]);
+    }
+    for (i = 0; i < m; i++) {
+        if (clused > 1) br_w(b, clc[seq[i]], cll[seq[i]]);
+        if (seq[i] == 16) br_w(b, ext[i], 2); else if (seq[i] == 17) br_w(b, ext[i], 3);
+    }
+    br_codes(len, code, n);
+}
+/* the longest copy for the place POS: its length (0: none) and the distance as Brotli counts it */
+static long br_match(br_enc *s, long pos, long max, long base, long last, long *dist, int *indict) {
+    lz_win *w = &s->w;
+    const unsigned char *p = w->b + pos;
+    long winmax = (1L << s->lgwin) - 16, dpos = base + pos, maxd = dpos < winmax ? dpos : winmax, ml = 0, m2, d2 = 0, cand;
+    *indict = 0;
+    if (last <= maxd && LZ_R4(p) == LZ_R4(p - last)) { ml = 4 + lz_same(p + 4, p - last + 4, max - 4); *dist = last; }
+    if (ml >= s->nice) return ml;
+    m2 = lz_find(w, pos, max, winmax, ml ? ml + 1 : 3, &d2);
+    if (!d2 || m2 <= ml + (ml ? 1 : 0)) return ml;
+    cand = pos - d2;
+    if (cand < w->dict) {    /* in the dictionary of the caller: it lies just beyond the farthest place of the data */
+        if (m2 > w->dict - cand) m2 = w->dict - cand;
+        d2 = maxd + (w->dict - cand);
+        if (m2 <= ml + 1) return ml;
+        *indict = 1;
+    }
+    if (m2 < (d2 < 4096 ? 4 : d2 < 262144 ? 5 : 6)) return ml;
+    *dist = d2;
+    return m2;
+}
+#define BW_ADD(v, k) { acc |= (uint64_t)(v) << cnt; cnt += (k); if (cnt >= 32) { *(unsigned *)op = (unsigned)acc; op += 4; acc >>= 32; cnt -= 32; } }
+/* the next LEN bytes of the window as one meta-block */
+static void br_enc_block(br_enc *s, long len) {
+    lz_win *w = &s->w;
+    const unsigned char *b, *lp;
+    long pos = w->at, end = pos + len, anchor = pos, base = s->total - pos, ncmd = 0, i, bits = 0, k;
+    unsigned fl[256], fc[704], fd[64];
+    unsigned char ll[256], cl[704], dl[64], *op;
+    unsigned short lc[256], cc[704], dc[64];
+    int r[4], rbi = s->rbi, lazy = s->lazy, nice = s->nice, fast = w->depth == 1, nib, cnt;
+    uint64_t acc;
+    br_bw bw;
+    br_cmd *c;
+    if (!len) return;
+    if (!s->started) br_start(s);
+    if (s->ccmd < len / 4 + 2) {
+        s->ccmd = s->bsize / 4 + 2;
+        s->cmd = (br_cmd *)br_mem(s->ccmd * (long)sizeof(br_cmd));
+        s->tmp = (unsigned char *)br_mem(s->bsize + 4096);
+        if (!s->cmd || !s->tmp) { s->ccmd = 0; s->bad = 1; return; }
+    }
+    b = w->b;
+    for (i = 0; i < 4; i++) r[i] = s->rb[i];
+    for (i = 0; i < 256; i++) fl[i] = 0;
+    for (i = 0; i < 704; i++) fc[i] = 0;
+    for (i = 0; i < 64; i++) fd[i] = 0;
+    while (pos + 4 <= end) {
+        long d = 0, ml, m3, d3, last = r[(rbi - 1) & 3];
+        int isd = 0, isd3 = 0, code, ic, kc, implicit;
+        if (fast && w->hashed < pos) w->hashed = pos;
+        ml = br_match(s, pos, end - pos, base, last, &d, &isd);
+        if (ml < 4) { pos += 1 + ((pos - anchor) >> (fast ? 6 : 9)); continue; }
+        while (lazy && ml < nice && pos + 5 <= end) {    /* a longer copy one byte on wins */
+            d3 = 0;
+            m3 = br_match(s, pos + 1, end - pos - 1, base, last, &d3, &isd3);
+            if (m3 <= ml + (d3 != last && d == last)) break;
+            pos++; ml = m3; d = d3; isd = isd3;
+            if (lazy < 2) break;
+        }
+        if (!isd) while (pos > anchor && base + pos - d > 0 && b[pos - 1] == b[pos - d - 1]) { pos--; ml++; }
+        c = &s->cmd[ncmd++];
+        c->ins = (unsigned)(pos - anchor);
+        c->copy = (unsigned)ml;
+        if (d == r[(rbi - 1) & 3]) code = 0;
+        else if (d == r[(rbi - 2) & 3]) code = 1;
+        else if (d == r[(rbi - 3) & 3]) code = 2;
+        else if (d == r[(rbi - 4) & 3]) code = 3;
+        else code = 16;
+        if (code) { r[rbi & 3] = (int)d; rbi++; }
+        ic = br_icode(c->ins); kc = br_ccode(c->copy);
+        implicit = !code && ic < 8 && kc < 16;
+        c->sym = (unsigned short)((implicit ? kc >> 3 : br_cells[ic >> 3][kc >> 3]) * 64 + ((ic & 7) << 3) + (kc & 7));
+        c->dn = 0; c->dx = 0;
+        if (implicit) c->dsym = 0xFFFF;
+        else if (code < 16) c->dsym = (unsigned short)code;
+        else {
+            unsigned long v = (unsigned long)d + 3;
+            int nb = br_hb(v) - 1, pre = (int)(v >> nb) & 1;
+            c->dsym = (unsigned short)(16 + 2 * (nb - 1) + pre);
+            c->dx = (unsigned)(v - ((2UL + (unsigned long)pre) << nb));
+            c->dn = nb;
+        }
+        if (!implicit) fd[c->dsym]++;
+        fc[c->sym]++;
+        bits += br_ins_extra[ic] + br_copy_extra[kc] + c->dn;
+        for (i = anchor; i < pos; i++) fl[b[i]]++;
+        pos += ml;
+        anchor = pos;
+        if (fast) { if (w->hashed < pos - 2) w->hashed = pos - 2; } else if (ml > 64 && w->hashed < pos - 32) w->hashed = pos - 32;
+    }
+    if (anchor < end) {
+        int ic;
+        c = &s->cmd[ncmd++];
+        c->ins = (unsigned)(end - anchor); c->copy = 0; c->dsym = 0xFFFF; c->dn = 0; c->dx = 0;
+        ic = br_icode(c->ins);
+        c->sym = (unsigned short)((ic < 8 ? 0 : ic < 16 ? 4 : 7) * 64 + ((ic & 7) << 3));
+        fc[c->sym]++;
+        bits += br_ins_extra[ic];
+        for (i = anchor; i < end; i++) fl[b[i]]++;
+    }
+    nib = len - 1 < 65536 ? 4 : len - 1 < (1L << 20) ? 5 : 6;
+    bw.op = s->tmp; bw.acc = s->acc; bw.cnt = s->nb;
+    br_w(&bw, 0, 1); br_w(&bw, (unsigned long)nib - 4, 2); br_w(&bw, (unsigned long)len - 1, nib * 4);
+    br_w(&bw, 0, 1);     /* not as it is */
+    br_w(&bw, 0, 13);    /* one kind of block each, no postfix, no direct codes, context mode 0, one tree of literals, one of distances */
+    br_put_code(&bw, fl, 256, 8, ll, lc);
+    br_put_code(&bw, fc, 704, 10, cl, cc);
+    br_put_code(&bw, fd, 64, 6, dl, dc);
+    for (i = 0; i < 256; i++) bits += (long)fl[i] * ll[i];
+    for (i = 0; i < 704; i++) bits += (long)fc[i] * cl[i];
+    for (i = 0; i < 64; i++) bits += (long)fd[i] * dl[i];
+    if ((bw.op - s->tmp) * 8 + bw.cnt + bits >= (len + 4) * 8) {    /* it does not help: the bytes as they are */
+        br_sbits(s, 0, 1, 0); br_sbits(s, (unsigned long)nib - 4, 2, 0); br_sbits(s, (unsigned long)len - 1, nib * 4, 0); br_sbits(s, 1, 1, 1);
+        br_out(s, b + w->at, len);
+    } else {
+        acc = bw.acc; cnt = bw.cnt; op = bw.op;
+        lp = b + w->at;
+        for (k = 0; k < ncmd; k++) {
+            int ic, kc;
+            unsigned n;
+            c = &s->cmd[k];
+            ic = br_icode(c->ins); kc = c->copy ? br_ccode(c->copy) : 0;
+            BW_ADD(cc[c->sym], cl[c->sym])
+            BW_ADD(c->ins - br_ins_base[ic], br_ins_extra[ic])
+            if (c->copy) BW_ADD(c->copy - br_copy_base[kc], br_copy_extra[kc])
+            for (n = c->ins; n; n--, lp++) BW_ADD(lc[*lp], ll[*lp])
+            lp += c->copy;
+            if (c->dsym != 0xFFFF) { BW_ADD(dc[c->dsym], dl[c->dsym]) BW_ADD(c->dx, c->dn) }
+        }
+        while (cnt >= 8) { *op++ = (unsigned char)acc; acc >>= 8; cnt -= 8; }
+        br_out(s, s->tmp, op - s->tmp);
+        s->acc = acc; s->nb = cnt;
+        for (i = 0; i < 4; i++) s->rb[i] = r[i];
+        s->rbi = rbi;
+    }
+    s->total += len;
+    w->at = end;
+}
+static void br_setup(br_enc *s, long known) {
+    int q = s->quality, hbits = br_levels[q][0];
+    if (known >= 0) { int need = 10; while (need < hbits && (1L << need) < known) need++; hbits = need; }
+    s->lazy = br_levels[q][2];
+    s->nice = br_levels[q][3];
+    s->bsize = 1L << 17;
+    lz_open(&s->w, 1L << s->lgwin, s->bsize, hbits, br_levels[q][1]);
+    if (s->ndbuf && !lz_prefix(&s->w, s->dbuf, s->ndbuf)) s->bad = 1;
+}
+static br_enc *br_enc_new(void) {
+    br_enc *s = (br_enc *)jx_alloc(sizeof *s);
+    s->tag = BR_TAG_E;
+    s->quality = 11; s->lgwin = 22;
+    s->rb[0] = 16; s->rb[1] = 15; s->rb[2] = 11; s->rb[3] = 4;
+    return s;
+}
+static void br_drain(br_enc *s, unsigned char *out, long cap, long *made) {
+    long k = s->npend - s->pendat;
+    if (k > cap - *made) k = cap - *made;
+    if (k > 0) { memcpy(out + *made, s->pend + s->pendat, (unsigned long)k); *made += k; s->pendat += k; }
+    if (s->pendat == s->npend) s->pendat = s->npend = 0;
+}
+/* OP: 0 more comes, 1 all so far goes out on a whole byte, 2 the stream ends, 3 the input is a note for the reader and no data.
+ * 1, or 0 for a failure; the work is done when room is left in OUT */
+static int br_encode(br_enc *s, const unsigned char *in, long n, long *used, unsigned char *out, long cap, long *made, int op) {
+    lz_win *w = &s->w;
+    long at = 0, k, wait;
+    *made = 0;
+    *used = 0;
+    if (s->bad) return 0;
+    br_drain(s, out, cap, made);
+    if (s->npend) return 1;
+    if (s->done) return n ? 0 : 1;
+    if (!w->keep) br_setup(s, op == 2 ? n : -1);
+    if (op == 3) {
+        int nbytes = n > 65536 ? 3 : n > 256 ? 2 : n ? 1 : 0;
+        if (n > (1L << 24)) return 0;
+        if (w->end > w->at) br_enc_block(s, w->end - w->at);
+        if (!s->started) br_start(s);
+        br_sbits(s, 6 | (unsigned long)nbytes << 4, 6, 0);
+        if (nbytes) br_sbits(s, (unsigned long)n - 1, nbytes * 8, 0);
+        br_sbits(s, 0, 0, 1);
+        if (n) br_out(s, in, n);
+        if (s->bad) return 0;
+        *used = n;
+        br_drain(s, out, cap, made);
+        return 1;
+    }
+    for (;;) {
+        k = n - at ? lz_put(w, in + at, n - at) : 0;
+        at += k;
+        wait = w->end - w->at;
+        while (wait >= s->bsize) { br_enc_block(s, s->bsize); wait -= s->bsize; }
+        if (s->bad || w->bad) { s->bad = 1; return 0; }
+        if (at == n) break;
+        if (s->npend > cap + (1L << 20)) break;    /* enough waits to be handed out */
+        if (!k && wait < s->bsize) { s->bad = 1; return 0; }
+    }
+    *used = at;
+    if (at == n && op) {
+        if (wait) br_enc_block(s, wait);
+        if (!s->started) br_start(s);
+        if (op == 2) { br_sbits(s, 3, 2, 1); s->done = 1; }
+        else if (s->nb) br_sbits(s, 6, 6, 1);
+        if (s->bad) return 0;
+    }
+    br_drain(s, out, cap, made);
+    return 1;
+}
+
 /* ---- for JavaScript ---- */
 
 static void *br_of(jv v, int tag) { int *p = JX_ISOBJ(v) ? (int *)JX_O(v)->aux : 0; return p && *p == tag ? p : 0; }
 static jv bn_handle(void *s) { jx_obj *o = jx_new(JC_OBJECT, jx_p_object); o->aux = s; return OBJ(o); }
 /* (encoder): a handle */
-static jv bn_open(jv self, int argc, jv *argv, jv newt) { return bn_handle(br_dec_new()); }
+static jv bn_open(jv self, int argc, jv *argv, jv newt) { return bn_handle(A(0) == JX_TRUE ? (void *)br_enc_new() : (void *)br_dec_new()); }
 /* (handle, bytes): whether the dictionary is taken */
 static jv bn_dict(jv self, int argc, jv *argv, jv newt) {
     br_dec *d = (br_dec *)br_of(A(0), BR_TAG_D);
+    br_enc *e = (br_enc *)br_of(A(0), BR_TAG_E);
     long n;
-    unsigned char *p = jb_bytes(A(1), &n);
-    if (d) {
-        if (!n) return JX_TRUE;
-        d->cd = (unsigned char *)br_mem(n);
-        if (!d->cd) return JX_FALSE;
-        memcpy(d->cd, p, (unsigned long)n);
-        d->ncd = n;
-        return JX_TRUE;
-    }
-    return JX_FALSE;
+    unsigned char *p = jb_bytes(A(1), &n), *q;
+    if (!d && !e) return JX_FALSE;
+    if (!n) return JX_TRUE;
+    if (e && e->w.keep) return JX_FALSE;
+    q = (unsigned char *)br_mem(n + 8);
+    if (!q) return JX_FALSE;
+    memcpy(q, p, (unsigned long)n);
+    if (d) { d->cd = q; d->ncd = n; } else { e->dbuf = q; e->ndbuf = n; }
+    return JX_TRUE;
 }
-/* (handle, key, value): whether there is such a parameter */
+/* (handle, key, value): whether the parameter is taken */
 static jv bn_param(jv self, int argc, jv *argv, jv newt) {
     br_dec *d = (br_dec *)br_of(A(0), BR_TAG_D);
+    br_enc *e = (br_enc *)br_of(A(0), BR_TAG_E);
     long key = LONG(1);
-    if (d) { if (key == 1) d->large = jx_dbl(A(2)) != 0; return jx_bool(key == 0 || key == 1); }
-    return JX_FALSE;
+    double v = jx_dbl(A(2));
+    if (d) { if (key == 1) d->large = v != 0; return jx_bool(key == 0 || key == 1); }
+    if (!e || key < 0 || key > 9 || e->w.keep) return JX_FALSE;
+    if (key == 1) e->quality = v > 11 ? 11 : v < 0 ? 0 : (int)v;
+    if (key == 2) e->lgwin = v > 24 ? 24 : v < 10 ? 10 : (int)v;
+    if (key == 4) { if (v != 0 && v != 1) return JX_FALSE; e->nolit = v != 0; }
+    if (key == 9 && v > 1073741824.0) return JX_FALSE;
+    return JX_TRUE;
 }
 /* (handle, operation, in, from, length, out, from, length, Float64Array): the state; room left and input left go to the array */
 static jv bn_step(jv self, int argc, jv *argv, jv newt) {
     br_dec *d = (br_dec *)br_of(A(0), BR_TAG_D);
+    br_enc *e = (br_enc *)br_of(A(0), BR_TAG_E);
     long ni = 0, no = 0, nr = 0, in = LONG(3), len = LONG(4), at = LONG(6), cap = LONG(7), used = 0, made = 0;
     unsigned char *pi = jb_bytes(A(2), &ni), *po = jb_bytes(A(5), &no);
     double *r = (double *)jb_bytes(A(8), &nr);
     int rc = BE_UNREACHABLE;
     if (!r || nr < 16 || in < 0 || len < 0 || in + len > ni || at < 0 || cap < 0 || at + cap > no) return jx_num(rc);
     if (d) rc = br_decode(d, pi + in, len, &used, po + at, cap, &made);
+    if (e) rc = br_encode(e, pi + in, len, &used, po + at, cap, &made, (int)LONG(1));
     r[0] = (double)(cap - made);
     r[1] = (double)(len - used);
     return jx_num(rc);
