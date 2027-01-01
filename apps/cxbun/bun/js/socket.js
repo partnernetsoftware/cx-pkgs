@@ -22,14 +22,15 @@ const calls = { data: "onData", drain: "onWritable", open: "onOpen", close: "onC
 const secure = () => N.secure ?? N.load("secure")(N, G);
 function handlers(s) {
   if (s === undefined || s === null || typeof s !== "object") throw bad("SocketOptions.socket is required");
-  const h = { type: s.binaryType ?? "buffer", live: 0, [CTX]: N.context() };
+  const h = { __proto__: null, type: s.binaryType ?? "buffer", live: 0, [CTX]: N.context() };
   for (const k of Object.keys(calls)) { const f = s[k]; if (f === undefined || f === null) continue; if (typeof f !== "function") throw bad("Expected \"" + calls[k] + "\" callback to be a function"); h[k] = f; }
   if (!h.data && !h.drain) throw bad("Expected at least \"data\" or \"drain\" callback");
   h.writeComplete = s.writeComplete;
   return h;
 }
 function options(o, server) {
-  const h = handlers(o.socket), r = { h, data: o.data, half: !!o.allowHalfOpen, only6: !!o.ipv6Only, shared: !!o.reusePort, paused: !!o.pauseOnConnect };
+  o = N.given(o);
+  const h = handlers(o.socket), r = { __proto__: null, h, data: o.data, half: !!o.allowHalfOpen, only6: !!o.ipv6Only, shared: !!o.reusePort, paused: !!o.pauseOnConnect };
   const given = o.secureContext ?? undefined;
   if (o.tls || given) { r.tls = secure().settings(o.tls === false ? true : o.tls, server, given); r.names = new Map(); }
   if (o.fd !== undefined && o.fd !== null) { r.fd = o.fd; r.host = o.hostname; return r; }
@@ -59,7 +60,7 @@ const view = (d, at, n, enc) => {
 const S = Symbol("state"), CTX = Symbol("context");
 N.under = Symbol("listener");
 class TCPSocket {
-  constructor() { N.define(this, S, { value: { id: 0, state: GONE, h: null, half: false, ref: true, counted: false, paused: false, got: null, eof: false, shut: false, ending: false, later: [], wants: false, sent: 0, read: 0, owner: undefined, timer: null, secs: 0, seen: {}, e: null, inbox: null, early: null, main: null, twin: null, pipe: null } }); N.define(this, "data", { value: undefined, writable: true, enumerable: true, configurable: true }); }
+  constructor() { N.define(this, S, { __proto__: null, value: { __proto__: null, id: 0, state: GONE, h: null, half: false, ref: true, counted: false, paused: false, got: null, eof: false, shut: false, ending: false, later: [], wants: false, sent: 0, read: 0, owner: undefined, timer: null, secs: 0, seen: {}, e: null, inbox: null, early: null, main: null, twin: null, pipe: null } }); N.define(this, "data", { value: undefined, writable: true, enumerable: true, configurable: true }); }
   get readyState() { const s = this[S]; return s.state === OPEN && s.shut ? SHUT : s.state; }
   get listener() { const s = this[S]; return s.adopted ? undefined : s.owner; }
   get fd() { const s = this[S]; return s.id ? X.fd(s.id) : -1; }
@@ -235,6 +236,8 @@ const send = (s, b) => {       // what the engine wrote
   const k = plain(s, b);
   if (k < 0) s.fail = k; else if (k < b.length) { s.later.push(b.subarray(k)); push(s); }
 };
+// what was written while the other side renegotiates
+N.unsent = o => { let n = 0; for (const b of o?.[S]?.e?.re?.held ?? []) n += b.length; return n; };
 const sealed = (s, b) => {     // how many of these bytes were taken
   if (!s.e.open || s.early.length || s.queued || s.later.length) return 0;
   let at = 0;
@@ -279,6 +282,7 @@ function attach(o, t, server, more) {
     if (h.alpnCallback) hooks.alpn = (name, list, go) => { const r = h.alpnCallback.call(o, o, name, Buffer.from(list)); go(r === false ? false : typeof r === "string" ? new Uint8Array(Buffer.from(r, "latin1")) : null); };
   } else {
     if (h.session) hooks.session = b => say("session", b);
+    hooks.room = () => say("room");
     hooks.resume = () => s.sess && T.saved(s.sess);
     if (!s.defer && (t.reject || t.who)) hooks.identity = c => misnamed(s, c);
   }
@@ -334,6 +338,7 @@ function deliver(o) {
       else if (k === "keylog") { if (run(o, "keylog", a) === null) { s.h = { ...s.h, keylog: undefined }; s.e.o.keylog = undefined; } }
       else if (k === "broke") { s.told = true; run(o, "error", a); if (s.state === OPEN) gone(o, undefined, 0); }
       else if (k === "fault") { run(o, "error", toError(a)); if (s.state === OPEN) soon_(() => { if (s.state === OPEN) gone(o, undefined, 0); }); }
+      else if (k === "room") run(o, "drain");
       else if (k === "lost") gone(o, fault(a, "read"), 0);
       else if (k === "end") { if (s.drains && !s.shut && !left(s)) { s.drains = s.wants = false; run(o, "drain"); } if (s.state === OPEN) ended(o); }
     }
@@ -456,7 +461,7 @@ function overStream(p, o, half) {
 
 // ---- a listener
 class Listener {
-  constructor(r) { N.define(this, S, { value: { ...r, open: new Set(), id: 0, ref: true, state: 0, counted: false } }); }
+  constructor(r) { N.define(this, S, { __proto__: null, value: { __proto__: null, ...r, open: new Set(), id: 0, ref: true, state: 0, counted: false } }); }
   get data() { return this[S].data; } set data(v) { this[S].data = v; }
   get fd() { const s = this[S]; return s.id ? X.fd(s.id) : -1; }
   getsockname(out) { const a = X.address(this[S].id, 0); if (typeof a === "number") return a; out.address = a[0]; out.family = family(a[1]); out.port = a[2]; return 0; }

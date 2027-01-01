@@ -564,7 +564,7 @@ class Heads {
 }
 // a line to the peer as Talk uses it
 const over = l => ({
-  left: () => { let n = 0; for (const b of l.queue) n += b.length; if (l.outer) for (const b of l.outer.queue) n += b.length; return n; }, open: () => !l.gone && !l.finished, put: b => l.send(b), fin: () => { l.finished = true; l.sock.shutdown(); }, resume: () => l.resume(),
+  left: () => { let n = 0; for (const b of l.queue) n += b.length; if (l.outer) for (const b of l.outer.queue) n += b.length; return n + (N.unsent?.(l.sock) ?? 0); }, open: () => !l.gone && !l.finished, put: b => l.send(b), fin: () => { l.finished = true; l.sock.shutdown(); }, resume: () => l.resume(),
   shut: () => { l.job = null; l.queue = []; l.drop(); l.sock?.close(); l.base?.close(); },
 });
 const C = () => N.client();

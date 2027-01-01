@@ -302,7 +302,7 @@ const data = url => {
 async function run(input, o) {
   if (input === U) throw coded("ERR_MISSING_ARGS", "The \"input\" argument must be specified");
   const from = input instanceof Request ? input : null;
-  o = o === null || typeof o !== "object" ? {} : o;
+  o = o === null || typeof o !== "object" ? {} : N.given(o);
   let url = from ? from.url : String(input instanceof URL ? input.href : typeof input === "object" && typeof input?.url === "string" ? input.url : input), u;
   if (!url) throw coded("ERR_INVALID_URL", "fetch() URL must not be a blank string.");
   try { u = new URL(url); } catch { throw coded("ERR_INVALID_URL", "fetch() URL is invalid"); }

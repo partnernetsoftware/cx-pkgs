@@ -370,7 +370,7 @@ const check = (o, old) => {
   return R;
 };
 class Inner {
-  constructor(o) { this.conns = new Set; this.asked = new WeakMap; this.pending = 0; this.hub = null; this.take(o); this.waits = null; }
+  constructor(o) { this.conns = new Set; this.asked = new WeakMap; this.pending = 0; this.hub = null; this.take(o = N.given(o)); this.waits = null; }
   take(o, old) { this.routes = check(o, old); this.o = { fetch: o.fetch ?? (old ? this.o.fetch : U), error: o.error ?? U }; if (o.websocket) { const W = N.wsPart(), w = W.settings(o.websocket); if (this.hub) this.hub.ws = w; else this.hub = new W.Hub(w, () => this.calm()); } }
   // whether the server and its connections keep the program running
   hold(on) { this.idles = !on; if (this.hub) this.hub.idle = !on; for (const x of [this.l, ...[...this.conns].map(c => c.sock), ...[...this.hub?.peers ?? []].map(p => p.sock)]) on ? x.ref() : x.unref(); }

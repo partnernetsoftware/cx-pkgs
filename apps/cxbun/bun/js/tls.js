@@ -255,6 +255,7 @@ class Engine {
     if (this.busy) return;
     this.busy = true;
     try { this.drive(() => { while (!this.dead && !this.waiting && !this.gotEnd && this.one()) { } }); } finally { this.busy = false; }
+    if (this.roomy) { this.roomy = false; if (!this.dead) this.o.room?.(); }    // after what came in with the end of the new handshake
   }
   one() {
     if (this.rawSize < 5) { if (!this.rd && !this.seen && this.rawSize) this.first(this.raw[0]); return false; }
@@ -332,7 +333,7 @@ class Engine {
   *next(...types) { const m = yield; if (!types.includes(m[0])) stop(10, "UNEXPECTED_MESSAGE"); return m; }
   newKeys(rd, wr) { if (rd && this.hs.length) stop(10, "UNEXPECTED_RECORD"); if (rd) this.rd = rd; if (wr) this.wr = wr; }
   finished(secret) { return hmac(this.suite.h, label(this.suite.h, secret, "finished", K.NONE, K.size(this.suite.h)), this.hash()); }
-  done() { if (this.re) { const r = this.re; this.re = null; this.gen = null; this.tr = []; this.ctx = r.ctx; for (const b of r.held) this.record(23, b); if (r.end) this.end(); return; } if (this.server && !this.peer) this.error = NOCERT; this.open = true; this.gen = null; this.tr = []; if (this.server) this.held = true; else this.flush(); this.o.secure(true, this.error); if (this.fresh && !this.reused) this.o.session?.(this.latest); }
+  done() { if (this.re) { const r = this.re; this.re = null; this.gen = null; this.tr = []; this.ctx = r.ctx; for (const b of r.held) this.record(23, b); if (r.end) this.end(); this.roomy = r.held.length > 0; return; } if (this.server && !this.peer) this.error = NOCERT; this.open = true; this.gen = null; this.tr = []; if (this.server) this.held = true; else this.flush(); this.o.secure(true, this.error); if (this.fresh && !this.reused) this.o.session?.(this.latest); }
   // what a server sends at the end of its handshake waits until the program has seen it
   release(drop) { if (!this.held) return; this.held = false; if (drop) { this.out = []; if (this.version === V13) this.wr.seq = this.mark; else this.sentEnd = true; } else this.flush(); }
 
