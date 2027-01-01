@@ -254,11 +254,10 @@ const coder = (name, K) => ({ [name]: class {
     const a = this.#check(flush, input, at, n, out, to, cap, false);
     this.#busy = true;
     later(() => {
-      let bad;
-      if (!this.#pending) bad = K.work(this.#st, ...a);
+      const bad = K.work(this.#st, ...a);    // also when a close waits: its error is still told
       this.#busy = false;
+      if (bad) { this.#error(bad); if (this.#pending) this.close(); return; }
       if (this.#pending) { this.close(); return; }
-      if (bad) { this.#error(bad); return; }
       this.#store();
       const old = N.context();
       N.context(this.#ctx);
@@ -358,11 +357,11 @@ const declared = d => {
 };
 const zerr = what => coded(Error, "ERR_ZSTD", "Decompression failed: " + what);
 const buf = (parts, total) => {
-  if (parts.length === 1 && parts[0].length === total) return G.Buffer.from(parts[0].buffer, parts[0].byteOffset, total);
-  const r = G.Buffer.allocUnsafe(total);
+  if (parts.length === 1 && parts[0].buffer.byteLength === total) return G.Buffer.from(parts[0].buffer, 0, total);    // as in Bun, the memory is the answer and no more
+  const r = new Uint8Array(total);
   let to = 0;
   for (const p of parts) { r.set(p, to); to += p.length; }
-  return r;
+  return G.Buffer.from(r.buffer, 0, total);
 };
 const zlevel = o => {
   if (o !== U && (o === null || typeof o !== "object")) throw coded(TE, "ERR_INVALID_ARG_TYPE", "ZstdCompressionOptions must be an object");
@@ -403,9 +402,11 @@ const zunpack = d => {
 };
 const soon = f => { const p = Promise.withResolvers(); later(() => { try { p.resolve(f()); } catch (e) { p.reject(e); } }); return p.promise; };
 const isData = v => { if (typeof v !== "string" && !(v instanceof String) && !view(v)) source(v); };
-bun.zstdCompressSync = (v, ...o) => { isData(v); const l = zlevel(o[0]); return zpack(source(v), l); };
+const gone = v => typeof v === "object" && !(v instanceof String) && (v.buffer ?? v).detached === true;    // the options may have taken the memory away: nothing is left to pack
+const taken = v => gone(v) ? new Uint8Array(0) : source(v);
+bun.zstdCompressSync = (v, ...o) => { isData(v); const l = zlevel(o[0]); return zpack(taken(v), l); };
 bun.zstdDecompressSync = v => zunpack(source(v));
-bun.zstdCompress = (v, ...o) => { isData(v); const l = zlevel(o[0]), d = source(v); return soon(() => zpack(d, l)); };
+bun.zstdCompress = (v, ...o) => { isData(v); const l = zlevel(o[0]), d = taken(v); return soon(() => zpack(d, l)); };
 bun.zstdDecompress = v => { const d = source(v); return soon(() => zunpack(d)); };
 for (const k of Object.keys(bun)) N.named(k, bun[k]);
 const crc32 = (data, value = 0) => {
