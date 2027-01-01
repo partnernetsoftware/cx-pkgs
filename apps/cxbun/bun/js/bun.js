@@ -5,6 +5,13 @@ const join = parts => { let n = 0; for (const p of parts) n += p.length; const r
 const utf8 = s => new U8(N.encode(s, 0)), textOf = b => { const s = N.decode(b, 0, 0, b.length); return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s; };
 const stored = N.stored = Symbol("stored");
 const partBytes = p => p instanceof Blob ? p[stored]() : typeof p !== "string" && (N.bufInfo(p, 0) !== undefined || N.viewInfo(p, 0) !== undefined) ? N.bytesOf(p) : utf8(String(p).toWellFormed());
+// a size in words, as Bun writes it
+N.human = n => {
+  if (n === 0) return "0 KB";
+  if (n < 512) return n + " bytes";
+  const m = Math.min(Math.floor(Math.floor(Math.log2(n)) / 9), 8), v = n / 1000 ** m;
+  return v.toFixed(Math.abs(v - Math.trunc(v)) <= 0.1 ? 1 : 2) + " " + " KMGTPEZY"[m] + "B";
+};
 class Blob {
   #b; #type;
   constructor(parts = [], o) { if (parts === null || typeof parts !== "object" || typeof parts[Symbol.iterator] !== "function" && N.viewInfo(parts, 0) === undefined && N.bufInfo(parts, 0) === undefined && !(parts instanceof Blob)) throw new TE("new Blob() expects an Array"); this.#b = Array.isArray(parts) || typeof parts[Symbol.iterator] === "function" && N.viewInfo(parts, 0) === undefined ? join([...parts].map(partBytes)) : partBytes(parts).slice(); const t = o?.type === undefined ? "" : String(o.type); this.#type = /[^\x20-\x7e]/.test(t) ? "" : t.toLowerCase(); }
@@ -12,8 +19,8 @@ class Blob {
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } return new Blob([this[stored]().slice(a, b)], { type: t }); }
-  stream(n) { const b = this[stored]().slice(); return new ReadableStream({ type: "bytes", pull(c) { if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
-  [Symbol.for("nodejs.util.inspect.custom")]() { const n = this.size; return "Blob (" + (n < 1000 ? n + " bytes" : (n / 1000).toFixed(2) + " KB") + ")" + (this.#type ? " {\n  type: " + JSON.stringify(this.#type) + "\n}" : ""); }
+  stream(n) { return new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
+  [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (this instanceof File) l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this instanceof File) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
 }
 N.hide(Blob.prototype);
 N.define(Blob.prototype, Symbol.toStringTag, { value: "Blob", configurable: true });

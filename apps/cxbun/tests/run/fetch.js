@@ -20,3 +20,22 @@ await T("b1", async () => { const b = new Blob(["hello"]); return [await b.strea
 await T("ut", async () => { const r = new Response(new ReadableStream({ start(c) { c.enqueue("a"); c.close(); } })); return r.text(); }); await T("ig", async () => { const r = new Response((async function* () { yield "a"; yield "b"; })()); return r.text(); });
 console.log(out.join("\n"));
 console.log(new Headers({ a: "b", c: "d" }), new Headers); console.log(new Response("hi")); console.log(new Response(null, { status: 404, headers: { a: "b" } })); console.log(new Request("http://a.com", { method: "POST", body: "x" })); const fd = new FormData; fd.append("a", "1"); console.log(fd);
+{ // where a redirect goes
+const T = (...a) => { try { const r = Response.redirect(...a); console.log(JSON.stringify(a), r.status, r.headers.get("location"), [...r.headers].length); } catch (e) { console.log(JSON.stringify(a), e.name, e.code, e.message); } };
+for (const s of [301, 302, 200, 400, 42, 0, 99, 1000, "307", "9999", "404", "", true, false, null, undefined, {}, { status: 200 }, { status: 99 }, { status: "308" }, { status: "x" }, { status: null }, { status: 404 }, { status: 700 }, 307.5, NaN, 1n, [], () => {}]) { try { JSON.stringify(s) } catch { } const r = (() => { try { return Response.redirect("http://x/", s).status; } catch (e) { return e.name + " " + e.code + " " + e.message; } })(); console.log(typeof s, String(s?.status ?? s), r); }
+T(); T("a b"); T("/é"); T("//x/a b"); T("mailto:a b"); T("x:y z"); T(new URL("http://b/é")); T(5); T(null); T("http://"); T("http://x/", { headers: { location: "q", a: "b" } }); T("/€"); T("\n"); T("HTTP://x"); T(" http://x/a "); T("data:,a b"); T({ toString() { return "http://k"; } });
+}
+{ // sizes, and bodies as they are printed
+for (const n of [1,999,1000,1005,1010,1020,1049,1050,1100,1500,9990,10000,10400,12345,99999,123456,999999,1e6,1234567,2e6,1500000]) console.log(n, Bun.inspect(new Response(new Uint8Array(n))).split("\n")[0], Bun.inspect(new Blob([new Uint8Array(n)])), Bun.inspect(new Response("x".repeat(n))).split("\n").at(-2));
+console.log(Bun.inspect(new Response(Bun.file(import.meta.path))).replace(/\(.*\)/g, "()").replace(/FileRef.*/, "FileRef")); console.log(Bun.inspect(new Response(new Blob(["abc"], { type: "text/plain" })))); console.log(Bun.inspect(new Response("abc"))); console.log(Bun.inspect(new Response(new Uint8Array(3))));
+}
+{ // a connection that ends while nobody reads
+const net = require("net"), { once } = require("events");
+const socks = []; const s = net.createServer(k => { socks.push(k); k.resume(); k.on("error", () => {}); k.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"); });
+s.listen(0, "127.0.0.1"); await once(s, "listening");
+const res = await fetch(`http://127.0.0.1:${s.address().port}/`);
+console.log(Bun.inspect(res).replace(/:\d{4,5}/, ""));
+const b = res.body; console.log(Bun.inspect(res).replace(/:\d{4,5}/, "")); for (const k of socks) k.end(); await Bun.sleep(100);
+console.log(Bun.inspect(res).replace(/:\d{4,5}/, "")); try { console.log(await b.getReader().read()); } catch (e) { console.log(e.name, e.code, e.message); } console.log(res.bodyUsed); s.close();
+const r2 = new Response(new ReadableStream({ start(c) { c.error(new Error("x")); } })); console.log(Bun.inspect(r2)); const r3 = new Response("abc"); r3.body; console.log(Bun.inspect(r3)); await r3.text(); console.log(Bun.inspect(r3));
+}

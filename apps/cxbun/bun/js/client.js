@@ -96,12 +96,12 @@ class Incoming {
     this.done = true;
     if (this.out) { this.out.close(); this.out.byobRequest?.respond(0); } else if (this.all) this.all.resolve(this.take()); else if (this.cell) { this.cell.b = this.take(); this.cell.lazy = U; }
   }
-  fail(e) { if (this.done || this.err) return; this.err = e; this.got = []; if (this.out) this.out.error(e); else this.all?.reject(e); }
+  fail(e) { if (this.done || this.err) return; this.err = e; this.got = []; if (this.out) { this.idle = !N.streamState(this.web).dist; this.out.error(e); } else this.all?.reject(e); }
   take() { const b = this.got.length === 1 ? this.got[0] : Buffer.concat(this.got); this.got = []; return b; }
   read() { if (this.err) return Promise.reject(this.err); this.all = Promise.withResolvers(); this.job.hold(false); return this.all.promise; }
   stream() {
     const me = this;
-    return new ReadableStream({ type: "bytes",
+    return this.web = new ReadableStream({ type: "bytes",
       start(c) { me.out = c; if (me.err) c.error(me.err); else { for (const d of me.got) c.enqueue(new Uint8Array(d)); me.got = []; } },
       pull() { me.job.hold(false); }, cancel() { me.done = true; me.job.leave(); } });
   }
@@ -282,7 +282,8 @@ const proxyFor = (o, u) => {
 };
 const TYPES = ["content-encoding", "content-language", "content-location", "content-type"], SECRET = ["authorization", "cookie", "host", "proxy-authorization"];
 const answer = (a, url, moved) => {
-  const x = a.none ? { b: null } : { lazy: a.body };
+  const x = a.none ? { b: null } : { lazy: a.body, from: a.body }, n = a.headers.get("content-length");
+  if (!a.none && n !== null) a.body.expected = +n;
   if (!a.none) { if (a.body.done) { x.b = a.body.take(); x.lazy = U; } else a.body.cell = x; }
   return Response[N.remade](x, { status: a.status, statusText: a.text, headers: a.headers }, { url, redirected: moved, type: "basic" });
 };
@@ -299,8 +300,8 @@ async function run(input, o) {
   let url = from ? from.url : String(input instanceof URL ? input.href : typeof input === "object" && typeof input?.url === "string" ? input.url : input), u;
   if (!url) throw coded("ERR_INVALID_URL", "fetch() URL must not be a blank string.");
   try { u = new URL(url); } catch { throw coded("ERR_INVALID_URL", "fetch() URL is invalid"); }
-  if (u.protocol === "data:") return data(url);
-  if (u.protocol === "file:") { const f = Bun.file(N.builtin("url").fileURLToPath(u)); if (!await f.exists()) throw O.assign(new TE("Failed to open file"), { code: "ENOENT", path: f.name }); return Response[N.remade]({ blob: f }, { status: 200, statusText: "", headers: { "content-type": f.type } }, { url, type: "basic" }); }
+  if (u.protocol === "data:") return data(u.href.replace(/#.*$/s, ""));
+  if (u.protocol === "file:") { const f = Bun.file(N.builtin("url").fileURLToPath(u)); if (!await f.exists()) throw O.assign(new TE("Failed to open file"), { code: "ENOENT", path: f.name }); return Response[N.remade]({ blob: f }, { status: 200, statusText: "", headers: { "content-type": f.type } }, { url: u.href.replace(/#.*$/s, ""), type: "basic" }); }
   if (u.protocol !== "http:" && u.protocol !== "https:") throw coded("ERR_INVALID_ARG_VALUE", "protocol must be http:, https: or s3:");
   const m = o.method === U ? from ? from.method : "GET" : String(o.method), up = m.toUpperCase();
   const r = { method: METHODS.has(up) ? up : m, headers: new Headers(o.headers ?? from?.headers ?? U), decode: o.decompress !== false, keep: o.keepalive !== false && !/close/i.test(new Headers(o.headers ?? from?.headers ?? U).get("connection") ?? ""), signal: o.signal ?? (from ? N.signalOf(from) : U) ?? null, unix: o.unix };

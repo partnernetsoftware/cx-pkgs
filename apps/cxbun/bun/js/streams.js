@@ -455,6 +455,7 @@ class TextEncoderStream { #t; constructor() { let high = ""; this.#t = new Trans
 class TextDecoderStream { #t; #d; constructor(l, o) { const d = this.#d = new TextDecoder(l, o); this.#t = new TransformStream({ transform(v, c) { const s = d.decode(v, { stream: true }); if (s) c.enqueue(s); }, flush(c) { const s = d.decode(); if (s) c.enqueue(s); } }); } get encoding() { return this.#d.encoding; } get fatal() { return this.#d.fatal; } get ignoreBOM() { return this.#d.ignoreBOM; } get readable() { return this.#t.readable; } get writable() { return this.#t.writable; } }
 const out = { ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, CountQueuingStrategy, ByteLengthQueuingStrategy, TextEncoderStream, TextDecoderStream };
 look(ReadableStream, (r, s) => ({ locked: s.locked, state: r.s, supportsBYOB: !!r.c.bytes })); look(WritableStream, (t, s) => ({ locked: s.locked, state: t.s }));
+for (const [k, f] of [["readable", r => r.s === "readable"], ["errored", r => r.s === "errored"], ["disturbed", r => !!r.dist]]) N.define(ReadableStream.prototype, Symbol.for("nodejs.stream." + k), { get() { return f(st(this, "ReadableStream")); }, configurable: true });
 N.define(WritableStream, "length", { value: 0, configurable: true });
 for (const k of O.keys(out)) { mark(out[k], k); N.shown.add(out[k]); }
 N.readAll = all;
