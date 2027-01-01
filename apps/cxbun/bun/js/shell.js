@@ -40,6 +40,8 @@ class FdOut {
     return rc;
   }
 }
+// a named pipe or a socket, which can be full
+const waits = fd => { const s = Y.stat(fd, true), k = typeof s === "number" ? 0 : s[2] & 61440; return k === 4096 || k === 49152; };
 class ArrOut {
   constructor(v) { this.b = N.bytesOf(v); this.i = 0; }
   push(b) { const n = Math.min(b.length, this.b.length - this.i); if (this.i >= this.b.length) return ENOSPC; this.b.set(b.subarray(0, n), this.i); this.i += n; return 0; }
@@ -358,7 +360,7 @@ async function cmd(it, env, n, io) {
       try { fd = fs.openSync(env.abs(target), f.stdin ? "r" : f.append ? "a" : "w", 0o666); } catch (e) { return await failing(io, "bun: " + words(e) + ": " + target); }
       shuts.push(fd);
       if (f.stdin) cin = { fd };
-      else { const to = new FdOut(fd, null, false, it); if (f.duplicate_out || f.stdout) out = to; if (f.duplicate_out || f.stderr) err = to; }
+      else { const to = new FdOut(fd, null, waits(fd), it); if (f.duplicate_out || f.stdout) out = to; if (f.duplicate_out || f.stderr) err = to; }
     } else if (n.redirect_file?.jsbuf) {
       const v = it.objs[n.redirect_file.jsbuf.idx], R = loaded("Response"), Q = loaded("Request");
       if (n.redirect_file.jsbuf.idx >= it.objs.length) throw new Error("Invalid JS object reference in shell");
@@ -385,11 +387,12 @@ async function cmd(it, env, n, io) {
       const rc = await run({ it, env, name: first, in: cin, out, err }, args.slice(1));
       return rc;
     }
-    return await spawn(it, env, [exe, ...args.slice(1)], cin, out, err);
+    // once the command has its own, the script holds no end of a file or a pipe
+    return await spawn(it, env, [exe, ...args.slice(1)], cin, out, err, () => { for (let i = shuts.length; i-- > 0;) if (typeof shuts[i] === "number") shut(shuts.splice(i, 1)[0]); });
   } finally { for (const x of shuts) if (typeof x === "function") { it.stops.delete(x); x(); } else shut(x); }
 }
 const wire = s => s instanceof FdOut && !s.cap ? s.fd : s instanceof Discard ? C.NUL : C.PIPE;
-async function spawn(it, env, argv, cin, out, err) {
+async function spawn(it, env, argv, cin, out, err, started) {
   const e = {};
   for (const [k, v] of env.exp) if (!env.local.has(k)) e[k] = v;
   for (const [k, v] of env.local) e[k] = v;
@@ -407,6 +410,7 @@ async function spawn(it, env, argv, cin, out, err) {
     }
   }
   if (both) { shut(both[1]); c.out = both[0]; }
+  started();
   it.live.add(c.pid);
   alive++;
   let code = 0, gone = false;
