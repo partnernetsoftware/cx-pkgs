@@ -134,6 +134,9 @@ N.paths = (from, name) => {
 N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = f => { const s = P.stat(f, true); return typeof s !== "number" && (s[2] & 61440) === 32768 && (win || P.access(f, 1) === 0); }; if (c === "") return null; const cwd = o.cwd ?? process.cwd(); if (c.includes("/")) { const f = P.path(0, 5, cwd, c); return ok(f) ? f : null; } for (const d of String(o.PATH ?? process.env.PATH ?? "").split(win ? ";" : ":")) { if (d === "") continue; const f = P.path(win ? 1 : 0, 4, P.path(win ? 1 : 0, 5, cwd, d), c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; } return null; };
 // the code of -e and -p names the modules without asking for them
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
+let shell;
+N.shellPart = () => shell ??= N.load("shell")(N, G);
+N.shellFile = file => { N.shellPart().runFile(N.readText(file), process.argv.slice(1)).then(code => { process.exitCode = code; }, e => { console.error("error: " + (e?.message ?? e)); process.exitCode = 1; }); };
 let more, jar;
 N.cookies = () => jar ??= N.load("cookie")(N, G);
 N.extra = () => more ??= N.load("extra")(N, G);

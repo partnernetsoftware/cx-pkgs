@@ -1,0 +1,649 @@
+// Bun.$: the shell. The text is read by the port of Bun's lexer and parser (bun/shell.cx); what runs the tree is here,
+// after Bun's src/runtime/shell (interpreter.rs, states/*.rs, builtin/*.rs) and src/js/builtins/shell.ts.
+// A command that is not built in is another process: its pipes to its neighbours are pipes of the system, and what the
+// script answers with is read from a pipe while the loop turns.
+const Y = N.sys, native = N.bun, TE = TypeError, fs = N.builtin("fs"), path = N.builtin("path"), { Buffer } = N.builtin("buffer");
+const C = (N.builtin("child_process"), N.child), win = process.platform === "win32";
+const EAGAIN = Math.abs(Y.errno("EAGAIN")), EPIPE = Math.abs(Y.errno("EPIPE")), ENOSPC = Math.abs(Y.errno("ENOSPC"));
+// what the tools of the system say of an error, as Bun's coreutils_error_map has it
+const WORDS = { ENOENT: "No such file or directory", EACCES: "Permission denied", EISDIR: "Is a directory", ENOTDIR: "Not a directory", EEXIST: "File exists", ENOTEMPTY: "Directory not empty", EPERM: "Operation not permitted", EINVAL: "Invalid argument", ENAMETOOLONG: "File name too long", EBUSY: "Device or resource busy", EXDEV: "Invalid cross-device link", ELOOP: "Too many levels of symbolic links", EMFILE: "Too many open files", ENFILE: "Too many open files in system", ENOSPC: "No space left on device", EROFS: "Read-only file system", EPIPE: "Broken pipe", EBADF: "Bad file descriptor", EIO: "Input/output error", ETXTBSY: "Text file busy", EFBIG: "File too large", EMLINK: "Too many links", ENXIO: "No such device or address", ENODEV: "No such device", EAGAIN: "Resource temporarily unavailable", ENOMEM: "Cannot allocate memory", EFAULT: "Bad address", EINTR: "Interrupted system call", E2BIG: "Argument list too long", ENOEXEC: "Exec format error", ECHILD: "No child processes", ESPIPE: "Illegal seek", EDQUOT: "Disk quota exceeded", ENOTSUP: "Operation not supported", EOPNOTSUPP: "Operation not supported", ENOSYS: "Function not implemented", EOVERFLOW: "Value too large for defined data type", ERANGE: "Numerical result out of range", EDOM: "Numerical argument out of domain", ESRCH: "No such process" };
+const words = e => WORDS[e?.code] ?? (e?.code !== undefined ? "unknown error " + (e.errno ?? e.code) : String(e?.message ?? e));
+const sysErr = (code, call, p) => { const e = new Error(WORDS[code] ?? code); e.code = code; e.errno = -Math.abs(Y.errno(code)); e.syscall = call; if (p !== undefined) e.path = p; return e; };
+const enc = s => Buffer.from(s, "utf8");
+const pause = ms => new Promise(ok => setTimeout(ok, ms));
+const isBytes = v => v !== null && typeof v === "object" && (N.bufInfo(v, 0) !== undefined || N.viewInfo(v, 0) !== undefined);
+const loaded = k => { const d = Object.getOwnPropertyDescriptor(G, k); return d && !d.get ? d.value : undefined; };
+const shut = fd => { if (fd >= 0) Y.close(fd); };
+
+// ---- where the output goes. write() is for a command that runs here and waits for room in a pipe; push() is for what was
+// read from a child.
+class Mem {
+  constructor(list) { this.l = list; }
+  push(b) { if (b.length) this.l.push(b); }
+  write(b) { this.push(b); return 0; }
+}
+class FdOut {
+  constructor(fd, cap, pipe, it) { this.fd = fd; this.cap = cap; this.pipe = pipe; this.it = it; }
+  push(b) { if (this.cap && b.length) this.cap.push(b); let at = 0; while (at < b.length) { const k = Y.write(this.fd, b, at, b.length - at, -1); if (k < 0) return -k; at += k; } return 0; }
+  async write(b) {
+    if (!this.pipe) return this.push(b);
+    let at = 0, rc = 0;
+    Y.nonblock(this.fd, 1);
+    while (at < b.length) {
+      const k = Y.write(this.fd, b, at, Math.min(b.length - at, 65536), -1);
+      if (k === -EAGAIN) { Y.nonblock(this.fd, 0); await pause(1); if (this.it.failed || this.shut) return EPIPE; Y.nonblock(this.fd, 1); continue; }
+      if (k < 0) { rc = -k; break; }
+      at += k;
+    }
+    Y.nonblock(this.fd, 0);
+    return rc;
+  }
+}
+class ArrOut {
+  constructor(v) { this.b = N.bytesOf(v); this.i = 0; }
+  push(b) { const n = Math.min(b.length, this.b.length - this.i); if (this.i >= this.b.length) return ENOSPC; this.b.set(b.subarray(0, n), this.i); this.i += n; return 0; }
+  write(b) { return this.push(b); }
+}
+class Discard { push() { return 0; } write() { return 0; } }
+
+// ---- the variables and the directory of a script, or of a part of it that has its own
+class Env {
+  constructor(p) { this.shell = new Map(p?.shell); this.exp = new Map(p?.exp); this.local = new Map(); this.cwd = p?.cwd; this.prev = p?.prev; this.out = []; this.err = []; }
+  get(k) { return this.shell.get(k) ?? this.exp.get(k); }
+  home() { return this.get(win ? "USERPROFILE" : "HOME") ?? ""; }
+  abs(p) { return path.resolve(this.cwd, p); }
+  chdir(to, init) {
+    let d = to;
+    if (!path.isAbsolute(to)) { d = path.join(this.cwd, to); while (d.length > 1 && (d.endsWith("/") || win && d.endsWith("\\"))) d = d.slice(0, -1); }
+    if (enc(d).length >= 4096) throw sysErr("ENAMETOOLONG", "chdir");
+    let s;
+    try { s = fs.statSync(d); } catch (e) { throw sysErr(e.code ?? "ENOENT", "open", d); }
+    if (!s.isDirectory()) throw sysErr("ENOTDIR", "open", d);
+    if (!win && Y.access(d, 1) !== 0) throw sysErr("EACCES", "open", d);
+    this.prev = this.cwd; this.cwd = d;
+    if (!init) this.export("OLDPWD", this.prev);
+    this.export("PWD", d);
+  }
+  assign(k, v, local) { if (local) this.local.set(k, v); else if (this.exp.has(k)) this.exp.set(k, v); else this.shell.set(k, v); }
+  export(k, v) { const own = this.shell.get(k); this.shell.delete(k); v ??= own; if (v !== undefined) this.exp.set(k, v); else if (!this.exp.has(k)) this.exp.set(k, ""); }
+}
+
+// ---- the text of a script from a template and its values
+const KEYWORD = new Set(["if", "else", "elif", "then", "fi"]);
+const nulError = (what, s) => N.coded(TE, "ERR_INVALID_ARG_VALUE", "The shell " + what + " must be a string without null bytes. Received " + JSON.stringify(s));
+const parseScript = (raw, args) => { const b = build(raw, args); return parseText(b.src, b.strs, b.objs); };
+function build(raw, args) {
+  let src = "";
+  const strs = [], objs = [];
+  const text = (s, esc) => {
+    if (s.includes("\0")) throw nulError("argument", s);
+    if (!s.isWellFormed()) throw new Error("Shell script string contains invalid UTF-16");
+    if (esc && (native.escape(s) !== s || KEYWORD.has(s) || /\$[A-Za-z0-9_]*$/.test(src))) { src += "\b__bunstr_" + strs.length + "\b"; strs.push(s); } else src += s;
+  };
+  const obj = v => { src += "\b__bun_" + objs.length + "\b"; objs.push(v); };
+  const value = (v, depth) => {
+    if (typeof v === "string") return text(v, true);
+    if (v === null || typeof v !== "object" && typeof v !== "function") return text(`${v}`, true);
+    if (isBytes(v)) return obj(v);
+    if (v instanceof Blob) { const w = v.where_?.(); return typeof w === "string" ? text(w, true) : obj(v); }
+    let K = loaded("ReadableStream");
+    if (K && v instanceof K) throw new Error("ReadableStream is not supported as a shell redirect yet. Wrap it in a Response, e.g. `< ${new Response(stream)}`, or use Bun.spawn({ stdin: stream })");
+    K = loaded("Response");
+    if (K && v instanceof K) return obj(v);
+    if (Array.isArray(v)) {
+      if (depth >= 100) throw new Error("Shell script template arrays cannot be nested more than 100 levels deep");
+      for (let i = 0; i < v.length; i++) { value(v[i], depth + 1); if (i < v.length - 1) src += " "; }
+      return;
+    }
+    const r = Object.hasOwn(v, "raw") ? v.raw : undefined;
+    if (r) return text(`${r}`, false);
+    if (typeof v.toString === "function" && v.toString !== Object.prototype.toString) return text(`${v}`, true);
+    throw new Error("Invalid JS object used in shell: " + Object.prototype.toString.call(v) + ", you might need to call `.toString()` on it");
+  };
+  const n = raw.length;
+  for (let i = 0; i < n; i++) {
+    text(`${raw[i]}`, false);
+    if (i < n - 1) { if (i >= args.length) throw new Error("Shell script template has fewer values than placeholders"); value(args[i], 0); }
+  }
+  return { src, strs, objs };
+}
+function parseText(src, strs, objs) {
+  const r = native.shell(src, strs, objs.length, 0);
+  if (r[0]) throw new Error(r[1]);
+  return new Parsed(JSON.parse(r[1]), objs);
+}
+class Parsed {
+  constructor(ast, objs) { this.ast = ast; this.objs = objs; this.cwd = undefined; this.env = undefined; this.quiet = false; }
+  setCwd(c) { c = `${c}`; if (c.includes("\0")) throw nulError("cwd", c); this.cwd = c; }
+  setQuiet(q) { this.quiet = !!q; }
+  setEnv(e) {
+    if (e === null || typeof e !== "object" && typeof e !== "function") throw N.coded(TE, "ERR_INVALID_ARG_TYPE", "env must be an object");
+    const m = new Map();
+    for (const k of Object.keys(e)) { const v = e[k]; if (v === undefined) continue; const s = `${v}`; if (k.includes("\0")) throw nulError("env key", k); if (s.includes("\0")) throw nulError("env value", s); m.set(k, s); }
+    this.env = m;
+  }
+}
+
+// ---- words
+const lower = s => s.charAt(0).toLowerCase() + s.slice(1);
+const isSep = c => c === "/" || win && c === "\\";
+// the pattern for the directory walk: only what the script wrote as a pattern is one
+const neutral = (s, meta) => {
+  let p = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (meta.has(i)) { p += c; continue; }
+    if ("*?[]{},".includes(c)) p += "[" + c + "]";
+    else if (c === "(" && p !== "" && "?*+@!".includes(p[p.length - 1])) p += "[(]";
+    else if (c === "!") p += p === "" || isSep(p[p.length - 1]) ? "{!}" : "!";
+    else if (c === "\\" && !win) p += "[\\\\]";
+    else p += c;
+  }
+  return p;
+};
+const argvN = (it, n) => {
+  if (it.argv) return n === 0 ? it.argv[0] : n < it.argv.length ? it.argv[n] : "";
+  return n === 0 ? process.execPath : n === 1 ? N.main ?? "" : process.argv[n] ?? "";
+};
+// one word of the script to the words it stands for: {words, qe, code} or {err: the message} or {fail: true}
+async function expand(it, env, word, assign) {
+  const atoms = word.simple ? [word.simple] : word.compound.atoms, lead = !word.simple && atoms[0]?.tilde !== undefined;
+  const meta = new Set();
+  let list = [], total = 0, cur = "", qe = false, code = 0;
+  const push = s => { if (total === 0) list = [s]; else list.push(s); total += s.length; };
+  const mark = t => { for (let i = 0; i < t.length; i++) meta.add(cur.length + i); cur += t; };
+  for (let i = lead ? 1 : 0; i < atoms.length; i++) {
+    const a = atoms[i];
+    if (a.Text !== undefined) cur += a.Text;
+    else if (a.Var !== undefined) cur += env.get(a.Var) ?? "";
+    else if (a.VarArgv !== undefined) cur += argvN(it, a.VarArgv);
+    else if (a.quoted_empty) qe = true;
+    else if (a.asterisk) mark("*");
+    else if (a.double_asterisk) mark("**");
+    else if (a.brace_begin) mark("{");
+    else if (a.brace_end) mark("}");
+    else if (a.comma) mark(",");
+    else if (a.tilde) cur += env.home();
+    else if (a.cmd_subst) {
+      const sub = new Env(env), quoted = a.cmd_subst.quoted;
+      const rc = await script(it, sub, a.cmd_subst.script, { in: it.io.in, out: new Mem(sub.out), err: it.io.err instanceof Mem ? new Mem(sub.err) : it.io.err });
+      if (it.failed) return { fail: true };
+      let b = Buffer.concat(sub.out);
+      const nul = b.includes(0);
+      if (nul) b = b.filter(x => x !== 0);
+      let s = Buffer.from(b.buffer, b.byteOffset, b.length).toString();
+      if (rc !== 0 && word.simple) code = rc;
+      if (quoted || assign) { cur += s.replace(/[ \n\r\t]+$/, ""); if (nul && quoted) qe = true; }
+      else {
+        if (s.endsWith("\n")) s = s.slice(0, -1);
+        s = s.replaceAll("\n", " ").replace(/^[ \n\r\t]+/, "").replace(/[ \n\r\t]+$/, "");
+        if (s !== "") { const parts = s.split(/ +/); for (let k = 0; k < parts.length - 1; k++) { cur += parts[k]; push(cur); cur = ""; meta.clear(); } cur += parts[parts.length - 1]; }
+      }
+    }
+  }
+  if (lead) {
+    const home = env.home(), was = cur.length;
+    if (cur !== "" && isSep(cur[0])) cur = home + cur; else if (cur !== "") cur = "~" + cur; else if (qe) cur = home;
+    const by = cur.length - was;
+    if (by) { const old = [...meta]; meta.clear(); for (const o of old) meta.add(o + by); }
+  }
+  const brace = !word.simple && word.compound.brace_expansion_hint, glob = word.simple ? !!(word.simple.asterisk || word.simple.double_asterisk) : word.compound.glob_hint;
+  if (brace) {
+    let esc = "", many;
+    for (let i = 0; i < cur.length; i++) esc += (!meta.has(i) && "{},\\".includes(cur[i]) ? "\\" : "") + cur[i];
+    try { many = native.braces(esc, 0); } catch (e) { return { err: "bun: " + lower(e.message) }; }
+    if (many.length === 1 && many[0] === esc) many = [cur];
+    for (const s of many) push(s);
+    if (!glob) return { words: list, qe, code };
+  }
+  if (glob) {
+    const r = native.walk(neutral(cur, meta), env.cwd, 0);
+    let bad;
+    if (typeof r[0] === "number") { const e = N.sysError(-r[0], r[2], r[1]); if (e.code !== "ENOENT" && e.code !== "ENOTDIR") bad = "bun: " + words(e) + ": " + (r[1] ?? ""); r.length = 0; }
+    if (!r.length) {
+      if (assign) { push(cur); return { words: list, qe, code }; }
+      return { err: bad ?? "bun: no matches found: " + cur };
+    }
+    for (const s of r) push(s);
+    return { words: list, qe, code };
+  }
+  push(cur);
+  return { words: list, qe, code };
+}
+
+// ---- the tree
+const put = (sink, s) => sink.write(enc(s));
+async function script(it, env, n, io) { let code = 0; for (const s of n.stmts) { if (it.failed) return 1; code = await stmt(it, env, s, io); } return code; }
+async function stmt(it, env, s, io) { let code = 0; for (const e of s.exprs) { if (it.failed) return 1; code = await expr(it, env, e, io); } return code; }
+async function stmts(it, env, l, io) { let code = 0; for (const s of l) code = await stmt(it, env, s, io); return code; }
+async function expr(it, env, e, io) {
+  if (e.cmd) return cmd(it, env, e.cmd, io);
+  if (e.assign) return assigns(it, env, e.assign, false);
+  if (e.binary) {
+    // a chain leans to the left and can be long: down in a loop
+    const up = [];
+    let n = e;
+    while (n.binary) { up.push(n.binary); n = n.binary.left; }
+    let code = await expr(it, env, n, io);
+    for (let i = up.length - 1; i >= 0; i--) { if (it.failed) return 1; if (up[i].op === "And" ? code === 0 : code !== 0) code = await expr(it, env, up[i].right, io); }
+    return code;
+  }
+  if (e.pipeline) return pipeline(it, env, e.pipeline, io);
+  if (e.subshell) return script(it, new Env(env), e.subshell.script, io);
+  if (e.if) return cond(it, env, e.if, io);
+  if (e.condexpr) return test(it, env, e.condexpr, io);
+  return 0;
+}
+async function assigns(it, env, list, local) {
+  for (const a of list) { const x = await expand(it, env, a.value, true); if (x.err || x.fail) return 1; env.assign(a.label, x.words.join(" "), local); }
+  return 0;
+}
+async function cond(it, env, n, io) {
+  let c = await stmts(it, env, n.cond, io);
+  if (c === 0) return stmts(it, env, n.then, io);
+  const el = n.else_parts;
+  if (el.length === 0) return 0;
+  if (el.length === 1) return stmts(it, env, el[0], io);
+  for (let i = 0; ;) {
+    c = await stmts(it, env, el[i], io);
+    if (c === 0) return stmts(it, env, el[i + 1], io);
+    i += 2;
+    if (i >= el.length) return 0;
+    if (i === el.length - 1) return stmts(it, env, el[i], io);
+  }
+}
+async function test(it, env, n, io) {
+  const a = [];
+  for (const w of n.args) { const x = await expand(it, env, w, false); if (x.fail) return 1; if (x.err) { await put(io.err, x.err + "\n"); return 1; } a.push(x.words.join("")); }
+  const kind = k => { if (!a[0]) return 1; try { return (fs.statSync(env.abs(a[0])).mode & 61440) === k ? 0 : 1; } catch { return 1; } };
+  switch (n.op) {
+    case "-c": return kind(8192);
+    case "-d": return kind(16384);
+    case "-f": return kind(32768);
+    case "-z": return a[0] ? 1 : 0;
+    case "-n": return a[0] ? 0 : 1;
+    case "==": return a.length === 0 || a.length >= 2 && a[0] === a[1] ? 0 : 1;
+    case "!=": return a.length >= 2 && a[0] !== a[1] ? 0 : 1;
+  }
+  return 1;
+}
+async function pipeline(it, env, n, io) {
+  const items = n.items.filter(x => !x.assigns), last = items.length - 1, pipes = [];
+  if (!items.length) return 0;
+  for (let i = 0; i < last; i++) {
+    const p = Y.pipe();
+    if (typeof p === "number") { for (const q of pipes) { shut(q[0]); shut(q[1]); } await put(io.err, "bun: " + words(N.sysError(-p, "pipe")) + "\n"); return 1; }
+    pipes.push(p);
+  }
+  const runs = items.map(async (x, i) => {
+    const out = i < last ? new FdOut(pipes[i][1], null, true, it) : io.out;
+    try { return await expr(it, new Env(env), x, { in: i > 0 ? { fd: pipes[i - 1][0] } : io.in, out, err: io.err }); }
+    catch (e) { it.fail(e); return 1; }
+    finally { if (i < last) { out.shut = true; shut(pipes[i][1]); } if (i > 0) shut(pipes[i - 1][0]); }
+  });
+  const codes = await Promise.all(runs);
+  return items.length >= 2 ? codes[last] : 0;
+}
+
+// ---- one command
+const isExport = w => w.simple?.Text === "export";
+const isAssignWord = w => { const f = w.simple ?? w.compound.atoms[0]; return f?.Text !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(f.Text); };
+const failing = async (io, s) => { await put(io.err, s); return 1; };
+async function cmd(it, env, n, io) {
+  env.local.clear();
+  if (n.assigns.length && await assigns(it, env, n.assigns, true) !== 0) return 1;
+  let target, code;
+  if (n.redirect_file?.atom) {
+    const x = await expand(it, env, n.redirect_file.atom, false);
+    if (x.fail) return 1;
+    if (x.err) return failing(io, x.err + "\n");
+    target = x.words.length <= 1 ? x.words[0] ?? "" : "";
+  }
+  const args = [], all = n.name_and_args;
+  for (let i = 0; i < all.length; i++) {
+    const x = await expand(it, env, all[i], i > 0 && isExport(all[0]) && isAssignWord(all[i]));
+    if (x.fail) return 1;
+    if (x.err) return failing(io, x.err + "\n");
+    if (i === 0 && all.length === 1 && all[0].simple?.cmd_subst) code = x.code;
+    if (x.words.length <= 1) { if (x.words.length && x.words[0] !== "" || x.qe) args.push(x.words[0] ?? ""); } else args.push(...x.words);
+  }
+  if (it.failed) return 1;
+  const first = args[0] ?? "";
+  if (first === "") return code ?? 0;
+  const run = Object.hasOwn(builtins, first) ? builtins[first] : undefined;
+  let exe;
+  if (!run) {
+    exe = N.which(first, { PATH: env.local.get("PATH") ?? env.exp.get("PATH") ?? process.env.PATH ?? "", cwd: env.cwd });
+    if (exe === null && (first === "bun" || first === "bun-debug")) exe = process.execPath;
+    if (exe === null) return failing(io, "bun: command not found: " + first + "\n");
+  }
+  // where it reads and writes
+  const f = n.redirect, shuts = [];
+  let cin = io.in, out = io.out, err = io.err;
+  try {
+    if (n.redirect_file?.atom) {
+      if (target === "") return await failing(io, "bun: ambiguous redirect: at `" + (run ? first : exe) + "`\n");
+      let fd;
+      try { fd = fs.openSync(env.abs(target), f.stdin ? "r" : f.append ? "a" : "w", 0o666); } catch (e) { return await failing(io, "bun: " + words(e) + ": " + target); }
+      shuts.push(fd);
+      if (f.stdin) cin = { fd };
+      else { const to = new FdOut(fd, null, false, it); if (f.duplicate_out || f.stdout) out = to; if (f.duplicate_out || f.stderr) err = to; }
+    } else if (n.redirect_file?.jsbuf) {
+      const v = it.objs[n.redirect_file.jsbuf.idx], R = loaded("Response"), Q = loaded("Request");
+      if (n.redirect_file.jsbuf.idx >= it.objs.length) throw new Error("Invalid JS object reference in shell");
+      if (isBytes(v)) {
+        if (f.stdin) cin = { bytes: N.bytesOf(v) };
+        if (f.duplicate_out || f.stdout) out = new ArrOut(v);
+        if (f.duplicate_out || f.stderr) err = new ArrOut(v);
+      } else if (v instanceof Blob || R && v instanceof R || Q && v instanceof Q) {
+        const w = v instanceof Blob ? v.where_?.() : undefined;
+        if ((f.stdout || f.stderr || f.duplicate_out) && w === undefined) throw new Error("Cannot redirect stdout/stderr to an immutable blob. Expected a file");
+        if (f.stdin) {
+          if (typeof w === "number") cin = { fd: w };
+          else { try { cin = { bytes: v instanceof Blob ? v[N.stored]() : new Uint8Array(await v.arrayBuffer()) }; } catch (e) { if (e?.code === undefined || e.path === undefined) throw e; return await failing(io, "bun: " + words(e) + ": " + e.path); } }
+        } else { const to = typeof w === "number" ? new FdOut(w, null, false, it) : new Discard(); if (f.stdout) out = to; else if (f.stderr) err = to; }
+      } else throw new Error("Unknown JS value used in shell: " + String(v));
+    } else if (f.duplicate_out) { if (f.stdout) err = out; else if (f.stderr) out = err; }
+    if (run) {
+      const rc = await run({ it, env, name: first, in: cin, out, err }, args.slice(1));
+      return rc;
+    }
+    return await spawn(it, env, [exe, ...args.slice(1)], cin, out, err);
+  } finally { for (const fd of shuts) shut(fd); }
+}
+const wire = s => s instanceof FdOut && !s.cap ? s.fd : s instanceof Discard ? C.NUL : C.PIPE;
+async function spawn(it, env, argv, cin, out, err) {
+  const e = {};
+  for (const [k, v] of env.exp) if (!env.local.has(k)) e[k] = v;
+  for (const [k, v] of env.local) e[k] = v;
+  let i = C.INHERIT, feed, o = wire(out), r = wire(err), both;
+  if (cin) { if (cin.fd !== undefined) i = cin.fd; else if (!cin.bytes.length) i = C.NUL; else { i = C.PIPE; feed = cin.bytes; } }
+  if (o === C.PIPE && err === out) { both = Y.pipe(); if (typeof both === "number") return failing({ err }, "bun: " + words(N.sysError(-both, "pipe")) + "\n"); o = r = both[1]; }
+  let c;
+  try { c = C.launch({ argv, env: e, cwd: env.cwd, io: [i, o, r] }); } catch (x) { if (both) { shut(both[0]); shut(both[1]); } if (x?.errno === undefined) throw x; return failing({ err }, "bun: " + words(x) + ": " + argv[0] + "\n"); }
+  if (both) { shut(both[1]); c.out = both[0]; }
+  it.live.add(c.pid);
+  if (c.in >= 0) (async () => {
+    let at = 0;
+    Y.nonblock(c.in, 1);
+    while (at < feed.length && !it.failed) { const k = Y.write(c.in, feed, at, Math.min(feed.length - at, 65536), -1); if (k === -EAGAIN) { await pause(1); continue; } if (k < 0) break; at += k; }
+    shut(c.in);
+  })();
+  let code = 0;
+  await new Promise(ok => {
+    let left = 1 + (c.out >= 0) + (c.err >= 0);
+    const one = () => { if (--left === 0) ok(); };
+    C.follow(c, (k, b) => { if (b === null) one(); else (k === 1 ? out : err).push(b); }, (cd, sig) => { code = cd ?? 128 + N.sigNo(sig); it.live.delete(c.pid); one(); });
+  });
+  return code;
+}
+
+// ---- the commands that run here. (what it was called with and where it writes, its arguments): the exit code
+const WRITE_CODE = new Set(["echo", "which", "cat", "rm"]);
+const finish = async (c, sink, s, code) => { const rc = await sink.write(typeof s === "string" ? enc(s) : s); return rc && sink instanceof FdOut ? WRITE_CODE.has(c.name) ? rc : 1 : code; };
+const fail = (c, s) => finish(c, c.err, c.name + ": " + s, 1);
+const badFlag = (c, flag, unsupported) => fail(c, (unsupported ? "unsupported option, please open a GitHub issue" : "illegal option") + " -- " + flag + "\n");
+const ESCAPES = { "\\": 92, a: 7, b: 8, e: 27, E: 27, f: 12, n: 10, r: 13, t: 9, v: 11 };
+const builtins = {
+  true: async () => 0,
+  false: async () => 1,
+  pwd: (c, a) => a.length ? fail(c, "too many arguments\n") : finish(c, c.out, c.env.cwd + "\n", 0),
+  exit(c, a) {
+    if (!a.length) return 0;
+    if (a.length > 1) return fail(c, "too many arguments\n");
+    return /^\d+$/.test(a[0]) && a[0].length < 20 ? Number(BigInt(a[0]) % 256n) : fail(c, "numeric argument required\n");
+  },
+  basename(c, a) {
+    if (!a.length) return finish(c, c.err, "usage: basename string\n", 1);
+    return finish(c, c.out, a.map(p => (path.basename(p) || (p.replace(/[\/\\]+$/, "") || p)) + "\n").join(""), 0);
+  },
+  dirname(c, a) {
+    if (!a.length) return finish(c, c.err, "usage: dirname string\n", 1);
+    return finish(c, c.out, a.map(p => (path.dirname(p) || ".") + "\n").join(""), 0);
+  },
+  cd(c, a) {
+    let dir;
+    if (a.length > 1) return fail(c, "too many arguments\n");
+    try {
+      if (!a.length) { dir = c.env.home(); if (dir === "") return fail(c, "HOME not set\n"); c.env.chdir(dir); }
+      else if (a[0] === "-") { dir = c.env.prev; c.env.chdir(dir); dir = c.env.prev; }
+      else { dir = a[0]; c.env.chdir(dir); }
+    } catch (e) {
+      if (e.code === "ENOTDIR" || e.code === "ENOENT") return fail(c, "not a directory: " + dir + "\n");
+      if (e.code === "ENAMETOOLONG") return fail(c, "file name too long\n");
+      return fail(c, words(e) + ": " + dir + "\n");
+    }
+    return 0;
+  },
+  echo(c, a) {
+    let nl = true, esc = false, at = 0;
+    for (; at < a.length && /^-[neE]+$/.test(a[at]); at++) for (const ch of a[at].slice(1)) { if (ch === "n") nl = false; else esc = ch === "e"; }
+    const parts = [], n = a.length;
+    for (let i = at; i < n; i++) {
+      const s = a[i];
+      if (i > at) parts.push(enc(" "));
+      if (esc) {
+        const b = enc(s), o = [];
+        let stop = false;
+        for (let k = 0; k < b.length; k++) {
+          if (b[k] !== 92 || k + 1 >= b.length) { o.push(b[k]); continue; }
+          const ch = String.fromCharCode(b[++k]);
+          if (ch === "c") { stop = true; break; }
+          if (Object.hasOwn(ESCAPES, ch)) o.push(ESCAPES[ch]);
+          else if (ch === "0") { let v = 0, d = 0; while (d < 3 && k + 1 < b.length && b[k + 1] >= 48 && b[k + 1] <= 55) { v = v * 8 + b[++k] - 48 & 255; d++; } o.push(v); }
+          else if (ch === "x" && k + 1 < b.length && /[\da-fA-F]/.test(String.fromCharCode(b[k + 1]))) { let h = ""; while (h.length < 2 && k + 1 < b.length && /[\da-fA-F]/.test(String.fromCharCode(b[k + 1]))) h += String.fromCharCode(b[++k]); o.push(parseInt(h, 16)); }
+          else o.push(92, b[k]);
+        }
+        parts.push(Buffer.from(o));
+        if (stop) { nl = false; break; }
+      } else if (i === n - 1) { if (s.endsWith("\n")) nl = false; parts.push(enc(s === "" ? s : s[0] + s.slice(1).replace(/\n+$/, "\n"))); }
+      else parts.push(enc(s));
+    }
+    if (nl) parts.push(enc("\n"));
+    return finish(c, c.out, Buffer.concat(parts), 0);
+  },
+  export(c, a) {
+    if (!a.length) return finish(c, c.out, [...c.env.exp].sort((x, y) => Buffer.compare(enc(x[0]), enc(y[0]))).map(([k, v]) => k + "=" + v + "\n").join(""), 0);
+    for (const s of a) { if (s === "") continue; const eq = s.indexOf("="); if (eq >= 0) c.env.export(s.slice(0, eq), s.slice(eq + 1)); else c.env.export(s, c.env.local.get(s)); }
+    return 0;
+  },
+  async which(c, a) {
+    if (!a.length) return finish(c, c.out, "\n", 1);
+    const fd = c.out instanceof FdOut, PATH = c.env.exp.get("PATH") ?? "";
+    let missing = false, all = "";
+    for (const s of a) {
+      const p = N.which(s, { PATH, cwd: c.env.cwd });
+      const line = p !== null ? p + "\n" : (fd ? "" : "which: ") + s + " not found\n";
+      if (p === null) missing = true;
+      if (fd) { const rc = await c.out.write(enc(line)); if (rc) return rc; } else all += line;
+    }
+    if (!fd) await c.out.write(enc(all));
+    return missing ? 1 : 0;
+  },
+  seq(c, a) {
+    let sep = "\n", term = "", at = 0;
+    for (; at < a.length; at++) {
+      const s = a[at];
+      if (s === "-s" || s === "--separator") { if (at + 1 >= a.length) return fail(c, "option requires an argument -- s\n"); sep = a[++at]; }
+      else if (s === "-t" || s === "--terminator") { if (at + 1 >= a.length) return fail(c, "option requires an argument -- t\n"); term = a[++at]; }
+      else if (s.startsWith("-s")) sep = s.slice(2);
+      else if (s.startsWith("-t")) term = s.slice(2);
+      else if (s !== "-w" && s !== "--fixed-width") break;
+    }
+    const rest = a.slice(at), v = [0, 0, 0];
+    if (!rest.length) return finish(c, c.err, "usage: seq [-w] [-f format] [-s string] [-t string] [first [incr]] last\n", 1);
+    for (let i = 0; i < 3 && i < rest.length; i++) { const x = /^[+-]?(\d+\.?\d*([eE][+-]?\d+)?|\.\d+([eE][+-]?\d+)?)$/.test(rest[i]) ? Math.fround(Number(rest[i])) : NaN; if (!Number.isFinite(x)) return fail(c, "invalid argument\n"); v[i] = x; }
+    let start, incr, end;
+    if (rest.length === 1) { start = 1; end = v[0]; incr = start > end ? -1 : 1; } else if (rest.length === 2) { start = v[0]; end = v[1]; incr = start > end ? -1 : 1; } else [start, incr, end] = v;
+    if (incr === 0) return fail(c, "zero increment\n");
+    if (start > end && incr > 0) return fail(c, "needs negative decrement\n");
+    if (start < end && incr < 0) return fail(c, "needs positive increment\n");
+    const o = [];
+    for (let x = start; incr > 0 ? x <= end : x >= end;) { o.push(f32(x), sep); const y = Math.fround(x + incr); if (y === x) break; x = y; }
+    o.push(term);
+    return finish(c, c.out, o.join(""), 0);
+  },
+  async yes(c, a) {
+    const line = enc(a.length ? a.join(" ") + "\n" : "y\n"), chunk = Buffer.concat(Array(Math.max(1, Math.floor(8192 / line.length))).fill(line));
+    for (let n = 0; ; n++) {
+      if (c.it.failed) return 1;
+      const rc = await c.out.write(chunk);
+      if (rc) return c.out instanceof FdOut ? 1 : fail(c, N.sysError(rc, "write").code + "\n");
+      if (!(c.out instanceof FdOut && c.out.pipe) && n % 4 === 3 || n % 64 === 63) await pause(0);
+    }
+  },
+};
+// a number as Rust prints an f32: the shortest text that reads back to it
+const f32 = x => { if (Number.isInteger(x) && Math.abs(x) < 1e16) return String(x); for (let p = 1; p < 10; p++) { const s = x.toPrecision(p); if (Math.fround(Number(s)) === x) return String(Number(s)); } return String(x); };
+
+// ---- a script from start to end
+function start(parsed, resolve, reject, argv) {
+  const root = new Env();
+  const it = { failed: false, live: new Set(), objs: parsed.objs, argv, io: null, fail(e) { if (it.failed) return; it.failed = true; for (const pid of it.live) Y.kill(pid, 9); reject(e); } };
+  if (parsed.env) root.exp = new Map(parsed.env); else for (const k of Object.keys(process.env)) root.exp.set(k, String(process.env[k]));
+  root.cwd = root.prev = process.cwd();
+  if (parsed.cwd !== undefined) root.chdir(parsed.cwd, true);
+  it.io = { in: null, out: parsed.quiet ? new Mem(root.out) : new FdOut(1, root.out, false, it), err: parsed.quiet ? new Mem(root.err) : new FdOut(2, root.err, false, it) };
+  script(it, root, parsed.ast, it.io).then(code => { if (!it.failed) resolve(code, Buffer.concat(root.out), Buffer.concat(root.err)); }, e => it.fail(e));
+}
+
+// ---- what a program sees: Bun's src/js/builtins/shell.ts
+function lazyBufferToHumanReadableString() { return this.toString(); }
+class ShellError extends Error {
+  #output = undefined;
+  info; exitCode; stdout; stderr;
+  constructor() { super(""); }
+  initialize(output, code) {
+    this.message = `Failed with exit code ${code}`;
+    this.#output = output;
+    this.name = "ShellError";
+    Object.defineProperty(this, "info", { value: { exitCode: code, stderr: output.stderr, stdout: output.stdout }, writable: true, enumerable: false, configurable: true });
+    this.info.stdout.toJSON = lazyBufferToHumanReadableString;
+    this.info.stderr.toJSON = lazyBufferToHumanReadableString;
+    this.stdout = output.stdout;
+    this.stderr = output.stderr;
+    this.exitCode = code;
+  }
+  text(encoding) { return this.#output.text(encoding); }
+  json() { return this.#output.json(); }
+  arrayBuffer() { return this.#output.arrayBuffer(); }
+  bytes() { return this.#output.bytes(); }
+  blob() { return this.#output.blob(); }
+}
+class ShellOutput {
+  stdout; stderr; exitCode;
+  constructor(stdout, stderr, exitCode) { this.stdout = stdout; this.stderr = stderr; this.exitCode = exitCode; }
+  text(encoding) { return this.stdout.toString(encoding); }
+  json() { return JSON.parse(this.stdout.toString()); }
+  arrayBuffer() { return this.stdout.buffer; }
+  bytes() { return new Uint8Array(this.arrayBuffer()); }
+  blob() { return new Blob([this.stdout]); }
+}
+let defaultEnv = process.env || {}, defaultCwd;
+const originalDefaultEnv = defaultEnv;
+class ShellPromise extends Promise {
+  #args = undefined; #hasRun = false; #throws = true; #resolve; #reject;
+  constructor(args, throws) {
+    let potentialError = new ShellError(), resolve, reject;
+    super((res, rej) => {
+      resolve = (code, stdout, stderr) => {
+        const out = new ShellOutput(stdout, stderr, code);
+        if (this.#throws && code !== 0) { potentialError.initialize(out, code); rej(potentialError); } else { potentialError = undefined; res(out); }
+      };
+      reject = error => { potentialError = undefined; rej(error); };
+    });
+    this.#throws = throws;
+    this.#args = args;
+    this.#hasRun = false;
+    this.#resolve = resolve;
+    this.#reject = reject;
+  }
+  cwd(newCwd) {
+    this.#throwIfRunning();
+    if (typeof newCwd === "undefined" || newCwd === "." || newCwd === "" || newCwd === "./") newCwd = defaultCwd ?? process.cwd();
+    this.#args.setCwd(newCwd);
+    return this;
+  }
+  env(newEnv) {
+    this.#throwIfRunning();
+    if (typeof newEnv === "undefined") newEnv = defaultEnv;
+    this.#args.setEnv(newEnv);
+    return this;
+  }
+  #run() {
+    if (!this.#hasRun) {
+      this.#hasRun = true;
+      try { const a = this.#args; this.#args = undefined; start(a, this.#resolve, this.#reject); } catch (e) { this.#args = undefined; this.#reject(e); }
+    }
+  }
+  #quiet(isQuiet = true) { this.#throwIfRunning(); this.#args.setQuiet(isQuiet); return this; }
+  quiet(isQuiet) { return this.#quiet(isQuiet ?? true); }
+  nothrow() { this.#throws = false; return this; }
+  throws(doThrow) { this.#throws = !!doThrow; return this; }
+  async text(encoding) { const { stdout } = await this.#quiet(true); return stdout.toString(encoding); }
+  async json() { const { stdout } = await this.#quiet(true); return JSON.parse(stdout.toString()); }
+  async *lines() { const { stdout } = await this.#quiet(true); if (win) yield* stdout.toString().split(/\r?\n/); else yield* stdout.toString().split("\n"); }
+  async arrayBuffer() { const { stdout } = await this.#quiet(true); return stdout.buffer; }
+  async bytes() { return this.arrayBuffer().then(x => new Uint8Array(x)); }
+  async blob() { const { stdout } = await this.#quiet(true); return new Blob([stdout]); }
+  #throwIfRunning() { if (this.#hasRun) throw new Error("Shell is already running"); }
+  run() { this.#run(); return this; }
+  then(onfulfilled, onrejected) { this.#run(); return super.then(onfulfilled, onrejected); }
+  static get [Symbol.species]() { return Promise; }
+}
+const cwdSymbol = Symbol("cwd"), envSymbol = Symbol("env"), throwsSymbol = Symbol("throws");
+class ShellPrototype {
+  env(newEnv) {
+    if (typeof newEnv === "undefined" || newEnv === originalDefaultEnv) this[envSymbol] = originalDefaultEnv;
+    else if (newEnv) this[envSymbol] = Object.assign({}, newEnv);
+    else throw new TE("env must be an object or undefined");
+    return this;
+  }
+  cwd(newCwd) {
+    if (typeof newCwd === "undefined" || typeof newCwd === "string") { if (newCwd === "." || newCwd === "" || newCwd === "./") newCwd = defaultCwd ?? process.cwd(); this[cwdSymbol] = newCwd; }
+    else throw new TE("cwd must be a string or undefined");
+    return this;
+  }
+  nothrow() { this[throwsSymbol] = false; return this; }
+  throws(doThrow) { this[throwsSymbol] = !!doThrow; return this; }
+}
+const template = (first, rest, self) => {
+  if (first?.raw === undefined) throw new Error("Please use '$' as a tagged template function: $`cmd arg1 arg2`");
+  const parsed = parseScript(first.raw, rest), cwd = self[cwdSymbol], env = self[envSymbol];
+  if (cwd) parsed.setCwd(cwd);
+  if (env) parsed.setEnv(env);
+  return new ShellPromise(parsed, self[throwsSymbol]);
+};
+const BunShell = function BunShell(first, ...rest) { return template(first, rest, BunShell); };
+function Shell() {
+  if (!new.target) throw new TE("Class constructor Shell cannot be invoked without 'new'");
+  const Shell = function Shell(first, ...rest) { return template(first, rest, Shell); };
+  const prototype = new.target.prototype;
+  Object.setPrototypeOf(Shell, prototype !== null && (typeof prototype === "object" || typeof prototype === "function") ? prototype : ShellPrototype.prototype);
+  Object.defineProperty(Shell, "name", { value: "Shell", configurable: true, enumerable: true });
+  Shell[cwdSymbol] = defaultCwd;
+  Shell[envSymbol] = defaultEnv;
+  Shell[throwsSymbol] = true;
+  return Shell;
+}
+Shell.prototype = ShellPrototype.prototype;
+Object.setPrototypeOf(Shell, ShellPrototype);
+Object.setPrototypeOf(BunShell, ShellPrototype.prototype);
+BunShell[cwdSymbol] = defaultCwd;
+BunShell[envSymbol] = defaultEnv;
+BunShell[throwsSymbol] = true;
+const text1 = (v, name) => { if (typeof v !== "string" && !(v instanceof String)) throw new TE(name + ": expected a string"); return String(v); };
+Object.defineProperties(BunShell, {
+  Shell: { value: Shell, enumerable: true }, ShellPromise: { value: ShellPromise, enumerable: true }, ShellError: { value: ShellError, enumerable: true },
+  braces: { value: N.named("braces", function (s, o) { s = text1(s, "braces"); return native.braces(s, o?.tokenize ? 1 : o?.parse ? 2 : 0); }), enumerable: true, writable: true, configurable: true },
+  escape: { value: N.named("escape", function (s) { return native.escape(text1(s, "escape")); }), enumerable: true, writable: true, configurable: true },
+});
+// `bun run FILE.sh`: the text of a file as a script; the exit code
+const runFile = (text, argv) => new Promise((ok, bad) => { const p = parseText(text, [], []); start(p, code => ok(code), bad, argv); });
+const lexOrParse = (raw, args, tokens) => {
+  // the template as Bun.$ reads it, then the tokens or the tree as JSON
+  const b = build(raw, args), r = native.shell(b.src, b.strs, b.objs.length, tokens);
+  if (r[0]) throw new Error(r[1]);
+  return r[1];
+};
+return { $: BunShell, runFile, internals: { lex: (a, ...b) => lexOrParse(a.raw, b, 1), parse: (a, ...b) => lexOrParse(a.raw, b, 0), builtinDisabled: name => !win && (name === "cat" || name === "cp") } };
