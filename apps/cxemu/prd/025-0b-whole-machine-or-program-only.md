@@ -53,6 +53,14 @@ The state column is not a pass rate. It says that programs of this kind run at a
 osx/x86_64 on x86_64 Linux passes 305 of 526 checks, osx/arm64 on the software CPU 255 of 526; most of the rest is not
 wired up yet. There are no counts yet for `cx-windows` and `cx-linux`.
 
+**Speed (owner, 2027-01-01).** Both tools exist mainly to cut the time we wait in the queue of GitHub's runners.
+
+1. Use the acceleration of the host wherever there is one. Without it, use the software CPU.
+2. First make a program or system run correctly. Being slow is no reason to leave a combination out.
+3. Then make it faster step by step, down to the level of the machine code that the software CPU runs.
+4. A constant factor is acceptable, for example less than 2 times the real system. A combination above that stays in
+   use, and its measured factor is written down as work to do.
+
 **Which one to take.**
 
 | The question | Take |
