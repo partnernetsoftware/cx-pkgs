@@ -66,12 +66,45 @@ const atEndOfNew = (e, s) => {
   // the mark under the line moves with it
   return s.replace(new RegExp("(\\n" + line + " \\| [^\\n]*\\n)( *)\\^"), (all, a, b) => a + b + " ".repeat(end - col) + "^");
 };
+// the first line for a value that is no Error: "error: 42", "error", "Name: message"
+const plainHead = e => {
+  if (e === null || typeof e !== "object" && typeof e !== "function") return "error: " + (typeof e === "symbol" ? e.description ?? "" : String(e));
+  let name = "", msg = "";
+  try { const n = e.name, m = e.message; if (typeof n === "string") name = n; if (typeof m === "string") msg = m; } catch {}
+  return name !== "" ? name + ": " + msg : msg !== "" ? "error: " + msg : "error";
+};
+const isPlain = e => { try { return e === null || typeof e !== "object" && typeof e !== "function" || N.cls(e) !== 3 && !(e instanceof G.Error) && typeof e.stack !== "string" && !isThenable(e); } catch { return false; } };
+// an object or array literal that is thrown is marked at its closing bracket
+const endOfLiteral = at => at.replace(/^(\s*at (?:[^\n]*\()?)(\/[^\n]*?|[A-Za-z]:[^\n]*?):(\d+):(\d+)/, (all, a, file, line, col) => {
+  const t = N.readText(file), l = t === undefined ? undefined : t.split("\n")[line - 1];
+  if (l === undefined) return all;
+  let i = col - 1, deep = 0;
+  if (l[i] !== "{" && l[i] !== "[") return all;
+  for (; i < l.length; i++) {
+    const c = l[i];
+    if (c === "\"" || c === "'" || c === "`") { const q = c; for (i++; i < l.length && l[i] !== q; i++) if (l[i] === "\\") i++; if (i >= l.length) return all; }
+    else if (c === "{" || c === "[" || c === "(") deep++;
+    else if ((c === "}" || c === "]" || c === ")") && --deep === 0) return a + file + ":" + line + ":" + (i + 1);
+  }
+  return all;
+});
 T.showError = (e, thrown) => {
   let s;
+  thrown = thrown && T.sync;    // given to done() or the reason of a rejection: shown where it was made
+  if (isPlain(e)) {
+    let at = T.sync ? N.thrownAt(e) : undefined;
+    if (typeof at === "string" && at.includes("\n    at ")) {
+      if (e !== null && typeof e === "object") at = endOfLiteral(at);
+      if (!N.frame) N.inspect(0);    // the part that shows the lines of the source
+      return N.frame({ stack: "Error" + at }) + plainHead(e) + "\n" + at.split("\n").filter(l => l.trim() !== "").map(l => "      " + l.trim()).join("\n") + "\n";
+    }
+    try { s = typeof e === "string" ? e : N.inspect(e, { colors: T.colors }); } catch { s = ""; }
+    return plainHead(e) + "\n" + s + "\n";
+  }
   try { s = N.inspect(e, { raw: true, colors: T.colors }); } catch (x) { try { s = "error: " + String(x); } catch { s = "error: an error that throws when it is printed"; } }
   s = (N.cls(e) === 3 || /^\s*(\d+ \| |error: |\w*Error: )/.test(s) || s.startsWith("\x1b") ? "" : "error: ") + s;
   // a value without a stack of its own is shown at the `throw` that threw it
-  const at = N.thrownAt(e);
+  const at = T.sync ? N.thrownAt(e) : undefined;    // T.sync: thrown, not rejected
   if (typeof at === "string" && at.includes("\n    at ") && !s.includes("\n      at ")) s = N.frame({ stack: "Error" + at }) + s + "\n" + at.split("\n").filter(l => l.trim() !== "").map(l => "      " + l.trim()).join("\n");
   else if (thrown) s = atEndOfNew(e, s);
   return s + "\n";
@@ -82,7 +115,7 @@ T.beforePrint = () => { T.flushOut(); if (T.lastDot) { raw("\n"); T.lastDot = fa
 T.gha = () => { const v = env().GITHUB_ACTIONS; return (v === "true" || v === "1") && !T.opt.agent; };
 const ghData = s => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 const ghProp = s => ghData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
-const stackOf = e => { let st = ""; try { if (e !== null && (typeof e === "object" || typeof e === "function") && typeof e.stack === "string") st = e.stack; } catch {} return st !== "" && st.includes("\n    at ") ? st : N.thrownAt(e) ?? st; };
+const stackOf = e => { let st = ""; try { if (e !== null && (typeof e === "object" || typeof e === "function") && typeof e.stack === "string") st = e.stack; } catch {} return st !== "" && st.includes("\n    at ") ? st : T.sync ? N.thrownAt(e) ?? st : st; };
 T.annotate = (e, thrown) => {
   if (!T.gha()) return;
   let name = "", msg = "";
@@ -110,7 +143,7 @@ T.annotate = (e, thrown) => {
   for (const f of frames) { if (f.loc === "" && f.fn === "") continue; o += f.fn !== "" ? "%0A      at " + ghData(f.fn) + " (" + ghData(f.loc) + ")" : "%0A      at " + ghData(f.loc); }
   raw(o + "\n");
 };
-const printError = T.printError = e => { T.beforePrint(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e, true)); T.annotate(e, true); };
+const printError = T.printError = e => { T.beforePrint(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e, true)); T.annotate(e, T.sync); };
 const elapsed = ms => ms > 0.01 ? (T.colors ? " \x1b[0m\x1b[2m[" + (ms > 1000 ? "\x1b[0m\x1b[33m" : "") + ms.toFixed(2) + "ms" + "\x1b[0m\x1b[2m]\x1b[0m" : " [" + ms.toFixed(2) + "ms]") : "";
 T.elapsed = elapsed;
 
@@ -122,7 +155,7 @@ const preload = newHooks();
 T.preloading = false;
 const newFile = path => ({ path, root: newScope("", null, { mode: "normal" }), active: null, phase: "collection", queue: [], waiting: [], groups: null, hasOnly: false, live: new Set() });
 // a file that imports "vitest" has the globals of Vitest, and so has what it loads
-const namesVitest = path => { let t; try { t = N.readText(path); } catch {} return typeof t === "string" && /(?:\bfrom|\bimport|\brequire\s*\()\s*["']vitest["']/.test(t); };
+const namesVitest = path => { let t; try { t = N.readText(path); } catch {} return typeof t === "string" && (t.includes("\"vitest\"") || t.includes("'vitest'")) && /(?:\bfrom|\bimport|\brequire\s*\()\s*["']vitest["']/.test(t); };    // the name in quotes is looked for first: the pattern alone takes seconds on megabytes
 T.begin = path => { F = newFile(path); F.active = F.root; if (T.opt.only) F.root.only = 2; T.file = path; const v = T.opt.globals === "vitest" || namesVitest(path); if (v || X !== null) T.ctx().begin(F, v); return F; };
 T.fileOf = () => F;
 
@@ -134,12 +167,14 @@ const markHas = scope => { for (let q = scope; q && !q.has; q = q.parent) q.has 
 
 const phaseError = what => {
   if (!N.testing) return new Error("Cannot use " + what + " outside of the test runner. Run \"bun test\" to run tests.");
-  if (T.preloading && !F) return new Error("Cannot use " + what + " during preload.");
+  if (T.preloading && (!F || F.phase === "done")) return new Error("Cannot use " + what + " during preload.");
   if (!F || F.phase === "done") return new Error("Cannot call " + what + "() after the test run has completed");
   if (F.phase === "execution") return new Error("Cannot call " + what + "() inside a test. Call it inside describe() instead.");
   return null;
 };
-const inCI = () => { const c = env().CI; return c !== undefined && c !== "false" && c !== "0" && c !== ""; };
+// asked once, from the environment the process started with: a preload that writes process.env.CI changes nothing
+let ciKnown;
+const inCI = () => { if (ciKnown === undefined) { const c = env().CI; ciKnown = c !== undefined && c !== "false" && c !== "0" && c !== ""; } return ciKnown; };
 T.inCI = inCI;
 
 const nameOf = (v, sig) => {
@@ -207,7 +242,7 @@ const putTest = (cfg, n, fn, o, mode) => {
   };
   if (e.mode === "skip" || e.mode === "todo" && !T.opt.todo) e.fn = fn = undefined;    // a callback that never runs is not kept, and the hooks around it do not run
   if (fn) e.done = fn.length > (cfg.args ? cfg.args.length : 0) && !cfg.vitest;
-  if (T.opt.filter && !T.opt.filter.test(fullName(n ?? "", scope, " "))) { e.fn = undefined; e.label = true; }
+  if (T.opt.filter && modeOf("normal", scope) === "normal" && !T.opt.filter.test(fullName(n ?? "", scope, " "))) { e.fn = undefined; e.label = true; }    // a test of describe.skip or describe.todo is told as that, whatever its name
   if (e.fn) markHas(scope);
   if (only) markOnly(scope);
   scope.entries.push(e);
@@ -215,7 +250,7 @@ const putTest = (cfg, n, fn, o, mode) => {
 };
 
 // `%s` and `$name` in the name of a row
-const line1 = v => N.cls(v) === 3 ? "[" + v.name + ": " + v.message + "]" : N.inspect(v, { depth: 32, compact: true });
+const line1 = v => { if (N.cls(v) === 3) return "[" + v.name + ": " + v.message + "]"; N.domDepth = 0; try { return N.inspect(v, { depth: 32, compact: true }); } finally { N.domDepth = -1; } };    // a DOM node is markup, as in the message of a matcher
 const num = n => Object.is(n, -0) ? "-0" : String(n);
 const str = v => {
   if (typeof v === "string") return v;
@@ -307,7 +342,10 @@ cond("concurrentIf", (c, y) => y ? { ...c, concurrent: true } : c);
 cond("serialIf", (c, y) => y ? { ...c, concurrent: false } : c);
 const rowsOf = (table, rest, sig) => {
   if (Array.isArray(table) && table.raw && Array.isArray(table.raw)) {    // a template: a | b | expected \n ${1} | ${2} | ${3}
-    const heads = table.join("").split("|").map(s => s.trim()).filter(s => s !== "");
+    // the headings are the first line before the first value; without a value for each in every row the table is refused
+    // (no heading at all made this loop run for ever)
+    const line = String(table[0]).trim().split(/[\r\n]/)[0], heads = line.split("|").map(s => s.trim());
+    if (rest.length === 0 || rest.length % heads.length !== 0) throw new Error("Expected a value for each of the " + heads.length + " headings \"" + line + "\" in every row of the table, received " + rest.length + " values");
     const rows = [];
     for (let i = 0; i + heads.length <= rest.length; i += heads.length) { const o = {}; heads.forEach((h, k) => { o[h] = rest[i + k]; }); rows.push(o); }
     return rows;
@@ -315,11 +353,13 @@ const rowsOf = (table, rest, sig) => {
   if (table === null || typeof table !== "object" || typeof table[Symbol.iterator] !== "function" && typeof table.length !== "number") throw new Error("Expected array, got " + (typeof table === "string" ? table : N.inspect(table)));
   return Array.isArray(table) ? table : Array.from(table);
 };
+// what test.each(table) returns takes no second table: test.each(a).for(b) throws
+const noRows = (sig, f) => { for (const k of ["each", "for"]) N.define(f, k, { value() { throw new Error("Cannot " + k + " on " + sig + "()"); }, writable: true, configurable: true }); return f; };
 const eachOf = spread => function (table, ...rest) {
   const c = this[CFG], sig = show(c) + (spread ? ".each" : ".for");
   if (c.vitest || !spread) return T.ctx().rows(c, show(c), spread, table, rest);    // .for() is Vitest's in every flavour
   const rows = rowsOf(table, rest, sig);
-  return (name, fn, opt) => {
+  return noRows(sig, (name, fn, opt) => {
     if (typeof fn !== "function" && typeof opt === "function") [fn, opt] = [opt, fn];
     rows.forEach((row, k) => {
       const a = spread && Array.isArray(row) ? row : [row];
@@ -327,7 +367,7 @@ const eachOf = spread => function (table, ...rest) {
       const g = typeof fn === "function" ? (c.kind === "describe" ? function () { return fn.apply(this, a); } : fn) : fn;
       make({ ...c, args: a })(n, g, opt);
     });
-  };
+  });
 };
 N.define(SP, "each", { value: eachOf(true), writable: true, configurable: true });
 N.define(SP, "for", { value: eachOf(false), writable: true, configurable: true });
@@ -341,7 +381,7 @@ const describe = first({ kind: "describe", mode: "normal", only: false, concurre
 // ---- hooks
 const hookOf = (tag) => N.named(tag, function (fn, opt) {
   if (!N.testing) throw new Error("Cannot use " + tag + "() outside of the test runner. Run \"bun test\" to run tests.");
-  if (T.preloading && !F) { if (typeof fn !== "function") throw new Error(tag + "() expects a function as the first argument"); preload[tag].push({ kind: tag, fn, parent: null, timeout: typeof opt === "number" ? opt : opt?.timeout ?? T.opt.timeout, done: fn.length > 0, pre: true }); return; }
+  if (T.preloading && (!F || F.phase === "done")) { if (typeof fn !== "function") throw new Error(tag + "() expects a function as the first argument"); preload[tag].push({ kind: tag, fn, parent: null, timeout: typeof opt === "number" ? opt : opt?.timeout ?? T.opt.timeout, done: fn.length > 0, pre: true }); return; }
   if (!F || F.phase === "done") throw new Error("Cannot call " + tag + "() after the test run has completed");
   if (typeof fn !== "function") throw new Error(tag + "() expects a function as the first argument");
   if (opt !== undefined && typeof opt !== "number" && (typeof opt !== "object" || opt === null)) throw new Error(tag + "() expects a number or object as the second argument");
@@ -360,7 +400,7 @@ const hookOf = (tag) => N.named(tag, function (fn, opt) {
   else h[tag].push(e);
 });
 const deferOf = (tag, key) => N.named(tag, function (fn, opt) {
-  if (T.preloading && !F) throw new Error("Cannot call " + tag + "() in preload. It can only be called inside a test.");
+  if (T.preloading && (!F || F.phase === "done")) throw new Error("Cannot call " + tag + "() in preload. It can only be called inside a test.");
   if (!F || F.phase === "done") throw new Error("Cannot call " + tag + "() after the test run has completed");
   if (F.phase !== "execution") throw new Error("Cannot call " + tag + "() here. It can only be called inside a test.");
   const s = T.cur;
@@ -383,11 +423,13 @@ const collect = async () => {
     F.collecting = q;
     try {
       const r = q.fn.apply(undefined, q.args ?? []);
-      if (isThenable(r)) await Promise.race([r, new Promise(ok => { F.giveUp = ok; })]);
+      if (r !== null && (typeof r === "object" || typeof r === "function")) await Promise.race([r instanceof Promise ? r : new Promise(ok => ok(r)), new Promise(ok => { F.giveUp = ok; })]);    // `then` of a thenable is read once
       F.giveUp = null;
     } catch (e) {
       q.scope.failed = true;
+      T.sync = true;
       T.unhandled(e, true);
+      T.sync = false;
     }
     F.collecting = null;
     F.active = q.from;
@@ -407,7 +449,8 @@ const order = () => {
   const enter = (scope, up) => {
     if (scope.failed) return null;
     const use = always || scope.has;
-    const around = use && scope.hooks.aroundAll.length ? all(scope.hooks.aroundAll, scope, scope.has) : [0, 0];    // aroundAll goes around beforeAll
+    const ras = !scope.parent && !preloadRan && preload.aroundAll.length ? preload.aroundAll.concat(scope.hooks.aroundAll) : scope.hooks.aroundAll;    // an aroundAll of a preload goes around the whole run
+    const around = use && ras.length ? all(ras, scope, scope.has) : [0, 0];    // aroundAll goes around beforeAll
     const before = use ? all([...(scope.parent ? [] : preloadOnce("beforeAll")), ...scope.hooks.beforeAll], scope, scope.has) : [0, 0];
     let kids = scope.entries;
     const mix = X === null ? undefined : inherited(scope, "shuffle");    // describe.shuffle, or { shuffle: false }
@@ -445,6 +488,8 @@ const order = () => {
 };
 let preloadRan = false;
 const preloadOnce = k => { if (k !== "beforeAll" || preloadRan) return []; preloadRan = true; return preload.beforeAll; };
+// the preloads are read again (with --isolate, for a file that has an environment): their hooks are registered anew
+T.preloadAgain = () => { for (const k in preload) if (k !== "beforeAll" || preloadRan) preload[k].length = 0; };
 
 // ---- execution
 const isFail = r => r.startsWith("fail");
@@ -526,18 +571,20 @@ const runEntry = (s, e, single) => new Promise(resolve => {
   };
   s.fail = x => end("fail", x);
   s.now = e;
+  s.doneCalled = false;
   const ms = e.timeout;
   s.deadline = ms > 0 && ms < 2 ** 31 ? N.mono() + ms : 0;
   if (s.deadline) timer = T.real.setTimeout(() => { if (single) killDangling(s); if (e.around !== undefined) { if (s.ctx !== undefined) X.timedOut(s); end("fail", X.aroundTimeout(e)); } else end("timeout"); }, ms);
   // what process.nextTick() holds runs before the callback counts as over
   // and so does the rest of the function that called done()
-  const finish2 = () => { if (N.ticks.length && !over) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
+  const finish2 = () => { if (N.ticks.length && !over) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (!over) { s.doneCalled = true; N.unheard(); } if (over) return; if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
   const finish = () => { if (!over) resolved.then(finish2); };
   const args = e.args ? e.args.slice() : [];
   if (e.kind === "test" && e.whole) args.length = 0, args.push(e.args[0]);
   if (e.done) args.push(function done(x) {
     if (doneCalled) return;
     doneCalled = true;
+    s.doneCalled = true;    // what is thrown after done() is no longer of this test
     if (arguments.length > 0 && x !== undefined && x !== null) doneError = { e: x };
     if (returned && settled) finish();
   });
@@ -552,14 +599,31 @@ const runEntry = (s, e, single) => new Promise(resolve => {
   } catch (x) {
     N.context(ctx);
     if (!single) T.cur = was;
+    T.sync = true;    // thrown, not rejected: a value without a stack is shown at its throw
     end("fail", x);
+    T.sync = false;
     return;
   }
   N.context(ctx);
   if (!single) T.cur = was;
   returned = true;
+  // A thenable that is no promise is followed as `await` would follow it, its `then` read once. A callback that takes
+  // `done` ends through it: then() of what it also returns is not called.
+  if (r !== null && (typeof r === "object" || typeof r === "function") && !(r instanceof Promise)) {
+    if (e.done) r = undefined;
+    else {
+      let then;
+      try { then = r.then; } catch (x) { end("fail", x); return; }
+      if (typeof then === "function") { const t = r; r = new Promise((ok, no) => { resolved.then(() => { try { then.call(t, ok, no); } catch (x) { no(x); } }); }); }
+    }
+  }
   if (isThenable(r)) {
-    r.then(v => { settled = true; if (e.vitest && typeof v === "function" && !over) X.adopt(s, e, v); if (!e.done || doneCalled) finish(); }, x => end("fail", x));
+    r.then(v => { settled = true; if (e.vitest && typeof v === "function" && !over) X.adopt(s, e, v); if (!e.done || doneCalled) finish(); }, x => {
+      // done(error) came first and the promise rejects as well: both are told
+      if (!over && doneError !== undefined && !(s.entry === e && (e.mode === "failing" || e.mode === "todo")) && !(s.entry && s.entry.mode === "fails")) printError(doneError.e);
+      // one turn later, as a callback that returns: in a concurrent group the results come in the order of the tests
+      if (single) end("fail", x); else resolved.then(() => end("fail", x));
+    });
   } else {
     settled = true;
     if (e.vitest && typeof r === "function") X.adopt(s, e, r);    // a function that Vitest's beforeEach or beforeAll returns is a teardown
@@ -593,7 +657,8 @@ const runSeq = async (g, s, single) => {
       s.i = i;
       if (c.fn === undefined && c !== e) { i++; continue; }    // a teardown of Vitest that nothing has filled
       // X.enter(): the context and the fixtures of an entry of Vitest's flavour; what fails there fails as the entry would
-      let how = X !== null && (c.vitest || s.ctx !== undefined || i === 0 && e && X.mixed(s)) ? await X.enter(s, c, single) : "ok";
+      let how = X !== null ? X.enter(s, c, single) : "ok";
+      if (how !== "ok") how = await how;
       const own = how === "ok";
       if (own) how = await runEntry(s, c, single);
       if (i === s.at && e && own) {
@@ -613,7 +678,8 @@ const runSeq = async (g, s, single) => {
       for (let j = s.deferred.length - 1; j >= 0; j--) if (k < 0 || s.deferred[j].when < s.deferred[k].when) k = j;
       const d = s.deferred.splice(k, 1)[0];
       if (d.when === 3 && !(e && e.mode === "failing" ? s.threw : isFail(s.result))) continue;
-      let how = X !== null ? await X.enter(s, d.e, single) : "ok";
+      let how = X !== null ? X.enter(s, d.e, single) : "ok";
+      if (how !== "ok") how = await how;
       if (how === "ok") how = await runEntry(s, d.e, single);
       if (how === "timeout" && !isFail(s.result)) s.result = "fail-hook-timeout";
       else if (how !== "ok" && s.result === "pending") s.result = "fail";
@@ -673,14 +739,14 @@ T.caught = e => {
   if (!F) return false;
   const s = T.cur;
   // only a test takes the blame; what escapes while a hook runs is told as an error between the tests
-  if (F.phase === "execution" && s && s.fail && s.now === s.entry) { s.fail(e); return true; }
+  if (F.phase === "execution" && s && s.fail && s.now === s.entry && s.entry.mode !== "failing" && s.entry.mode !== "fails") { s.fail(e); return true; }    // the failure a failing test expects comes from its own callback, not from a stray error (jest.rs, on_unhandled_rejection)
   if (F.phase === "execution" && !s && F.live.size) { for (const q of F.live) if (q.fail && q.now === q.entry) { q.fail(e); return true; } }
   T.unhandled(e, false);
   return true;
 };
 {
   const a = N.uncaught, b = N.rejected;
-  N.uncaught = e => a(e) || T.caught(e);
+  N.uncaught = e => { if (a(e)) return true; T.sync = true; try { return T.caught(e); } finally { T.sync = false; } };
   N.rejected = e => b(e) || T.caught(e);
 }
 
@@ -718,7 +784,7 @@ T.runFile = async () => {
 };
 // a file that did not load has no order of its own, and the beforeAll of the preloads still runs before anything else
 T.preloadBeforeAll = async () => { for (const h of preloadOnce("beforeAll")) { const s = newSeqFree(h); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
-T.preloadAfterAll = async () => { for (const h of preload.afterAll) { if (h.fn === undefined) continue; const s = newSeqFree(h); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
+T.preloadAfterAll = async () => { for (const h of preload.aroundAllDown ? preload.afterAll.concat(preload.aroundAllDown) : preload.afterAll) { if (h.fn === undefined) continue; const s = newSeqFree(h); if (X !== null) X.enterPreload(s); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
 const newSeqFree = h => ({ base: [h], chain: [h], at: -1, i: 0, entry: null, scope: null, result: "pending", attempt: 1, expects: 0, assertions: null, deferred: [], extra: [], pending: 0, name: "", file: "", start: N.mono(), run: 0 });
 
 // ---- the module
@@ -738,18 +804,17 @@ const vi = lazy({}, [...viNames, "setConfig"], "mocks", "vi");
 const exports = {
   test, it: test, describe, expect, mock, spyOn, jest, vi,
   beforeAll: hookOf("beforeAll"), afterAll: hookOf("afterAll"), beforeEach: hookOf("beforeEach"), afterEach: hookOf("afterEach"),
-  onTestFinished: deferOf("onTestFinished", 2), onTestFailed: deferOf("onTestFailed", 3),
+  onTestFinished: deferOf("onTestFinished", 2),    // onTestFailed is only of "vitest": js/testctx.js
   aroundEach: N.named("aroundEach", function (fn, opt) { return T.ctx().hook("aroundEach", false).apply(this, arguments); }),
   aroundAll: N.named("aroundAll", function (fn, opt) { return T.ctx().hook("aroundAll", false).apply(this, arguments); }),
   setDefaultTimeout(ms) { T.opt.timeout = ms; },
   setSystemTime: function setSystemTime(v) { return T.part("faketimers").setSystemTime(v); },
   xit: test.skip, xtest: test.skip, xdescribe: describe.skip,
   expectTypeOf: function expectTypeOf(v) { return T.part("expect").expectTypeOf.apply(this, arguments); },
-  assertType: function assertType() {},
 };
 T.exports = exports;
 // what js/testctx.js takes of the runner
 T.core = { CFG, make, putTest, addDescribe, hookOf, newHooks, preload, runEntry, isFail, inherited, modeOf, fullName, phaseError, inCI, fmtName, isThenable, test, describe, file: () => F };
-T.globals = () => { for (const k of ["test", "it", "describe", "expect", "beforeAll", "afterAll", "beforeEach", "afterEach", "jest", "xit", "xtest", "xdescribe", "vi", "mock", "spyOn", "onTestFinished", "onTestFailed", "setDefaultTimeout", "expectTypeOf"]) N.define(G, k, { value: exports[k], writable: true, configurable: true }); };
+T.globals = () => { for (const k of ["test", "it", "describe", "expect", "beforeAll", "afterAll", "beforeEach", "afterEach", "jest", "xit", "xtest", "xdescribe", "vi", "mock", "spyOn", "onTestFinished", "aroundEach", "aroundAll", "setDefaultTimeout", "expectTypeOf"]) N.define(G, k, { value: exports[k], writable: true, configurable: true }); };
 if (N.testing) T.globals();
 return exports;

@@ -204,9 +204,12 @@ N.testMain = async (args, pre) => {
   const cwd = G.process.cwd();
   o.preload.unshift(...pre);
   bunfig(o, cwd);
+  opt.globals = o.globals ?? "bun";    // "vitest": the globals are those of "vitest" in every file
+  if (opt.globals === "vitest") T.ctx().begin(null, true);    // and in the preloads
   opt.agent = e.AGENT !== undefined ? e.AGENT === "1" : e.CLAUDECODE === "1" || e.CLAUDECODE === "true" || e.REPL_ID === "1" || e.REPL_ID === "true";
   T.colors = e.FORCE_COLOR !== undefined ? e.FORCE_COLOR !== "0" && e.FORCE_COLOR !== "false" : e.NO_COLOR === undefined || e.NO_COLOR === "" ? !!G.process.stderr.isTTY : false;
   opt.ci = T.inCI();
+  if (N.sys.noOrphans) N.sys.noOrphans();    // a runner that is told to end takes the programs it started with it
   if (o.timeout !== undefined) { if (!/^\+?\d+$/.test(o.timeout)) fail("Invalid --timeout: \"" + o.timeout + "\". Must be a non-negative integer (milliseconds)"); opt.timeout = Number(o.timeout); }
   if (o.filter !== undefined) { try { opt.filter = new RegExp(o.filter); } catch { fail("--test-name-pattern is not a valid regular expression"); } }
   if (o.bail !== undefined) { opt.bail = o.bail === true ? 1 : Number(o.bail); if (opt.bail === 0) fail("--bail expects a number greater than 0"); if (!Number.isInteger(opt.bail) || opt.bail < 1) fail("--bail expects a number: '" + o.bail + "'"); }
@@ -294,11 +297,12 @@ N.testMain = async (args, pre) => {
     raw("\n");
   } else {
     // preloads; `inFile`: they run in the environment of a file, which they fail when they throw
-    const preloads = inFile => {
+    const preloads = (inFile, again) => {
       T.preloading = true;
       for (const p of o.preload) {
         let path;
         try { path = N.resolve(cwd, p); } catch { err("<r><red>error<r><d>:<r> preload not found " + quote(p) + "\n"); N.exit(1); }
+        if (again) N.mods.drop(path);
         try { N.mods.import(path); } catch (x) { if (inFile) { T.preloading = false; throw x; } raw(T.showError(x)); N.exit(1); }
       }
       T.preloading = false;
@@ -311,6 +315,8 @@ N.testMain = async (args, pre) => {
       return (T.env ??= T.part("testenv")).ofFile(file, o.environment, envFlags);
     };
     let pending = o.preload.length > 0;    // the preloads have not run yet
+    // With --isolate Bun reads the preloads again for every file; here that is done for the files that have an environment.
+    const again = pending && !!o.isolate ? () => { T.preloadAgain(); preloads(true, true); } : undefined;
     for (const found of files) {
       // a file is loaded by its real path: one that was found twice, or through two links, is counted and loaded once
       let file = found;
@@ -325,7 +331,7 @@ N.testMain = async (args, pre) => {
         T.heading = T.pretty("<r>\n" + (T.gha() ? "::group::" : "") + rel + ":" + (opt.rerun > 1 ? " <d>(run #" + (k + 1) + ")<r>\n" : "\n"));
         if (!opt.dots && !opt.onlyFailures && !opt.agent) T.beforePrint();
         let noEnv = null;    // why the file has no environment
-        if (ev) { N.main = file; try { ev.load(k > 0, pending ? () => { pending = false; preloads(true); } : undefined); } catch (x) { noEnv = { x }; } }
+        if (ev) { N.main = file; try { ev.load(k > 0, pending ? () => { pending = false; preloads(true); } : k === 0 ? again : undefined); } catch (x) { noEnv = { x }; } }
         const f = T.begin(file);
         f.concurrentFile = !!opt.concurrentGlob && opt.concurrentGlob.some(g => g.match(rel) || g.match(file));
         N.main = file;
