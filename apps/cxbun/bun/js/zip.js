@@ -289,7 +289,7 @@ const coder = (name, K) => ({ [name]: class {
 const NativeBrotli = coder("NativeBrotli", brotli), NativeZstd = coder("NativeZstd", zstd);
 
 // ---- Bun.gzipSync, gunzipSync, deflateSync, inflateSync
-const source = v => { if (typeof v === "string") return N.bytesOf(G.Buffer.from(v)); if (!view(v)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "data must be a string, ArrayBuffer or ArrayBufferView"); return bytes(v); };
+const source = v => { if (typeof v === "string" || v instanceof String) return N.bytesOf(G.Buffer.from(String(v))); if (!view(v)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "data must be a string, ArrayBuffer or ArrayBufferView"); return bytes(v); };
 const libs = o => { const l = o?.library; if (l !== U && l !== "zlib" && l !== "libdeflate") throw coded(TE, "ERR_INVALID_ARG_TYPE", "Expected library to be one of 'zlib' or 'libdeflate'"); return l; };
 const all = (h, input, more) => {    // everything at once; `more`: an archive can have several members
   const parts = [];
@@ -327,6 +327,86 @@ const unpack = wrap => (v, o) => {
   return all(h, d, w === 2);
 };
 const bun = { gzipSync: pack(2), deflateSync: pack(0), gunzipSync: unpack(2), inflateSync: unpack(0) };
+// ---- Bun.zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync
+// what the headers of the frames add up to: a length, -1 when a frame does not say, -2 when it is no chain of whole frames
+const declared = d => {
+  const n = d.length;
+  let p = 0, total = 0;
+  while (p < n) {
+    if (p + 4 > n) return -2;
+    const magic = (d[p] | d[p + 1] << 8 | d[p + 2] << 16 | d[p + 3] << 24) >>> 0;
+    if (magic >>> 4 === 0x184D2A5) { if (p + 8 > n) return -2; p += 8 + ((d[p + 4] | d[p + 5] << 8 | d[p + 6] << 16 | d[p + 7] << 24) >>> 0); if (p > n) return -2; continue; }
+    if (magic !== 0xFD2FB528 || p + 5 > n) return -2;
+    const f = d[p + 4], single = f >> 5 & 1, fcs = [single, 2, 4, 8][f >> 6], head = 5 + (1 - single) + [0, 1, 2, 4][f & 3] + fcs;
+    if (f & 8 || p + head > n) return -2;
+    if (!fcs) return -1;
+    let size = 0;
+    for (let i = fcs - 1, q = p + head - fcs; i >= 0; i--) size = size * 256 + d[q + i];
+    total += fcs === 2 ? size + 256 : size;
+    for (p += head; ; ) {
+      if (p + 3 > n) return -2;
+      const h = d[p] | d[p + 1] << 8 | d[p + 2] << 16, kind = h >> 1 & 3;
+      if (kind === 3) return -2;
+      p += 3 + (kind === 1 ? 1 : h >> 3);
+      if (p > n) return -2;
+      if (h & 1) break;
+    }
+    if (f & 4) p += 4;
+    if (p > n) return -2;
+  }
+  return total;
+};
+const zerr = what => coded(Error, "ERR_ZSTD", "Decompression failed: " + what);
+const buf = (parts, total) => {
+  if (parts.length === 1 && parts[0].length === total) return G.Buffer.from(parts[0].buffer, parts[0].byteOffset, total);
+  const r = G.Buffer.allocUnsafe(total);
+  let to = 0;
+  for (const p of parts) { r.set(p, to); to += p.length; }
+  return r;
+};
+const zlevel = o => {
+  if (o !== U && (o === null || typeof o !== "object")) throw coded(TE, "ERR_INVALID_ARG_TYPE", "ZstdCompressionOptions must be an object");
+  const given = o?.level;
+  if (given === U) return 3;
+  const l = Number(given);
+  if (!(l >= 1 && l <= 22)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "Compression level must be between 1 and 22");
+  return Math.trunc(l);
+};
+const zpack = (d, level) => {
+  const h = ZS.open(true), parts = [];
+  ZS.param(h, 100, level);
+  let at = 0, total = 0, size = d.length + (d.length >> 10) + 64;
+  for (;;) {
+    const out = new Uint8Array(size), rc = ZS.step(h, 2, d, at, d.length - at, out, 0, size, room), n = size - room[0];
+    if (rc) throw coded(Error, "ERR_ZSTD", zfail(rc).msg);
+    at = d.length - room[1];
+    if (n) { parts.push(n === size ? out : out.subarray(0, n)); total += n; }
+    if (n < size) return buf(parts, total);
+  }
+};
+const zunpack = d => {
+  const want = declared(d);
+  if (want === -2) throw zerr("InvalidZstdData");
+  const known = want >= 0 && want <= 16777216, bad = () => zerr(known ? "DecompressionFailed" : "ZstdDecompressionError"), parts = [];
+  if (!d.length) return G.Buffer.alloc(0);
+  const h = ZS.open(false);
+  let at = 0, total = 0, size = known ? want + 1 : Math.max(4096, Math.min(d.length * 4, 16777216));
+  for (;;) {
+    const out = new Uint8Array(size), rc = ZS.step(h, 3, d, at, d.length - at, out, 0, size, room), n = size - room[0];
+    if (rc) throw bad();
+    at = d.length - room[1];
+    if (n) { parts.push(n === size ? out : out.subarray(0, n)); total += n; }
+    if (n < size) { if (at < d.length || (known && total !== want)) throw bad(); return buf(parts, total); }
+    if (known) throw bad();
+    size = Math.min(size * 2, 16777216);
+  }
+};
+const soon = f => { const p = Promise.withResolvers(); later(() => { try { p.resolve(f()); } catch (e) { p.reject(e); } }); return p.promise; };
+const isData = v => { if (typeof v !== "string" && !(v instanceof String) && !view(v)) source(v); };
+bun.zstdCompressSync = (v, ...o) => { isData(v); const l = zlevel(o[0]); return zpack(source(v), l); };
+bun.zstdDecompressSync = v => zunpack(source(v));
+bun.zstdCompress = (v, ...o) => { isData(v); const l = zlevel(o[0]), d = source(v); return soon(() => zpack(d, l)); };
+bun.zstdDecompress = v => { const d = source(v); return soon(() => zunpack(d)); };
 for (const k of Object.keys(bun)) N.named(k, bun[k]);
 const crc32 = (data, value = 0) => {
   if (typeof data !== "string" && !ArrayBuffer.isView(data)) throw E("ERR_INVALID_ARG_TYPE", "data", ["Buffer", "TypedArray", "DataView", "string"], data);
@@ -341,7 +421,7 @@ const through = (k, format) => {
   const z = N.builtin("zlib")[t[k]]();
   let out, bad, wake;
   return new G.TransformStream({
-    start(c) { out = c; z.on("data", d => c.enqueue(new Uint8Array(d))); z.on("error", e => { bad = new TE(t[k].slice(6).replace(/^(Gunzip|InflateRaw|Inflate)$/, "inflate").replace(/^(Gzip|DeflateRaw|Deflate)$/, "deflate") + " failed"); c.error(bad); wake?.(); }); },
+    start(c) { out = c; z.on("data", d => c.enqueue(new Uint8Array(d))); z.on("error", e => { bad = new TE(e.code === "Z_BUF_ERROR" ? "unexpected end of file" : t[k].slice(6).replace(/^(Gunzip|InflateRaw|Inflate)$/, "inflate").replace(/^(Gzip|DeflateRaw|Deflate)$/, "deflate").replace(/^(Brotli|Zstd)(De)?[a-z]+$/, (m, a, d) => a.toLowerCase() + (d ? " decode" : " encode")) + " failed"); if (format === "brotli" && e.code !== "Z_BUF_ERROR") bad.code = e.code; c.error(bad); wake?.(); }); },
     transform(v) {
       if (!view(v)) { const e = E("ERR_INVALID_ARG_TYPE", "chunk", ["Buffer", "TypedArray", "DataView"], v); z.destroy(); throw e; }
       return new Promise((ok, no) => { wake = () => bad ? no(bad) : ok(); z.write(bytes(v), () => wake()); });

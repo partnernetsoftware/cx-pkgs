@@ -153,7 +153,7 @@ if (!Bun.dns) {
   Object.assign(dns, { prefetch() {}, getCacheStats: () => ({ cacheHitsCompleted: 0, cacheHitsInflight: 0, cacheMisses: 0, size: 0, errors: 0, totalCount: 0 }), ADDRCONFIG: 32, ALL: 16, V4MAPPED: 8 });
   N.define(Bun, "dns", { value: dns, enumerable: true, configurable: true });
 }
-for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
+for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync", "zstdCompressSync", "zstdDecompressSync", "zstdCompress", "zstdDecompress"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
 N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configurable: true });
 N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });

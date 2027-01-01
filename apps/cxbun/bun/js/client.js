@@ -113,8 +113,8 @@ const unpack = (kinds, job) => {
   const Z = N.builtin("zlib");
   let made = null;
   const body = job.body, make = first => {
-    const k = kinds[0], z = k === "deflate" && (first[0] & 15) !== 8 ? Z.createInflateRaw() : k === "deflate" ? Z.createInflate() : Z.createGunzip();
-    z.on("data", d => body.push(d)); z.on("end", () => job.whole()); z.on("error", () => { body.fail(fault("ZlibError", "ZlibError: Decompression error: ZlibError", job.url)); job.leave(); });
+    const k = kinds[0], z = k === "br" ? Z.createBrotliDecompress() : k === "zstd" ? Z.createZstdDecompress() : k === "deflate" && (first[0] & 15) !== 8 ? Z.createInflateRaw() : k === "deflate" ? Z.createInflate() : Z.createGunzip();
+    z.on("data", d => body.push(d)); z.on("end", () => job.whole()); z.on("error", e => { if ((k === "br" || k === "zstd") && e.code === "Z_BUF_ERROR") { job.whole(); return; } body.fail(k === "br" ? during("BrotliDecompressionError", job.url) : k === "zstd" ? during("ZstdDecompressionError", job.url) : fault("ZlibError", "ZlibError: Decompression error: ZlibError", job.url)); job.leave(); });
     return z;
   };
   return { push(d) { (made ??= make(d)).write(d); }, end() { if (made) made.end(); else job.whole(); } };
@@ -138,7 +138,7 @@ class Job {
     this.keep = keep && r.keep;
     this.seen = true;
     const kinds = r.decode && !none ? codings(H.get("content-encoding") ?? "") : [];
-    if (kinds.length === 1 && ["gzip", "x-gzip", "deflate"].includes(kinds[0])) this.zip = unpack(kinds, this);
+    if (kinds.length === 1 && ["gzip", "x-gzip", "deflate", "br", "zstd"].includes(kinds[0])) this.zip = unpack(kinds, this);
     else if (kinds.length && ["br", "zstd", "gzip", "deflate"].includes(kinds[0])) { this.p.reject(new Error("cxbun: fetch cannot decode content-encoding " + kinds.join(", ") + " yet")); this.leave(); return 1; }
     this.p.resolve({ status, text, headers: H, none, body: this.body, job: this });
     return none ? 1 : 0;
@@ -187,7 +187,7 @@ const headText = (r, u) => {
   if (!has("user-agent")) s += "User-Agent: Bun/" + Bun.version + "\r\n";
   if (!has("accept")) s += "Accept: */*\r\n";
   if (!has("host")) s += "Host: " + u.host + "\r\n";
-  if (!has("accept-encoding") && r.decode) s += "Accept-Encoding: gzip, deflate\r\n";    // Bun asks for br and zstd too, which are not read here yet
+  if (!has("accept-encoding") && r.decode) s += "Accept-Encoding: gzip, deflate, br, zstd\r\n";
   if (r.stream) s += "Transfer-Encoding: chunked\r\n"; else if (r.bytes || !["GET", "HEAD", "TRACE"].includes(r.method) && METHODS.has(r.method)) s += "Content-Length: " + (r.bytes?.length ?? 0) + "\r\n";
   return s + "\r\n";
 };
