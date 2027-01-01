@@ -38,7 +38,7 @@ class AbortSignal extends EventTarget {
   throwIfAborted() { if (this.#aborted) throw this.#reason; }
   fire_(r) { if (this.#aborted) return; this.#aborted = true; this.#reason = r === undefined ? new DOMException("The operation was aborted.", "AbortError") : r; this.dispatchEvent(new Event("abort")); }
   static abort(r) { const s = new AbortSignal(key); s.fire_(r === undefined ? new DOMException("The operation was aborted.", "AbortError") : r); return s; }
-  static timeout(ms) { const s = new AbortSignal(key); setTimeout(() => s.fire_(new DOMException("The operation timed out.", "TimeoutError")), ms).unref(); return s; }
+  static timeout(ms) { const s = new AbortSignal(key); N.timerKit.start(() => s.fire_(new DOMException("The operation timed out.", "TimeoutError")), ms, [], 0, N.fake && N.fake.abort).unref(); return s; }
   static any(l) { const s = new AbortSignal(key); for (const x of l) { if (x.aborted) { s.fire_(x.reason); return s; } } for (const x of l) x.addEventListener("abort", () => s.fire_(x.reason), { once: true }); return s; }
 }
 class AbortController { #s = new AbortSignal(key); get signal() { return this.#s; } abort(r) { this.#s.fire_(r); } }
@@ -102,7 +102,7 @@ let warned = false;
 const t0 = N.mono(), ok = (rc, c, p) => { if (typeof rc === "number" && rc < 0) throw N.sysError(rc, c, p); return rc; };
 const out = fd => { let s; return () => s ??= Object.assign(new EventEmitter(), { fd, isTTY: Y.isatty(fd) || undefined, writable: true, columns: 80, rows: 24, _type: "fs", write(v, e, cb) { if (typeof e === "function") cb = e; if (typeof v === "string") N.write(fd, v); else { const b = N.bytesOf(v); let at = 0; while (at < b.length) { const k = Y.write(fd, b, at, b.length - at, -1); if (k <= 0) break; at += k; } } if (cb) process.nextTick(cb); return true; }, end(v, e, cb) { if (v !== undefined && typeof v !== "function") this.write(v, e); (typeof v === "function" ? v : cb)?.(); return this; }, cork() {}, uncork() {}, getColorDepth: () => 1, hasColors: () => false, getWindowSize: () => [80, 24], ref() { return this; }, unref() { return this; } }); };
 const so = out(1), se = out(2);
-const hr = Object.assign(p => { const t = N.mono(), s = Math.floor(t / 1000), n = Math.floor((t - s * 1000) * 1e6); if (!p) return [s, n]; let a = s - p[0], b = n - p[1]; if (b < 0) { a--; b += 1e9; } return [a, b]; }, {});
+const hr = Object.assign(p => { const c = N.fake, t = c && c.hr ? c.now : N.mono(), s = Math.floor(t / 1000), n = Math.floor((t - s * 1000) * 1e6); if (!p) return [s, n]; let a = s - p[0], b = n - p[1]; if (b < 0) { a--; b += 1e9; } return [a, b]; }, {});
 let title = Y.exe(), exiting = false, exitCode;
 const exit = c => { if (c !== undefined) process.exitCode = c; if (!exiting) { exiting = true; process.emit("exit", process.exitCode ?? 0); } N.exit(+(process.exitCode ?? 0)); };
 const P = {

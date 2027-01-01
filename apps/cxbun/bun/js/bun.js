@@ -130,11 +130,11 @@ const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#x2
 const sleep = v => {
   if (typeof v !== "number" && !(v instanceof Date)) throw new TE("Bun.sleep() expects a number of milliseconds or a Date");
   const ms = v instanceof Date ? v.getTime() - Date.now() : v;
-  return new Promise(ok => setTimeout(ok, ms > 0 ? Math.min(ms, 2147483647) : 0));    // no warning, and no end of a wait that is too long
+  return new Promise(ok => N.timerKit.start(ok, ms > 0 ? Math.min(ms, 2147483647) : 0, [], 0, N.fake && N.fake.sleep));    // no warning, and no end of a wait that is too long; on the clock of bun:test when setTimeout is faked
 };
 const whole = s => typeof s?.bytes === "function" ? s.bytes() : (async () => { const a = []; for await (const b of s) a.push(typeof b === "string" ? utf8(b) : N.bytesOf(b)); return join(a); })();
 const Bun = {
-  version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 8) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
+  version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 9) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
   file, write, spawn, spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: (c, o) => N.which(String(c), o ?? {}),
   sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: () => N.sys.gc(), shrink() {}, generateHeapSnapshot() { throw new Error("Bun.generateHeapSnapshot is not in cxbun yet"); },
   deepEquals: (a, b, strict) => N.equals(a, b, !!strict), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),

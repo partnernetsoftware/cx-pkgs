@@ -391,7 +391,9 @@ const before = (a, b) => a.at !== b.at ? a.at < b.at : a.seq < b.seq;
 const sink = (e, i) => { const n = heap.length; for (;;) { let c = 2 * i + 1; if (c >= n) break; if (c + 1 < n && before(heap[c + 1], heap[c])) c++; if (!before(heap[c], e)) break; heap[i] = heap[c]; i = c; } heap[i] = e; };
 const drop = () => { const e = heap.pop(); if (heap.length) sink(e, 0); };
 const arm = (t, ms) => {
+  if (t.fake && !N.fake) return;
   if (!timers.has(t.id)) { timers.set(t.id, t); if (t.ref) refs++; }
+  if (t.fake) return N.fake.arm(t, ms);
   t.from = Math.floor(N.mono());
   const e = { at: t.at = N.mono() + ms, seq: t.seq = seq++, t };
   if (heap.length > 2 * timers.size + 64) { let k = 0; for (const x of heap) if (x.t.seq === x.seq && timers.has(x.t.id)) heap[k++] = x; heap.length = k; for (let i = k >> 1; i-- > 0;) sink(heap[i], i); }
@@ -403,23 +405,26 @@ const arm = (t, ms) => {
 const stop = h => { if (h == null) return; const t = typeof h === "object" ? h.t_ : typeof h === "string" && !/^(0|[1-9]\d*)$/.test(h) ? undefined : timers.get(+h); if (!t || t.off) return; t.off = true; if (timers.delete(t.id) && t.ref) refs--; };
 const hold = (h, on) => { const t = h.t_; if (t.ref !== on) { t.ref = on; if (timers.has(t.id)) refs += on ? 1 : -1; } return h; };
 class Immediate { constructor(t) { N.define(this, "t_", { value: t }); } ref() { return hold(this, true); } unref() { return hold(this, false); } hasRef() { return this.t_.ref && timers.has(this.t_.id); } [Symbol.toPrimitive]() { return this.t_.id; } [Symbol.dispose]() { stop(this); } }
-class Timeout { constructor(t) { N.define(this, "t_", { value: t }); } close() { stop(this); return this; } hasRef() { return this.t_.ref && timers.has(this.t_.id); } ref() { return hold(this, true); } refresh() { const t = this.t_; if (!t.off && !(t.runs && t.again)) arm(t, t.ms); return this; } unref() { return hold(this, false); } [Symbol.toPrimitive]() { return this.t_.id; } [Symbol.dispose]() { stop(this); } get _idleStart() { return this.t_.from; } set _idleStart(v) { this.t_.from = v; } get _idleTimeout() { return this.t_.ms; } set _idleTimeout(v) { this.t_.ms = v; } get _onTimeout() { return this.t_.f; } set _onTimeout(f) { this.t_.f = f; } get _repeat() { return this.t_.again ? this.t_.ms : null; } set _repeat(v) { this.t_.again = typeof v === "number"; if (v >= 1) this.t_.ms = v; } }
+class Timeout { constructor(t) { N.define(this, "t_", { value: t }); } close() { stop(this); return this; } hasRef() { return this.t_.ref && timers.has(this.t_.id); } ref() { return hold(this, true); } refresh() { const t = this.t_; if (!t.off && !(t.runs && t.again && !t.fake)) arm(t, t.ms); return this; } unref() { return hold(this, false); } [Symbol.toPrimitive]() { return this.t_.id; } [Symbol.dispose]() { stop(this); } get _idleStart() { return this.t_.from; } set _idleStart(v) { this.t_.from = v; } get _idleTimeout() { return this.t_.ms; } set _idleTimeout(v) { this.t_.ms = v; } get _onTimeout() { return this.t_.f; } set _onTimeout(f) { this.t_.f = f; } get _repeat() { return this.t_.again ? this.t_.ms : null; } set _repeat(v) { this.t_.again = typeof v === "number"; if (v >= 1) this.t_.ms = v; } }
 for (const C of [Timeout, Immediate]) N.define(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true }), N.define(C.prototype, "_destroyed", { get() { return !timers.has(this.t_.id); }, configurable: true });
 N.timerText = v => v instanceof Timeout ? "Timeout (#" + v.t_.id + (v.t_.again ? ", repeats)" : ")") : v instanceof Immediate ? "Immediate (#" + v.t_.id + ")" : undefined;
 const warned = new Set();
 N.timerWarning = (name, text) => { G.process.emitWarning(text, name); };
-const start = (f, ms, a, again) => {
+// `fake` asks for the clock of bun:test (N.fake, set by js/faketimers.js while it stands in); there a timeout may have no delay at all
+const start = (f, ms, a, again, fake) => {
   if (typeof f !== "function") { throw N.coded(TypeError, "ERR_INVALID_ARG_TYPE", (again === 2 ? "setImmediate" : again ? "setInterval" : "setTimeout") + " expects a function"); }
   if (again !== 2) {
     const n = +ms, why = n > 2147483647 ? "Overflow" : n < 0 ? "Negative" : n !== n && ms !== undefined ? "NaN" : "";
     if (why && !(why !== "Overflow" && warned.has(why))) { warned.add(why); N.timerWarning("Timeout" + why + "Warning", n + (why === "Overflow" ? " does not fit into a 32-bit signed integer." : why === "NaN" ? " is not a number." : " is a negative number.") + "\nTimeout duration was set to 1."); }
-    ms = n >= 1 && !why ? Math.trunc(n) : 1;
+    ms = n >= 1 && !why ? Math.trunc(n) : fake && N.fake && !again && why !== "Overflow" ? 0 : 1;
   } else ms = 0;
   const t = { id: ++tid, f, a, ms, ctx: N.context(), at: 0, seq: 0, again: again === 1, ref: true, off: false };
-  if (again === 2) { timers.set(tid, t); refs++; soon.push(t); return t.h = new Immediate(t); }
+  if (fake && N.fake) t.fake = true;
+  if (again === 2) { timers.set(tid, t); refs++; if (t.fake) N.fake.arm(t, 0, true); else soon.push(t); return t.h = new Immediate(t); }
   arm(t, ms);
   return t.h = new Timeout(t);
 };
+N.timerKit = { start, stop, Immediate, over(t) { t.seq = -1; if (timers.delete(t.id) && t.ref) refs--; } };
 give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { if (!(h instanceof Immediate)) stop(h); }, clearInterval(h) { if (!(h instanceof Immediate)) stop(h); }, clearImmediate(h) { if (h instanceof Immediate) stop(h); } });
 for (const k of ["setTimeout", "setInterval", "setImmediate"]) N.define(G[k], Symbol.for("nodejs.util.promisify.custom"), { get: () => N.builtin("timers/promises")[k], enumerable: true, configurable: true });
 // whether more of them have their turn before the program looks for events again: what was there at the last look, no interval twice

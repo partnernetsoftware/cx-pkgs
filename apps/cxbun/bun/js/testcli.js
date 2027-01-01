@@ -92,6 +92,7 @@ const looksLikePath = a => a.startsWith("./") || a.startsWith("../") || a.starts
 
 // ---- the summary
 const plural = (n, s = "s") => n === 1 ? "" : s;
+const ran = t0 => { const s = T.sum, n = s.pass + s.fail + s.skip + s.todo, files = s.files; err("Ran " + n + " test" + plural(n) + " across " + files + " file" + plural(files) + ". <d>[" + (N.mono() - t0).toFixed(2) + "ms]<r>\n"); };
 const summary = (o, files, t0) => {
   const s = T.sum, snap = T.snap;
   const all = T.filterOutAll = s.label > 0 && s.pass + s.fail + s.skip + s.todo === 0 && s.errors === 0;
@@ -125,8 +126,7 @@ const summary = (o, files, t0) => {
       raw("\n");
     }
     if (calls) raw(ind + T.expects + " expect() calls\n");
-    const n = s.pass + s.fail + s.skip + s.todo;
-    err("Ran " + n + " test" + plural(n) + " across " + files + " file" + plural(files) + ". <d>" + ms + "<r>\n");
+    ran(t0);
   } else {
     err("<red>error<r><d>:<r> regex <b>" + quote(o.filter) + "<r> matched 0 tests. Searched " + files + " file" + plural(files) + " (skipping " + s.label + " test" + plural(s.label) + ") <d>" + ms + "<r>\n");
   }
@@ -188,6 +188,7 @@ const junit = (outfile, cwd) => {
 N.testMain = async (args, pre) => {
   const t0 = N.mono();
   const e = G.process.env;
+  T.ran = () => ran(t0);
   const o = parse(args), opt = T.opt;
   if (o.cwd) { try { G.process.chdir(o.cwd); } catch { fail("Could not change directory to \"" + o.cwd + "\""); } }
   const cwd = G.process.cwd();
@@ -297,7 +298,7 @@ N.testMain = async (args, pre) => {
         N.main = file;
         if (k > 0 || opt.isolate) N.mods.drop(file);
         let loaded = true;
-        try { N.mods.import(file); } catch (x) { loaded = false; T.unhandled(x, false); T.sum.errors--; T.sum.fail++; f.phase = "done"; }
+        try { N.mods.import(file); } catch (x) { loaded = false; T.unhandled(x, false); T.sum.fail++; f.phase = "done"; if (opt.bail && T.sum.fail >= opt.bail) T.bailed(); }
         if (loaded) await T.runFile();
         if (opt.isolate) T.part("testmore").isolate?.();
       }
