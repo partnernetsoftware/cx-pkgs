@@ -4,11 +4,9 @@
 
 | Layer | What runs | State on 2027-01-01 |
 |---|---|---|
-| a. Programs, no system installed | cx-darwin for macOS programs (`apps/cx-darwin`), cx-win32 for Windows programs (`apps/cx-win32`) | both work, with listed gaps |
-| b. Whole machines | our own slim Linux and Windows development images in cxemu, services we do not need removed, one fork from a snapshot per test | slim development images are planned |
+| a. Programs, no system installed (`cxsimu`) | cx-darwin for macOS programs (`apps/cx-darwin`), cx-win32 for Windows programs (`apps/cx-win32`) | both work, with listed gaps |
+| b. Whole machines (`cxemu`) | our own slim Linux and Windows development images in cxemu, services we do not need removed, one fork from a snapshot per test | slim development images are planned |
 | c. Real systems | real Macs and Windows, on our own machines or GitHub CI | in use |
-
-No macOS virtual machines on non-Apple computers.
 
 **macOS flow.**
 

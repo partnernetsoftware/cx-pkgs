@@ -46,7 +46,7 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 
 | App | What it is |
 | --- | --- |
-| [cxemu](cxemu/) | Virtual machine monitor: CPU emulation, machines, devices, agent control. Plan and status matrix: `cxemu/prd/` |
+| [cxemu](cxemu/README.md) | Whole machines: CPU emulation, devices, agent control. **Internal development and research only, not a mature product; not advised for products or commercial use.** Plan and status matrix: `cxemu/prd/` |
 | [cx-ctr](cx-ctr/README.md) | Pulls OCI images and runs them as Linux containers |
 | [cx-img](cx-img/README.md) | Writes a minimal OCI image from a static program (no Docker, no base image) |
 
@@ -54,8 +54,8 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 
 | App | What it is |
 | --- | --- |
-| [cx-win32](cx-win32/README.md) | Runs Windows x86_64 console programs without a Windows guest |
-| [cx-darwin](cx-darwin/README.md) | Runs programs built for macOS (osx/x86_64, osx/arm64) |
+| [cx-win32](cx-win32/README.md) | Part of `cxsimu` (programs in user mode, no guest system): runs Windows x86_64 console programs without a Windows guest |
+| [cx-darwin](cx-darwin/README.md) | Part of `cxsimu` (programs in user mode, no guest system): runs programs built for macOS (osx/x86_64, osx/arm64) |
 
 ## CI
 

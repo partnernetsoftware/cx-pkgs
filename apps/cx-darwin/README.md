@@ -6,7 +6,7 @@ ordinary Linux CI machines, so macOS cells stop depending on Apple hardware. It 
 there is no dyld, no frameworks and no GUI, and full macOS behaviour still has to be checked on
 a real Mac (the M4 Pro).
 
-It is one of the program-only tools, like `cx-win32`, and not a whole machine like `cxemu`:
+It is a part of `cxsimu` (programs in user mode), like `cx-win32`, and not a whole machine like `cxemu`:
 [section 0b of the cxemu PRD](../cxemu/prd/025-0b-whole-machine-or-program-only.md) says which tool is for what.
 
 Clean room: written from public ABI facts only (xnu `syscalls.master` numbers, the `<sys/*.h>`
