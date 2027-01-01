@@ -302,3 +302,6 @@ OF THE POSSIBILITY OF SUCH DAMAGE.
 
 `bun/jsroots.cx` holds Bun's `packages/bun-usockets/root_certs.der`, which Bun makes from `certdata.txt` of
 [Mozilla NSS](https://hg.mozilla.org/projects/nss) (Mozilla Public License 2.0).
+`bun/jsbrotli.cx`, `bun/jszstd.cx` and `bun/jslz.cx` are written from RFC 7932 and RFC 8878 and are not ports.
+`bun/brdict.cx` is the static dictionary of RFC 7932, appendix A, taken from the text of the RFC
+(Copyright (c) 2016 IETF Trust and the persons identified as the document authors).

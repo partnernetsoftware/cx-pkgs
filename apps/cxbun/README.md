@@ -2051,6 +2051,10 @@ refused. `cxrun.cx` is the engine alone, with the same command line.
 | `bun/jsregex.cx` | regular expressions |
 | `bun/jshash.cx` | digests, HMAC, key derivation, random bytes, over `pkgs/crypto` |
 | `bun/jszip.cx` | deflate and inflate as streams, for `zlib` and `Bun.gzipSync` |
+| `bun/jsbrotli.cx` | Brotli (RFC 7932) as streams, both directions, written from the RFC; not there: the large window of more than 24 bits, and the words of the static dictionary in what the encoder writes |
+| `bun/brdict.cx` | the static dictionary of RFC 7932 appendix A (122,784 bytes, CRC-32 0x5136cb04 as the RFC says), kept as a Zstandard frame of 56,299 bytes and checked when it is opened |
+| `bun/jszstd.cx` | Zstandard (RFC 8878) as streams, both directions, written from the RFC, for `zlib`, `Bun.zstdCompress` and the like, `CompressionStream` and the bodies of `fetch` |
+| `bun/jslz.cx` | what the two encoders share: the window, the search for earlier copies, the lengths of a Huffman code |
 | `bun/jshttp.cx` | the HTTP/1 parser of `node:http`, ported from Bun's `src/http1` |
 | `bun/js/serve.js` | `Bun.serve`, and the listener under `http.Server`: each connection is a `net.Socket` read by that parser |
 | `bun/js/client.js` | `fetch`: kept connections, redirects, proxies, bodies as streams |
@@ -2095,7 +2099,7 @@ Nth allocation and fills what it frees, which shows a root that was forgotten. `
 `FinalizationRegistry` still hold what they know.
 
 Not there yet: Argon2; HTTP/2;
-Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `dgram`,
+`vm.Module`; `Worker` (`MessageChannel` works in one thread). `dgram`,
 `http2` and `cluster` load, and say so when a connection is asked for.
 `Bun.serve` has no WebSocket and no HTML bundles yet;
 `declare enum`, BigInt as a property key. CommonJS files, `Function()` and scripts run as loose code unless

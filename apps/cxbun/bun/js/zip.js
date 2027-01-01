@@ -217,9 +217,9 @@ const coder = (name, K) => ({ [name]: class {
   get onerror() { return this.#onerror; }
   set onerror(f) { if (typeof f === "function") this.#onerror = f; }
   #idle() {
-    if (this.#busy) throw coded(Error, "ERR_INVALID_STATE", "Invalid state: Write already in progress");
-    if (this.#closed) throw coded(Error, "ERR_INVALID_STATE", "Invalid state: zlib binding closed");
-    if (this.#pending) throw coded(Error, "ERR_INVALID_STATE", "Invalid state: Pending close");
+    if (this.#busy) throw coded(Error, "ERR_INVALID_STATE", "Write already in progress");
+    if (this.#closed) throw coded(Error, "ERR_INVALID_STATE", "zlib binding closed");
+    if (this.#pending) throw coded(Error, "ERR_INVALID_STATE", "Pending close");
   }
   init(...a) {
     return K.init(this.#st, a, { idle: () => this.#idle(), set: (result, cb) => { this.#result = result; this.#cb = cb; this.#ctx = N.context(); }, error: e => this.#error(e), close: () => this.close() });
@@ -241,7 +241,7 @@ const coder = (name, K) => ({ [name]: class {
     if (cap > 4294967295) throw coded(RangeError, "ERR_OUT_OF_RANGE", "out_len must be <= 4294967295");
     if (out.byteLength < to + cap) throw coded(RangeError, "ERR_OUT_OF_RANGE", `out_off + out_len (${to + cap}) exceeds output buffer length (${out.byteLength})`);
     if (!now && (out.buffer ?? out).resizable) throw coded(TE, "ERR_INVALID_ARG_VALUE", 'The "out" argument must not be backed by a resizable ArrayBuffer or a WebAssembly.Memory');
-    if (now && input !== null && n && cap && (input.buffer ?? input) === (out.buffer ?? out)) {
+    if (input !== null && n && cap && (input.buffer ?? input) === (out.buffer ?? out)) {
       const a = (input.byteOffset ?? 0) + at, b = (out.byteOffset ?? 0) + to;
       if (a < b + cap && b < a + n) throw coded(TE, "ERR_INVALID_ARG_VALUE", 'The "in" and "out" ranges must not overlap');
     }
@@ -262,7 +262,7 @@ const coder = (name, K) => ({ [name]: class {
       this.#store();
       const old = N.context();
       N.context(this.#ctx);
-      try { this.#cb.call(this); } finally { N.context(old); }
+      try { this.#cb?.call(this); } finally { N.context(old); }
     });
   }
   writeSync(flush, input, at, n, out, to, cap) {
