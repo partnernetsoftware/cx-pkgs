@@ -29,7 +29,9 @@ function context(o) {
   const lo = version(o.minVersion, "minimum"), hi = version(o.maxVersion, "maximum");
   if (lo) c.min = Math.max(lo, T.V12);
   if (hi) c.max = Math.min(hi, T.V13);    // one below 1.2 is said to the peer, and then refused
-  const ks = keys.map(k => K.privateKey(k, pass)), chains = certs.map(certsOf);
+  // without a passphrase OpenSSL tries an empty one
+  const open = k => { try { return K.privateKey(k, pass); } catch (e) { throw e.code === "ERR_MISSING_PASSPHRASE" ? ossl("ERR_OSSL_BAD_DECRYPT", "Cipher functions", "BAD_DECRYPT", "error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT") : e; } };
+  const ks = keys.map(open), chains = certs.map(certsOf);
   for (const chain of chains) {
     const k = ks.find(k => K.same(K.spki(k), chain[0].spki) || k.n && chain[0].key.n && K.same(k.n, chain[0].key.n));
     if (k) c.ids.push({ key: k, chain }); else if (ks.length) {

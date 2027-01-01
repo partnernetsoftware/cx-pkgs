@@ -36,7 +36,7 @@ class HTTPServer {
     const l = this.#l;
     if (alpn?.length) Listener.setProtocols(l, N.bytesOf(alpn).slice());
     l.data = data;
-    l.reload({ socket: handlers });
+    l.reload({ socket: handlers, foreign: true });    // a handshake asks the socket, not the listener
     // http.Server hooks in where a socket is accepted, for connections that native code parses. None is.
     const own = o => Object.getOwnPropertySymbols(o), server = own(data._handle).map(k => data._handle[k]).find(v => v && typeof v === "object");
     for (const k of own(server)) { const v = server[k]; if (v && typeof v === "object") for (const q of own(v)) {

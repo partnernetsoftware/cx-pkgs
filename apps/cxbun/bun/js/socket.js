@@ -242,7 +242,7 @@ function attach(o, t, server, more) {
   if (server) {
     hooks.sni = (name, go) => {
       if (h.serverName && name !== undefined) {
-        const owner = s.owner && !s.adopted ? s.owner.data : o.data, r = h.serverName.call(owner, owner, name, o);
+        const owner = s.owner && !s.adopted && !s.owner[S].foreign ? s.owner.data : o.data, r = h.serverName.call(owner, owner, name, o);
         if (r === true) { s.sni = go; return; }
         if (r instanceof Error) return go(new T.Halt(0, LOST));
         if (r !== undefined && r !== null) return go(r[secure().CTX]);
@@ -434,7 +434,7 @@ class Listener {
   get hostname() { return this[S].path === undefined ? this[S].host : undefined; }
   get port() { return this[S].path === undefined ? this[S].port : undefined; }
   ref() { this[S].ref = true; count(this[S]); }
-  reload(o) { if (o === null || typeof o !== "object") throw bad("Expected options object"); const h = handlers(o.socket); O.assign(this[S].h, { data: undefined, drain: undefined, open: undefined, close: undefined, end: undefined, error: undefined, timeout: undefined }, h); }
+  reload(o) { if (o === null || typeof o !== "object") throw bad("Expected options object"); const h = handlers(o.socket); if (o.foreign) this[S].foreign = true; O.assign(this[S].h, { data: undefined, drain: undefined, open: undefined, close: undefined, end: undefined, error: undefined, timeout: undefined }, h); }
   stop(all) {
     const s = this[S];
     if (s.id) { live.delete(s.id); X.close(s.id, 0); s.id = 0; s.state = GONE; count(s); if (s.path && s.path[0] !== "\0") N.sys.unlink(s.path); }

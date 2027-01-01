@@ -264,13 +264,15 @@ const xor = (a, b) => { for (let i = 0; i < a.length; i++) a[i] ^= b[i]; };
 const oaep = (k, m, h, lab, g = h) => { const n = k.n.length, l = K.digest(h, lab), hl = l.length, room = n - 2 * hl - 2 - m.length; sized(k, room); const db = K.join([l, new Uint8Array(room), [1], m]), seed = K.random(hl); xor(db, K.mgf(g, seed, db.length)); xor(seed, K.mgf(g, db, hl)); return K.join([[0], seed, db]); };
 const unoaep = (k, em, h, lab, g = h) => { const l = K.digest(h, lab), hl = l.length, seed = em.slice(1, 1 + hl), db = em.slice(1 + hl); if (em.length < 2 * hl + 2) rsaFail(); xor(seed, K.mgf(g, db, hl)); xor(db, K.mgf(g, seed, db.length)); let bad = em[0], at = 0, seen = 0; for (let i = 0; i < hl; i++) bad |= db[i] ^ l[i]; for (let i = hl; i < db.length; i++) { const one = +(db[i] === 1), zero = +(db[i] === 0); if (!seen) { if (one) { seen = 1; at = i + 1; } else if (!zero) bad |= 1; } } if (bad || !seen) rsaFail(); return db.subarray(at); };
 const rsaArgs = (o, data, priv) => {
-  const k = keyIn(o, priv ? "private" : "public"), p = isObj(o) && !isBytes(o) && !(isKeyObject(o)) ? o : {}, pad = intOpt(p, "padding"), m = bytes(data, "buffer", p.encoding);
-  if (k.dsa) noGen();
-  if (k.t !== "rsa") throw coded(Error, "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "error:0600007d:public key routines:OPENSSL_internal:OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE");
+  const p = isObj(o) && !isBytes(o) && !(isKeyObject(o)) ? o : {};
   let h = 3, g;
   if (p.oaepHash !== U) { str(p.oaepHash, "key.oaepHash"); h = find(p.oaepHash); if (h < 0) throw coded(Error, "ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used"); }
   if (p.mgf1Hash !== U) { str(p.mgf1Hash, "key.mgf1Hash"); g = find(p.mgf1Hash); if (g < 0) throw coded(Error, "ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used"); }
   const lab = p.oaepLabel === U ? K.NONE : isBytes(p.oaepLabel) || typeof p.oaepLabel === "string" ? bytes(p.oaepLabel) : (() => { throw E("ERR_INVALID_ARG_TYPE", "key.oaepLabel", ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], p.oaepLabel); })();
+  const k = keyIn(o, priv ? "private" : "public"), pad = p.padding ?? U, m = bytes(data, "buffer", p.encoding);
+  if (k.dsa) noGen();
+  if (k.t !== "rsa") throw coded(Error, "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "error:0600007d:public key routines:OPENSSL_internal:OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE");
+  if (![U, PKCS1, NOPAD, OAEP].includes(pad)) throw coded(Error, "ERR_OSSL_EVP_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "error:0600006d:public key routines:OPENSSL_internal:ILLEGAL_OR_UNSUPPORTED_PADDING_MODE");
   return [k, pad, m, h, lab, g ?? h];
 };
 const type2 = (k, m, one) => { const n = k.n.length - m.length - 3, r = new Uint8Array(k.n.length); sized(k, n - 8); r[1] = one ? 1 : 2; if (one) r.fill(255, 2, 2 + n); else { const x = K.random(n); for (let i = 0; i < n; i++) { while (!x[i]) x[i] = K.random(1)[0]; } r.set(x, 2); } r.set(m, n + 3); return r; };

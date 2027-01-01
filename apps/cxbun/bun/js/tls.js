@@ -598,7 +598,7 @@ class Engine {
     if (pe && modes && new In(modes).list(1).includes(1)) {
       const r = new In(pe), ids = new In(r.list(2)), at = r.at, bs = new In(r.list(2)); r.over();
       const t = ids.list(2), b = bs.list(1), old = this.unticket(t, true);
-      if (old && SUITES[old.suite].h === h && old.name === (this.name ?? "")) {
+      if (old && SUITES[old.suite].h === h) {
         const first = hmac(h, zeros(h), old.secret), cut = hello.length - (pe.length - at);
         if (!same(b, hmac(h, label(h, derive(h, first, "res binder", digest(h)), "finished", K.NONE, K.size(h)), digest(h, ...this.tr.slice(0, -1), hello.subarray(0, cut))))) stop(51, "DIGEST_CHECK_FAILED");
         past = old;
@@ -645,7 +645,7 @@ class Engine {
     const extra = yield* this.alpn(q), c = this.ctx, g = (c.ownOrder ? c.groups.find(x => !lattice(x) && (q.groups ?? [23]).includes(x)) : (q.groups ?? [23]).find(x => !lattice(x) && c.groups.includes(x))), ems = q.ext.has(23), algs = q.algs ?? [0x0401];
     if (c.max >= V13) this.random.set(DOWN, 24);
     const usable = n => { const s = SUITES[n]; return c.suites12.includes(n) && (s.kx !== "" || g) && (s.psk ? !!this.o.psk : c.ids.some(i => s.ec ? i.key.t !== "rsa" : i.key.t === "rsa")); };
-    const past = q.ext.get(35)?.length && q.sid.length && !(this.o.psk && !c.idContext) ? this.unticket(q.ext.get(35), false) : null, reuse = past && past.ems === ems && q.suites.includes(past.suite) && c.suites12.includes(past.suite) && past.name === (this.name ?? "") ? past : null;
+    const past = q.ext.get(35)?.length && q.sid.length && !(this.o.psk && !c.idContext) ? this.unticket(q.ext.get(35), false) : null, reuse = past && past.ems === ems && q.suites.includes(past.suite) && c.suites12.includes(past.suite) ? past : null;
     const id0 = reuse ? reuse.suite : c.ownOrder ? c.suites12.find(s => q.suites.includes(s) && usable(s)) : q.suites.find(usable);
     if (!id0) stop(40, !c.ids.length && !this.o.psk ? "NO_CERTIFICATE_SET" : "NO_SHARED_CIPHER");
     const s = this.suite = SUITES[id0], tickets = q.ext.has(35) && !c.noTickets && !(this.o.psk && !c.idContext);
@@ -710,8 +710,8 @@ class Engine {
     this.done();
   }
   // ---- tickets: what is to be remembered, sealed with a key of the context
-  ticketFor(t) { const k = this.ctx.ticketKeys(), n = random(12), b = pack({ ...t, suite: this.suite.id, version: this.version, name: this.name ?? "", peer: this.peer, error: this.error, sid: this.ctx.idContext ?? "", until: Date.now() + this.ctx.life * 1000 }), r = new Uint8Array(28 + b.length + 16); r.set(k.subarray(0, 16)); r.set(n, 16); P.seal(0, digest(5, k.subarray(16)), n, r.subarray(0, 16), b, r, 28); return r; }
-  unticket(t, v13) { const k = this.ctx.ticketKeys(); if (this.ctx.noTickets || t.length < 45 || !same(t.subarray(0, 16), k.subarray(0, 16))) return null; const b = new Uint8Array(t.length - 44); if (P.open(0, digest(5, k.subarray(16)), t.slice(16, 28), t.subarray(0, 16), t.subarray(28), b) !== b.length) return null; const r = unpack(b); return r && r.v13 === v13 && r.until > Date.now() && r.sid === (this.ctx.idContext ?? "") && !(this.o.request && !r.peer) ? r : null; }
+  ticketFor(t) { const k = this.ctx.ticketKeys(), n = random(12), b = pack({ ...t, suite: this.suite.id, version: this.version, name: this.name ?? "", peer: this.peer, error: this.error, sid: this.ctx.idContext ?? "", own: this.ctx.mark, until: Date.now() + this.ctx.life * 1000 }), r = new Uint8Array(28 + b.length + 16); r.set(k.subarray(0, 16)); r.set(n, 16); P.seal(0, digest(5, k.subarray(16)), n, r.subarray(0, 16), b, r, 28); return r; }
+  unticket(t, v13) { const k = this.ctx.ticketKeys(); if (this.ctx.noTickets || t.length < 45 || !same(t.subarray(0, 16), k.subarray(0, 16))) return null; const b = new Uint8Array(t.length - 44); if (P.open(0, digest(5, k.subarray(16)), t.slice(16, 28), t.subarray(0, 16), t.subarray(28), b) !== b.length) return null; const r = unpack(b); return r && r.v13 === v13 && r.until > Date.now() && r.sid === (this.ctx.idContext ?? "") && r.own === this.ctx.mark && !(this.o.request && !r.peer) ? r : null; }
 
   // ---- once it is open
   after(m) {
@@ -767,6 +767,7 @@ class Context {
   constructor() { this.ids = []; this.min = V12; this.max = V13; this.suites12 = DEF12; this.suites13 = NEW13; this.groups = [4588, 29, 23, 24]; this.accepted = ACCEPTED; this.signs = U; this.partial = false; this.life = TICKETLIFE; this.store = null; this.crls = U; }
   trust() { return this.store ?? roots(); }
   ticketKeys() { return this.ticket ??= random(48); }
+  get mark() { return this.marked ??= B.from(digest(5, ...this.ids.map(i => i.chain[0].raw))).toString("base64"); }    // whose tickets these are
 }
 let system = null;
 const pemRoots = () => { const fs = N.builtin("fs"); for (const p of ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]) { try { return fs.readFileSync(p, "latin1"); } catch { } } return ""; };
