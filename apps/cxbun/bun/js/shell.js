@@ -3,7 +3,7 @@
 // A command that is not built in is another process: its pipes to its neighbours are pipes of the system, and what the
 // script answers with is read from a pipe while the loop turns.
 const Y = N.sys, native = N.bun, TE = TypeError, fs = N.builtin("fs"), path = N.builtin("path"), { Buffer } = N.builtin("buffer");
-const C = (N.builtin("child_process"), N.child), win = process.platform === "win32", Blob0 = G.Blob;
+const win = process.platform === "win32", Blob0 = G.Blob;
 const EAGAIN = Math.abs(Y.errno("EAGAIN")), EPIPE = Math.abs(Y.errno("EPIPE")), ENOSPC = Math.abs(Y.errno("ENOSPC"));
 // what the tools of the system say of an error, as Bun's coreutils_error_map has it
 const WORDS = { ENOENT: "No such file or directory", EACCES: "Permission denied", EISDIR: "Is a directory", ENOTDIR: "Not a directory", EEXIST: "File exists", ENOTEMPTY: "Directory not empty", EPERM: "Operation not permitted", EINVAL: "Invalid argument", ENAMETOOLONG: "File name too long", EBUSY: "Device or resource busy", EXDEV: "Invalid cross-device link", ELOOP: "Too many levels of symbolic links", EMFILE: "Too many open files", ENFILE: "Too many open files in system", ENOSPC: "No space left on device", EROFS: "Read-only file system", EPIPE: "Broken pipe", EBADF: "Bad file descriptor", EIO: "Input/output error", ETXTBSY: "Text file busy", EFBIG: "File too large", EMLINK: "Too many links", ENXIO: "No such device or address", ENODEV: "No such device", EAGAIN: "Resource temporarily unavailable", ENOMEM: "Cannot allocate memory", EFAULT: "Bad address", EINTR: "Interrupted system call", E2BIG: "Argument list too long", ENOEXEC: "Exec format error", ECHILD: "No child processes", ESPIPE: "Illegal seek", EDQUOT: "Disk quota exceeded", ENOTSUP: "Operation not supported", EOPNOTSUPP: "Operation not supported", ENOSYS: "Function not implemented", EOVERFLOW: "Value too large for defined data type", ERANGE: "Numerical result out of range", EDOM: "Numerical argument out of domain", ESRCH: "No such process" };
@@ -391,44 +391,68 @@ async function cmd(it, env, n, io) {
     return await spawn(it, env, [exe, ...args.slice(1)], cin, out, err, () => { for (let i = shuts.length; i-- > 0;) if (typeof shuts[i] === "number") shut(shuts.splice(i, 1)[0]); });
   } finally { for (const x of shuts) if (typeof x === "function") { it.stops.delete(x); x(); } else shut(x); }
 }
-const wire = s => s instanceof FdOut && !s.cap ? s.fd : s instanceof Discard ? C.NUL : C.PIPE;
+// Starts a command: io is what it has as 0, 1 and 2, a descriptor, SAME (ours) or NONE (nothing). Gives its pid; ended(code) is
+// told once. N.child is the first form of js/child.js; where it is not, N.kin() is Bun.spawn.
+const SAME = -1, NONE = -2, own = (N.builtin("child_process"), N.child);
+function begin(argv, env, cwd, io, ended) {
+  if (own) { const c = own.launch({ argv, env, cwd, io }); own.follow(c, () => {}, (code, sig, no) => { ended(code ?? 128 + no); }); return c.pid; }
+  const p = N.kin().spawn({ cmd: argv, env, cwd, stdio: io.map(f => f === SAME ? "inherit" : f === NONE ? "ignore" : f) });
+  p.exited.then(ended);
+  return p.pid;
+}
+const wire = s => s instanceof FdOut && !s.cap ? s.fd : s instanceof Discard ? NONE : undefined;
+const gulp = new Uint8Array(65536);
+// what a command writes into a pipe goes to the sink as it comes; done() at the end
+const drain = (fd, sink, done) => {
+  let open = true;
+  N.watch({ ref: true, fds: () => open ? [fd] : [], check: () => !open, over: () => !open, ready() {
+    const n = Y.read(fd, gulp, 0, gulp.length, -1);
+    if (n === -EAGAIN) return;
+    if (n > 0) sink.push(Buffer.from(gulp.subarray(0, n))); else { open = false; shut(fd); done(); }
+  } });
+};
 async function spawn(it, env, argv, cin, out, err, started) {
-  const e = {};
+  const e = {}, its = [], ours = [];
   for (const [k, v] of env.exp) if (!env.local.has(k)) e[k] = v;
   for (const [k, v] of env.local) e[k] = v;
-  let i = C.INHERIT, feed, o = wire(out), r = wire(err), both;
-  if (cin) { if (cin.fd !== undefined) i = cin.fd; else if (cin.rd) i = C.PIPE; else if (!cin.bytes.length) i = C.NUL; else { i = C.PIPE; feed = cin.bytes; } }
-  if (o === C.PIPE && err === out) { both = Y.pipe(); if (typeof both === "number") return failing({ err }, "bun: " + words(N.sysError(-both, "pipe")) + "\n"); o = r = both[1]; }
-  let c;
+  const pair = () => { const p = Y.pipe(); if (typeof p === "number") throw N.sysError(-p, "pipe"); ours.push(p[0]); its.push(p[1]); return p; };
+  let i = SAME, o = wire(out), r = wire(err), into = -1, feed, left = 1;
+  const reads = [];
+  try {
+    if (cin) { if (cin.fd !== undefined) i = cin.fd; else if (cin.bytes && !cin.bytes.length) i = NONE; else { feed = cin.bytes; const p = Y.pipe(); if (typeof p === "number") throw N.sysError(-p, "pipe"); i = p[0]; into = p[1]; its.push(i); ours.push(into); } }
+    if (o === undefined) { const p = pair(); o = p[1]; reads.push([p[0], out]); if (err === out) r = o; }
+    if (r === undefined) { const p = pair(); r = p[1]; reads.push([p[0], err]); }
+  } catch (x) { its.forEach(shut); ours.forEach(shut); return failing({ err }, "bun: " + words(x) + "\n"); }
+  let code = 0, gone = false, pid, one;
+  const ended = c => { code = c; gone = true; alive--; it.live.delete(pid); one(); };
   for (;;) {
-    try { c = C.launch({ argv, env: e, cwd: env.cwd, io: [i, o, r] }); break; } catch (x) {
+    try { pid = begin(argv, e, env.cwd, [i, o, r], ended); break; } catch (x) {
       // the engine's table of children is full: ours end, and then there is room
       if (x?.code === "EAGAIN" && alive > 0 && !it.failed) { await pause(1); continue; }
-      if (both) { shut(both[0]); shut(both[1]); }
+      its.forEach(shut); ours.forEach(shut);
       if (x?.errno === undefined) throw x;
       return failing({ err }, "bun: " + words(x) + ": " + argv[0] + "\n");
     }
   }
-  if (both) { shut(both[1]); c.out = both[0]; }
+  its.forEach(shut);
   started();
-  it.live.add(c.pid);
+  it.live.add(pid);
   alive++;
-  let code = 0, gone = false;
-  if (c.in >= 0) (async () => {
+  if (into >= 0) (async () => {
     // what it reads is written as the pipe has room; a body that fails is the failure of the script
-    Y.nonblock(c.in, 1);
-    const give = async b => { let at = 0; while (at < b.length && !it.failed && !gone) { const k = Y.write(c.in, b, at, Math.min(b.length - at, 65536), -1); if (k === -EAGAIN) { await pause(1); continue; } if (k < 0) return false; at += k; } return !it.failed && !gone; };
+    Y.nonblock(into, 1);
+    const give = async b => { let at = 0; while (at < b.length && !it.failed && !gone) { const k = Y.write(into, b, at, Math.min(b.length - at, 65536), -1); if (k === -EAGAIN) { await pause(1); continue; } if (k < 0) return false; at += k; } return !it.failed && !gone; };
     try {
       if (feed) await give(feed);
       else for (;;) { const x = await cin.rd.read(); if (x.done || !await give(typeof x.value === "string" ? enc(x.value) : N.bytesOf(x.value))) break; }
     } catch (e) { it.fail(e); }
-    shut(c.in);
+    shut(into);
     cin.stop?.();
   })();
   await new Promise(ok => {
-    let left = 1 + (c.out >= 0) + (c.err >= 0);
-    const one = () => { if (--left === 0) ok(); };
-    C.follow(c, (k, b) => { if (b === null) one(); else (k === 1 ? out : err).push(b); }, (cd, sig, no) => { code = cd ?? 128 + no; gone = true; alive--; it.live.delete(c.pid); one(); });
+    left += reads.length;
+    one = () => { if (--left === 0) ok(); };
+    for (const [fd, sink] of reads) drain(fd, sink, one);
   });
   return code;
 }
