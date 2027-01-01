@@ -1,5 +1,16 @@
 ## 0b. `cxemu` and `cxsimu`: a whole machine, or only the program
 
+**In short (owner, 2027-01-01).** The targets are osx, win and lnx, 64-bit, each on arm64 and x86_64: six.
+What is tested decides the tool. Whether the processors are the same decides the speed.
+
+| | `cxsimu`: only the program | `cxemu`: the whole machine |
+|---|---|---|
+| **Same processor** | runs natively, nothing to start: in general the fastest | with the acceleration of the host close to native; it has to start a system first and needs more memory |
+| **Other processor** | the software CPU runs the program: slow | the software CPU runs the kernel and the whole system too: the slowest |
+
+Use the hardware wherever it can be used, and software only where it cannot. The order of speed follows from the
+design; it is not measured yet. What works today is in the table "What `cxsimu` runs" below.
+
 Three kinds of tools run something that was made for another system or another processor. Keep them
 apart: they differ in **who answers the program when it calls the system**.
 
