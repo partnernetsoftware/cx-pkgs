@@ -3,7 +3,7 @@ const Y = N.sys, TE = TypeError, U8 = Uint8Array, path = N.builtin("path"), { fi
 const child = () => { N.builtin("child_process"); return N.child; }, fs = () => N.builtin("fs");
 const join = parts => { let n = 0; for (const p of parts) n += p.length; const r = new U8(n); let at = 0; for (const p of parts) { r.set(p, at); at += p.length; } return r; };
 const utf8 = s => new U8(N.encode(s, 0)), textOf = b => { const s = N.decode(b, 0, 0, b.length); return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s; };
-const stored = Symbol("bytes");
+const stored = N.stored = Symbol("stored");
 const partBytes = p => p instanceof Blob ? p[stored]() : typeof p !== "string" && (N.bufInfo(p, 0) !== undefined || N.viewInfo(p, 0) !== undefined) ? N.bytesOf(p) : utf8(String(p).toWellFormed());
 class Blob {
   #b; #type;
@@ -12,7 +12,7 @@ class Blob {
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } return new Blob([this[stored]().slice(a, b)], { type: t }); }
-  stream() { throw new Error("Blob.stream is not in cxbun yet"); }
+  stream(n) { const b = this[stored]().slice(); return new ReadableStream({ type: "bytes", pull(c) { if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
   [Symbol.for("nodejs.util.inspect.custom")]() { const n = this.size; return "Blob (" + (n < 1000 ? n + " bytes" : (n / 1000).toFixed(2) + " KB") + ")" + (this.#type ? " {\n  type: " + JSON.stringify(this.#type) + "\n}" : ""); }
 }
 N.hide(Blob.prototype);
@@ -118,5 +118,6 @@ const Bun = {
 const t0 = N.mono();
 let formats;
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
+for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
 N.define(Bun, Symbol.toStringTag, { value: "Bun", configurable: true });
 return { Bun, Blob, File };

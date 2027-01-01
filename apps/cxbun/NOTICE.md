@@ -244,6 +244,9 @@ answers are in the snapshot file), with this copyright line and the MIT terms pr
 
 ## Node.js (node:path)
 
+The files of Bun's `src/js` in `bun/jsup.cx` (MIT, as Bun) come in large part from the library of Node.js, under
+this same license.
+
 Bun's `src/node_path/lib.rs` says of each function that it is based on the function of the same
 name in `lib/path.js` of Node.js v21.6.1, and its tests in `test/js/node/path` follow Node's
 path tests. `bun/nodepath.cx` follows Bun's file, and so Node's. Node's `lib/path.js` carries

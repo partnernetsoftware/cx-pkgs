@@ -10,7 +10,7 @@ missing something. Those findings are the result of this app and are kept in
 
 ## Version
 
-`cxbun --version` prints four numbers, as `1.5.0.3`: the Bun release whose behaviour and tests cxbun
+`cxbun --version` prints four numbers, as `1.5.0.4`: the Bun release whose behaviour and tests cxbun
 follows, then the number of our own release on it. The first three change only when the answers have
 been compared with that Bun release. Where semver is asked for, write `1.5.0+cx.2`.
 
@@ -2049,22 +2049,35 @@ refused. `cxrun.cx` is the engine alone, with the same command line.
 | `bun/jsbytes.cx` | `ArrayBuffer`, typed arrays, `Buffer` |
 | `bun/jsfmt.cx` | the ported parsers (YAML, TOML, JSON5, XML, Markdown, colors) as functions of `Bun` |
 | `bun/jsregex.cx` | regular expressions |
+| `bun/jshash.cx` | digests, HMAC, key derivation, random bytes, over `pkgs/crypto` |
+| `bun/jsup.cx` | files of Bun's own library (`src/js`), as text |
 | `bun/jslib.cx`, `bun/js/*.js` | the library: natives in cx, the rest in JavaScript |
 | `bun/jsrun.cx` | modules (`import`, `require`, JSON, `node_modules`) and the event loop |
 
 The files of `bun/js` are built in as `bun/jstext.cx`, which `bun/js/pack.cx` writes.
 
-There are `fs`, `path`, `os`, `events`, `util`, `assert`, `url`, `child_process`, `process`, `Buffer` and
-the `Bun` object, each with the part that programs and Bun's tests use most.
+Bun writes much of its Node.js library in TypeScript. The engine runs those files as they are: `util`,
+`assert`, `events`, `stream`, `readline`, `timers`, `async_hooks`, `diagnostics_channel`, `perf_hooks`,
+`tty`, `crypto`, `node:test` and the file streams are Bun's own text in `bun/jsup.cx`, which
+`bun/js/up.cx` writes, and `bun/js/bind.js` and `bun/js/crypto.js` have the functions that are native in
+Bun. `fs`, `path`, `os`, `url`, `child_process`, `process`, `Buffer`, the streams of the web, `Headers`,
+`Request`, `Response`, `FormData` and the `Bun` object are written here, each with the part that programs
+and Bun's tests use most. `crypto` has digests, HMAC, PBKDF2, scrypt, HKDF, random bytes and secret keys.
 
 A program may take 2 GB (`CXBUN_HEAP_MB` changes it), then it ends with "out of memory"; a test that never ends is stopped at its time limit, also inside an endless loop.
 
-Not there yet: freeing memory (it only grows while a program runs); `crypto`, streams, `http`, `net`,
-`tls`, `zlib`, `vm`, `worker_threads`, `fetch`; `declare enum`, BigInt as a property key. `util.inspect`
-prints in the layout of `console.log`, not in that of Node.js. All code runs
-as strict code. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
+Not there yet: freeing memory (it only grows while a program runs); ciphers, signatures and
+key pairs; `http`, `net`, `tls`, `zlib`, `vm`, `worker_threads`, `fetch`; `declare enum`, BigInt as a property key. All code
+runs as strict code. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
 
 `cx run apps/cxbun/tests/check-cxbun-run.cx` compares it with what Bun 1.5.0 prints.
+
+`apps/cxbun/tests/suite.cx` runs Bun's own test files, or those of Node.js in Bun's tree, on the engine and writes a
+line for each. It needs Linux, `/bin/sh`, `timeout`, and a checkout of Bun 1.5.0. With a limit for all together:
+
+    cx build apps/cxbun/cxrun.cx -o /tmp/cxrun && cx build apps/cxbun/tests/suite.cx -o /tmp/suite
+    systemd-run --user --wait --pipe --collect -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=continue \
+      -p TasksMax=600 -p RuntimeMaxSec=3h /tmp/suite /tmp/cxrun /path/to/bun/test /tmp/cxbun-suite 5 bun -aot/
 
 ## Open on Windows
 

@@ -5,6 +5,7 @@ const fnCheck = (f, w) => { if (typeof f !== "function") throw new TE(w + " must
 const int = (v, d) => v === undefined ? d : (v = Math.trunc(+v)) !== v ? 0 : v;
 const clip = (v, n) => v < 0 ? Math.max(0, n + v) : Math.min(v, n);
 
+give(Error, { isError: v => v !== null && typeof v === "object" && N.cls(v) === 3 });
 give(O, {
   fromEntries(it) { const o = {}; for (const e of it) { const k = e[0]; N.define(o, k, { value: e[1], writable: true, enumerable: true, configurable: true }); } return o; },
   getOwnPropertyDescriptors(o) { const r = {}; for (const k of N.ownKeys(O(o))) r[k] = O.getOwnPropertyDescriptor(o, k); return r; },
@@ -49,6 +50,23 @@ give(A.prototype, {
 function Function(...a) { const body = a.length ? String(a.pop()) : ""; return N.eval("(function anonymous(" + a.join(",") + "\n) {\n" + body + "\n})"); }
 Function.prototype = N.FunctionProto;
 N.define(N.FunctionProto, "constructor", { value: Function, writable: true, configurable: true });
+const named = (n, f) => { N.define(f, "name", { value: n, configurable: true }); return f; };
+const tag = (o, n) => N.define(o, Symbol.toStringTag, { value: n, configurable: true });
+{
+  const AIP = {}, step = async function* () {}, gp = [null, null, O.getPrototypeOf(function* () {}.prototype), O.getPrototypeOf(step.prototype)];
+  N.define(AIP, Symbol.asyncIterator, { value: named("[Symbol.asyncIterator]", function () { return this; }), writable: true, configurable: true });
+  delete gp[3][Symbol.asyncIterator];
+  O.setPrototypeOf(gp[3], AIP);
+  ["", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"].forEach((n, k) => {
+    if (!k) return;
+    const C = named(n, function (...a) { const body = a.length ? String(a.pop()) : ""; return N.eval("(" + (k & 1 ? "async " : "") + "function" + (k & 2 ? "*" : "") + " anonymous(" + a.join(",") + "\n) {\n" + body + "\n})"); });
+    const p = O.create(Function.prototype);
+    N.define(p, "constructor", { value: C, configurable: true }); tag(p, n);
+    if (gp[k]) { N.define(p, "prototype", { value: gp[k], configurable: true }); N.define(gp[k], "constructor", { value: p, configurable: true }); }
+    N.define(C, "prototype", { value: p }); N.define(C, "length", { value: 1, configurable: true }); O.setPrototypeOf(C, Function);
+    N.fnProto(k, p);
+  });
+}
 give(G, { Function, eval(s) { if (typeof s !== "string") return s; let f; try { f = N.eval("(" + s + "\n)"); } catch (e) { if (!(e instanceof SyntaxError)) throw e; N.eval(s, true); } return f; } });
 // ---- iterator helpers
 function Iterator() { if (new.target === undefined || new.target === Iterator) throw new TE("Iterator cannot be constructed directly"); }
@@ -358,7 +376,7 @@ hide(G);
 const timers = new Map();
 let tid = 0, seq = 0;
 class Timeout { constructor(id) { this.id = id; this.ref_ = true; } ref() { this.ref_ = true; return this; } unref() { this.ref_ = false; return this; } hasRef() { return this.ref_; } refresh() { const t = timers.get(this.id); if (t) { t.at = N.mono() + t.ms; t.seq = seq++; } return this; } close() { timers.delete(this.id); return this; } [Symbol.toPrimitive]() { return this.id; } }
-const start = (f, ms, a, again) => { fnCheck(f, "callback"); ms = +ms; if (!(ms >= 1)) ms = again === 2 ? 0 : 1; const h = new Timeout(++tid); timers.set(tid, { f, a, ms, at: N.mono() + (again === 2 ? 0 : ms), again: again === 1, seq: seq++, h, now: again === 2 }); return h; };
+const start = (f, ms, a, again) => { fnCheck(f, "callback"); ms = +ms; if (!(ms >= 1)) ms = again === 2 ? 0 : 1; const h = new Timeout(++tid); timers.set(tid, { f, a, ms, ctx: N.context(), at: N.mono() + (again === 2 ? 0 : ms), again: again === 1, seq: seq++, h, now: again === 2 }); return h; };
 const stop = h => { if (h != null) timers.delete(typeof h === "object" ? h.id : +h); };
 give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { stop(h); }, clearInterval(h) { stop(h); }, clearImmediate(h) { stop(h); } });
 // how long to wait for the next timer, -1 when there is none; runs it when its time has come
@@ -369,7 +387,9 @@ N.tick = force => {
   const wait = best.now ? 0 : best.at - N.mono();
   if (wait > 0) return wait;
   if (best.again) { best.at = N.mono() + best.ms; best.seq = seq++; } else timers.delete(id);
+  N.context(best.ctx);
   best.f(...best.a);
+  N.context(undefined);
   return 0;
 };
 
@@ -390,5 +410,4 @@ const console = G.console = {
   clear() {},
 };
 hide(G);
-G.performance = { now: () => N.mono() - t0, timeOrigin: N.now(), mark() {}, measure() {}, toJSON() { return { timeOrigin: this.timeOrigin }; } };
 const t0 = N.mono();

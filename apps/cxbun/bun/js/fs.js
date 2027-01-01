@@ -146,16 +146,24 @@ const fs = {
 fs.realpathSync.native = fs.realpathSync;
 const time = t => t instanceof Date ? t.getTime() / 1000 : typeof t === "string" ? +t : t;
 const text2 = (s, e) => e === "buffer" ? Buffer.from(s) : e && e !== "utf8" && e !== "utf-8" ? Buffer.from(s).toString(e) : s;
-class FileHandle {
-  #fd; constructor(fd) { this.#fd = fd; } get fd() { return this.#fd; }
-  async close() { if (this.#fd >= 0) { const f = this.#fd; this.#fd = -1; fs.closeSync(f); } } async [Symbol.asyncDispose]() { await this.close(); }
+const kFd = Symbol("kFd"), kRef = Symbol("kRef"), kUnref = Symbol("kUnref");
+let handles;
+const makeHandle = (...a) => new (handles ??= handleClass())(...a);
+const handleClass = () => class FileHandle extends N.builtin("events") {
+  #n = 1; #wait;
+  constructor(fd) { super(); N.define(this, kFd, { value: fd ?? -1, writable: true }); } get #fd() { return this[kFd]; } set #fd(v) { this[kFd] = v; } get fd() { return this[kFd]; }
+  [kRef]() { this.#n++; } [kUnref]() { if (--this.#n === 0 && this.#fd >= 0) { const f = this.#fd; this.#fd = -1; fs.closeSync(f); this.#wait?.(); } }
+  async close() { if (this.#fd >= 0) { if (--this.#n > 0) { await new Promise(r => { this.#wait = r; }); return; } const f = this.#fd; this.#fd = -1; fs.closeSync(f); this.emit("close"); } }
+  createReadStream(o) { return new (fs.ReadStream)(undefined, { ...(typeof o === "string" ? { encoding: o } : o), fd: this }); } createWriteStream(o) { return new (fs.WriteStream)(undefined, { ...(typeof o === "string" ? { encoding: o } : o), fd: this }); }
+  readLines(o) { return N.builtin("readline").createInterface({ input: this.createReadStream(o), crlfDelay: Infinity }); }
+  readableWebStream() { const me = this; return new ReadableStream({ type: "bytes", async pull(c) { const b = new Uint8Array(65536), { bytesRead: k } = await me.read(b, 0, b.length); if (k) c.enqueue(b.subarray(0, k)); else { c.close(); c.byobRequest?.respond(0); } } }); } async [Symbol.asyncDispose]() { await this.close(); }
   async read(b, at, n, pos) { if (b === undefined || N.viewInfo(b, 0) === undefined) { const o = b ?? {}; b = o.buffer ?? Buffer.alloc(16384); at = o.offset; n = o.length; pos = o.position; } return { bytesRead: fs.readSync(this.#fd, b, at, n, pos), buffer: b }; }
   async write(b, at, n, pos) { return { bytesWritten: fs.writeSync(this.#fd, b, at, n, pos), buffer: b }; }
   async readFile(o) { return fs.readFileSync(this.#fd, o); } async writeFile(v, o) { fs.writeFileSync(this.#fd, v, o); } async appendFile(v, o) { fs.writeFileSync(this.#fd, v, o); }
   async stat() { return fs.fstatSync(this.#fd); } async truncate(n) { fs.ftruncateSync(this.#fd, n); } async sync() { fs.fsyncSync(this.#fd); } async datasync() { fs.fsyncSync(this.#fd); } async chmod() {} async chown() {}
   async readv(bs, p) { return { bytesRead: fs.readvSync(this.#fd, bs, p), buffers: bs }; } async writev(bs, p) { return { bytesWritten: fs.writevSync(this.#fd, bs, p), buffers: bs }; }
-}
-const promises = { constants, async open(p, f, m) { return new FileHandle(fs.openSync(p, f, m)); }, async exists(p) { return fs.existsSync(p); } };
+};
+const promises = { constants, async open(p, f, m) { return makeHandle(fs.openSync(p, f, m)); }, async exists(p) { return fs.existsSync(p); } };
 for (const k of Object.keys(fs)) {
   if (!k.endsWith("Sync")) continue;
   const f = fs[k], n = k.slice(0, -4);
@@ -171,5 +179,11 @@ for (const k of Object.keys(fs)) {
 }
 fs.realpath.native = fs.realpath;
 fs.promises = promises;
-N.FileHandle = FileHandle;
+N.define(promises, "$data", { value: { kRef, kUnref, kFd, get FileHandle() { return handles ??= handleClass(); } } });
+// the streams over files are Bun's own text; they come when they are asked for
+const lazy = (k, get) => N.define(fs, k, { get, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+const streams = () => N.up("internal/fs/streams");
+for (const k of ["ReadStream", "WriteStream"]) { lazy(k, () => streams()[k]); lazy("File" + k, () => streams()[k]); }
+fs.createReadStream = function createReadStream(p, o) { return new fs.ReadStream(p, o); };
+fs.createWriteStream = function createWriteStream(p, o) { return new fs.WriteStream(p, o); };
 return fs;
