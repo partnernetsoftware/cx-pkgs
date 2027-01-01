@@ -1,7 +1,7 @@
 # cx-windows: Windows simulation on Linux
 
-For the transition release, the same executable is also shipped as `cx-win32`.
-Fatal unimplemented and load diagnostics use the name invoked.
+For the transition release, the sibling `cx-win32` launcher executes `cx-windows`
+in place. Both commands run as `cx-windows` and use that name in diagnostics.
 
 `cx-windows` loads a Windows x86_64 console program (a PE image) on a Linux x86_64 host and runs
 its code natively. Nothing boots: the program's calls into the system DLLs are answered by the
