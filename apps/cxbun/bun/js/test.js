@@ -35,13 +35,45 @@ const pretty = T.pretty = s => s.replace(/<(\/?)(r|d|b|red|green|yellow|magenta|
 const err = T.err = s => { N.write(2, pretty(s)); };
 const raw = T.raw = s => { N.write(2, s); };
 T.flushOut = () => { const c = G.console; if (c && c.flush_) c.flush_(); };
-T.showError = e => {
+// Bun prints an error that a test threw at the end of the `new` expression that made it, while the stack of the
+// error names the start of the class. Read from the text of the line: the column of the closing parenthesis, or 0.
+const endOfNew = (file, line, col) => {
+  const t = N.readText(file);
+  if (t === undefined) return 0;
+  const l = t.split("\n")[line - 1];
+  if (l === undefined || !/new\s+$/.test(l.slice(0, col - 1))) return 0;
+  let i = col - 1, deep = 0;
+  while (i < l.length && /[\w$.]/.test(l[i])) i++;
+  if (l[i] !== "(") return 0;
+  for (; i < l.length; i++) {
+    const c = l[i];
+    if (c === "\"" || c === "'" || c === "`") { const q = c; for (i++; i < l.length && l[i] !== q; i++) if (l[i] === "\\") i++; if (i >= l.length) return 0; }
+    else if (c === "(") deep++;
+    else if (c === ")" && --deep === 0) return i + 1;
+  }
+  return 0;
+};
+const atEndOfNew = (e, s) => {
+  let st;
+  try { st = e !== null && typeof e === "object" ? e.stack : undefined; } catch { return s; }
+  const m = typeof st === "string" ? /\n    at (?:[^\n]*\()?(\/[^\n]*?|[A-Za-z]:[^\n]*?):(\d+):(\d+)\)?(?:\n|$)/.exec(st) : null;
+  if (!m) return s;
+  const line = +m[2], col = +m[3], end = endOfNew(m[1], line, col);
+  if (!end || end === col) return s;
+  const from = m[1] + ":" + line + ":" + col, i = s.indexOf(from);
+  if (i < 0) return s;
+  s = s.slice(0, i) + m[1] + ":" + line + ":" + end + s.slice(i + from.length);
+  // the mark under the line moves with it
+  return s.replace(new RegExp("(\\n" + line + " \\| [^\\n]*\\n)( *)\\^"), (all, a, b) => a + b + " ".repeat(end - col) + "^");
+};
+T.showError = (e, thrown) => {
   let s;
   try { s = N.inspect(e, { raw: true, colors: T.colors }); } catch (x) { try { s = "error: " + String(x); } catch { s = "error: an error that throws when it is printed"; } }
   s = (N.cls(e) === 3 || /^\s*(\d+ \| |error: |\w*Error: )/.test(s) || s.startsWith("\x1b") ? "" : "error: ") + s;
   // a value without a stack of its own is shown at the `throw` that threw it
   const at = N.thrownAt(e);
   if (typeof at === "string" && at.includes("\n    at ") && !s.includes("\n      at ")) s = N.frame({ stack: "Error" + at }) + s + "\n" + at.split("\n").filter(l => l.trim() !== "").map(l => "      " + l.trim()).join("\n");
+  else if (thrown) s = atEndOfNew(e, s);
   return s + "\n";
 };
 // before a line about a test: the row of dots ends, and the heading of the file comes if it waited for something to say
@@ -51,7 +83,7 @@ T.gha = () => { const v = env().GITHUB_ACTIONS; return (v === "true" || v === "1
 const ghData = s => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 const ghProp = s => ghData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
 const stackOf = e => { let st = ""; try { if (e !== null && (typeof e === "object" || typeof e === "function") && typeof e.stack === "string") st = e.stack; } catch {} return st !== "" && st.includes("\n    at ") ? st : N.thrownAt(e) ?? st; };
-T.annotate = e => {
+T.annotate = (e, thrown) => {
   if (!T.gha()) return;
   let name = "", msg = "";
   try { if (e !== null && (typeof e === "object" || typeof e === "function")) { name = String(e.name ?? ""); msg = String(e.message ?? ""); } else msg = String(e); } catch {}
@@ -62,6 +94,7 @@ T.annotate = e => {
     const q = /^(?:(.*) \()?(.*?):(\d+):(\d+)\)?$/.exec(m[1]);
     frames.push(q ? { fn: q[1] ?? "", file: q[2], line: q[3], col: q[4], loc: q[2] + ":" + q[3] + ":" + q[4] } : { fn: "", file: "", line: "", col: "", loc: m[1] });
   }
+  if (thrown && frames[0] && frames[0].line !== "") { const f = frames[0], end = endOfNew(f.file, +f.line, +f.col); if (end) { f.col = String(end); f.loc = f.file + ":" + f.line + ":" + end; } }
   const top = frames[0], P = N.builtin("path"), ws = env().GITHUB_WORKSPACE, dir = ws && P.isAbsolute(ws) ? ws : G.process.cwd();
   let o = top && top.line !== "" ? "\n::error file=" + ghProp(P.isAbsolute(top.file) ? P.relative(dir, top.file) : top.file) + ",line=" + top.line + ",col=" + top.col + ",title=" : "\n::error title=";
   o += name === "" || name === "Error" ? "error" : ghProp(name);
@@ -76,7 +109,7 @@ T.annotate = e => {
   for (const f of frames) { if (f.loc === "" && f.fn === "") continue; o += f.fn !== "" ? "%0A      at " + ghData(f.fn) + " (" + ghData(f.loc) + ")" : "%0A      at " + ghData(f.loc); }
   raw(o + "\n");
 };
-const printError = T.printError = e => { T.beforePrint(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e)); T.annotate(e); };
+const printError = T.printError = e => { T.beforePrint(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e, true)); T.annotate(e, true); };
 const elapsed = ms => ms > 0.01 ? (T.colors ? " \x1b[0m\x1b[2m[" + (ms > 1000 ? "\x1b[0m\x1b[33m" : "") + ms.toFixed(2) + "ms" + "\x1b[0m\x1b[2m]\x1b[0m" : " [" + ms.toFixed(2) + "ms]") : "";
 T.elapsed = elapsed;
 
@@ -87,7 +120,9 @@ let F = null;    // the file: {path, root, active, phase, queue, now}
 const preload = newHooks();
 T.preloading = false;
 const newFile = path => ({ path, root: newScope("", null, { mode: "normal" }), active: null, phase: "collection", queue: [], waiting: [], groups: null, hasOnly: false, live: new Set() });
-T.begin = path => { F = newFile(path); F.active = F.root; if (T.opt.only) F.root.only = 2; T.file = path; return F; };
+// a file that imports "vitest" has the globals of Vitest, and so has what it loads
+const namesVitest = path => { let t; try { t = N.readText(path); } catch {} return typeof t === "string" && /(?:\bfrom|\bimport|\brequire\s*\()\s*["']vitest["']/.test(t); };
+T.begin = path => { F = newFile(path); F.active = F.root; if (T.opt.only) F.root.only = 2; T.file = path; const v = T.opt.globals === "vitest" || namesVitest(path); if (v || X !== null) T.ctx().begin(F, v); return F; };
 T.fileOf = () => F;
 
 const fullName = (name, scope, sep) => { const p = [name]; for (let q = scope; q && q.parent; q = q.parent) if (q.name !== "") p.unshift(q.name); return p.join(sep); };
@@ -434,6 +469,7 @@ const report = (s, ms) => {
   line += "\n";
   const t = (e ?? s.chain[0]).timeout;
   if (r === "fail-failing-passed") line += pretty("  <d>^<r> <red>this test is marked as failing but it passed.<r> <d>Remove `.failing` if tested behavior now works<r>\n");
+  else if (r === "fail-fails-passed") line += pretty("  <d>^<r> <red>this test is marked as failing but it passed.<r> <d>Remove `.fails` if tested behavior now works<r>\n");
   else if (r === "fail-todo-passed") line += pretty("  <d>^<r> <red>this test is marked as todo but passes.<r> <d>Remove `.todo` if tested behavior now works<r>\n");
   else if (r === "fail-timeout") line += pretty("  <d>^<r> <red>this test timed out after " + t + "ms.<r>\n");
   else if (r === "fail-hook-timeout") line += pretty("  <d>^<r> <red>a beforeEach/afterEach hook timed out for this test.<r>\n");
@@ -445,7 +481,14 @@ const report = (s, ms) => {
   if (basic === "fail" && o.bail && sum.fail >= o.bail) { T.bailed(); }
 };
 const printRaw = s => { T.beforePrint(); raw(s); };
-T.bailed = () => { T.flushOut(); if (T.lastDot) { raw("\n"); T.lastDot = false; } T.ran?.(); err("\nBailed out after " + T.opt.bail + " failure" + (T.opt.bail === 1 ? "" : "s") + "<r>\n"); if (T.junit) T.junit.write(); for (const f of T.atRunEnd) try { f(); } catch {} N.exit(1); };
+// The run stops here; the afterAll of the preloads still runs. T.halt is set from now on and nothing else starts.
+T.bailed = () => {
+  if (T.halt) return T.halt;
+  const last = () => { T.flushOut(); if (T.lastDot) { raw("\n"); T.lastDot = false; } T.ran?.(); err("\nBailed out after " + T.opt.bail + " failure" + (T.opt.bail === 1 ? "" : "s") + "<r>\n"); if (T.junit) T.junit.write(); for (const f of T.atRunEnd) try { f(); } catch {} N.exit(1); };
+  if (!preload.afterAll.length) last();
+  return T.halt = T.preloadAfterAll().then(last, last);
+};
+const never = () => new Promise(() => {});
 
 // The processes a test has started and not seen end are ended when the test runs out of time. Not in a
 // concurrent group: there nobody knows whose they are.
@@ -537,7 +580,7 @@ const runSeq = async (g, s, single) => {
   }
   for (;;) {
     s.attempt++;
-    s.result = "pending"; s.expects = 0; s.assertions = null; s.deferred = []; s.extra = []; s.pending = 0; s.ctx = undefined; s.failures = undefined; s.threw = false;
+    s.result = "pending"; s.expects = 0; s.assertions = null; s.deferred = []; s.extra = []; s.pending = 0; s.late = false; s.failures = undefined; s.threw = false;    // s.ctx, the context of Vitest, stays for the retries and the repeats
     s.start = N.mono();
     if (single) dangling.clear();
     if (e) for (const f of T.atTestStart) f(s);
@@ -546,27 +589,36 @@ const runSeq = async (g, s, single) => {
     while (i < chain.length) {
       const c = chain[i];
       s.i = i;
-      const how = await runEntry(s, c, single);
-      if (i === s.at && e) {
+      if (c.fn === undefined && c !== e) { i++; continue; }    // a teardown of Vitest that nothing has filled
+      // X.enter(): the context and the fixtures of an entry of Vitest's flavour; what fails there fails as the entry would
+      let how = X !== null && (c.vitest || s.ctx !== undefined || i === 0 && e && X.mixed(s)) ? await X.enter(s, c, single) : "ok";
+      const own = how === "ok";
+      if (own) how = await runEntry(s, c, single);
+      if (i === s.at && e && own) {
         if (s.pending > 0 && how === "ok") await waitMatchers(s);
         checkAssertions(s);
       }
       if (how === "ok") { i++; continue; }
       if (how === "threw") { i = s.at + 1; continue; }
-      if (how === "timeout") s.result = i === s.at && e ? (c.done ? "fail-timeout-done" : "fail-timeout") : !e ? "fail-timeout" : c.done ? "fail-hook-timeout-done" : "fail-hook-timeout";
-      else if (!isFail(s.result)) s.result = "fail";
-      if (i <= s.at) i = s.at + 1; else break;
+      if (how === "timeout") s.result = i === s.at && e && own ? (c.done ? "fail-timeout-done" : "fail-timeout") : !e ? "fail-timeout" : c.done ? "fail-hook-timeout-done" : "fail-hook-timeout";
+      else if (s.result === "pending") s.result = "fail";    // not after skip() of the context
+      if (c.alone) i++; else if (i <= s.at && c.around === undefined) i = s.at + 1; else break;    // nothing inside an aroundEach that fails runs
     }
+    // what was put off: teardowns, fixtures, onTestFinished, onTestFailed, then the rest of the aroundEach hooks; of a kind the last comes first
+    s.late = true;
     while (s.deferred.length) {
       let k = -1;
-      for (let j = 0; j < s.deferred.length; j++) if (k < 0 || s.deferred[j].when < s.deferred[k].when || s.deferred[j].when === 0 && s.deferred[k].when === 0) k = j;
+      for (let j = s.deferred.length - 1; j >= 0; j--) if (k < 0 || s.deferred[j].when < s.deferred[k].when) k = j;
       const d = s.deferred.splice(k, 1)[0];
-      if (d.when === 3 && !isFail(s.result)) continue;
-      const how = await runEntry(s, d.e, single);
-      if (how !== "ok" && !isFail(s.result)) s.result = how === "timeout" ? "fail-hook-timeout" : "fail";
+      if (d.when === 3 && !(e && e.mode === "failing" ? s.threw : isFail(s.result))) continue;
+      let how = X !== null ? await X.enter(s, d.e, single) : "ok";
+      if (how === "ok") how = await runEntry(s, d.e, single);
+      if (how === "timeout" && !isFail(s.result)) s.result = "fail-hook-timeout";
+      else if (how !== "ok" && s.result === "pending") s.result = "fail";
     }
     if (e) {
-      if (e.mode === "failing") { if (s.result === "pending") s.result = s.threw ? "pass" : "fail-failing-passed"; }
+      if (e.mode === "fails") { if (s.result !== "skip") { checkAssertions(s); s.assertions = null; s.result = isFail(s.result) ? "pass" : "fail-fails-passed"; } }
+      else if (e.mode === "failing") { if (s.result === "pending") s.result = s.threw ? "pass" : "fail-failing-passed"; }
       else if (e.mode === "todo") { if (s.result === "pending") s.result = s.threw ? "todo" : "fail-todo-passed"; else if (isFail(s.result)) s.result = "todo"; }
     }
     const failed = isFail(s.result);
@@ -579,6 +631,7 @@ const runSeq = async (g, s, single) => {
   if (s.result === "pending") s.result = "pass";
   s.done = true;
   if (e || s.result !== "pass") report(s, N.mono() - s.start);
+  s.ctx = undefined;
   if (single) T.cur = null;
   if (!e && isFail(s.result)) g.failed = true;
 };
@@ -588,11 +641,13 @@ const runGroups = async groups => {
   let i = 0;
   while (i < groups.length) {
     const g = groups[i];
+    if (F) F.gi = i;    // js/testctx.js asks whether the last group runs
+    if (T.halt) await never();
     if (g.seqs.length === 1) await runSeq(g, g.seqs[0], true);
     else {
       const max = T.opt.maxConcurrency === 0 ? g.seqs.length : T.opt.maxConcurrency;
       let next = 0;
-      const worker = async () => { while (next < g.seqs.length) { const s = g.seqs[next++]; await runSeq(g, s, false); } };
+      const worker = async () => { while (next < g.seqs.length) { if (T.halt) await never(); const s = g.seqs[next++]; await runSeq(g, s, false); } };
       const w = [];
       for (let k = 0; k < Math.min(max, g.seqs.length); k++) w.push(worker());
       await Promise.all(w);
@@ -662,6 +717,8 @@ const exports = {
   test, it: test, describe, expect, mock, spyOn, jest, vi,
   beforeAll: hookOf("beforeAll"), afterAll: hookOf("afterAll"), beforeEach: hookOf("beforeEach"), afterEach: hookOf("afterEach"),
   onTestFinished: deferOf("onTestFinished", 2), onTestFailed: deferOf("onTestFailed", 3),
+  aroundEach: N.named("aroundEach", function (fn, opt) { return T.ctx().hook("aroundEach", false).apply(this, arguments); }),
+  aroundAll: N.named("aroundAll", function (fn, opt) { return T.ctx().hook("aroundAll", false).apply(this, arguments); }),
   setDefaultTimeout(ms) { T.opt.timeout = ms; },
   setSystemTime: function setSystemTime(v) { return T.part("faketimers").setSystemTime(v); },
   xit: test.skip, xtest: test.skip, xdescribe: describe.skip,
@@ -669,6 +726,8 @@ const exports = {
   assertType: function assertType() {},
 };
 T.exports = exports;
+// what js/testctx.js takes of the runner
+T.core = { CFG, make, putTest, addDescribe, hookOf, newHooks, preload, runEntry, isFail, inherited, modeOf, fullName, phaseError, inCI, fmtName, isThenable, test, describe, file: () => F };
 T.globals = () => { for (const k of ["test", "it", "describe", "expect", "beforeAll", "afterAll", "beforeEach", "afterEach", "jest", "xit", "xtest", "xdescribe", "vi", "mock", "spyOn", "onTestFinished", "onTestFailed", "setDefaultTimeout", "expectTypeOf"]) N.define(G, k, { value: exports[k], writable: true, configurable: true }); };
 if (N.testing) T.globals();
 return exports;

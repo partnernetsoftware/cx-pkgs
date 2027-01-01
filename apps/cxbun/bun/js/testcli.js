@@ -314,7 +314,7 @@ N.testMain = async (args, pre) => {
     for (const found of files) {
       // a file is loaded by its real path: one that was found twice, or through two links, is counted and loaded once
       let file = found;
-      if (!o.preserveSymlinks) try { file = fs.realpathSync(found); } catch {}
+      if (o.preserveSymlinks) N.mods.keepLinks(true); else try { file = fs.realpathSync(found); } catch {}
       T.sum.files++;
       const ev = envOf(file);
       if (pending && !ev) { pending = false; preloads(false); }
@@ -339,9 +339,11 @@ N.testMain = async (args, pre) => {
           // it has no test to list under "N tests failed:", so the file itself is listed
           if (!opt.dots && !opt.onlyFailures && !opt.agent) T.repeat.fail.push(T.pretty(T.colors ? "<r><red>\u2717<r>" : "(fail)") + " " + rel + "\n");
           await T.preloadBeforeAll();
-          if (opt.bail && T.sum.fail >= opt.bail) T.bailed();
+          if (opt.bail && T.sum.fail >= opt.bail) await T.bailed();
         }
         if (loaded) await T.runFile();
+        // the afterAll of the preloads belongs to the order of the last file, so it runs at the end of each of its runs
+        if (file === files[files.length - 1]) await T.preloadAfterAll();
         // a task that was queued when the last step ended still belongs to this file: an error of it is told here
         await new Promise(ok => T.real.setImmediate(ok));
         await new Promise(ok => T.real.setImmediate(ok));
@@ -350,7 +352,6 @@ N.testMain = async (args, pre) => {
         if (opt.isolate) T.part("testmore").isolate?.();
       }
     }
-    await T.preloadAfterAll();
     for (const f of T.atRunEnd) await f();
     summary(o, T.sum.files, t0);
   }
