@@ -1,6 +1,6 @@
 // Other processes: node:child_process, Bun.spawn and Bun.spawnSync over N.sys.spawn. N.watch is the part of the loop that waits for descriptors and children.
 const Y = N.sys, { Buffer } = N.builtin("buffer"), EventEmitter = N.builtin("events"), TE = TypeError;
-const coded = (E, code, m) => { const e = new E(m); e.code = code; return e; };
+const coded = N.coded;
 const INHERIT = -1, NUL = -2, PIPE = -3;
 const envList = e => { const a = []; for (const k in e) if (e[k] !== undefined) a.push(k + "=" + e[k]); return a; };
 const find = (cmd, env, cwd) => cmd.includes("/") || process.platform === "win32" ? cmd : N.which(cmd, { PATH: env?.PATH ?? process.env.PATH, cwd }) ?? cmd;
@@ -9,7 +9,7 @@ function launch(o) {
   const argv = o.argv.map(String);
   for (const a of argv) if (a.includes("\0")) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'args' must be a string without null bytes. Received " + N.inspect(a));
   const exe = find(argv[0], o.env, o.cwd), r = Y.spawn([exe, ...argv.slice(1)], envList(o.env ?? process.env), o.cwd === undefined ? undefined : String(o.cwd), ...o.io);
-  if (typeof r === "number") { const e = N.sysError(r, "spawn " + argv[0]); if (e.code === "ENOENT") e.message = "Executable not found in $PATH: \"" + argv[0] + "\""; e.path = argv[0]; e.spawnargs = argv.slice(1); throw e; }
+  if (typeof r === "number") { const e = N.sysError(r, "posix_spawn", argv[0]); if (e.code === "ENOENT" && exe === argv[0] && !exe.includes("/")) { e.message = "Executable not found in $PATH: \"" + argv[0] + "\""; delete e.syscall; } throw e; }
   const [h, pid, fin, fout, ferr] = r;
   return { h, pid, in: fin, out: fout, err: ferr };
 }
@@ -56,7 +56,7 @@ function spawnSync(cmd, args, o) {
   [args, o] = norm(cmd, args, o);
   const s = io(o.stdio);
   let r;
-  try { r = runSync({ argv: shellOf(cmd, args, o), env: o.env, cwd: o.cwd, io: s, input: o.input === undefined ? undefined : typeof o.input === "string" ? Buffer.from(o.input) : N.bytesOf(o.input), timeout: o.timeout, killSignal: N.sigNo(o.killSignal), maxBuffer: o.maxBuffer }); } catch (e) { if (e.errno === undefined) throw e; e.syscall = "spawnSync " + cmd; return { error: e, status: null, signal: null, output: null, pid: 0, stdout: null, stderr: null }; }
+  try { r = runSync({ argv: shellOf(cmd, args, o), env: o.env, cwd: o.cwd, io: s, input: o.input === undefined ? undefined : typeof o.input === "string" ? Buffer.from(o.input) : N.bytesOf(o.input), timeout: o.timeout, killSignal: N.sigNo(o.killSignal), maxBuffer: o.maxBuffer }); } catch (e) { if (e.errno === undefined) throw e; e.syscall = "spawnSync " + cmd; e.spawnargs = args; return { error: e, status: null, signal: null, output: null, pid: 0, stdout: null, stderr: null }; }
   const out = dec(r.out, o.encoding), err = dec(r.err, o.encoding), a = { pid: r.pid, output: [null, out, err], stdout: out, stderr: err, status: r.code, signal: r.signal };
   if (r.timedOut || r.over) a.error = Object.assign(new Error("spawnSync " + cmd + (r.over ? " ENOBUFS" : " ETIMEDOUT")), { code: r.over ? "ENOBUFS" : "ETIMEDOUT", syscall: "spawnSync " + cmd, path: cmd, spawnargs: args });
   return a;
@@ -93,7 +93,7 @@ function spawn(cmd, args, o) {
   const p = new ChildProcess(), argv = shellOf(cmd, args, o), s = io(o.stdio);
   p.spawnfile = argv[0]; p.spawnargs = argv; p.stdin = p.stdout = p.stderr = null;
   let c;
-  try { c = launch({ argv, env: o.env, cwd: o.cwd, io: s }); } catch (e) { if (e.errno === undefined) throw e; if (s[1] === PIPE) p.stdout = new Output(); if (s[2] === PIPE) p.stderr = new Output(); if (s[0] === PIPE) p.stdin = new Input(-1); p.stdio = [p.stdin, p.stdout, p.stderr]; process.nextTick(() => { p.exitCode = e.errno; p.emit("error", e); p.emit("close", e.errno, null); }); return p; }
+  try { c = launch({ argv, env: o.env, cwd: o.cwd, io: s }); } catch (e) { if (e.errno === undefined) throw e; e.syscall = "spawn " + argv[0]; e.spawnargs = argv.slice(1); if (s[1] === PIPE) p.stdout = new Output(); if (s[2] === PIPE) p.stderr = new Output(); if (s[0] === PIPE) p.stdin = new Input(-1); p.stdio = [p.stdin, p.stdout, p.stderr]; process.nextTick(() => { p.exitCode = e.errno; p.emit("error", e); p.emit("close", e.errno, null); }); return p; }
   p.pid = c.pid;
   let left = 1;
   const close = () => { if (--left === 0) p.emit("close", p.exitCode, p.signalCode); };

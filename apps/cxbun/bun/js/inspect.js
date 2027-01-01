@@ -68,6 +68,7 @@ function inspect(v, opt, old) {
     return i;
   };
   const go = (v, top) => {
+    if (v === N.cacheProxy && v) v = Object.fromEntries(Object.keys(v).map(k => [k, v[k]]));
     for (let t; typeof v === "object" && v !== null && (t = N.proxied(v, 0)) !== undefined;) v = t;
     switch (typeof v) {
       case "string": if (top && opt?.raw) { w(v); return; } est += v.length; w(quote(v)); return;
@@ -85,7 +86,7 @@ function inspect(v, opt, old) {
     const j = N.jsonShown?.(v);
     if (j) { const was = quoted; quoted = true; go(j); quoted = was; return; }
     const f = v[custom];
-    if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max - depth, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
+    if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
     if (c === 2) {
       const n = typeof v.name === "string" ? v.name : "";
       if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w("[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]"); return; }
@@ -113,6 +114,7 @@ function inspect(v, opt, old) {
     seen.add(v);
     try {
       if (c === 1 || c === 16) return array(v, c);
+      if (c === 3 && v instanceof DOMException) { const o = Object.create(DOMException.prototype), all = { code: v.code, name: v.name, message: v.message, ...DOMException, toString: Error.prototype.toString }; for (const k in all) N.define(o, k, { value: all[k], enumerable: true }); return go(o, top); }
       if (c === 3) return error(v);
       if (c === 9 || c === 10) return map(v, c);
       if (c === 11) { const s = N.promiseState(v); w("Promise { "); if (s[0] === 0) w("<pending>"); else w(s[0] === 2 ? "<rejected>" : "<resolved>"); w(" }"); return; }
@@ -164,10 +166,12 @@ function inspect(v, opt, old) {
     if (!single && (nice)) { est = ind * 2; w("\n"); tab(); w("]"); est = ind * 2 + 1; } else say(" ]");
   };
   const error = e => {
+    if (N.unfound.has(e)) { w("error: " + N.unfound.get(e)); return; }
     w(frame(e) + errorHead(e));
-    const pad = "  ".repeat(ind);
-    const ks = Object.keys(e).filter(k => k !== "stack" && k !== "message" && k !== "name");
-    ks.forEach((k, i) => { w("\n" + pad + " " + k + ": "); go(e[k]); w(i === ks.length - 1 ? "\n" : ","); });
+    const text = typeof e.code === "string", ks = Object.keys(e).filter(k => k !== "stack" && k !== "message" && k !== "name" && !(text && k === "code"));
+    if (text) ks.push("code");
+    const wide = Math.max(...ks.map(k => k.length));
+    ks.forEach((k, i) => { w("\n " + k.padStart(wide) + ": "); go(e[k]); w(i === ks.length - 1 ? "\n" : ","); });
     const st = typeof e.stack === "string" ? e.stack : "", at = st.indexOf("\n    at ");
     if (at >= 0) w("\n" + st.slice(at + 1).split("\n").map(l => "      " + l.trim()).join("\n"));
     if (e.cause !== undefined) { w("\n\n"); go(e.cause); }

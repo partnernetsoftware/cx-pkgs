@@ -3,6 +3,16 @@ const hide = N.hide, O = Object, A = Array, TE = TypeError;
 const give = (to, from) => { for (const k of N.ownKeys(from)) { const d = O.getOwnPropertyDescriptor(from, k); d.enumerable = false; N.define(to, k, d); } return to; };
 const fnCheck = (f, w) => { if (typeof f !== "function") throw new TE(w + " must be a function"); };
 const int = (v, d) => v === undefined ? d : (v = Math.trunc(+v)) !== v ? 0 : v;
+// an error with a code: name, code and toString lie on a prototype of the code, as in Bun
+const coders = new Map(), codedText = { toString() { return this.name + " [" + this.code + "]: " + this.message; } }.toString;
+N.coded = (C, code, m, name = C.prototype.name) => {
+  const k = name + " " + code;
+  let p = coders.get(k);
+  if (!p) coders.set(k, p = O.assign(O.create(C.prototype), { name, code, toString: codedText }));
+  const e = new C(m);
+  O.setPrototypeOf(e, p);
+  return e;
+};
 const clip = (v, n) => v < 0 ? Math.max(0, n + v) : Math.min(v, n);
 
 give(Error, { isError: v => v !== null && typeof v === "object" && N.cls(v) === 3 });
@@ -399,7 +409,7 @@ N.timerText = v => v instanceof Timeout ? "Timeout (#" + v.t_.id + (v.t_.again ?
 const warned = new Set();
 N.timerWarning = (name, text) => { G.process.emitWarning(text, name); };
 const start = (f, ms, a, again) => {
-  if (typeof f !== "function") { const e = new TypeError((again === 2 ? "setImmediate" : again ? "setInterval" : "setTimeout") + " expects a function"); e.code = "ERR_INVALID_ARG_TYPE"; throw e; }
+  if (typeof f !== "function") { throw N.coded(TypeError, "ERR_INVALID_ARG_TYPE", (again === 2 ? "setImmediate" : again ? "setInterval" : "setTimeout") + " expects a function"); }
   if (again !== 2) {
     const n = +ms, why = n > 2147483647 ? "Overflow" : n < 0 ? "Negative" : n !== n && ms !== undefined ? "NaN" : "";
     if (why && !(why !== "Overflow" && warned.has(why))) { warned.add(why); N.timerWarning("Timeout" + why + "Warning", n + (why === "Overflow" ? " does not fit into a 32-bit signed integer." : why === "NaN" ? " is not a number." : " is a negative number.") + "\nTimeout duration was set to 1."); }
@@ -412,6 +422,9 @@ const start = (f, ms, a, again) => {
 };
 give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { if (!(h instanceof Immediate)) stop(h); }, clearInterval(h) { if (!(h instanceof Immediate)) stop(h); }, clearImmediate(h) { if (h instanceof Immediate) stop(h); } });
 for (const k of ["setTimeout", "setInterval", "setImmediate"]) N.define(G[k], Symbol.for("nodejs.util.promisify.custom"), { get: () => N.builtin("timers/promises")[k], enumerable: true, configurable: true });
+// whether more of them have their turn before the program looks for events again: what was there at the last look, no interval twice
+let looked = 0;
+N.moreTimers = () => { if (head < till || heap.length && heap[0].seq < looked && heap[0].at <= N.mono()) return true; looked = seq; return false; };
 // how long to wait for the next timer, -1 when there is none; runs it when its time has come
 N.tick = force => {
   let t;

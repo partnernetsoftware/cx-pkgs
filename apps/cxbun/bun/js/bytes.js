@@ -199,7 +199,7 @@ tag(Atomics, "Atomics");
 
 // ---- text
 const U8 = made.Uint8Array;
-const bytesOf = v => { if (v === undefined) return new U8(0); if (isBuf(v)) return new U8(v); if (N.viewInfo(v, 0) !== undefined) return new U8(N.viewInfo(v, 1), N.viewInfo(v, 2), N.viewInfo(v, 3)); throw new TE("Expected an ArrayBuffer or a view of one"); };
+const bytesOf = v => { if (v === undefined) return new U8(0); if (isBuf(v)) return N.bufInfo(v, 3) ? new U8(0) : new U8(v); if (N.viewInfo(v, 0) !== undefined) return N.viewInfo(v, 6) ? new U8(0) : new U8(N.viewInfo(v, 1), N.viewInfo(v, 2), N.viewInfo(v, 3)); throw new TE("Expected an ArrayBuffer or a view of one"); };
 class TextEncoder {
   get encoding() { return "utf-8"; }
   encode(s = "") { return new U8(N.encode(String(s), 0)); }
@@ -209,7 +209,7 @@ const LABELS = { "utf-8": "utf-8", utf8: "utf-8", "unicode-1-1-utf-8": "utf-8", 
 const W1252 = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178];
 class TextDecoder {
   #enc; #fatal; #keep; #rest = null; #begun = false;
-  constructor(label = "utf-8", o) { const e = LABELS[String(label).trim().toLowerCase()]; if (!e) { const x = new RE("Unsupported encoding label \"" + label + "\""); x.code = "ERR_ENCODING_NOT_SUPPORTED"; throw x; } this.#enc = e; this.#fatal = !!o?.fatal; this.#keep = !!o?.ignoreBOM; }
+  constructor(label = "utf-8", o) { const e = LABELS[String(label).trim().toLowerCase()]; if (!e) throw N.coded(RE, "ERR_ENCODING_NOT_SUPPORTED", "Unsupported encoding label \"" + label + "\""); this.#enc = e; this.#fatal = !!o?.fatal; this.#keep = !!o?.ignoreBOM; }
   decode(v, o) {
     let b = bytesOf(v);
     if (this.#enc === "windows-1252") return N.decode(b, 2, 0, b.length).replace(/[\x80-\x9f]/g, c => String.fromCharCode(W1252[c.charCodeAt(0) - 128]));

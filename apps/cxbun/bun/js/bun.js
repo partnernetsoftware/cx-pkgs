@@ -5,6 +5,13 @@ const join = parts => { let n = 0; for (const p of parts) n += p.length; const r
 const utf8 = s => new U8(N.encode(s, 0)), textOf = b => { const s = N.decode(b, 0, 0, b.length); return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s; };
 const stored = N.stored = Symbol("stored");
 const partBytes = p => p instanceof Blob ? p[stored]() : typeof p !== "string" && (N.bufInfo(p, 0) !== undefined || N.viewInfo(p, 0) !== undefined) ? N.bytesOf(p) : utf8(String(p).toWellFormed());
+// a size in words, as Bun writes it
+N.human = n => {
+  if (n === 0) return "0 KB";
+  if (n < 512) return n + " bytes";
+  const m = Math.min(Math.floor(Math.floor(Math.log2(n)) / 9), 8), v = n / 1000 ** m;
+  return v.toFixed(Math.abs(v - Math.trunc(v)) <= 0.1 ? 1 : 2) + " " + " KMGTPEZY"[m] + "B";
+};
 class Blob {
   #b; #type;
   constructor(parts = [], o) { if (parts === null || typeof parts !== "object" || typeof parts[Symbol.iterator] !== "function" && N.viewInfo(parts, 0) === undefined && N.bufInfo(parts, 0) === undefined && !(parts instanceof Blob)) throw new TE("new Blob() expects an Array"); this.#b = Array.isArray(parts) || typeof parts[Symbol.iterator] === "function" && N.viewInfo(parts, 0) === undefined ? join([...parts].map(partBytes)) : partBytes(parts).slice(); const t = o?.type === undefined ? "" : String(o.type); this.#type = /[^\x20-\x7e]/.test(t) ? "" : t.toLowerCase(); }
@@ -12,8 +19,8 @@ class Blob {
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } return new Blob([this[stored]().slice(a, b)], { type: t }); }
-  stream(n) { const b = this[stored]().slice(); return new ReadableStream({ type: "bytes", pull(c) { if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
-  [Symbol.for("nodejs.util.inspect.custom")]() { const n = this.size; return "Blob (" + (n < 1000 ? n + " bytes" : (n / 1000).toFixed(2) + " KB") + ")" + (this.#type ? " {\n  type: " + JSON.stringify(this.#type) + "\n}" : ""); }
+  stream(n) { return new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
+  [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (this instanceof File) l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this instanceof File) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
 }
 N.hide(Blob.prototype);
 N.define(Blob.prototype, Symbol.toStringTag, { value: "Blob", configurable: true });
@@ -36,7 +43,7 @@ class BunFile extends Blob {
   [Symbol.for("nodejs.util.inspect.custom")]() { return "FileRef (" + (typeof this.#p === "number" ? "fd: " + this.#p : JSON.stringify(this.#p)) + ") {\n  type: " + JSON.stringify(this.type) + "\n}"; }
 }
 N.hide(BunFile.prototype);
-const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "number") return new BunFile(p, o?.type ?? "application/octet-stream"); if (p instanceof URL) p = fileURLToPath(p); else if (typeof p !== "string") { if (N.viewInfo(p, 0) !== undefined || N.bufInfo(p, 0) !== undefined) p = textOf(N.bytesOf(p)); else throw new TE("Expected file path string or file descriptor"); } if (p.startsWith("file://")) p = fileURLToPath(p); const e = /\.([a-z\d]+)$/i.exec(p); return new BunFile(p, o?.type ?? MIME[e?.[1].toLowerCase()] ?? "application/octet-stream"); };
+const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "number") return new BunFile(p, o?.type ?? "application/octet-stream"); if (p instanceof URL) p = fileURLToPath(p); else if (p instanceof String) p = String(p); else if (typeof p !== "string") { if (N.viewInfo(p, 0) !== undefined || N.bufInfo(p, 0) !== undefined) p = textOf(N.bytesOf(p)); else throw new TE("Expected file path string or file descriptor"); } if (p.startsWith("file://")) p = fileURLToPath(p); const e = /\.([a-z\d]+)$/i.exec(p); return new BunFile(p, o?.type ?? MIME[e?.[1].toLowerCase()] ?? "application/octet-stream"); };
 const write = async (to, v, o) => {
   const f = to instanceof BunFile ? to.where_() : to instanceof URL ? fileURLToPath(to) : to;
   if (v === undefined || v === null) throw new TE("Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write");
@@ -100,7 +107,32 @@ const spawn = (a, o) => {
 const inspect = (v, o) => N.inspect(v, o);
 N.define(inspect, "custom", { value: Symbol.for("nodejs.util.inspect.custom") });
 const native = N.bun;
-const Glob = class Glob { #p; constructor(p) { if (typeof p !== "string") throw new TE("Glob: first argument is not a string"); this.#p = p; } match(s) { if (typeof s !== "string") throw new TE("Glob.matchString: first argument is not a string"); return native.glob(this.#p, s); } scan() { throw new Error("Glob.scan is not in cxbun yet"); } *scanSync(o) { const cwd = typeof o === "string" ? o : o?.cwd ?? process.cwd(), dot = o?.dot; const walk = function* (rel) { for (const e of fs().readdirSync(path.join(cwd, rel), { withFileTypes: true })) { if (!dot && e.name[0] === ".") continue; const r = rel ? rel + "/" + e.name : e.name; if (e.isDirectory()) { if (o?.onlyFiles === false && native.glob(pattern, r)) yield r; yield* walk(r); } else if (native.glob(pattern, r)) yield o?.absolute ? path.resolve(cwd, r) : r; } }; const pattern = this.#p; yield* walk(""); } };
+const inv = m => { const e = new TE(m); N.define(e, "code", { value: "ERR_INVALID_ARG_TYPE", writable: true, configurable: true, enumerable: false }); return e; };
+const Glob = class Glob {
+  #p;
+  constructor(pattern) { if (typeof pattern !== "string" && !(pattern instanceof String)) throw inv("pattern must be a string"); this.#p = String(pattern); }
+  match(s) { if (typeof s !== "string" && !(s instanceof String)) throw inv("str must be a string"); return native.glob(this.#p, String(s)); }
+  #walk(o, name) {
+    let cwd, flags = 16;
+    if (typeof o === "string" || o instanceof String) cwd = String(o);
+    else if (o !== undefined && o !== null) {
+      if (typeof o !== "object" && typeof o !== "function") throw inv("GlobScanOptions must be an object");
+      const get = k => k in o && (Object.hasOwn(o, k) || Object.getPrototypeOf(o) !== Object.prototype || !Object.hasOwn(Object.prototype, k)) ? o[k] : undefined;
+      cwd = get("cwd") ?? undefined;
+      if (cwd !== undefined && typeof cwd !== "string" && !(cwd instanceof String)) throw inv("GlobScanOptions.cwd must be a string");
+      const files = get("onlyFiles");
+      flags = (get("dot") ? 1 : 0) | (get("absolute") ? 2 : 0) | (get("followSymlinks") ? 4 : 0) | (get("throwErrorOnBrokenSymlink") ? 8 : 0) | (files === undefined || files === null || files ? 16 : 0);
+    }
+    cwd = cwd === undefined ? "" : String(cwd);
+    for (const [k, v] of [["cwd", cwd], ["pattern", this.#p]]) if (v.includes("\0")) throw N.coded(TE, "ERR_INVALID_ARG_VALUE", "The argument '" + k + "' must be a string without null bytes. Received " + N.inspect(v));
+    if (cwd.length > 4096) throw new Error(name + ": invalid `cwd`, longer than 4096 bytes");
+    const r = native.walk(this.#p, path.resolve(cwd), flags);
+    if (typeof r[0] === "number") throw N.sysError(-r[0], r[2], r[1]);
+    return r;
+  }
+  scan(o) { const l = this.#walk(o, "scan"); return (async function* () { yield* l; })(); }
+  scanSync(o) { const l = this.#walk(o, "scanSync"); return (function* () { yield* l; })(); }
+};
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#x27;" };
 const sleep = v => {
   if (typeof v !== "number" && !(v instanceof Date)) throw new TE("Bun.sleep() expects a number of milliseconds or a Date");
@@ -114,7 +146,7 @@ const Bun = {
   sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: () => N.sys.gc(), shrink() {}, generateHeapSnapshot() { throw new Error("Bun.generateHeapSnapshot is not in cxbun yet"); },
   deepEquals: (a, b, strict) => N.equals(a, b, !!strict), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),
   semver: { satisfies: (v, r) => native.satisfies(String(v), String(r)), order(a, b) { const r = native.order(String(a), String(b)); if (typeof r !== "number") throw new Error("Invalid SemVer: " + (r === "left" ? a : b) + "\n"); return r; } },
-  resolveSync: (s, from) => N.resolve(from, s), resolve: async (s, from) => N.resolve(from, s), peek: Object.assign(p => { const s = N.promiseState(p); return s === undefined || s[0] === 0 ? p : s[1]; }, { status: p => ["pending", "fulfilled", "rejected"][N.promiseState(p)?.[0] ?? 1] }),
+  resolveSync: (s, from) => N.resolve(from instanceof String ? String(from) : from, s), resolve: async (s, from) => N.resolve(from instanceof String ? String(from) : from, s), peek: Object.assign(p => { const s = N.promiseState(p); return s === undefined || s[0] === 0 ? p : s[1]; }, { status: p => ["pending", "fulfilled", "rejected"][N.promiseState(p)?.[0] ?? 1] }),
   concatArrayBuffers(a, max = Infinity, u8) { const b = join(a.map(N.bytesOf)).slice(0, max); return u8 ? b : b.buffer; }, allocUnsafe: n => new U8(n), indexOfLine(b, at = 0) { return N.bytesOf(b).indexOf(10, at); }, unsafe: { gcAggressionLevel: () => 0, arrayBufferToString: b => textOf(N.bytesOf(b)), mimallocDump() {} },
   readableStreamToText: async s => textOf(await whole(s)), readableStreamToBytes: whole, readableStreamToArrayBuffer: async s => (await whole(s)).buffer, readableStreamToJSON: async s => JSON.parse(textOf(await whole(s))), readableStreamToBlob: async s => new Blob([await whole(s)]), readableStreamToArray: async s => { const a = []; for await (const b of s) a.push(b); return a; },
   get stdout() { return file(1); }, get stderr() { return file(2); }, get stdin() { return file(0); }, jest: () => N.builtin("bun:test"), embeddedFiles: [],

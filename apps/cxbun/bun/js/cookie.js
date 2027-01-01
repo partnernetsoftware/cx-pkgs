@@ -1,6 +1,6 @@
 // Bun.Cookie and Bun.CookieMap, after Bun's src/runtime/webcore/Cookie.rs and CookieMap.rs; the requests of a route carry a map.
 const U = undefined, TE = TypeError, S = Symbol(), { defineProperty: def } = Object;
-const coded = (code, m) => { const e = new TE(m); e.code = code; return e; };
+const coded = (code, m) => N.coded(TE, code, m);
 const bad = m => { throw new TE(m); }, few = () => { throw coded("ERR_MISSING_ARGS", "Not enough arguments"); };
 const text = v => typeof v === "symbol" ? bad("Cannot convert a Symbol value to a string") : `${v}`.toWellFormed(), isObject = v => typeof v === "object" ? v !== null : typeof v === "function";
 const trim = s => s.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");

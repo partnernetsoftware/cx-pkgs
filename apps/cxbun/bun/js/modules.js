@@ -27,6 +27,11 @@ late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorE
 late(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController", "ReadableByteStreamController", "ReadableStreamBYOBRequest", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream"], () => N.load("streams")(N, G));
 late(["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming", "PerformanceServerTiming", "PerformanceTiming", "PerformanceObserver", "PerformanceObserverEntryList"], () => N.load("perf")(N, G));
 late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G));
+let cjs;
+N.unfound = new WeakMap();    // what is printed of an error of a name that is not found
+N.cjs = () => cjs ??= N.load("cjs")(N, G);
+for (const k of ["missing", "moduleFor", "requireFor", "metaResolve", "requireCache", "requireExtensions"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
+late(["ResolveMessage"], () => N.cjs());
 let client;
 N.client = () => client ??= N.load("client")(N, G);
 late(["fetch"], () => N.client());
@@ -48,6 +53,7 @@ const library = () => core ??= N.load("intr")(N, G);
 let numbers;
 N.consts = () => numbers ??= N.load("consts")(N, G);
 N.library = library;
+N.httpParser = () => { library(); return N.httpParser(); };
 N.up = name => { library(); return N.up(name); };
 N.codeError = (...a) => { library(); return N.codeError(...a); };
 let nodePrinter;
@@ -58,7 +64,7 @@ N.matchObject = (...a) => { equality(); return N.matchObject(...a); };
 
 // ---- the loop. A watcher: {ref, fds(), ready(fd), check(), over()}
 const watchers = new Set(), timer = N.tick, L = N.net;
-let sockets, turns = 0;
+let sockets, turns = 0;     // how many of the events that came with the last look are still to be told
 let serving, plugins;
 N.pluginPart = () => plugins ??= N.load("plugin")(N, G);
 N.servePart = () => serving ??= N.load("serve")(N, G);
@@ -67,20 +73,23 @@ N.watch = w => { watchers.add(w); };
 N.ready = fd => { for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); w.check(); break; } };
 N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.ready(e[1]); return true; };    // js/socket.js knows more kinds
 N.holds = N.listens = () => false;
-// One event, or else one timer and a look at what came. Under a load of events the timers have a turn after each 64.
+// One event, or else one timer and a look at what came. What an event brings about at once is told after the timers, as in Bun,
+// whose setImmediate() runs before the next look; under a load of events they have a turn after each 64.
 N.tick = () => {
-  if (turns < 64 && N.served()) { turns++; return 0; }
+  if (turns > 0 && N.served()) { turns--; return 0; }
   turns = 0;
   let live = N.holds(), ms = -1;
   for (const w of watchers) if (w.over()) watchers.delete(w); else if (w.ref) live = true;
   if (N.signals) N.signals();
   const wait = timer(live);
+  if (wait === 0 && N.moreTimers()) return 0;
   if (wait < 0 && !live && !L.pending()) return -1;
   if (wait >= 0) ms = Math.ceil(wait);
-  if (!watchers.size && !N.listens() && ms <= 0) return 0;
+  if (!watchers.size && !N.listens() && ms <= 0 && !L.pending()) return 0;
   // a child can end and leave its pipes open to another one, so it is asked from time to time
   for (const w of watchers) { const f = w.fds(); for (const fd of f) L.watch(fd); const most = f.length ? 50 : 3; if (ms < 0 || ms > most) ms = most; }
   L.step(L.pending() ? 0 : ms < 0 || ms > 1000 ? 1000 : ms);
+  turns = Math.min(L.pending(), 64);
   for (const w of watchers) w.check();
   return 0;
 };

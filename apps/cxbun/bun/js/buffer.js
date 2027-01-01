@@ -1,6 +1,6 @@
 // node:buffer. A Buffer is a Uint8Array with Node's methods.
 const O = Object, TE = TypeError, RE = RangeError, U8 = G.Uint8Array;
-const coded = (E, code, m) => { const e = new E(m); e.code = code; return e; };
+const coded = N.coded;
 const show = v => v == null ? String(v) : typeof v === "function" ? "function " + v.name : typeof v === "object" ? v.constructor?.name ? "an instance of " + v.constructor.name : N.inspect(v) : "type " + typeof v + " (" + (typeof v === "string" ? "'" + (v.length > 28 ? v.slice(0, 25) + "..." : v) + "'" : String(v)) + ")";
 const argType = (name, want, v) => coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be " + want + ". Received " + show(v));
 const range = (name, want, v) => coded(RE, "ERR_OUT_OF_RANGE", "The value of \"" + name + "\" is out of range. It must be " + want + ". Received " + String(v));
@@ -24,6 +24,8 @@ const S = {
     if (typeof v === "string") return ofText(v, a);
     if (v !== null && typeof v === "object") {
       const n = N.bufInfo(v, 0);
+      if (n !== undefined && N.bufInfo(v, 3)) throw new TE("Buffer is detached");
+      if (N.viewInfo(v, 6)) throw new RE("Buffer is detached");
       if (n !== undefined) { a = int(a, 0); if (a > n) throw coded(RE, "ERR_BUFFER_OUT_OF_BOUNDS", "\"offset\" is outside of buffer bounds"); b = b === undefined ? n - a : Math.max(0, int(b, 0)); if (b > n - a) throw coded(RE, "ERR_BUFFER_OUT_OF_BOUNDS", "\"length\" is outside of buffer bounds"); return wrap(v, a, b); }
       if (N.viewInfo(v, 0) === undefined) {
         const p = v.valueOf?.();

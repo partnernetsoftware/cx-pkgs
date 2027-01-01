@@ -31,7 +31,7 @@ class Headers {
   entries() { return step(this.#list(), x => x, "Headers"); } keys() { return step(this.#list(), x => x[0], "Headers"); } values() { return step(this.#list(), x => x[1], "Headers"); }
   [custom](d, o) { const j = this.toJSON(), k = O.keys(j); return k.length ? "Headers {\n" + k.map(n => "  " + JSON.stringify(n) + ": " + (Array.isArray(j[n]) ? "[ " + j[n].map(x => JSON.stringify(x)).join(", ") + " ]" : JSON.stringify(j[n])) + ",\n").join("") + "}" : "Headers {}"; }
 }
-const few = (n, m) => { if (n < m) { const e = new TE("Not enough arguments"); e.code = "ERR_MISSING_ARGS"; throw e; } };
+const few = (n, m) => { if (n < m) { throw N.coded(TE, "ERR_MISSING_ARGS", "Not enough arguments"); } };
 const iters = {};
 const step = (l, f, name) => { const p = iters[name] ??= O.create(Iterator.prototype, { next: { value: function next() { return this.step(); }, writable: true, enumerable: true, configurable: true }, [Symbol.toStringTag]: { value: name + " Iterator", configurable: true } }), it = O.create(p); let i = 0; N.define(it, "step", { value: () => i < l.length ? { value: f(l[i++]), done: false } : { value: U, done: true } }); return it; };
 N.define(Headers.prototype, Symbol.iterator, { value: Headers.prototype.entries, writable: true, configurable: true });
@@ -59,7 +59,7 @@ const encodeParts = f => {
   out.push(B.from("--" + b + "--\r\n"));
   return [N.join(out), "multipart/form-data; boundary=" + b];
 };
-const wrong = () => { const e = new TE("Can't decode form data from body because of incorrect MIME type/boundary"); e.code = "ERR_FORMDATA_PARSE_ERROR"; return e; };
+const wrong = () => { return N.coded(TE, "ERR_FORMDATA_PARSE_ERROR", "Can't decode form data from body because of incorrect MIME type/boundary"); };
 const decodeUrl = s => { const f = new FormData; for (const [k, v] of new URLSearchParams(s)) f.append(k, v); return f; };
 const decodeParts = (d, b) => {
   const f = new FormData, sep = B.from("--" + b);
@@ -83,8 +83,8 @@ const S = Symbol(), TEXT = "text/plain;charset=utf-8";
 const body = (v, how) => {
   if (v === U || v === null) return { b: null };
   if (typeof v === "string") return { b: B.from(v), type: TEXT, text: true };
-  if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { const e = new TE(v.locked ? "ReadableStream is locked" : "Body already used"); e.code = v.locked ? "ERR_STREAM_LOCKED" : "ERR_BODY_ALREADY_USED"; throw e; } return { s: v }; }
-  if (v instanceof Blob) return { blob: v, type: v.type || U };
+  if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { throw N.coded(TE, v.locked ? "ERR_STREAM_LOCKED" : "ERR_BODY_ALREADY_USED", v.locked ? "ReadableStream is locked" : "Body already used"); } return { s: v }; }
+  if (v instanceof Blob) return { blob: v, type: WITH.includes(v.type) ? v.type + ";charset=utf-8" : v.type || U };
   if (v instanceof FormData) { const [b, type] = encodeParts(v); return { b, type, form: true }; }
   if (v instanceof URLSearchParams) return { b: B.from(String(v)), type: "application/x-www-form-urlencoded;charset=UTF-8", form: true };
   if (v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v)) { const b = N.bytesOf(v), c = new Uint8Array(b.length); c.set(b); return { b: c }; }
@@ -93,17 +93,17 @@ const body = (v, how) => {
   if (typeof v?.[Symbol.asyncIterator] === "function") { const it = v[Symbol.asyncIterator](); return { s: new ReadableStream({ async pull(c) { const r = await it.next(); if (r.done) c.close(); else c.enqueue(typeof r.value === "string" ? B.from(r.value) : r.value); }, cancel(w) { return it.return?.(w); } }) }; }
   return { b: B.from(String(v)), type: TEXT };
 };
-const used = () => { const e = new TE("Body already used"); e.code = "ERR_BODY_ALREADY_USED"; return e; };
-const isUsed = x => x.used || !!x.s && N.streamState(x.s).dist;
+const used = () => { return N.coded(TE, "ERR_BODY_ALREADY_USED", "Body already used"); };
+const isUsed = x => x.used || !!x.s && !x.from?.idle && N.streamState(x.s).dist;
 const bytes = x => x.b ? N.bytesOf(x.b) : x.blob ? N.bytesOf(x.blob[N.stored]()) : new Uint8Array(0);
 const read = async x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.b === null) return new Uint8Array(0); x.used = true; if (x.lazy) return x.lazy.read(); if (x.s) return N.readAll(x.s, "bytes"); if (x.blob && !x.blob[N.stored]) return x.blob.bytes(); return bytes(x); };
 const own = b => { const u = new Uint8Array(b.length); u.set(b); return u; };
 const str = b => new TextDecoder().decode(b);
 const json = b => { const s = str(b); if (s === "") throw new SyntaxError("Unexpected end of JSON input"); return JSON.parse(s); };
-const mine = (o, n) => { const x = o?.[S]; if (!x) { const e = new TE("Expected this to be instanceof " + n); e.code = "ERR_INVALID_THIS"; throw e; } return x; };
+const mine = (o, n) => { const x = o?.[S]; if (!x) { throw N.coded(TE, "ERR_INVALID_THIS", "Expected this to be instanceof " + n); } return x; };
 const mixin = C => {
   const P = {
-    get body() { const x = mine(this, C.name); if (x.b === null) return null; if (x.lazy && !x.used) { x.s = x.lazy.stream(); x.lazy = U; } if (!x.s) { const d = bytes(x), was = x.used; x.s = new ReadableStream({ type: "bytes", pull(c) { if (d.length) c.enqueue(own(d)); c.close(); c.byobRequest?.respond(0); } }); x.b = x.blob = U; if (was) { const g = x.s.getReader(); g.cancel(); g.releaseLock(); } } return x.s; },
+    get body() { const x = mine(this, C.name); if (x.b === null) return null; if (x.lazy && !x.used) { x.s = x.lazy.stream(); x.lazy = U; } if (!x.s && x.blob?.where_ && !x.used) { x.s = x.blob.stream(); x.b = x.blob = U; } if (!x.s) { const d = bytes(x), was = x.used; x.s = new ReadableStream({ type: "bytes", pull(c) { if (d.length) c.enqueue(own(d)); c.close(); c.byobRequest?.respond(0); } }); x.b = x.blob = U; if (was) { const g = x.s.getReader(); g.cancel(); g.releaseLock(); } } return x.s; },
     get bodyUsed() { return isUsed(mine(this, C.name)); },
     textStream() { const b = mine(this, C.name); if (isUsed(b) || b.s?.locked) throw used(); return (this.body ?? new ReadableStream({ start(c) { c.close(); } })).pipeThrough(new TextDecoderStream()); },
     async text() { return str(await read(mine(this, C.name))); }, async json() { return json(await read(mine(this, C.name))); }, async arrayBuffer() { return own(await read(mine(this, C.name))).buffer; }, async bytes() { return own(await read(mine(this, C.name))); },
@@ -113,9 +113,12 @@ const mixin = C => {
   for (const k of O.keys(P)) { const d = O.getOwnPropertyDescriptor(P, k), f = d.value; if (f) d.value = { [k]() { mine(this, C.name); return f.call(this); } }[k]; N.define(C.prototype, k, { ...d, enumerable: true }); }
 };
 const copy = x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; } if (x.s) { const [a, b] = x.s.tee(); x.s = a; return { ...x, s: b }; } return { ...x }; };
-const size = x => { const n = x.b || x.blob ? bytes(x).length : 0; return n < 1000 ? n : n; };
-const human = n => n === 0 ? "0 KB" : n < 1000 ? n + " bytes" : n < 1e6 ? +(n / 1000).toFixed(2) + " KB" : +(n / 1e6).toFixed(2) + " MB";
-const inner = x => x.b || x.blob ? "  Blob (" + human(size(x)) + ")" : x.s ? "  ReadableStream { locked: " + x.s.locked + " }" : null;
+const size = x => x.b ? x.b.length : x.blob ? x.blob.size : x.from && !x.from.err && !x.used ? x.from.expected ?? 0 : 0;
+const WITH = ["text/plain", "text/html", "text/css", "text/javascript", "application/json"];
+const sized = x => x.blob?.where_ && typeof x.blob.where_() === "string" && !N.builtin("fs").existsSync(x.blob.where_()) ? "" : " (" + N.human(size(x)) + ")";
+const MEMBERS = ["cancel", "getReader", "pipeThrough", "pipeTo", "tee", "values", "blob", "bytes", "json", "text"];
+const stream = s => { const t = N.streamState(s), l = ["locked: " + s.locked, ...MEMBERS.map(k => k + ": [Function: " + k + "]"), "[Symbol(Symbol.asyncIterator)]: [Function: values]", "[Symbol(nodejs.stream.readable)]: " + (t.s === "readable"), "[Symbol(nodejs.stream.errored)]: " + (t.s === "errored"), "[Symbol(nodejs.stream.disturbed)]: " + !!t.dist, "[Symbol(nodejs.util.inspect.custom)]: [Function: anonymous]"]; return "  ReadableStream {\n" + l.map(x => "    " + x + ",\n").join("") + "  }"; };
+const inner = x => x.blob ? "  " + ind(x.blob[custom]()) : x.b ? "  Blob (" + N.human(size(x)) + ")" : x.s && !x.used && !x.from?.err ? stream(x.s) : null;
 const ind = s => s.replace(/\n/g, "\n  ");
 
 class Response {
@@ -132,12 +135,22 @@ class Response {
     this.#i = { status: s, statusText: i.statusText === U ? "" : String(i.statusText), type: "default", url: "", redirected: false };
   }
   static json(v, o) { const s = JSON.stringify(v); if (s === U) throw new TE("Value is not JSON serializable"); const r = new Response(s, o); if (!r.headers.has("content-type")) r.headers.set("content-type", "application/json;charset=utf-8"); return r; }
-  static redirect(u, o) { const s = typeof o === "number" ? o : o?.status ?? 302; if (![301, 302, 303, 307, 308].includes(s)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code"); const r = new Response(null, { ...(typeof o === "object" ? o : {}), status: s }); r.headers.set("location", String(u)); return r; }
+  static redirect(u, o) {
+    let s = typeof o === "number" ? Math.trunc(o) : 302, r;
+    if (typeof o === "string" && /^30[12378]$/.test(o)) s = +o;
+    if (o !== null && typeof o === "object") { r = new Response(null, o.status === U ? { ...o, headers: o.headers, status: 302 } : o); s = r.status; }
+    if (s !== 301 && s !== 302 && s !== 303 && s !== 307 && s !== 308 && !(r && s === 200)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
+    r ??= new Response(null, { status: s });
+    u = u === U ? "" : String(u);
+    try { u = new URL(u).href; } catch {}
+    r.headers.set("Location", u);
+    return r;
+  }
   static error() { const r = new Response(null); r.#i.status = 0; r.#i.type = "error"; return r; }
   static [N.remade = Symbol()](b, i, extra) { const r = new Response(null, i); r[S] = b; O.assign(r.#i, extra); return r; }
   get status() { return this.#i.status; } get ok() { return this.#i.status >= 200 && this.#i.status < 300; } get statusText() { return this.#i.statusText; } get type() { return this.#i.type; } get url() { return this.#i.url; } get redirected() { return this.#i.redirected; } get headers() { return this.#h; }
   clone() { const r = new Response(null, { headers: this.#h }); r[S] = copy(this[S]); r.#i = { ...this.#i }; return r; }
-  [custom]() { const b = inner(this[S]); return "Response (" + human(size(this[S])) + ") {\n  ok: " + this.ok + ",\n  url: " + JSON.stringify(this.url) + ",\n  status: " + this.status + ",\n  statusText: " + JSON.stringify(this.statusText) + ",\n  headers: " + ind(this.#h[custom]()) + ",\n  redirected: " + this.redirected + ",\n  bodyUsed: " + this.bodyUsed + (b ? ",\n" + b : "") + "\n}"; }
+  [custom]() { const b = inner(this[S]); return "Response" + sized(this[S]) + " {\n  ok: " + this.ok + ",\n  url: " + JSON.stringify(this.url) + ",\n  status: " + this.status + ",\n  statusText: " + JSON.stringify(this.statusText) + ",\n  headers: " + ind(this.#h[custom]()) + ",\n  redirected: " + this.redirected + ",\n  bodyUsed: " + this.bodyUsed + (b ? ",\n" + b : "") + "\n}"; }
 }
 const METHODS = new Set("ACL BIND CHECKOUT CONNECT COPY DELETE GET HEAD LINK LOCK M-SEARCH MERGE MKACTIVITY MKCALENDAR MKCOL MOVE NOTIFY OPTIONS PATCH POST PROPFIND PROPPATCH PURGE PUT QUERY REBIND REPORT SEARCH SOURCE SUBSCRIBE TRACE UNBIND UNLINK UNLOCK UNSUBSCRIBE".split(" "));
 class Request {
@@ -148,7 +161,7 @@ class Request {
     if (!from && obj(u) && !(u instanceof URL) && typeof u.url === "string") { o = { ...u, ...(o ?? {}) }; u = u.url; }
     o ??= {};
     let url = from ? from.url : String(u);
-    if (!from) { if (url === "") throw new TE("Failed to construct 'Request': url is required."); try { url = new URL(url).href; } catch { const e = new TE("Failed to construct 'Request': Invalid URL \"" + url + "\""); e.code = "ERR_INVALID_URL"; throw e; } }
+    if (!from) { if (url === "") throw new TE("Failed to construct 'Request': url is required."); try { url = new URL(url).href; } catch { throw N.coded(TE, "ERR_INVALID_URL", "Failed to construct 'Request': Invalid URL \"" + url + "\""); } }
     const m = o.method === U ? from ? from.method : "GET" : String(o.method).toUpperCase();
     this.#i = { url, method: METHODS.has(m) ? m : "GET", cache: o.cache ?? from?.cache ?? "default", mode: o.mode ?? from?.mode ?? "cors", credentials: o.credentials ?? from?.credentials ?? "include", redirect: o.redirect ?? from?.redirect ?? "follow" };
     this.#h = new Headers(o.headers ?? from?.headers ?? U);
@@ -164,7 +177,7 @@ class Request {
   get url() { return this.#i.url; } get method() { return this.#i.method; } get headers() { return this.#h; } get cache() { return this.#i.cache; } get mode() { return this.#i.mode; } get credentials() { return this.#i.credentials; } get redirect() { return this.#i.redirect; } get referrer() { return ""; } get referrerPolicy() { return ""; } get integrity() { return ""; } get destination() { return ""; }
   get signal() { return this.#s ??= this.#late ? this.#late() : new AbortController().signal; }
   clone() { const r = new Request(this.url, { method: this.method, headers: this.#h, signal: this.#s }); r[S] = copy(this[S]); r.#i = { ...this.#i }; return r; }
-  [custom]() { const b = inner(this[S]); return "Request (" + human(size(this[S])) + ") {\n  method: " + JSON.stringify(this.method) + ",\n  url: " + JSON.stringify(this.url) + ",\n  headers: " + ind(this.#h[custom]()) + (b ? "\n" + b : "") + "\n}"; }
+  [custom]() { const b = inner(this[S]); return "Request" + sized(this[S]) + " {\n  method: " + JSON.stringify(this.method) + ",\n  url: " + JSON.stringify(this.url) + ",\n  headers: " + ind(this.#h[custom]()) + (b ? "\n" + b : "") + "\n}"; }
 }
 mixin(Response); mixin(Request);
 const out = { Headers, FormData, Response, Request };

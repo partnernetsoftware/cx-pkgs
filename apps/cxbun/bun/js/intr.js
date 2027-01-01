@@ -202,9 +202,7 @@ const errorOf = (code, C, a) => {
   else if (fixed[code] !== undefined) m = fixed[code];
   else if (p) { m = p[0]; for (let i = 1; i < p.length; i++) m += a[i - 1] + p[i]; }
   else m = String(a[0]);
-  const e = new C(m);
-  if (names[code]) N.define(e, "name", { value: names[code], writable: true, configurable: true, enumerable: false });
-  e.code = code;
+  const e = N.coded(C, code, m, names[code]);
   extra[code]?.(e, ...a);
   return e;
 };

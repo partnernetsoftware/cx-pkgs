@@ -2,13 +2,22 @@
 // native code has parsed. Here every connection is a net.Socket that gets Node's own listener, which is in the same file:
 // HTTPParser (js/http.js) reads, and the response writes to the socket.
 const Listener = N.socketPart(), U = undefined;
+// Until its handshake is done a connection has what Bun calls its HTTP handle: http.Server leaves it alone while that is there.
+let mark = null;
+const guarded = f => (srv, c) => {
+  const h = N.beforeHTTP = { stopParsing() {}, closeIfIdle() {}, detachParser() {} };
+  try { f(srv, c); } finally { N.beforeHTTP = U; }
+  mark ??= Object.getOwnPropertySymbols(c).find(k => c[k] === h);
+};
 class HTTPServer {
-  #l; #address;
+  #l; #address; #safe;
   constructor(o) {
-    if (o.tls) throw new Error("TLS servers are not in cxbun yet");
     const h = { data() {}, drain: U }, at = { socket: h, allowHalfOpen: true, ipv6Only: o.ipv6Only, reusePort: o.reusePort };
     if (o.fd !== U) at.fd = o.fd; else if (o.unix) at.unix = o.unix; else { at.hostname = o.hostname ?? "::"; at.port = o.port ?? 0; }
+    this.#safe = !!o.tls;
+    if (o.tls) at.tls = o.tls;
     this.#l = Listener.listen(at);
+    N.define(this, N.under, { value: this.#l });
     const a = {};
     this.#address = o.unix ? o.unix : this.#l.getsockname(a) === 0 && a.family ? { address: a.address, family: a.family, port: a.port } : null;
   }
@@ -23,13 +32,17 @@ class HTTPServer {
   closeIdleConnections() { return 0; }    // http.Server closes those of its own parsers
   stop(all) { this.#l.stop(!!all); return Promise.resolve(); }
   // the handlers of node:net for the sockets that are accepted
-  take(handlers, data) {
+  take(handlers, data, alpn) {
     const l = this.#l;
+    if (alpn?.length) Listener.setProtocols(l, N.bytesOf(alpn).slice());
     l.data = data;
-    l.reload({ socket: handlers });
+    l.reload({ socket: handlers, foreign: true });    // a handshake asks the socket, not the listener
     // http.Server hooks in where a socket is accepted, for connections that native code parses. None is.
     const own = o => Object.getOwnPropertySymbols(o), server = own(data._handle).map(k => data._handle[k]).find(v => v && typeof v === "object");
-    for (const k of own(server)) { const v = server[k]; if (v && typeof v === "object") for (const q of own(v)) if (q.description === "kOnAccepted") v[q] = U; }
+    for (const k of own(server)) { const v = server[k]; if (v && typeof v === "object") for (const q of own(v)) {
+      if (q.description === "kOnAccepted") v[q] = this.#safe ? guarded(v[q]) : U;
+      if (q.description === "kOnSecure" && this.#safe) v[q] = (srv, c) => { if (mark) c[mark] = U; };
+    } }
   }
 }
 // ---- Bun.serve. The checks, the order of the headers and the answers for errors follow Bun 1.5.0.
@@ -147,7 +160,7 @@ class Exchange {
   leave() { this.body.all = { resolve() {}, reject() {} }; this.body.out = null; this.c.sock.resume(); }
   request() {
     const host = this.headers.get("host"), abs = /^https?:\/\/[^\/?#]*/i.exec(this.target), path = abs ? this.target.slice(abs[0].length) || "/" : this.target;
-    const url = host ? "http://" + host + (path[0] === "/" ? path : "/" + path) : path, me = this;
+    const url = host ? (this.c.srv.tls ? "https://" : "http://") + host + (path[0] === "/" ? path : "/" + path) : path, me = this;
     const q = N.requestOf({ url: (() => { try { return new URL(url).href; } catch { return url; } })(), method: this.method, headers: this.headers, body: this.cell ?? { b: null }, signal: () => (me.ac ??= new AbortController, me.gone && me.ac.abort(), me.ac.signal) });
     this.c.srv.asked.set(q, this);
     return q;
@@ -346,6 +359,15 @@ class Inner {
   take(o, old) { this.routes = check(o, old); this.o = { fetch: o.fetch ?? (old ? this.o.fetch : U), error: o.error ?? U }; }
   calm() { if (this.stopping && this.waits && !this.conns.size) { const w = this.waits; this.waits = null; w.resolve(); } }
 }
+// the certificates of a server: the first is for all names that no other one is for
+const secured = t => {
+  if (!t || Array.isArray(t) && !t.length) return null;
+  const X = N.secure ?? N.load("secure")(N, G), one = v => { if (v === null || typeof v !== "object") throw bad("TLSOptions must be an object"); if (v.key === "" || v.cert === "") throw X.noStart(); if (v.ca === "") throw new Error("Failed to create HTTP server"); return O.keys(v).some(k => v[k] !== U && v[k] !== null) ? X.settings({ ...X.strict(v), ALPNProtocols: U }, true) : null; };
+  if (!Array.isArray(t)) { const s = one(t); return s && [s]; }
+  const l = t.map(one).filter(Boolean);
+  for (const s of l.slice(1)) if (!s.name) throw bad("SNI tls object must have a serverName");
+  return l.length ? l : null;
+};
 const I = Symbol("server");
 class Server {
   constructor(o) {
@@ -362,16 +384,20 @@ class Server {
     port = Math.trunc(Number(port)) || 0;
     if (port < 0 || port > 65535) throw N.codeError("ERR_OUT_OF_RANGE", "options.port", ">= 0 and <= 65535", port);
     s.ws = o.websocket;
+    const certs = secured(o.tls);
+    s.tls = !!certs;
     const at = { allowHalfOpen: true, reusePort: o.reusePort, ipv6Only: o.ipv6Only, socket: {
       open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (!x.list.length) x.shut(); else { x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read) x.kill(); } },
-      close(c) { c.data?.closed(); }, timeout(c) { c.data.kill(); }, error() {},
+      close(c) { c.data?.closed(); }, timeout(c) { c.data?.kill(); }, error() {},
     } };
+    if (certs) { at.tls = certs[0]; at.socket.handshake = (c, ok, e) => { if (!ok || e && certs[0].request && certs[0].reject) c.data?.kill(); }; }
     if (o.unix !== U) at.unix = o.unix; else { at.port = port; at.hostname = o.hostname === U ? "::" : String(o.hostname); }
     s.host = o.hostname === U ? "localhost" : String(o.hostname);
     try { s.l = Listener.listen(at); } catch (e) {
       if (e?.code === "EADDRINUSE") throw O.assign(new Error("Failed to start server. Is port " + port + " in use?"), { code: "EADDRINUSE", syscall: "listen", errno: 0 });
       if (o.hostname === U && e?.code === "EAFNOSUPPORT") { at.hostname = "0.0.0.0"; s.l = Listener.listen(at); } else throw e;
     }
+    if (certs) for (const t of certs.slice(1)) Listener.addServerName(s.l, t.name, new N.secure.SecureContext(t.ctx));
     s.unix = o.unix; s.port = s.l.port;
   }
   get address() { const s = this[I], a = {}; if (s.unix !== U) return s.unix; return !s.stopping && s.l.getsockname(a) === 0 ? { address: a.address, family: a.family, port: a.port } : null; }
@@ -389,7 +415,7 @@ class Server {
   get pendingRequests() { return this[I].pending; }
   get pendingWebSockets() { return 0; }
   get port() { const s = this[I]; return s.unix === U ? s.port : U; }
-  get protocol() { return this[I].unix === U ? "http" : "unix"; }
+  get protocol() { const s = this[I]; return s.tls ? "https" : s.unix === U ? "http" : "unix"; }
   publish() { return 0; }
   ref() { this[I].l.ref(); return this; }
   reload(o) { if (o === null || typeof o !== "object") throw bad("Not enough arguments"); this[I].take(o, true); return this; }
@@ -407,7 +433,7 @@ class Server {
   timeout(q, secs) { const x = this[I].asked.get(q); if (typeof secs !== "number") throw bad("timeout() expects a number"); if (x && !x.c.gone) x.c.sock.timeout(secs); }
   unref() { this[I].l.unref(); return this; }
   upgrade() { if (!this[I].ws) throw bad("To enable websocket support, set the \"websocket\" object in Bun.serve({})"); throw new Error("cxbun: WebSocket is not there yet"); }
-  get url() { const s = this[I]; return new URL(s.unix !== U ? "unix://" + s.unix : "http://" + (s.host.includes(":") ? "[" + s.host + "]" : s.host === "0.0.0.0" || s.host === "::" ? "localhost" : s.host) + ":" + s.port + "/"); }
+  get url() { const s = this[I]; return new URL(s.unix !== U ? "unix://" + s.unix : (s.tls ? "https://" : "http://") + (s.host.includes(":") ? "[" + s.host + "]" : s.host === "0.0.0.0" || s.host === "::" ? "localhost" : s.host) + ":" + s.port + "/"); }
   [Symbol.dispose]() { this.stop(true); }
   [Symbol.asyncDispose]() { return this.stop(true); }
 }
@@ -417,7 +443,6 @@ N.shown?.add(Server);
 const serve = function serve(o) {
   if (o === U || o === null || typeof o !== "object" && typeof o !== "function") throw bad("Bun.serve expects an object");
   if (typeof o.onNodeHTTPRequest === "function") return new HTTPServer(o);
-  if (o.tls) throw new Error("cxbun: TLS servers are not there yet");
   return new Server(o);
 };
-return { serve, handlers: (server, h, alpn, data) => server.take(h, data) };
+return { serve, handlers: (server, h, alpn, data) => server.take(h, data, alpn) };
