@@ -24,7 +24,7 @@ const host = (h, special) => {
   if (!special) return /[\0\t\n\r #\/:<>?@[\\\]^|]/.test(h) ? null : pct(h, C0);
   h = unpct(h).toLowerCase().replace(/[\u3002\uff0e\uff61]/g, ".").replace(/\u00ad/g, "");
   if (/[^\x00-\x7f]/.test(h)) { h = h.split(".").map(l => /[^\x00-\x7f]/.test(l) ? "xn--" + puny(l.normalize("NFC")) : l).join("."); }
-  if (h === "" || /[\0-\x20"#%\/:<>?@[\\\]^`{|}\x7f]/.test(h)) return null;
+  if (h === "" || /[\0-\x20#%\/:<>?@[\\\]^|\x7f]/.test(h)) return null;
   const p = h.split(".");
   if (p[p.length - 1] === "" && p.length > 1) p.pop();
   if (/^(\d+|0x[\da-f]*)$/i.test(p[p.length - 1])) {

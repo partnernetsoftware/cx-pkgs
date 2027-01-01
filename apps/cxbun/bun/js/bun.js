@@ -10,7 +10,7 @@ class Blob {
   constructor(parts = [], o) { if (parts === null || typeof parts !== "object" || typeof parts[Symbol.iterator] !== "function" && N.viewInfo(parts, 0) === undefined && N.bufInfo(parts, 0) === undefined && !(parts instanceof Blob)) throw new TE("new Blob() expects an Array"); this.#b = Array.isArray(parts) || typeof parts[Symbol.iterator] === "function" && N.viewInfo(parts, 0) === undefined ? join([...parts].map(partBytes)) : partBytes(parts).slice(); const t = o?.type === undefined ? "" : String(o.type); this.#type = /[^\x20-\x7e]/.test(t) ? "" : t.toLowerCase(); }
   [stored]() { return this.#b; }
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
-  async text() { return textOf(this[stored]()); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
+  async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } return new Blob([this[stored]().slice(a, b)], { type: t }); }
   stream(n) { const b = this[stored]().slice(); return new ReadableStream({ type: "bytes", pull(c) { if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
   [Symbol.for("nodejs.util.inspect.custom")]() { const n = this.size; return "Blob (" + (n < 1000 ? n + " bytes" : (n / 1000).toFixed(2) + " KB") + ")" + (this.#type ? " {\n  type: " + JSON.stringify(this.#type) + "\n}" : ""); }
@@ -130,6 +130,11 @@ if (!Bun.dns) {
 }
 for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
+N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configurable: true });
+N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });
+for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });
+N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurable: true });
+N.define(Bun, "serve", { get: () => N.servePart().serve, enumerable: true, configurable: true });
 for (const k of ["listen", "connect"]) N.define(Bun, k, { get: () => N.socketPart()[k], enumerable: true, configurable: true });
 N.define(Bun, Symbol.toStringTag, { value: "Bun", configurable: true });
 return { Bun, Blob, File };

@@ -22,13 +22,14 @@ function inspect(v, opt, old) {
   const max = opt?.depth === null || opt?.depth === Infinity ? Infinity : typeof opt?.depth === "number" ? opt.depth : 2;
   const single = opt?.compact === true || opt?.compact > 0 && typeof opt.compact === "number" && false, sorted = opt?.sorted;
   const seen = new Set();
+  let quoted = false;
   let out = "", est = 0, ind = 0, depth = 0;
   const w = s => { out += s; }, tab = () => { out += "  ".repeat(ind); }, say = s => { out += s; est += s.length; };
   const good = () => { if (est > 80) { est = ind * 2; return true; } return false; };
   const comma = () => { out += ","; est++; }, space = () => { out += " "; est++; };
   const primitive = v => v === null || (typeof v !== "object" && typeof v !== "function");
   const exceeded = n => { if (!single && good()) { w("\n"); tab(); est = ind * 2; } w("[" + n + " ...]"); };
-  const key = k => { if (typeof k === "symbol") { const d = k.description ?? ""; est += 12 + d.length; w("[Symbol(" + d + ")]: "); } else if (ident.test(k)) { est += k.length + 1; w(k + ": "); } else { est += k.length + 2; w(quote(k) + ": "); } };
+  const key = k => { if (typeof k === "symbol") { const d = k.description ?? ""; est += 12 + d.length; w("[Symbol(" + d + ")]: "); } else if (!quoted && ident.test(k)) { est += k.length + 1; w(k + ": "); } else { est += k.length + 2; w(quote(k) + ": "); } };
   // the properties Bun shows: own ones, and what prototypes that are not built in add
   const each = (o, f) => {
     const had = new Set();
@@ -81,6 +82,8 @@ function inspect(v, opt, old) {
     if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
     const wait = N.timerText(v);
     if (wait) { say(wait); return; }
+    const j = N.jsonShown?.(v);
+    if (j) { const was = quoted; quoted = true; go(j); quoted = was; return; }
     const f = v[custom];
     if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max - depth, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
     if (c === 2) {

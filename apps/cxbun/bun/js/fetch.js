@@ -5,25 +5,28 @@ const names = ["accept", "accept-charset", "accept-encoding", "accept-language",
 const known = new Set(names);
 
 class Headers {
-  #m = new Map(); #c = [];
+  #m = new Map(); #c = []; #as = null;    // AS: how a name that is not a known one was written
+  static { // known names first; SORTED: as fetch sends them, else as they came
+    N.headerList = (h, sorted) => { const l = [], m = [...h.#m]; for (const x of sorted ? m.filter(x => known.has(x[0])).sort((a, b) => a[0] < b[0] ? -1 : 1) : m) if (known.has(x[0])) l.push(x); for (const c of h.#c) l.push(["set-cookie", c]); for (const x of [...h.#m].filter(x => !known.has(x[0])).map(x => [x[0], x[1], h.#as?.get(x[0]) ?? x[0]]).sort((a, b) => !sorted ? 0 : a[2] < b[2] ? -1 : 1)) l.push(x); return l; }; }
+  #wrote(n, k) { if (!known.has(n) && !this.#m.has(n) && (k = String(k)) !== n) (this.#as ??= new Map).set(n, k); }
   constructor(i) {
     if (i === U || i === null && arguments.length === 0) return;
     if (!obj(i)) throw E("ERR_INVALID_ARG_TYPE", "init", ["Headers", "Array", "Object"], i);
-    if (i instanceof Headers && i[Symbol.iterator] === Headers.prototype[Symbol.iterator]) { for (const [k, v] of i.#m) this.#m.set(k, v); this.#c = i.#c.slice(); return; }
+    if (i instanceof Headers && i[Symbol.iterator] === Headers.prototype[Symbol.iterator]) { for (const [k, v] of i.#m) this.#m.set(k, v); this.#c = i.#c.slice(); this.#as = i.#as && new Map(i.#as); return; }
     if (typeof i[Symbol.iterator] === "function") { for (const p of i) { const a = obj(p) ? [...p] : []; if (a.length !== 2) throw new TE("Header sub-sequence must contain exactly two items"); this.append(a[0], a[1]); } return; }
     for (const k of Reflect.ownKeys(i)) { const d = O.getOwnPropertyDescriptor(i, k); if (!d?.enumerable) continue; if (typeof k === "symbol") throw new TE("Cannot convert a symbol to a string"); const v = i[k]; if (Array.isArray(v) && k.toLowerCase() === "set-cookie") for (const x of v) this.append(k, x); else this.append(k, v); }
   }
   static #key(k) { k = String(k); if (!/^[!#$%&'*+\-.^_`|~A-Za-z0-9]+$/.test(k)) throw new TE("Invalid header name: '" + k + "'"); return k.toLowerCase(); }
   static #val(k, v) { v = String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, ""); if (/[\0\n\r]|[^\0-\xff]/.test(v)) throw new TE("Header '" + k + "' has invalid value"); return v; }
-  append(k, v) { few(arguments.length, 2); const n = Headers.#key(k); v = Headers.#val(k, v); if (n === "set-cookie") this.#c.push(v); else { const o = this.#m.get(n); this.#m.set(n, o === U ? v : o + (n === "cookie" ? "; " : ", ") + v); } }
-  set(k, v) { few(arguments.length, 2); const n = Headers.#key(k); v = Headers.#val(k, v); if (n === "set-cookie") this.#c = [v]; else this.#m.set(n, v); }
+  append(k, v) { few(arguments.length, 2); const n = Headers.#key(k); v = Headers.#val(k, v); this.#wrote(n, k); if (n === "set-cookie") this.#c.push(v); else { const o = this.#m.get(n); this.#m.set(n, o === U ? v : o + (n === "cookie" ? "; " : ", ") + v); } }
+  set(k, v) { few(arguments.length, 2); const n = Headers.#key(k); v = Headers.#val(k, v); this.#wrote(n, k); if (n === "set-cookie") this.#c = [v]; else this.#m.set(n, v); }
   get(k) { few(arguments.length, 1); const n = Headers.#key(k); return n === "set-cookie" ? this.#c.length ? this.#c.join(", ") : null : this.#m.get(n) ?? null; }
   has(k) { few(arguments.length, 1); const n = Headers.#key(k); return n === "set-cookie" ? this.#c.length > 0 : this.#m.has(n); }
   delete(k) { few(arguments.length, 1); const n = Headers.#key(k); if (n === "set-cookie") this.#c = []; else this.#m.delete(n); }
   getAll(k) { if (String(k).toLowerCase() !== "set-cookie") throw new TE("Only \"set-cookie\" is supported."); return this.#c.slice(); } getSetCookie() { return this.#c.slice(); }
   get count() { return this.#m.size + this.#c.length; }
   #list() { const l = [...this.#m].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); for (const c of this.#c) l.push(["set-cookie", c]); return l; }
-  toJSON() { const o = {}; for (const k of names) if (this.#m.has(k)) o[k] = this.#m.get(k); if (this.#c.length) o["set-cookie"] = this.#c.slice(); for (const [k, v] of this.#m) if (!known.has(k)) o[k] = v; return o; }
+  toJSON() { const o = {}; for (const [k, v] of this.#m) if (known.has(k)) o[k] = v; if (this.#c.length) o["set-cookie"] = this.#c.slice(); for (const [k, v] of this.#m) if (!known.has(k)) o[k] = v; return o; }
   forEach(f, self) { if (typeof f !== "function") throw new TE("Cannot call callback on a non-function"); for (const [k, v] of this.#list()) f.call(self, v, k, this); }
   entries() { return step(this.#list(), x => x, "Headers"); } keys() { return step(this.#list(), x => x[0], "Headers"); } values() { return step(this.#list(), x => x[1], "Headers"); }
   [custom](d, o) { const j = this.toJSON(), k = O.keys(j); return k.length ? "Headers {\n" + k.map(n => "  " + JSON.stringify(n) + ": " + (Array.isArray(j[n]) ? "[ " + j[n].map(x => JSON.stringify(x)).join(", ") + " ]" : JSON.stringify(j[n])) + ",\n").join("") + "}" : "Headers {}"; }
@@ -51,10 +54,10 @@ class FormData {
 N.define(FormData.prototype, Symbol.iterator, { value: FormData.prototype.entries, writable: true, configurable: true });
 const esc = s => s.replace(/\r\n|\r|\n/g, "%0D%0A").replace(/"/g, "%22");
 const encodeParts = f => {
-  const b = "-WebkitFormBoundary" + Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(""), out = [];
+  const b = "----WebKitFormBoundary" + Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(""), out = [];
   for (const [k, v] of f) { let h = "--" + b + "\r\nContent-Disposition: form-data; name=\"" + esc(k) + "\""; if (typeof v === "string") out.push(B.from(h + "\r\n\r\n" + v)); else { h += "; filename=\"" + esc(v.name ?? "") + "\"\r\nContent-Type: " + (/^(?:text\/[a-z]+|application\/json)$/.test(v.type) ? v.type + ";charset=utf-8" : v.type || "application/octet-stream") + "\r\n\r\n"; out.push(B.from(h), N.bytesOf(v[N.stored]())); } out.push(B.from("\r\n")); }
   out.push(B.from("--" + b + "--\r\n"));
-  return [N.join(out), "multipart/form-data; boundary=\"" + b + "\""];
+  return [N.join(out), "multipart/form-data; boundary=" + b];
 };
 const wrong = () => { const e = new TE("Can't decode form data from body because of incorrect MIME type/boundary"); e.code = "ERR_FORMDATA_PARSE_ERROR"; return e; };
 const decodeUrl = s => { const f = new FormData; for (const [k, v] of new URLSearchParams(s)) f.append(k, v); return f; };
@@ -93,22 +96,23 @@ const body = (v, how) => {
 const used = () => { const e = new TE("Body already used"); e.code = "ERR_BODY_ALREADY_USED"; return e; };
 const isUsed = x => x.used || !!x.s && N.streamState(x.s).dist;
 const bytes = x => x.b ? N.bytesOf(x.b) : x.blob ? N.bytesOf(x.blob[N.stored]()) : new Uint8Array(0);
-const read = async x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.b === null) return new Uint8Array(0); x.used = true; if (x.s) return N.readAll(x.s, "bytes"); if (x.blob && !x.blob[N.stored]) return x.blob.bytes(); return bytes(x); };
+const read = async x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.b === null) return new Uint8Array(0); x.used = true; if (x.lazy) return x.lazy.read(); if (x.s) return N.readAll(x.s, "bytes"); if (x.blob && !x.blob[N.stored]) return x.blob.bytes(); return bytes(x); };
 const own = b => { const u = new Uint8Array(b.length); u.set(b); return u; };
 const str = b => new TextDecoder().decode(b);
 const json = b => { const s = str(b); if (s === "") throw new SyntaxError("Unexpected end of JSON input"); return JSON.parse(s); };
 const mine = (o, n) => { const x = o?.[S]; if (!x) { const e = new TE("Expected this to be instanceof " + n); e.code = "ERR_INVALID_THIS"; throw e; } return x; };
 const mixin = C => {
   const P = {
-    get body() { const x = mine(this, C.name); if (x.b === null) return null; if (!x.s) { const d = bytes(x), was = x.used; x.s = new ReadableStream({ type: "bytes", pull(c) { if (d.length) c.enqueue(own(d)); c.close(); c.byobRequest?.respond(0); } }); x.b = x.blob = U; if (was) { const g = x.s.getReader(); g.cancel(); g.releaseLock(); } } return x.s; },
+    get body() { const x = mine(this, C.name); if (x.b === null) return null; if (x.lazy && !x.used) { x.s = x.lazy.stream(); x.lazy = U; } if (!x.s) { const d = bytes(x), was = x.used; x.s = new ReadableStream({ type: "bytes", pull(c) { if (d.length) c.enqueue(own(d)); c.close(); c.byobRequest?.respond(0); } }); x.b = x.blob = U; if (was) { const g = x.s.getReader(); g.cancel(); g.releaseLock(); } } return x.s; },
     get bodyUsed() { return isUsed(mine(this, C.name)); },
+    textStream() { const b = mine(this, C.name); if (isUsed(b) || b.s?.locked) throw used(); return (this.body ?? new ReadableStream({ start(c) { c.close(); } })).pipeThrough(new TextDecoderStream()); },
     async text() { return str(await read(mine(this, C.name))); }, async json() { return json(await read(mine(this, C.name))); }, async arrayBuffer() { return own(await read(mine(this, C.name))).buffer; }, async bytes() { return own(await read(mine(this, C.name))); },
     async blob() { const x = mine(this, C.name), type = this.headers.get("content-type") ?? x.type ?? ""; return new Blob([await read(x)], { type }); },
     async formData() { const x = mine(this, C.name), t = this.headers.get("content-type") ?? ""; if (/^application\/x-www-form-urlencoded/i.test(t)) return decodeUrl(str(await read(x))); const b = /^multipart\/form-data\s*;.*?boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(t); if (!b) throw wrong(); const d = await read(x); return decodeParts(B.from(d.buffer, d.byteOffset, d.length), b[1] ?? b[2]); },
   };
   for (const k of O.keys(P)) { const d = O.getOwnPropertyDescriptor(P, k), f = d.value; if (f) d.value = { [k]() { mine(this, C.name); return f.call(this); } }[k]; N.define(C.prototype, k, { ...d, enumerable: true }); }
 };
-const copy = x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.s) { const [a, b] = x.s.tee(); x.s = a; return { ...x, s: b }; } return { ...x }; };
+const copy = x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; } if (x.s) { const [a, b] = x.s.tee(); x.s = a; return { ...x, s: b }; } return { ...x }; };
 const size = x => { const n = x.b || x.blob ? bytes(x).length : 0; return n < 1000 ? n : n; };
 const human = n => n === 0 ? "0 KB" : n < 1000 ? n + " bytes" : n < 1e6 ? +(n / 1000).toFixed(2) + " KB" : +(n / 1e6).toFixed(2) + " MB";
 const inner = x => x.b || x.blob ? "  Blob (" + human(size(x)) + ")" : x.s ? "  ReadableStream { locked: " + x.s.locked + " }" : null;
@@ -124,13 +128,13 @@ class Response {
     this.#h = i.headers instanceof Headers || i.headers != null ? new Headers(i.headers) : new Headers;
     const x = body(b);
     N.define(this, S, { value: x, enumerable: false, writable: true });
-    if (x.type && !x.text && !this.#h.has("content-type")) this.#h.set("content-type", x.type);
+    if (x.type && !x.text && !this.#h.has("content-type")) { this.#h.set("content-type", x.type); x.auto = true; }
     this.#i = { status: s, statusText: i.statusText === U ? "" : String(i.statusText), type: "default", url: "", redirected: false };
   }
   static json(v, o) { const s = JSON.stringify(v); if (s === U) throw new TE("Value is not JSON serializable"); const r = new Response(s, o); if (!r.headers.has("content-type")) r.headers.set("content-type", "application/json;charset=utf-8"); return r; }
   static redirect(u, o) { const s = typeof o === "number" ? o : o?.status ?? 302; if (![301, 302, 303, 307, 308].includes(s)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code"); const r = new Response(null, { ...(typeof o === "object" ? o : {}), status: s }); r.headers.set("location", String(u)); return r; }
   static error() { const r = new Response(null); r.#i.status = 0; r.#i.type = "error"; return r; }
-  static [N.make = Symbol()](b, i, extra) { const r = new Response(null, i); r[S] = b; O.assign(r.#i, extra); return r; }
+  static [N.remade = Symbol()](b, i, extra) { const r = new Response(null, i); r[S] = b; O.assign(r.#i, extra); return r; }
   get status() { return this.#i.status; } get ok() { return this.#i.status >= 200 && this.#i.status < 300; } get statusText() { return this.#i.statusText; } get type() { return this.#i.type; } get url() { return this.#i.url; } get redirected() { return this.#i.redirected; } get headers() { return this.#h; }
   clone() { const r = new Response(null, { headers: this.#h }); r[S] = copy(this[S]); r.#i = { ...this.#i }; return r; }
   [custom]() { const b = inner(this[S]); return "Response (" + human(size(this[S])) + ") {\n  ok: " + this.ok + ",\n  url: " + JSON.stringify(this.url) + ",\n  status: " + this.status + ",\n  statusText: " + JSON.stringify(this.statusText) + ",\n  headers: " + ind(this.#h[custom]()) + ",\n  redirected: " + this.redirected + ",\n  bodyUsed: " + this.bodyUsed + (b ? ",\n" + b : "") + "\n}"; }
@@ -154,8 +158,11 @@ class Request {
     if (o.signal !== U && o.signal !== null && !(o.signal instanceof AbortSignal)) throw new TE("Failed to construct 'Request': signal is not of type AbortSignal.");
     this.#s = o.signal ?? from?.signal;
   }
+  // one that came over the network: nothing is checked, and its signal is made when it is asked for
+  static { N.requestOf = a => { const r = new Request("http://a/"); r.#i = { url: a.url, method: a.method, cache: "default", mode: "cors", credentials: "include", redirect: "follow" }; r.#h = a.headers; r[S] = a.body; r.#late = a.signal; return r; }; }
+  #late;
   get url() { return this.#i.url; } get method() { return this.#i.method; } get headers() { return this.#h; } get cache() { return this.#i.cache; } get mode() { return this.#i.mode; } get credentials() { return this.#i.credentials; } get redirect() { return this.#i.redirect; } get referrer() { return ""; } get referrerPolicy() { return ""; } get integrity() { return ""; } get destination() { return ""; }
-  get signal() { return this.#s ??= new AbortController().signal; }
+  get signal() { return this.#s ??= this.#late ? this.#late() : new AbortController().signal; }
   clone() { const r = new Request(this.url, { method: this.method, headers: this.#h, signal: this.#s }); r[S] = copy(this[S]); r.#i = { ...this.#i }; return r; }
   [custom]() { const b = inner(this[S]); return "Request (" + human(size(this[S])) + ") {\n  method: " + JSON.stringify(this.method) + ",\n  url: " + JSON.stringify(this.url) + ",\n  headers: " + ind(this.#h[custom]()) + (b ? "\n" + b : "") + "\n}"; }
 }
@@ -163,5 +170,8 @@ mixin(Response); mixin(Request);
 const out = { Headers, FormData, Response, Request };
 for (const k of O.keys(out)) { const P = out[k].prototype; N.define(P, Symbol.toStringTag, { value: k, configurable: true }); for (const n of Reflect.ownKeys(P)) if (typeof n === "string" && n !== "constructor") { const d = O.getOwnPropertyDescriptor(P, n); d.enumerable = true; N.define(P, n, d); } N.shown.add(out[k]); N.define(out[k], "length", { value: k === "Request" ? 1 : 0, configurable: true }); }
 N.bodyOf = r => r[S];
+N.formOf = async (b, t) => { if (/^application\/x-www-form-urlencoded/i.test(t)) return decodeUrl(str(b)); const m = /^multipart\/form-data\s*;.*?boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(t); if (!m) throw wrong(); return decodeParts(B.from(b.buffer, b.byteOffset, b.length), m[1] ?? m[2]); };
+N.makeBody = body;
+N.signalOf = r => r.signal;
 N.readBody = read;
 return out;

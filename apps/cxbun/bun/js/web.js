@@ -18,6 +18,7 @@ const CustomEvent = withFields("CustomEvent", { detail: null }), MessageEvent = 
 N.define(Event.prototype, Symbol.toStringTag, { value: "Event", configurable: true });
 class EventTarget {
   #m = new Map();
+  static { N.listeners = (t, k) => (#m in t ? t.#m.get(String(k)) ?? [] : []).map(x => x.f); }
   addEventListener(t, f, o) { if (f === null || f === undefined) return; if (typeof f !== "function" && typeof f !== "object") throw new TE("Argument 2 ('callback') to EventTarget.addEventListener must be an instance of EventListener"); t = String(t); const c = typeof o === "boolean" ? o : !!o?.capture, l = this.#m.get(t) ?? []; if (o?.signal?.aborted || l.some(x => x.f === f && x.c === c)) return; const e = { f, c, once: !!o?.once }; this.#m.set(t, [...l, e]); o?.signal?.addEventListener("abort", () => this.removeEventListener(t, f, o), { once: true }); }
   removeEventListener(t, f, o) { t = String(t); const c = typeof o === "boolean" ? o : !!o?.capture, l = this.#m.get(t); if (l) this.#m.set(t, l.filter(x => !(x.f === f && x.c === c))); }
   dispatchEvent(e) {
@@ -82,10 +83,12 @@ const structuredClone = (v, o) => {
 };
 
 // ---- process
+const process = Object.create(Object.create(Object.prototype, { constructor: { value: { process: function () {} }.process, writable: true, configurable: true } }));
+N.early = { process };    // node:events puts its own prototype under that of process when it loads
 const [plat, arch] = Y.host(), EventEmitter = N.builtin("events");
+if (!(process instanceof EventEmitter)) Object.setPrototypeOf(Object.getPrototypeOf(process), EventEmitter.prototype);
 const env = {};
 for (const e of Y.env()) { const i = e.indexOf("=", 1); env[e.slice(0, i)] = e.slice(i + 1); }
-const process = Object.create(Object.create(EventEmitter.prototype, { constructor: { value: { process: function () {} }.process, writable: true, configurable: true } }));
 // a listener for a signal: the loop looks whether one came
 const sigs = new Set(), isSig = n => typeof n === "string" && /^SIG[A-Z0-9]+$/.test(n) && n !== "SIGKILL" && n !== "SIGSTOP" && N.sigNo.known(n);
 const heed = n => { if (!isSig(n) || sigs.has(n)) return; sigs.add(n); Y.sigHandle(N.sigNo(n), 1); N.signals = () => { for (let s; (s = Y.sigTake());) { const k = N.sigName(s); if (sigs.has(k)) process.emit(k, k, s); } }; };
@@ -109,7 +112,7 @@ const P = {
   memoryUsage: Object.assign(() => { const r = Y.times()[2] * 1024; return { rss: r, heapTotal: r, heapUsed: N.sys.heap(), external: 0, arrayBuffers: 0 }; }, { rss: () => Y.times()[2] * 1024 }), cpuUsage(p) { const [u, s] = Y.times(); return { user: u * 1000 - (p?.user ?? 0), system: s * 1000 - (p?.system ?? 0) }; }, resourceUsage: () => { const [u, s, m] = Y.times(); return { userCPUTime: u * 1000, systemCPUTime: s * 1000, maxRSS: m }; }, constrainedMemory: () => 0, availableMemory: () => N.builtin("os").freemem(), getActiveResourcesInfo: () => [],
   kill(pid, s) { if (typeof pid !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"pid\" argument must be of type number. Received " + N.received(pid)); ok(Y.kill(pid, N.sigNo(s)), "kill"); return true; },
   emitWarning(w, t, c) { if (t !== null && typeof t === "object") ({ type: t, code: c } = t); const e = w instanceof Error ? w : new Error(String(w)); if (!(w instanceof Error)) { e.name = typeof t === "string" ? t : "Warning"; if (c) e.code = c; } queueMicrotask(() => { N.write(2, "(node:" + process.pid + ") " + (e.code ? "[" + e.code + "] " : "") + e.name + ": " + e.message + "\n" + (warned ? "" : "(Use `bun --trace-warnings ...` to show where the warning was created)\n")); warned = true; process.emit("warning", e); }); },
-  report: { getReport: () => ({ header: { glibcVersionRuntime: plat === "linux" ? "2.35" : undefined } }) }, binding(n) { if (n === "constants") { N.library(); return N.bindingConstants; } if (n === "uv") return uv(); if (n === "http_parser") return N.httpParser(); throw new Error("No such binding: " + n); }, getBuiltinModule: n => N.isBuiltin(n) ? N.builtin(n) : undefined, setUncaughtExceptionCaptureCallback() {}, hasUncaughtExceptionCaptureCallback: () => false, setSourceMapsEnabled() {}, loadEnvFile() {}, assert(c, m) { if (!c) throw new Error(m ?? "assertion error"); },
+  report: { getReport: () => ({ libuv: [], header: { glibcVersionRuntime: plat === "linux" ? "2.35" : undefined } }) }, binding(n) { if (n === "constants") { N.library(); return N.bindingConstants; } if (n === "uv") return uv(); if (n === "http_parser") return N.httpParser(); throw new Error("No such binding: " + n); }, getBuiltinModule: n => N.isBuiltin(n) ? N.builtin(n) : undefined, setUncaughtExceptionCaptureCallback() {}, hasUncaughtExceptionCaptureCallback: () => false, setSourceMapsEnabled() {}, loadEnvFile() {}, assert(c, m) { if (!c) throw new Error(m ?? "assertion error"); },
 };
 if (plat !== "win32") Object.assign(P, { getuid: () => Y.id(2), geteuid: () => Y.id(3), getgid: () => Y.id(4), getegid: () => Y.id(5), getgroups: () => [Y.id(4)], setuid() {}, setgid() {} });
 Object.defineProperties(process, Object.getOwnPropertyDescriptors(P));
