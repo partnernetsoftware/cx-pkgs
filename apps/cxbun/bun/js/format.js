@@ -329,4 +329,14 @@ return {
   YAML, TOML, JSON5, JSONC, JSONL, XML, markdown, color,
   stringWidth: (s, o) => F.width(String(s ?? ""), o?.countAnsiEscapeCodes ?? false, !(o?.ambiguousIsNarrow ?? true)), stripANSI: s => F.strip(String(s)),
   wrapAnsi: (s, n, o) => F.wrap(String(s), n === undefined ? 1e9 : Math.min(1e9, Number(n)), (o?.hard ? 1 : 0) | (o?.wordWrap !== false ? 2 : 0) | (o?.trim !== false ? 4 : 0) | (o?.ambiguousIsNarrow === false ? 8 : 0)),
+  sliceAnsi(s, a, b, e, n) {
+    s = String(s);
+    const int = v => { v = Number(v); return v !== v ? 0 : Math.trunc(v) + 0; }, from = a === undefined ? 0 : int(a), to = b === undefined ? Infinity : int(b);
+    let dots = "", wide = false;
+    if (typeof e === "string") { dots = e; if (typeof n === "boolean") wide = !n; }
+    else if (typeof e === "boolean") wide = !e;
+    else if (e !== null && (typeof e === "object" || typeof e === "function")) { const d = e.ellipsis; if (typeof d === "string") dots = d; const w = e.ambiguousIsNarrow; if (w !== undefined) wide = !w; }
+    else if (e === undefined && typeof n === "boolean") wide = !n;
+    return F.slice(s, from, to, dots, wide);
+  },
 };

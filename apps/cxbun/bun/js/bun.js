@@ -146,7 +146,7 @@ const Bun = {
 };
 const t0 = N.mono();
 let formats;
-for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
+for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi", "sliceAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
 if (!Bun.dns) {
   const dns = { async lookup(h, o) { return N.socketPart().bunLookup(h, o); } };
   for (const k of ["resolve", "resolveSrv", "resolveTlsa", "resolveTxt", "resolveSoa", "resolveNaptr", "resolveMx", "resolveCaa", "resolveNs", "resolvePtr", "resolveCname", "resolveAny", "getServers", "setServers", "reverse", "lookupService"]) dns[k] = (...a) => N.builtin("dns/promises")[k](...a);
@@ -159,6 +159,7 @@ N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configura
 N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });
 N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurable: true });
+for (const k of ["CSRF", "FileSystemRouter"]) N.define(Bun, k, { get: () => N.more()[k], enumerable: true, configurable: true });
 N.define(Bun, "serve", { get: () => N.servePart().serve, enumerable: true, configurable: true });
 for (const k of ["listen", "connect"]) N.define(Bun, k, { get: () => N.socketPart()[k], enumerable: true, configurable: true });
 N.define(Bun, Symbol.toStringTag, { value: "Bun", configurable: true });
