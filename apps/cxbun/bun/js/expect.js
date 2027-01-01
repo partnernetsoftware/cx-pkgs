@@ -17,11 +17,15 @@ const isRegExp = v => isObject(v) && cls(v) === 15;
 const isError = v => isObject(v) && cls(v) === 3;
 const isDate = v => isObject(v) && cls(v) === 8;
 const isInt = v => typeof v === "number" && Number.isInteger(v);
+const isAnyInt = v => isInt(v) && !Object.is(v, -0) && Math.abs(v) < 2251799813685248;    // a whole number that is not -0
 const isCount = v => isInt(v) && v >= 0 && v <= 4294967295;
+// a program that is not `bun test` has nobody who decided about colours yet
+if (T.file === null && !T.cur) { const e = G.process.env; T.colors = e.FORCE_COLOR !== U ? e.FORCE_COLOR !== "0" && e.FORCE_COLOR !== "false" : e.NO_COLOR === U || e.NO_COLOR === "" ? !!G.process.stderr.isTTY : false; }
 const isArrayLike = v => isObject(v) && (cls(v) === 1 || cls(v) === 20 || cls(v) === 16);
 const isIterable = v => v !== null && v !== U && isFn(v[Symbol.iterator]);
 const nativePromise = v => isObject(v) && cls(v) === 11;
 const classNameOf = v => { if (isFn(v)) return String(v.name); if (!isObject(v)) return typeof v; const c = v.constructor; return isFn(c) && c.name ? String(c.name) : "Object"; };
+const mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
 // the `length` of a value: Infinity when it has none
 const lengthOf = v => {
   if (typeof v === "string") return v.length;
@@ -29,10 +33,12 @@ const lengthOf = v => {
   if (N.proxied(v, 0) === U) {
     const c = cls(v);
     if (c === 9 || c === 10) return v.size;
+    if (c === 17) try { return mapSize.call(v); } catch {}    // the engine counts the pairs of a WeakMap as those of a Map
     if (c === 19) return v.byteLength;
     if (c === 0) {
       if (isFn(G.Headers) && v instanceof G.Headers) return typeof v.count === "number" ? v.count : [...v].length;
-      if (isFn(G.Blob) && v instanceof G.Blob) return v.size;
+      // a file that is not there has no size
+      if (isFn(G.Blob) && v instanceof G.Blob) return isFn(v.exists) && typeof v.name === "string" && !N.builtin("fs").existsSync(v.name) ? Number.MAX_VALUE : v.size;
     }
   }
   return "length" in v ? +v.length : Infinity;
@@ -140,11 +146,13 @@ const kinds = {
   ExpectCloseTo: { test: (s, v) => typeof v === "number" && (v === s.a && !Number.isFinite(v) || Math.abs(s.a - v) < Math.pow(10, -s.b) / 2), print: s => (s.not ? "NumberNotCloseTo" : "NumberCloseTo ") + s.a + " (" + s.b + " digit" + (s.b === 1 ? "" : "s") + ")" },
   ExpectCustomAsymmetricMatcher: {
     test: (s, v, self) => runCustom("", String(s.a.name), s.a, self, [v, ...s.b], s.not, s.promise, null, true),
-    print: (s, self) => ownPrint(s, self) ?? (s.not ? "not " : "") + String(s.a.name) + " " + show(s.b),
+    print: (s, self) => s.a === satisfies ? printSatisfies(s) : (ownPrint(s, self) ?? "") + (s.not ? "not " : "") + String(s.a.name) + " " + show(s.b),
   },
 };
 // the text a matcher of expect.extend() gives itself with toAsymmetricMatcher(), if it has one
-const ownPrint = (s, self) => { try { const f = self.toAsymmetricMatcher; if (isFn(f)) { const r = f.call(self); if (typeof r === "string") return r; } } catch {} return U; };
+const ownPrint = (s, self) => { try { if (isFn(s.a.toAsymmetricMatcher)) return String(s.a.apply(self, s.b)); } catch {} return U; };
+// expect.toSatisfy() prints as in Vitest: toSatisfy<[Function isOdd], "is odd">
+const printSatisfies = s => (s.not ? "not." : "") + "toSatisfy<" + s.b.map(v => isFn(v) ? "[Function " + (v.name || "anonymous") + "]" : typeof v === "string" ? JSON.stringify(v) : show(v)).join(", ") + ">";
 const printMatcher = m => { const s = m[S], p = kinds[s.kind].print(s, m); return s.promise ? "promise " + (s.promise === 1 ? "resolved" : "rejected") + " to " + p : p; };
 // Whether the matcher takes the value; resolvesTo and rejectsTo look at what the promise settled with.
 const matchAsym = (m, v) => {
@@ -171,7 +179,7 @@ hidden(asymProto.ExpectCustomAsymmetricMatcher, "asymmetricMatch", function asym
 const INFO = Symbol.for("cxbun.asymmetric.info");
 const infoOf = m => {
   const s = m[S], custom = s.kind === "ExpectCustomAsymmetricMatcher";
-  return { kind: custom ? "Custom" : s.kind.slice(6), not: s.not, promise: ["", "resolves", "rejects"][s.promise], sample: s.a, digits: s.b, name: custom ? String(s.a.name) : U, args: custom ? s.b : U, print: custom ? () => ownPrint(s, m) : U };
+  return { kind: custom ? "Custom" : s.kind.slice(6), not: s.not, promise: ["", "resolves", "rejects"][s.promise], sample: s.a, digits: s.b, name: custom ? String(s.a.name) : U, args: custom ? s.b : U, print: custom && s.a === satisfies ? () => printSatisfies(s) : U };
 };
 const asym = (kind, flags, a, b) => { const o = Object.create(asymProto[kind]); N.define(o, S, { value: { kind, not: !!flags.not, promise: flags.promise | 0, a, b } }); N.define(o, INFO, { get() { return infoOf(this); } }); return o; };
 const isAsym = v => isObject(v) && v[S] !== U;
@@ -255,7 +263,15 @@ const contextEquals = N.named("equals", function (a, b, customTesters, strictChe
   try { return barrier(() => strictCheck ? strictEquals(a, b) : equals(a, b)); } finally { scoped = was; }
 });
 N.define(contextEquals, "length", { value: 4, configurable: true });
-const testName = s => s && s.entry ? s.name === "" ? "(unnamed)" : s.name : U;
+// the names around a test are joined with " > " in a file of Vitest's flavour
+const testName = s => {
+  if (!s || !s.entry) return U;
+  if (s.name === "") return "(unnamed)";
+  if (!s.entry.vitest) return s.name;
+  const p = [s.entry.name ?? ""];
+  for (let q = s.scope; q && q.parent; q = q.parent) if (q.name !== "") p.unshift(q.name);
+  return p.join(" > ");
+};
 getter("assertionCalls", function () { const s = seqOf(this); return s ? s.expects : 0; });
 getter("currentTestName", function () { return testName(seqOf(this)); });
 getter("customTesters", function () { return liveTesters() ?? []; });
@@ -309,7 +325,7 @@ const customParams = fn => {
 const X = Symbol("expect");
 const proto = tagged("Expect");
 const labelOf = m => typeof m === "string" ? m : isObject(m) && isFn(m.toString) ? String(m) : "";
-const make = (argc, v, message, more) => { const x = Object.create(proto); N.define(x, X, { value: { v, label: labelOf(message), not: false, promise: 0, soft: false, poll: null, ran: false, seq: T.cur, counted: true, ...more } }); return x; };
+const make = (argc, v, message, more) => { const x = Object.create(proto); N.define(x, X, { value: { v, label: labelOf(message), not: false, promise: 0, soft: false, poll: null, ran: false, seq: T.cur, file: T.cur ? T.cur.file : T.file, counted: true, ...more } }); return x; };
 N.define(proto, "not", { get() { const s = this[X], fresh = s.ran; s.ran = false; s.not = !s.not || fresh; return this; }, configurable: true });
 N.define(proto, "resolves", { get() { const s = this[X]; if (s.poll) throw new Error("expect.poll() does not support .resolves"); if (s.promise === 2) throw new Error("Cannot chain .resolves() after .rejects()"); s.promise = 1; return this; }, configurable: true });
 N.define(proto, "rejects", { get() { const s = this[X]; if (s.poll) throw new Error("expect.poll() does not support .rejects"); if (s.promise === 1) throw new Error("Cannot chain .rejects() after .resolves()"); s.promise = 2; return this; }, configurable: true });
@@ -386,9 +402,22 @@ const continueStack = (e, site) => {
   } catch {}
 };
 // A failure that the test does not get as an exception: it is printed, and the test fails when it ends.
-const failSeq = (s, e) => { T.printError(e); if (!String(s.result).startsWith("fail")) s.result = "fail"; };
-const release = c => { if (!c.held) return; c.held = false; if (running(c.seq)) T.matcherDone(c.seq); };
+// A test that is to fail has failed by it, and does not tell how.
+const failSeq = (s, e) => {
+  const mode = s.entry ? s.entry.mode : U;
+  if (mode === "failing" || mode === "todo") { s.threw = true; return; }
+  if (mode !== "fails") T.printError(e);
+  if (!String(s.result).startsWith("fail")) s.result = "fail";
+};
+const release = c => { if (!c.held) return; c.held = false; if (c.seq.waiting) c.seq.waiting.delete(c); if (running(c.seq)) T.matcherDone(c.seq); };
 const endedError = () => T.endedError ??= new Error("The test that called this matcher has ended");
+// The callback of the sequence has failed or run out of time: what still waits in it rejects, so that the code
+// around an awaited matcher unwinds.
+T.matchersEnd = s => {
+  const list = s.waiting ? [...s.waiting] : [];
+  s.waiting = U; s.pending = 0;
+  for (const c of list) { if (c.abandoned) continue; c.abandoned = true; c.held = false; N.seen(c.out.promise); c.out.reject(endedError()); }
+};
 const again = c => {
   if (c.abandoned) return;
   if (c.held && !running(c.seq)) { c.abandoned = true; c.held = false; N.seen(c.out.promise); c.out.reject(endedError()); return; }
@@ -400,7 +429,7 @@ const again = c => {
     if (!failed && c.cursor < recorded) { failed = true; err = anotherPath(); }
   }
   if (!failed) { release(c); c.out.resolve(U); return; }
-  continueStack(err, c.site);
+  if (!c.poll) continueStack(err, c.site);
   if (c.soft && running(c.seq)) { failSeq(c.seq, err); release(c); c.out.resolve(U); return; }
   if (c.held && !N.promiseState(c.out.promise)[2]) { N.seen(c.out.promise); c.out.reject(err); failSeq(c.seq, err); release(c); return; }
   release(c);
@@ -415,7 +444,7 @@ const defer = (c, promise) => {
     const p = new Promise((a, b) => { resolve = a; reject = b; });
     c.out = { promise: p, resolve, reject };
     c.site = new Error("");
-    if (running(c.seq)) { c.seq.pending++; c.held = true; }
+    if (running(c.seq)) { c.seq.pending++; c.held = true; (c.seq.waiting ??= new Set()).add(c); }
   }
   wake(c, promise);
   return c.out.promise;
@@ -423,6 +452,8 @@ const defer = (c, promise) => {
 const invoke = (x, fn, args) => {
   x[X].ran = true;
   const c = new Call(x, fn, args);
+  // in a test of Vitest's flavour .resolves and .rejects answer later, also on a promise that has settled
+  if (c.promise && running(c.seq) && (c.seq.now ?? c.seq.entry ?? NO).vitest) return defer(c, Promise.resolve());
   try { return pass(c); } catch (e) {
     if (e instanceof Wait) return defer(c, e.promise);
     if (c.soft && running(c.seq)) { failSeq(c.seq, e); return c.promise || c.poll ? Promise.resolve(U) : U; }
@@ -437,17 +468,55 @@ const polled = c => {
   const polling = once(POLL, U, U, () => {
     const name = c.fn.name_;
     if (NOT_POLLED.includes(name)) throw new Error("expect.poll() does not support ." + name + "(). Use vi.waitFor() instead");
-    const { interval, timeout } = c.poll, f = c.v, t0 = T.real.now();
+    // after vi_wait.rs of Bun: real time also under fake timers, which move by the interval between two attempts
+    const { interval, timeout } = c.poll, f = c.v, late = new Error("Matcher did not succeed in time.");
     return new Promise((resolve, reject) => {
-      const attempt = () => {
-        const retry = e => { if (T.real.now() - t0 >= timeout) { reject(e); return; } T.real.setTimeout(attempt, interval); };
-        try {
-          const check = v => { const inner = make(1, v, c.label, { counted: false, seq: null }); inner[X].not = c.not; return proto[name].apply(inner, c.args); };
-          const v = f(), p = toAwait(v), r = p ? p.then(check) : check(v);
-          if (nativePromise(r)) r.then(() => resolve(U), retry); else resolve(U);
-        } catch (e) { retry(e); }
+      let pending = true, waiting = false, last, timer;
+      const deadline = T.real.now() + timeout;
+      const settle = (ok, e) => { if (!pending) return; pending = false; if (timer !== U) T.real.clearTimeout(timer); if (ok) resolve(U); else reject(e); };
+      const check = v => {
+        let r;
+        try { const inner = make(1, v, c.label, { counted: false, seq: null }); inner[X].not = c.not; r = proto[name].apply(inner, c.args); }
+        catch (e) { continueStack(e, late); last = e; return; }
+        // a matcher that waits for a promise is one attempt until it has answered
+        if (nativePromise(r)) { waiting = true; r.then(() => { waiting = false; settle(true); }, e => { waiting = false; continueStack(e, late); last = e; }); return; }
+        settle(true);
       };
-      attempt();
+      const poll = first => {
+        if (!first && !waiting) {
+          const r = T.part("faketimers").advance(interval);
+          if (r !== null) { if (r.stop) { settle(false, r.thrown); return; } last = r.thrown; return; }
+        }
+        if (waiting || !pending) return;
+        try {
+          const v = f();
+          let then;
+          if (isObject(v) && !isFn(v) && isFn(then = v.then)) {
+            waiting = true;
+            try { then.call(v, x => { if (waiting) { waiting = false; check(x); } }, e => { if (waiting) { waiting = false; last = e; } }); } catch (e) { waiting = false; throw e; }
+          } else check(v);
+        } catch (e) {
+          last = e;
+          // thrown in a later attempt: the frames of the call follow its own
+          if (!first) try { if (isError(e)) { const from = String(late.stack), at = from.indexOf("\n    at "); if (at >= 0) e.stack = String(e.stack) + from.slice(at); } } catch {}
+        }
+      };
+      const arm = () => { const now = T.real.now(); timer = T.real.setTimeout(fire, Math.max(0, Math.min(Math.max(interval, 1), deadline - now))); };
+      const fire = () => {
+        timer = U;
+        if (!pending) return;
+        if (c.abandoned) { pending = false; return; }
+        if (T.real.now() >= deadline) {
+          if (!last) { settle(false, late); return; }
+          if (isObject(last)) try { if (last.cause === U) Object.defineProperty(last, "cause", { value: late, writable: true, configurable: true, enumerable: false }); } catch {}
+          settle(false, last);
+          return;
+        }
+        poll(false);
+        if (pending) arm();
+      };
+      poll(true);
+      if (pending) arm();
     });
   });
   const st = N.promiseState(polling);
@@ -754,7 +823,7 @@ substring("toInclude", "include", (a, b) => a.includes(b));
 matcher("toIncludeRepeated", 2, (m, sub, count) => {
   m.begin("toIncludeRepeated", EXPECTED).count();
   if (!isString(sub)) throw new Error("toIncludeRepeated() requires the first argument to be a string");
-  if (!isInt(count)) throw new Error("toIncludeRepeated() requires the second argument to be a number");
+  if (!isAnyInt(count)) throw new Error("toIncludeRepeated() requires the second argument to be a number");
   const received = m.received();
   if (!isString(received)) throw new Error("toIncludeRepeated() requires the expect(value) to be a string");
   const text = String(received), needle = String(sub);
@@ -788,7 +857,7 @@ matcher("toEqualIgnoringWhitespace", 1, (m, expected) => {
 const callToThrow = (m, value) => {
   if (!isFn(value)) { if (m.promise) return [true, value]; throw new Error("Expected value must be a function"); }
   const r = once(CALL, U, value, () => { try { return { threw: false, value: value() }; } catch (e) { return { threw: true, value: e }; } });
-  if (r.threw) return [true, r.value];
+  if (r.threw) { if (nativePromise(r.value)) N.seen(r.value); return [true, r.value]; }
   if (nativePromise(r.value)) {
     N.seen(r.value);
     const st = N.promiseState(r.value);
@@ -1024,7 +1093,7 @@ for (const name of ["toMatchSnapshot", "toMatchInlineSnapshot", "toThrowErrorMat
   if (!f) throw new Error(name + "() is not in cxbun yet");
   // fail(body, params): the body under the label or the signature, as the other matchers fail
   const fail = (body, params) => { throw isError(body) ? body : m.fail(String(body), params === U ? U : { params }); };
-  return f({ received: m.received(), not: m.not, mode: ["", "resolves", "rejects"][m.promise], name, fail, thrown: () => callToThrow(m, m.received()), label: m.label, args }, args);
+  return f({ received: m.received(), not: m.not, mode: ["", "resolves", "rejects"][m.promise], name, fail, thrown: () => callToThrow(m, m.received()), label: m.label, args, file: m.x[X].file }, args);
 });
 
 alias("toThrowError", "toThrow"); alias("toBeCalled", "toHaveBeenCalled"); alias("toBeCalledTimes", "toHaveBeenCalledTimes"); alias("toBeCalledWith", "toHaveBeenCalledWith");
@@ -1077,7 +1146,7 @@ put("extend", function (matchers) {
     };
     run.name_ = name;
     const wrapper = N.named(name, function (...args) {
-      if (isObject(this) && this[X]) return invoke(this, run, args);
+      if (isObject(this) && this[X]) { if (name === "") void wrapper[Symbol.toStringTag]; return invoke(this, run, args); }    // a function without a name is named after its tag
       return asym("ExpectCustomAsymmetricMatcher", isObject(this) && this[F] ? this[F] : { not: false, promise: 0 }, fn, args);
     });
     hidden(proto, name, wrapper);

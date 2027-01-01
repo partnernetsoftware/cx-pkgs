@@ -39,6 +39,7 @@ const className = v => {
     const d = Object.getOwnPropertyDescriptor(p, "constructor");
     if (!d) continue;
     if (typeof d.value === "function") n = ctorName(d.value);
+    else if (p === v && (d.get || d.set)) continue;    // an own accessor is not asked: the prototype names the class
     break;
   }
   if (n === null || n === "" || n === "Object") { const t = tagName(v); return t && t !== "Object" ? t : classNames[cls(v)] ?? "Object"; }
@@ -166,11 +167,19 @@ const plugins = () => {
 };
 const addSnapshotSerializer = plugin => {
   const fn = k => plugin !== null && (typeof plugin === "object" || typeof plugin === "function") && typeof plugin[k] === "function";
-  if (!fn("test") || !(fn("serialize") || fn("print"))) { const e = new TypeError("expect.addSnapshotSerializer: serializer must be an object with a test() function and a serialize() or print() function"); e.code = "ERR_INVALID_ARG_TYPE"; throw e; }
+  if (!fn("test") || !(fn("serialize") || fn("print"))) throw N.codeError("ERR_INVALID_ARG_TYPE", "serializer", "object with a test() and a serialize() or print() function", plugin);
   const ofFile = T.file !== null && callerFile() === T.file;
   plugins();
+  // a helper that every test file calls would add its serializer once for each file
+  if (!ofFile) for (const s of serializers) if (s.plugin === plugin && !s.ofFile) return;
   serializers.unshift({ plugin, ofFile });
 };
+
+// The classes that WebCore makes in Bun, whose constructors an older Bun printed as [class Function]. The classes of
+// JavaScript itself and those Bun generates (Response, Request, Blob) always had their names.
+const domClasses = new Set(["Buffer", "URL", "URLSearchParams", "Headers", "FormData", "AbortController", "AbortSignal", "Event", "EventTarget", "CustomEvent", "MessageEvent", "ErrorEvent", "CloseEvent", "TextEncoder", "DOMException", "WebSocket", "Worker", "BroadcastChannel", "MessageChannel", "MessagePort", "Performance", "ReadableStream", "WritableStream", "TransformStream", "Crypto", "SubtleCrypto", "CryptoKey"]);
+
+class ImportMetaEnv {}
 
 // ---- Bun's own layout: Formatter::format and print_as of pretty_format.rs
 // opt.older: as Bun printed before it called getters and knew DOM nodes (did_older_bun_print)
@@ -193,11 +202,15 @@ const printBun = (value, opt) => {
   // the properties in the order of their names, a symbol by its description
   const properties = v => {
     const lib = isLib(v), list = [];
+    // an older Bun listed nothing of the namespace of a module
+    if (older && Object.getPrototypeOf(v) === null && tagName(v) === "Module" && !Object.isExtensible(v)) return list;
     for (const k of N.ownKeys(v)) {
       if (k === "constructor") continue;
       const d = Object.getOwnPropertyDescriptor(v, k);
-      if (!d || !d.enumerable) continue;
+      if (!d) continue;
       if (lib && typeof k === "string" && k.endsWith("_")) continue;
+      // an older Bun printed what is not enumerable too, and did not call getters
+      if (!d.enumerable) { if (!older) { same = false; continue; } if (k === "__proto__" || k === Symbol.toStringTag) continue; }
       list.push([typeof k === "symbol" ? k.description ?? "" : k, k, d]);
     }
     list.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
@@ -432,7 +445,7 @@ const printBun = (value, opt) => {
       }
       case CLASS: {
         // older versions printed a mock function, URL and the like as [class Function]
-        const mock = isMock(v), native = mock || N.ctor(v) !== 1 && N.ctor(v) !== 2;
+        const mock = isMock(v), native = mock || domClasses.has(fnName(v)) && G[fnName(v)] === v;
         if (native && !older) same = false;
         const n = native && older ? "Function" : mock ? "Mock" : className(v);
         add(n.length);
@@ -520,6 +533,13 @@ const printBun = (value, opt) => {
       const p = part("snappretty").serialize(plug, v, { indent, format: "bun", refs: [], config, keep: c => { config = c; } });
       if (p !== undefined) { w(indent === 0 && p.includes("\n") ? "\n" + p + "\n" : p); return; }
     }
+    if (tag === JSON_ && N.testing && N.metaEnv && v === N.metaEnv()) {
+      // import.meta.env, which is an object of its own class upstream: the environment and the variables of Vite
+      const o = new ImportMetaEnv();
+      for (const k of Object.keys(v).concat(["BASE_URL", "DEV", "MODE", "PROD", "SSR"])) o[k] = v[k];
+      printAs(OBJECT, o);
+      return;
+    }
     if (!older && (tag === OBJECT || tag === ARRAY || tag === JSON_)) {
       const d = isDom(v);
       if (d) {
@@ -541,7 +561,7 @@ const printSnapshot = (value, matchers, format) => {
   return { text: /[\r\n]/.test(p) ? "\n" + normalize(p) + "\n" : p, same: false };
 };
 const wellFormed = s => s.isWellFormed() ? s : s.toWellFormed();
-const format = value => printBun(value, { plugins: plugins() }).text;
+const format = value => printBun(value).text;    // for the diff of a matcher: serializers are for snapshots only
 const oneLine = v => cls(v) === 3 ? "[" + String(v) + "]" : N.inspect(v, { depth: 32, compact: true });
 const inspect = v => part("snappretty").inspect(v);
 
@@ -724,9 +744,9 @@ class SnapshotError extends Error {}
 const problem = code => { const e = new SnapshotError(code); e.code = code; return e; };
 const keysAreSorted = values => { let last; for (const k of values.keys()) { if (last !== undefined && naturalCompare(last, k) > 0) return false; last = k; } return true; };
 const entryOf = s => s.chain && s.chain[s.i] ? s.chain[s.i] : s.entry;
-const isVitest = s => { const e = s.entry ?? entryOf(s); return !!(e && e.vitest); };
+const isVitest = s => { if (!s) return false; const e = s.entry ?? entryOf(s); return !!(e && e.vitest); };
 const fileOf = s => {
-  const path = s.file || T.file;
+  const path = s && s.file || T.file;
   let f = files.get(path);
   if (f) return f;
   const snap = snapPath(path);
@@ -751,17 +771,19 @@ const openToAppend = f => {
 const nameOfEntry = (e, sep, keepEmpty) => { const p = [e.name ?? ""]; for (let q = e.parent; q && q.parent; q = q.parent) if (keepEmpty || q.name !== "") p.unshift(q.name); return p.join(sep); };
 const jestKey = n => /[\r\n]/.test(n) ? n.replace(/\r/g, "\\r").replace(/\n/g, "\\n") : n;
 const nameOf = (s, format, hint) => {
+  if (!s) throw problem("concurrent");    // while the file loads nothing is active, which upstream takes for a concurrent group
   if (s.done) throw problem("inactive");
   if (s.single === false) throw problem("concurrent");
   const e = s.entry ?? entryOf(s);
   if (!e) throw problem("notest");
   let name = s.entry ? nameOfEntry(e, format === "vitest" ? " > " : " ", format === "jest") : "";
-  if (hint !== "") name += (format === "vitest" ? " > " : ": ") + hint;
+  if (hint !== "" && !(format === "jest" && name === "")) name += (format === "vitest" ? " > " : ": ") + hint;    // Jest drops the hint of a test without a name
   return format === "jest" ? jestKey(name) : name;
 };
-const addCount = (f, s, format, hint) => {
+// the total counts also a snapshot that then has no name (a concurrent test)
+const addCount = (f, s, format, hint, counted) => {
+  if (!counted) T.snap.total++;
   const name = nameOf(s, format, hint), count = (f.counts.get(name) ?? 0) + 1;
-  T.snap.total++;
   f.counts.set(name, count);
   if (s.retry > 0 || s.repeats > 0) (s.snaps ??= []).push([f, name]);
   return [name, count];
@@ -772,8 +794,10 @@ const bunEntry = (k, v) => "\nexports[`" + escapeTemplate(wellFormed(k)) + "`] =
 // [0] "passed" | "written" | "mismatch", [1] what the file has
 const matchOrWrite = (s, received, hint) => {
   const f = fileOf(s), format = f.format;
+  T.snap.total++;
+  nameOf(s, format, hint);
   if (format === "bun") openToAppend(f);
-  const [name, counter] = addCount(f, s, format, hint), key = name + " " + counter;
+  const [name, counter] = addCount(f, s, format, hint, true), key = name + " " + counter;
   let earlier, keyInFile;
   if (f.values.has(key)) keyInFile = key;
   else if (format !== "bun" && f.mayHoldBun) { const k = nameOf(s, "bun", hint) + " " + counter; if (f.values.has(k)) keyInFile = k; }
@@ -1028,6 +1052,9 @@ const failWith = (x, params, body) => { x.fail(body, params); throw new Error(bo
 const unsigned = (x, text) => { const e = new Error((x.label ?? "") + "\n\nMatcher error: " + text + "\n"); x.fail(e); throw e; };
 const HINT = "<green>properties<r><d>, <r>hint", EXPECTED = "<green>expected<r>";
 const begin = x => { if (x.not) failWith(x, "", T.pretty("<b>Matcher error<r>: Snapshot matchers cannot be used with <b>not<r>\n")); };
+// no file is running, or the expect() was made while another file ran (x.file, when js/expect.js gives it, is
+// `T.cur ? T.cur.file : T.file` at the time of expect())
+const away = x => !T.cur && !T.file || x.file !== undefined && x.file !== (T.cur ? T.cur.file : T.file);
 const outside = (x, not) => failWith(x, "", T.pretty("<b>Matcher error<r>: Snapshot matchers cannot be used outside of a test\n"), not);
 const isString = v => typeof v === "string";
 const isError = v => v !== null && typeof v === "object" && cls(v) === 3;
@@ -1080,10 +1107,11 @@ const matchAndFormat = (x, value, matchers, format) => {
 };
 const olderPrinted = (v, saved) => printBun(v, { older: true }).text === saved;
 const writtenByAnother = (formats, same, r, shown, matchers, saved) => {
-  for (const format of (same ? [] : [null]).concat(formats)) {
+  for (const format of (!same || matchers !== undefined ? [null] : []).concat(formats)) {
     try {
       const value = valueToSnapshot(r, format ?? "bun");
-      if (format === null) { if (olderPrinted(matchers !== undefined ? shown : value, saved)) return true; }
+      // an older Bun wrote the matchers into the object in place, which did not stick for getters or frozen objects
+      if (format === null) { if (matchers !== undefined && olderPrinted(shown, saved) || olderPrinted(value, saved)) return true; }
       else if (wellFormed(printSnapshot(value, matchers, format).text) === saved) return true;
     } catch {}
   }
@@ -1107,18 +1135,23 @@ const inlineSnapshot = (x, r, matchers, saved) => {
   const vitest = !!(s && isVitest(s)), format = vitest ? "vitest" : "bun";
   const value = valueToSnapshot(r, format);
   const [shown, text, same] = matchAndFormat(x, value, matchers, format);
-  if (s && (s.entry ?? entryOf(s))) T.snap.total++;
+  if (away(x)) outside(x);
+  // an inline snapshot takes a number among the snapshots of its test, as in Jest
+  if (s) {
+    try { const f = fileOf(s); addCount(f, s, f.format, ""); }
+    catch (e) { if (!(e instanceof SnapshotError)) throw e; if (!["notest", "concurrent", "inactive", "open", "parse"].includes(e.code)) throw snapshotError(e, s, ""); }
+  }
   let indent = null;
   if (saved !== undefined) {
     const [trimmed, ind] = trimInline(saved);
     if (matches(format, trimmed, text)) { T.snap.passed++; return; }
     if (update) { T.snap.passed++; indent = ind; }
-    else if (writtenByAnother(vitest ? ["jest"] : ["jest", "vitest"], same, r, shown, matchers, trimmed)) { T.snap.passed++; return; }
+    // Jest and Vitest print a plain value alike, so one of them is enough
+    else if (writtenByAnother(!r.isThrown ? (vitest ? [] : ["jest"]) : vitest ? ["jest"] : ["jest", "vitest"], same, r, shown, matchers, trimmed)) { T.snap.passed++; return; }
     else { T.snap.failed++; failWith(x, EXPECTED, diffOf(text, trimmed) + "\n"); }
   }
   if (T.opt.ci && !update) failWith(x, "", T.pretty("<b>Matcher error<r>: Inline snapshot creation is disabled in CI environments unless --update-snapshots is used.\nTo override, set the environment variable CI=false.\n\nReceived: ") + text);
-  if (!s) outside(x, false);
-  const path = s.file || T.file, site = callSite(x.stack ?? new Error().stack);
+  const path = s && s.file || T.file, site = callSite(x.stack ?? new Error().stack);
   if (!site || site.file !== path) failWith(x, "", T.pretty("<b>Matcher error<r>: Inline snapshot matchers must be called from the test file:\n  Expected to be called from file: <green>") + JSON.stringify(path) + T.pretty("<r>\n  ") + x.name + T.pretty(" called from file: <red>") + JSON.stringify(site ? site.file : "") + T.pretty("<r>\n"));
   let list = inline.get(path);
   if (!list) inline.set(path, list = []);
@@ -1127,10 +1160,11 @@ const inlineSnapshot = (x, r, matchers, saved) => {
 const toMatchFileSnapshot = (x, args) => {
   begin(x);
   const s = T.cur;
-  if (!s) outside(x, true);
+  if (away(x)) outside(x, true);
   const [path, hint] = args;
   if (!isString(path)) unsigned(x, "Expected first argument to be a string");
   if (hint !== undefined && !isString(hint)) unsigned(x, "Expected second argument to be a string");
+  if (path.includes("\0")) unsigned(x, "Expected first argument to be a string without null bytes");
   const value = x.received;
   let received;
   if (isString(value)) received = value;
@@ -1138,25 +1172,31 @@ const toMatchFileSnapshot = (x, args) => {
   received = wellFormed(received);
   const f = guarded(s, received, () => fileOf(s));
   const m = fs(), dir = f.path.slice(0, f.path.lastIndexOf("/")) || "/";
-  const resolved = N.builtin("path").resolve(dir, path);
+  // a test is shared with other machines, so a path may have the separators of another system
+  // (what it appends to its own directory or to one above; the names of those directories stay as they are)
+  let portable = path.replace(/\\/g, "/");
+  for (let d = dir; ; d = d.slice(0, d.lastIndexOf("/")) || "/") { if (path.startsWith(d)) { portable = d + path.slice(d.length).replace(/\\/g, "/"); break; } if (d === "/") break; }
+  let resolved = N.builtin("path").resolve(dir, portable);
+  if (path.endsWith("/") && !resolved.endsWith("/")) resolved += "/";
   if (resolved === f.snap) throw new Error("toMatchFileSnapshot() can't write to the test file's own .snap file: " + path);
+  // an error of the system names the file
+  const withPath = e => { if (e && typeof e.code === "string" && typeof e.message === "string") { e.message = e.message.replace(/ '[^']*'$/, "") + " '" + resolved + "'"; e.path = resolved; } return e; };
   let saved;
-  try { saved = m.readFileSync(resolved, "utf8"); } catch (e) { if (e?.code !== "ENOENT") throw e; }
+  try { saved = m.readFileSync(resolved, "utf8"); } catch (e) { if (e?.code !== "ENOENT") throw withPath(e); }
   guarded(s, received, () => addCount(f, s, f.format, hint ?? ""));
   if (saved !== undefined) {
     if (saved.includes("\r\n") && !received.includes("\r\n")) saved = saved.replace(/\r\n/g, "\n");
     if (saved === received) { T.snap.passed++; return Promise.resolve(); }
     if (!T.opt.update) { T.snap.failed++; failWith(x, "<green>path<r>", diffOf(received, saved) + "\n"); }
   } else if (T.opt.ci && !T.opt.update) throw new Error('Snapshot creation is disabled in CI environments unless --update-snapshots is used\nTo override, set the environment variable CI=false.\n\nSnapshot file: "' + path + '"\nReceived: ' + received);
-  m.mkdirSync(resolved.slice(0, resolved.lastIndexOf("/")) || "/", { recursive: true });
-  m.writeFileSync(resolved, received);
+  try { m.mkdirSync(resolved.slice(0, resolved.lastIndexOf("/")) || "/", { recursive: true }); m.writeFileSync(resolved, received); } catch (e) { throw withPath(e); }
   T.snap.added++;
   return Promise.resolve();
 };
 const matchers = {
   toMatchSnapshot(x, args) {
     begin(x);
-    if (!T.cur) outside(x, true);
+    if (away(x)) outside(x, true);
     const [first, second] = args;
     let properties, hint = "";
     if (args.length >= 2 && second !== undefined) {
@@ -1184,7 +1224,7 @@ const matchers = {
   },
   toThrowErrorMatchingSnapshot(x, args) {
     begin(x);
-    if (!T.cur) outside(x, true);
+    if (away(x)) outside(x, true);
     const hint = args[0];
     if (hint !== undefined && !isString(hint)) unsigned(x, "Expected first argument to be a string");
     return snapshot(x, { isThrown: true, value: thrown(x) }, undefined, hint ?? "");

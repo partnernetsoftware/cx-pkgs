@@ -148,7 +148,7 @@ V.waitUntil = function (callback, options) { return wait(true, callback, options
 
 // ---- jest.setTimeout, vi.hoisted
 V.setDefaultTimeout = function (ms) { T.opt.timeout = ms; base.timeout = ms; return me(this, M.jest); };
-V.hoisted = function (g) { return g(); };
+V.hoisted = function (g) { if (typeof g !== "function") throw new TypeError("vi.hoisted(factory) requires a function"); return g(); };
 
 // ---- when a file ends: the configuration and the stubs are those of the preloads again
 M.fileEnd.push(() => {

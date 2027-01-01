@@ -202,7 +202,7 @@ fs.realpath.native = fs.realpath;
 fs.promises = promises;
 N.define(promises, "$data", { value: { kRef, kUnref, kFd, get FileHandle() { return handles ??= handleClass(); } } });
 // the streams over files are Bun's own text; they come when they are asked for
-const lazy = (k, get) => N.define(fs, k, { get, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+const lazy = (k, get) => N.define(fs, k, { get() { const v = get(); N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); return v; }, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 const streams = () => N.up("internal/fs/streams");
 for (const k of ["ReadStream", "WriteStream"]) { lazy(k, () => streams()[k]); lazy("File" + k, () => streams()[k]); }
 fs.createReadStream = function createReadStream(p, o) { return new fs.ReadStream(p, o); };

@@ -6,24 +6,28 @@
 const T = N.T;
 const S = T.part("snapshot");
 const MAX_INDENT = 4096, MAX_LENGTH = (1 << 29) - 24, TRUNCATE = 40;
+// the text of a value as a template takes it: a symbol throws
+const String = v => { if (typeof v === "symbol") throw new TypeError("Cannot convert a symbol to a string"); return G.String(v); };
 const isObject = v => v !== null && (typeof v === "object" || typeof v === "function");
 const callable = v => typeof v === "function";
 const isString = v => typeof v === "string";
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const tagOf = v => Object.prototype.toString.call(v);
 const overflow = () => new RangeError("Maximum call stack size exceeded.");
-const firstTruthy = (o, names) => { for (const n of names) { const v = o[n]; if (v) return v; } return undefined; };
+// value[name], with the words of the error of pretty-format's own engine when the value is null or undefined
+const get = (v, name) => { if (v === undefined || v === null) throw new TypeError("Cannot read properties of " + v + " (reading '" + String(name) + "')"); return v[name]; };
+const firstTruthy = (o, names) => { for (const n of names) { const v = get(o, n); if (v) return v; } return undefined; };
 const symbolIs = (v, name) => typeof v === "symbol" && v === Symbol.for(name);
 const kinds = { "[object Array]": "List", "[object Map]": "Map", "[object Set]": "Set", "[object Date]": "Date", "[object Error]": "Error", "[object RegExp]": "RegExp", "[object Arguments]": "Arguments", "[object WeakMap]": "WeakMap", "[object WeakSet]": "WeakSet", "[object Function]": "Function", "[object GeneratorFunction]": "Function", "[object Symbol]": "Symbol", "[object Promise]": "Promise", "[object ArrayBuffer]": "List", "[object DataView]": "List", "[object Float32Array]": "List", "[object Float64Array]": "List", "[object Int8Array]": "List", "[object Int16Array]": "List", "[object Int32Array]": "List", "[object Uint8Array]": "List", "[object Uint8ClampedArray]": "List", "[object Uint16Array]": "List", "[object Uint32Array]": "List" };
 const kindOf = v => {
   const k = kinds[tagOf(v)];
   if (k) return k;
-  for (let p = v, i = 0; p !== null; i++) { if (i > 1000) throw overflow(); p = Object.getPrototypeOf(p); if (p === Error.prototype) return "Error"; }
+  for (let p = v, i = 0; p !== null;) { if (N.proxied(p, 0) !== undefined && ++i > 1000) throw overflow(); p = Object.getPrototypeOf(p); if (p === Error.prototype) return "Error"; }
   return "Object";
 };
 // the count of `for (let i = 0; i < value.length; i++)`
 const lengthOf = v => {
-  let n = v.length;
+  let n = get(v, "length");
   if (typeof n !== "number") { if (typeof n === "bigint") { if (n > 0n) throw new TypeError("Cannot mix BigInt and other types, use explicit conversions"); return 0; } n = Number(n); }
   n = Math.ceil(n);
   return n >= 4294967295 ? 4294967295 : n > 0 ? n : 0;
@@ -220,12 +224,12 @@ const printer = o => {
       const iterator = f.call(collection);
       for (;;) {
         const current = iterator.next();
-        if (current.done) return;
+        if (get(current, "done")) return;
         checkLength();
         startItem();
         if (items - 1 === maxWidth) { rest(left); return; }
         const value = current.value;
-        if (separator !== null) { child(value[0]); out += separator; child(value[1]); } else child(value);
+        if (separator !== null) { child(get(value, 0)); out += separator; child(get(value, 1)); } else child(value);
         endItem();
       }
     });
@@ -243,10 +247,10 @@ const printer = o => {
   const mockFunction = f => {
     const name = f.getMockName();
     out += "[MockFunction" + (name === (vitest ? "vi.fn()" : "jest.fn()") ? "" : " " + String(name)) + "]";
-    const calls = f.mock.calls, length = calls.length;
+    const calls = get(get(f, "mock"), "calls"), length = get(calls, "length");
     if (!(vitest ? length !== 0 : Number(length) > 0)) return;
     out += " {";
-    indented(() => { newLine(); out += '"calls": '; child(calls); out += ","; newLine(); out += '"results": '; child(f.mock.results); out += ","; });
+    indented(() => { newLine(); out += '"calls": '; child(calls); out += ","; newLine(); out += '"results": '; child(get(get(f, "mock"), "results")); out += ","; });
     out += "}";
   };
   const ownMatcher = value => {
@@ -297,7 +301,7 @@ const printer = o => {
     else if (["StringMatching", "StringNotMatching", "StringContaining", "StringNotContaining"].includes(text)) { out += String(name) + " "; child(m.sample); }
     else {
       const f = m.toAsymmetricMatcher;
-      if (!callable(f)) throw new TypeError("Asymmetric matcher " + String(m.constructor.name) + " does not implement toAsymmetricMatcher()");
+      if (!callable(f)) throw new TypeError("Asymmetric matcher " + String(get(get(m, "constructor"), "name")) + " does not implement toAsymmetricMatcher()");
       out += printedByPlugin(f.call(m));
     }
   };
@@ -308,7 +312,7 @@ const printer = o => {
     out += " {";
     deeper(() => indented(() => {
       for (let i = 0; i < lengthOf(record._keys);) {
-        const key = record._keys[i++], value = record.get(key);
+        const key = get(record._keys, i++), value = record.get(key);
         checkLength();
         startItem();
         if (i - 1 === maxWidth) { rest(); break; }
@@ -356,7 +360,7 @@ const printer = o => {
   const markup = (tag, props, skipChildren, children, hasChildren) => {
     out += "<" + tag;
     const afterTag = out.length;
-    if (props !== undefined) {
+    if (props !== markup) {    // markup itself stands for "no props"
       indent++;
       try {
         forEachProperty(props, vitest, true, Infinity, (key, value) => {
@@ -394,7 +398,7 @@ const printer = o => {
     const tag = String(object.type);
     if (atMaxDepth()) { out += "<" + tag + " \u2026 />"; return; }
     const props = object.props, children = object.children;
-    deeper(() => markup(tag, props ? props : undefined, false, children, !!children));
+    deeper(() => markup(tag, props ? props : markup, false, children, !!children));
   };
   const reactElement = (element, legacy) => {
     const tag = reactTypeName(element.type, legacy);
@@ -435,7 +439,7 @@ const printer = o => {
         out += "]";
         return;
       case "List": {
-        const name = value.constructor.name;
+        const name = get(value.constructor, "name");
         if (hit) { out += "[" + String(name) + "]"; return; }
         if (basicProto || name !== "Array") out += String(name) + " ";
         out += "[";
@@ -460,7 +464,7 @@ const printer = o => {
       case "WeakMap": out += "WeakMap {}"; return;
       case "WeakSet": out += "WeakSet {}"; return;
       case "Function": printFunction(value); return;
-      case "Symbol": { const text = String(value); out += text.startsWith("Symbol(") && !text.includes("\n") && text.includes(")") ? text.slice(0, text.lastIndexOf(")") + 1) : text; return; }
+      case "Symbol": { const text = G.String(value); out += text.startsWith("Symbol(") && !text.includes("\n") && text.includes(")") ? text.slice(0, text.lastIndexOf(")") + 1) : text; return; }
       case "Date": { let iso; try { iso = Date.prototype.toISOString.call(value); } catch { iso = "Date { NaN }"; } out += iso; return; }
       case "Error": {
         // Error.prototype.toString.call(value)

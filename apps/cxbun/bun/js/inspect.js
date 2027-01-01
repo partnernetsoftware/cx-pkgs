@@ -2,7 +2,9 @@
 // the length of the line (est) that says when to break it.
 const ident = /^[A-Za-z_$\u00aa-\u00ff][A-Za-z0-9_$\u00aa-\u00ff]*$/, custom = Symbol.for("nodejs.util.inspect.custom");
 const quote = s => JSON.stringify(s);
-const nameOf = o => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const d = Object.getOwnPropertyDescriptor(p, "constructor"); if (d) { if (typeof d.value === "function" && d.value.name) return d.value.name; if (d.value !== undefined) break; } } const t = o[Symbol.toStringTag]; return typeof t === "string" && t ? t : "Object"; };
+// a chain of prototypes ends, unless a Proxy answers getPrototypeOf with itself: the walks stop after CHAIN steps
+const CHAIN = 1000;
+const nameOf = o => { for (let p = o, n = 0; p && n < CHAIN; p = Object.getPrototypeOf(p), n++) { const d = Object.getOwnPropertyDescriptor(p, "constructor"); if (d) { if (typeof d.value === "function" && d.value.name) return d.value.name; if (d.value !== undefined) break; } } const t = o[Symbol.toStringTag]; return typeof t === "string" && t ? t : "Object"; };
 const className = o => { const t = o[Symbol.toStringTag], n = nameOf(o); return n === "Object" && typeof t === "string" && t ? t : n; };
 const objectName = o => { const n = className(o); return n !== "Object" ? n : Object.getPrototypeOf(o) === null ? "[Object: null prototype]" : ""; };
 const errorHead = e => { const n = String(e.name ?? "Error"), m = String(e.message ?? ""); return n === "Error" ? "error: " + m : n + ": " + m; };
@@ -33,7 +35,7 @@ function inspect(v, opt, old) {
   // the properties Bun shows: own ones, and what prototypes that are not built in add
   const each = (o, f) => {
     const had = new Set();
-    for (let p = o; p; p = Object.getPrototypeOf(p)) {
+    for (let p = o, n = 0; p && n < CHAIN; p = Object.getPrototypeOf(p), n++) {
       if (p !== o) { const q = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (builtinProtos.has(p) || typeof q === "function" && !N.isCode(q) && !N.shown.has(q)) break; }
       let ks = N.ownKeys(p);
       if (sorted) ks = ks.slice().sort((a, b) => String(a) < String(b) ? -1 : 1);
@@ -69,7 +71,7 @@ function inspect(v, opt, old) {
   };
   const go = (v, top) => {
     if (v === N.cacheProxy && v) v = Object.fromEntries(Object.keys(v).map(k => [k, v[k]]));
-    for (let t; typeof v === "object" && v !== null && (t = N.proxied(v, 0)) !== undefined;) v = t;
+    for (let t; typeof v === "object" && v !== null && (t = N.proxied(v, 0)) !== undefined;) { if (N.proxied(v, 1) === null) { say("<Revoked Proxy>"); return; } v = t; }
     switch (typeof v) {
       case "string": if (top && opt?.raw) { w(v); return; } est += v.length; w(quote(v)); return;
       case "number": say(Object.is(v, -0) ? "-0" : String(v)); return;
@@ -80,7 +82,7 @@ function inspect(v, opt, old) {
     if (v === null) { say("null"); return; }
     const c = N.cls(v);
     if (v === G) { say("[Global Object]"); return; }
-    if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
+    if (N.domDepth >= 0) { const t = N.T ? N.T.part("snapdom").message(v, depth, x => inspect(x, { depth: max, compact: true })) : domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
     const wait = N.timerText(v);
     if (wait) { say(wait); return; }
     const j = N.jsonShown?.(v);

@@ -395,7 +395,9 @@ const spyOnAs = (vitest, argv) => {
   // The exports of a module mock are read from the object its factory returned, so the spy goes there.
   if (isNamespace(object)) object = T.part("mockmodule").holderOf(object, key);
   const opaque = isProxy(object), ns = isNamespace(object);
-  const found = findDescriptor(object, key);
+  let found = findDescriptor(object, key), peeked, didPeek = false;
+  // An accessor that puts the value in its own place when it is first read (as the lazy exports of node:fs do): the spy goes on the value.
+  if (found !== null && access === 0 && !("value" in found[1]) && typeof found[1].get === "function" && !S.has(found[1].get)) { peeked = object[key]; didPeek = true; found = findDescriptor(object, key); }
   const has = found !== null, own = has && found[0] === object, d = has ? found[1] : U, data = has && "value" in d;
   if (access === 0 && (!has || data)) {
     let value;
@@ -423,7 +425,7 @@ const spyOnAs = (vitest, argv) => {
   let original = access === 2 ? set : get;
   // One mock as both getter and setter is the spy that was made for a value that is no function. It is returned as it is below.
   if (access === 0 && !(get === set && isObject(get) && S.has(get))) {
-    original = object[key];
+    original = didPeek ? peeked : object[key];
     if (!isCallable(original)) throw new TypeError("Cannot spy on the `" + keyForMessage(key) + "` property because it is not a function; " + (original === null ? "null" : typeof original) + " given instead");
   }
   if (isObject(original) && S.has(original)) return original;

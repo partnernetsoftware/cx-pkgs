@@ -3,28 +3,36 @@
 //
 // A mocked module is an entry under the key of the module: the path of its file, "builtin:NAME" for a built-in module,
 // "name:NAME" for a name that stands for no file. While entries exist, jr_require (jsrun.cx) asks N.mocked for every name
-// that is imported or required. What an importer gets is a "view": an object that reads the exports from the object the
-// factory returned at each use. A module that was loaded before it was mocked keeps its object, which becomes such a
-// view (N.mocks.veil) and is itself again when the mock ends; a module that was not loaded gets a view of its own.
+// that is imported or required.
+// - A module that was not loaded when it was mocked gets a "view": an object that stands for its names and reads them
+//   from the object the factory returned at each use. A view belongs to a generation (what one call of the factory
+//   gave); the modules that imported it keep it when the mock ends.
+// - A module that was loaded keeps the object of its names, because its importers read that object at each use: the
+//   object becomes a proxy (N.mocks.veil) that answers the names the factory returned with their values at that moment
+//   and the others as they were; it is itself again when the mock ends. Such an object is a "place".
 const T = N.T, U = undefined, O = Object, K = N.mods, Q = N.mocks;
 const M = T.part("mocks");
 const isObject = v => (typeof v === "object" && v !== null) || typeof v === "function";
 const isPromise = v => isObject(v) && N.cls(v) === 11;
 const P = () => N.builtin("path");
-const PARTS = "mockmodule,mocks,test,viutils,testmore,";
+const PARTS = "mockmodule,mocks,test,viutils,testmore,testctx,";
 const callerFile = () => { const p = N.caller(PARTS); return typeof p === "string" && p[0] === "/" ? p : T.file ?? P().join(G.process.cwd(), "x"); };
 const bare = s => s.startsWith("node:") ? s.slice(5) : s;
 const near = s => s === "." || s === ".." || s.startsWith("./") || s.startsWith("../");
 
 const reg = new Map();        // key -> entry
-const views = new WeakMap();  // a view -> its generation: what the view reads
+const views = new WeakMap();  // a view or a place's object -> its entry's generation, or the place
 let tokens = 0;
 
 // ---- names
+const needs = (api, m) => new TypeError(api + " requires " + m);
 const plainSpec = spec => {
   if (!spec.startsWith("file:")) return spec;
-  if (spec.startsWith("file://")) { try { return N.builtin("url").fileURLToPath(spec); } catch { return spec; } }
-  return spec.slice(5);
+  if (!spec.startsWith("file://")) return spec.slice(5);
+  let f;
+  try { f = N.builtin("url").fileURLToPath(spec); } catch { f = U; }
+  if (typeof f !== "string" || f.includes("\0")) throw new TypeError("Invalid \"file:\" URL");
+  return f;
 };
 const resolveFile = (spec, from) => { let f; try { f = N.resolve(from, spec); } catch { f = U; } return typeof f === "string" && f !== "" && f[0] === "/" ? f : U; };
 const keyOf = (spec, from) => {
@@ -35,6 +43,18 @@ const keyOf = (spec, from) => {
   if (spec[0] === "/") return spec;
   if (near(spec)) return P().resolve(P().dirname(from), spec);
   return "name:" + spec;
+};
+// what the plugins (js/plugin.js) make of a name, when there are any
+const plugged = (spec, from) => {
+  if (typeof N.plugged !== "function") return spec;
+  let r;
+  try { r = N.plugged(spec, from, false, U); }
+  catch (e) { if (e instanceof TypeError && /onResolve\(\) expects "path"/.test(e.message)) throw new TypeError("Expected \"path\" to be a string in onResolve plugin"); throw e; }
+  return typeof r === "string" ? r : spec;
+};
+const checked = (api, spec) => {
+  if (typeof spec !== "string" || spec === "") throw needs(api, "a module name string");
+  if (spec.includes("\0")) throw needs(api, "a module name without null bytes");
 };
 const isBuiltinKey = k => k.startsWith("builtin:");
 const isFileKey = k => k[0] === "/";
@@ -47,12 +67,25 @@ const recordsOf = key => {
 };
 
 // ---- the original
-const load = (en, f) => { en.bypass++; try { return f(); } finally { en.bypass--; } };
+const load = (en, f) => { const r = reg.get(en.key) ?? en; r.bypass++; try { return f(); } finally { r.bypass--; } };    // the loader is not given the mock meanwhile
+// The names of an ES module that is mocked where it is, with the values from before the mock: the mock writes to the
+// module's variables, so the original is given as an object of its own.
+const apart = (names, p) => {
+  if (p !== U && p.orig !== U) return p.orig;
+  const o = O.create(null);
+  for (const k of O.keys(names)) o[k] = names[k];
+  if (p !== U) { for (const [k, was] of p.pokes) o[k] = was; p.orig = o; }
+  O.defineProperty(o, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });
+  return o;
+};
 const realNames = en => {
-  for (const p of en.places) return p.real;
+  for (const p of en.places) return p.module === U && !isBuiltinKey(en.key) ? apart(p.real, p) : p.real;
   const key = en.key;
   if (isBuiltinKey(key)) return load(en, () => K.import("node:" + key.slice(8)));
-  if (isFileKey(key) && (Q.rec(key) !== U || resolveFile(key, key) !== U)) return load(en, () => K.import(key));
+  if (isFileKey(key) && (Q.rec(key) !== U || resolveFile(key, key) !== U)) {
+    const r = Q.rec(key), names = load(en, () => K.import(key));
+    return r !== U && r[2] === 2 && r[1] === U && en.gen !== U && en.gen.view === U && !views.has(names) ? apart(names, U) : names;
+  }
   throw N.missing(en.spec, en.from, "import-statement");
 };
 // what require() of the original gives
@@ -60,7 +93,7 @@ const realExports = en => {
   const key = en.key;
   if (isBuiltinKey(key)) return N.builtin(key.slice(8));
   const names = realNames(en), r = Q.rec(key);
-  if (r !== U && r[1] !== U) { for (const p of en.places) if (p.module === r[1] && p.exports !== U) return p.exports; return r[1].exports; }
+  if (r !== U && r[1] !== U) { for (const p of en.places) if (p.module === r[1]) return p.exports; return r[1].exports; }
   return names;
 };
 const isCommon = en => { if (isBuiltinKey(en.key)) return true; realNames(en); const r = Q.rec(en.key); return r !== U && r[1] !== U; };
@@ -78,288 +111,327 @@ const manualOf = en => {
   if (f === U && isFileKey(key)) { const b = P().basename(key), dot = b.lastIndexOf("."); if (dot > 0) f = resolveFile("./" + b.slice(0, dot), P().join(dir, "x")); }
   return f !== U && f.startsWith(dir) ? f : U;
 };
-const automatic = en => () => {
+const automatic = (en, noManual) => () => {
   const spy = isObject(en.options) && !!en.options.spy;
-  if (!spy) {
+  if (!spy && !noManual) {
     const f = manualOf(en);
     if (f !== U) { const names = K.import(f), r = Q.rec(f); en.loose = true; if (r !== U && r[1] !== U) { en.common = true; return r[1].exports; } return names; }
   }
-  if (isCommon(en)) { en.common = true; return M.mockObject(realExports(en), spy, false); }
+  // The objects of the original are shared with the whole program, so its spies are made on copies.
+  const alone = true;
+  if (isCommon(en)) { en.common = true; return M.mockObject(realExports(en), spy, alone); }
   const names = realNames(en), out = {};
-  for (const k of O.keys(names)) out[k] = M.mockObject({ v: names[k] }, spy, false).v;
+  for (const k of O.keys(names)) out[k] = M.mockObject({ v: names[k] }, spy, alone).v;
   return out;
 };
-const accept = (en, v) => {
+// what a factory returned, as the exports
+const accept = v => {
   if (!isObject(v)) throw noObject();
   const g = views.get(v);
-  if (g !== U && g.E !== U && !g.gone) return g.E;    // the view of a mock: its exports
+  if (g !== U && g.en !== U && g.E !== U) return g.E;    // the view of a mock: its exports
   return v;
 };
-// Calls the factory. The answer is the exports, or a promise of them that has not settled.
+// Calls the factory. The answer is what it returned, or a promise of that which has not settled.
+const asksOriginal = /\b(?:importActual|requireActual)\s*(?:<[^()]*>)?\s*\(\s*(["'`])([^"'`\\]+)\1\s*\)/g;
 const callFactory = en => {
-  let r = en.factory(importOriginalOf(en));
-  if (isPromise(r)) {
-    const [state, value] = N.promiseState(r);
-    if (state === 0) return r.then(v => accept(en, v));
-    if (state === 2) { r.catch(() => {}); throw value; }
-    r = value;
+  // A factory whose text asks for the original of this module by name finds it loaded, as the loader of Bun has it
+  // ready before the factory runs.
+  let text = "";
+  try { text = Function.prototype.toString.call(en.factory); } catch { text = ""; }
+  if (text.includes("Actual")) {
+    for (const m of text.matchAll(asksOriginal)) { if (m[2] !== en.spec) continue; try { realNames(en); } catch { /* the factory gets the error when it asks */ } break; }
   }
-  return accept(en, r);
+  const r = en.factory(importOriginalOf(en));
+  if (!isPromise(r)) return r;
+  const [state, value] = N.promiseState(r);
+  if (state === 0) return r;
+  if (state === 2) { r.catch(() => {}); throw value; }
+  return value;
+};
+const readAll = E => { const out = {}; for (const k of O.keys(E)) out[k] = E[k]; return out; };
+
+// ---- a loaded module is mocked where it is
+const unpoke = en => { for (const p of en.places) { for (const [k, was] of p.pokes) Q.poke(p.real, k, was); p.pokes.length = 0; p.orig = U; } };
+const unveil = en => {
+  unpoke(en);
+  for (const p of en.places) { if (p.module !== U) p.module.exports = p.exports; views.delete(p.names); Q.unveil(p.names, p.real); }
+  en.places.length = 0;
+};
+const placeHandler = place => ({
+  get(t, k) { if (typeof k === "symbol") return k === Symbol.toStringTag ? "Module" : U; return O.hasOwn(place.snap, k) ? place.snap[k] : place.real[k]; },
+  has(t, k) { return typeof k === "symbol" ? k === Symbol.toStringTag : O.hasOwn(place.real, k); },
+  ownKeys() { return [...O.keys(place.real), Symbol.toStringTag]; },
+  getOwnPropertyDescriptor(t, k) {
+    if (typeof k === "symbol") return k === Symbol.toStringTag ? { value: "Module", writable: false, enumerable: false, configurable: false } : U;
+    if (!O.hasOwn(place.real, k)) return U;
+    return { value: O.hasOwn(place.snap, k) ? place.snap[k] : place.real[k], writable: true, enumerable: true, configurable: true };
+  },
+  set(t, k, v, r) { if (r === place.names || !isObject(r)) return false; O.defineProperty(r, k, { value: v, writable: true, enumerable: true, configurable: true }); return true; },
+  defineProperty() { return false; },
+  deleteProperty(t, k) { return typeof k !== "symbol" && !O.hasOwn(place.real, k); },
+  getPrototypeOf() { return null; },
+  setPrototypeOf(t, p) { return p === null; },
+  isExtensible() { return true; },
+});
+// The exports E are there: every loaded object of the module's names answers them. Nothing changes if reading E throws.
+const install = (en, E) => {
+  const g = en.gen, inPlace = g.view === U, recs = inPlace ? recordsOf(en.key).filter(r => !views.has(r[0])) : [];
+  const values = en.places.length > 0 || recs.length > 0 ? readAll(E) : U;
+  for (const r of recs) {
+    const place = { en: U, names: r[0], real: U, snap: {}, module: isBuiltinKey(en.key) ? U : r[1], exports: U, pokes: [] };
+    place.real = Q.veil(place.names, placeHandler(place));
+    if (place.real === U) continue;
+    views.set(place.names, place);
+    place.owner = en;
+    if (place.module !== U) place.exports = place.module.exports;
+    en.places.push(place);
+  }
+  unpoke(en);
+  g.E = E; g.waiting = U;
+  for (const p of en.places) {
+    const snap = {};
+    for (const k of O.keys(values)) if (O.hasOwn(p.real, k)) snap[k] = values[k];
+    if (p.module !== U) { p.module.exports = E; if (!O.hasOwn(values, "default") && O.hasOwn(p.real, "default")) snap.default = E; }
+    p.snap = snap;
+    // The variables themselves take the values: the code of the module reads them so, and so does every other name
+    // that stands for the same variable, in this module or in another.
+    if (p.module === U && !isBuiltinKey(en.key)) for (const k of O.keys(snap)) p.pokes.push([k, Q.poke(p.real, k, snap[k])]);
+  }
 };
 
 // ---- views
 const message = (en, k) => "No \"" + k + "\" export is defined on the mock of \"" + en.spec + "\". Did you forget to return it from the " + en.api + "() factory?\nTo keep the exports of the original module, spread them:\n\n" + en.api + "(\"" + en.spec + "\", async importOriginal => ({\n  ...(await importOriginal()),\n}));\n";
 const quiet = new Set(["then", "__esModule", "toJSON"]);
-const fromProgram = () => { const p = N.caller(U); return typeof p === "string" && p[0] !== ":"; };
+const fromProgram = () => { const p = N.caller("mockmodule,"); return typeof p === "string" && p[0] !== ":"; };
 const realOrNothing = en => { try { return realNames(en); } catch { return O.create(null); } };
+const newGen = en => ({ en, E: U, view: U, waiting: U, running: false, gone: false, real: U, strict: false, common: false });
 // the exports a generation reads: the factory is called when they are first needed
 const exportsOf = g => {
   const en = g.en;
   if (g.E !== U) return g.E;
   if (g.gone) return g.real ??= realOrNothing(en);
-  if (g.waiting !== U) { const v = N.wait(g.waiting); if (g.E === U) g.E = v; return g.E; }
+  if (g.waiting !== U) {    // somebody needs the exports before the promise of the factory has settled
+    const v = accept(N.wait(g.waiting));
+    if (g.E === U) { g.strict = en.strict && !en.loose; g.common = en.common; if (en.gen === g && !g.gone) install(en, v); else g.E = v; }
+    return g.E;
+  }
   if (g.running) throw new Error("the factory of the mock of \"" + en.spec + "\" reads the mock itself");
   g.running = true;
   let r;
   try { r = callFactory(en); } finally { g.running = false; }
   if (isPromise(r)) { g.waiting = r; try { r = N.wait(r); } finally { g.waiting = U; } }
-  settle(en, g, r);
+  r = accept(r);
+  g.strict = en.strict && !en.loose; g.common = en.common;
+  if (en.gen === g) install(en, r); else g.E = r;
   return g.E;
 };
 const has = (E, k) => O.hasOwn(E, k);
-const handlerOf = (g, place) => {
-  const en = g.en;
-  // overlay: a module that mock.module() found loaded keeps its names, and those the factory returned are read from there
-  const over = () => place !== U && place.overlay && !g.gone;
+const viewHandler = g => {
+  const mock = () => !(g.gone && g.E === U);    // else the view reads the original
   return {
     get(t, k, r) {
       if (typeof k === "symbol") return k === Symbol.toStringTag ? "Module" : U;
       const E = exportsOf(g);
-      if (over()) return has(E, k) && O.hasOwn(place.real, k) ? E[k] : place.real[k];
       if (has(E, k)) return E[k];
-      if (k === "default" && en.common && !g.gone) return E;
-      if (en.strict && !g.gone && !en.loose && !quiet.has(k) && fromProgram()) throw new Error(message(en, k));
+      if (!mock()) return U;
+      if (k === "default" && g.common) return E;
+      // r is nothing when a module that exports the name again is asked (jx_forward): that is undefined, as for the library
+      if (g.strict && r !== U && !quiet.has(k) && fromProgram()) throw new Error(message(g.en, k));
       return U;
     },
-    has(t, k) {
-      if (typeof k === "symbol") return k === Symbol.toStringTag;
-      if (over()) return O.hasOwn(place.real, k);
-      const E = exportsOf(g);
-      return has(E, k) || (k === "default" && en.common && !g.gone);
-    },
-    ownKeys(t) {
-      if (over()) return [...O.keys(place.real), Symbol.toStringTag];
-      const E = exportsOf(g), keys = O.keys(E);
-      if (en.common && !g.gone && !keys.includes("default")) keys.push("default");
-      keys.push(Symbol.toStringTag);
-      return keys;
-    },
+    has(t, k) { return typeof k === "symbol" ? k === Symbol.toStringTag : has(exportsOf(g), k); },
+    ownKeys() { const keys = O.keys(exportsOf(g)); keys.push(Symbol.toStringTag); return keys; },
     getOwnPropertyDescriptor(t, k) {
       if (typeof k === "symbol") return k === Symbol.toStringTag ? { value: "Module", writable: false, enumerable: false, configurable: false } : U;
-      if (over()) {
-        if (!O.hasOwn(place.real, k)) return U;
-        const E = exportsOf(g), d = has(E, k) ? O.getOwnPropertyDescriptor(E, k) : U;
-        if (d !== U && !("value" in d)) return { get: () => E[k], set: U, enumerable: true, configurable: true };
-        return { value: d !== U ? d.value : place.real[k], writable: true, enumerable: true, configurable: true };
-      }
       const E = exportsOf(g), d = O.getOwnPropertyDescriptor(E, k);
-      if (d === U) return k === "default" && en.common && !g.gone ? { value: E, writable: true, enumerable: true, configurable: true } : U;
-      if (!("value" in d)) return { get: () => E[k], set: U, enumerable: d.enumerable, configurable: true };
+      if (d === U) return U;
+      if (!("value" in d)) return { get: () => E[k], set: U, enumerable: d.enumerable, configurable: true };    // listing the names calls no getter
       return { value: d.value, writable: true, enumerable: d.enumerable, configurable: true };
     },
     set(t, k, v, r) {
-      if (r !== g.view && !(place !== U && r === place.names)) {
-        if (!isObject(r)) return false;
-        O.defineProperty(r, k, { value: v, writable: true, enumerable: true, configurable: true });
-        return true;
-      }
-      if (over() || g.gone || typeof k === "symbol") return false;
+      if (r !== g.view) { if (!isObject(r)) return false; O.defineProperty(r, k, { value: v, writable: true, enumerable: true, configurable: true }); return true; }
+      if (!mock() || typeof k === "symbol") return false;
       exportsOf(g)[k] = v;
       return true;
     },
-    defineProperty(t, k, d) {
-      if (over() || g.gone || typeof k === "symbol") return false;
-      O.defineProperty(exportsOf(g), k, d);
-      return true;
-    },
-    deleteProperty(t, k) {
-      if (over() || g.gone || typeof k === "symbol") return false;
-      return delete exportsOf(g)[k];
-    },
+    defineProperty(t, k, d) { if (!mock() || typeof k === "symbol") return false; O.defineProperty(exportsOf(g), k, d); return true; },
+    deleteProperty(t, k) { if (!mock() || typeof k === "symbol") return false; return delete exportsOf(g)[k]; },
     getPrototypeOf() { return null; },
     setPrototypeOf(t, p) { return p === null; },
+    isExtensible() { return true; },
   };
 };
-const newGen = en => ({ en, E: U, view: U, waiting: U, running: false, gone: false, real: U });
-// the view that importers get: the loaded module's own object, or one that is made for the mock
+// what an importer gets: the loaded module's own object, or the view of the generation
 const viewOf = en => {
   const g = en.gen;
   for (const p of en.places) return p.names;
-  if (g.view === U) { g.view = Q.space(); Q.veil(g.view, handlerOf(g, U)); views.set(g.view, g); }
+  if (g.view === U) { g.view = Q.space(); Q.veil(g.view, viewHandler(g)); views.set(g.view, g); }
   return g.view;
 };
 
-// ---- a loaded module is mocked where it is
-const veilPlaces = (en, overlay) => {
-  for (const r of recordsOf(en.key)) {
-    const names = r[0];
-    if (views.has(names) || en.places.some(p => p.names === names)) continue;
-    const place = { names, real: U, overlay, module: isBuiltinKey(en.key) ? U : r[1], exports: U, pokes: [] };
-    place.real = Q.veil(names, handlerOf(en.gen, place));
-    if (place.real === U) continue;
-    views.set(names, en.gen);
-    if (place.module !== U) place.exports = place.module.exports;
-    en.places.push(place);
-  }
-};
-const unpoke = en => { for (const p of en.places) { for (const [k, was] of p.pokes) Q.poke(p.real, k, was); p.pokes.length = 0; if (p.module !== U) p.module.exports = p.exports; } };
-// the exports are known: the code of the module itself reads its functions as the mock has them
-const settle = (en, g, E) => {
-  g.E = E;
-  if (g !== en.gen) return;
-  for (const p of en.places) {
-    if (p.module !== U) { p.module.exports = E; continue; }
-    if (!p.overlay) continue;
-    for (const k of O.keys(E)) {
-      const d = O.getOwnPropertyDescriptor(E, k);
-      if (!("value" in d) || !O.hasOwn(p.real, k) || typeof p.real[k] !== "function") continue;
-      p.pokes.push([k, Q.poke(p.real, k, d.value)]);
-    }
-  }
-};
-const unveil = en => {
-  unpoke(en);
-  for (const p of en.places) { views.delete(p.names); Q.unveil(p.names, p.real); }
-  en.places.length = 0;
-};
-
 // ---- the hook of the loader
+// Vitest runs a package as Node would (so the package sees no mock) unless it has to transform it: a file with
+// `import` in a package that does not say "type": "module".
+const types = new Map();    // directory of a package -> its "type"
+const packageType = file => {
+  for (let d = P().dirname(file); ; d = P().dirname(d)) {
+    let t = types.get(d);
+    if (t === U) {
+      t = "";
+      try { const j = JSON.parse(K.text(P().join(d, "package.json")) ?? "null"); if (j !== null) t = typeof j.type === "string" ? j.type : "commonjs"; } catch { t = ""; }
+      types.set(d, t);
+    }
+    if (t !== "") return t;
+    if (d === P().dirname(d)) return "commonjs";
+  }
+};
+const external = from => {
+  if (!/[\\/]node_modules[\\/]/.test(from)) return false;
+  const r = Q.rec(from);
+  return (r !== U && r[1] !== U) || packageType(from) === "module" || /\.(mjs|cjs|mts|cts)$/.test(from);
+};
+const edges = new Map();    // key -> the files that asked for it while a mock was there
+// The files that got a view of the mock, and the files that imported those, run again at their next import.
+const evict = key => {
+  const seen = new Set(), todo = [key];
+  while (todo.length > 0) {
+    const k = todo.pop(), who = edges.get(k);
+    if (who === U) continue;
+    edges.delete(k);
+    for (const f of who) { if (seen.has(f) || f === T.file) continue; seen.add(f); todo.push(f); const r = Q.rec(f); if (r !== U && r[2] === 2 && !views.has(r[0])) K.drop(f); }
+  }
+};
 N.mocked = (spec, from, required) => {
   if (reg.size === 0) return U;
-  const en = reg.get(keyOf(spec, from === "." ? P().join(G.process.cwd(), "x") : from));
+  const key = keyOf(spec, from === "." ? P().join(G.process.cwd(), "x") : from);
+  if (from !== ".") { let who = edges.get(key); if (who === U) edges.set(key, who = new Set()); who.add(from); }
+  const en = reg.get(key);
   if (en === U || en.bypass > 0) return U;
   const g = en.gen;
-  if (required) {
-    if (g.E === U && g.waiting !== U && en.eager) return U;    // the original, until the promise of the factory settles
-    return [exportsOf(g)];
-  }
+  if (g.running) return U;    // the factory asks for the module it mocks: the original
+  if (en.api[0] === "v" && en.places.length === 0 && external(from)) return U;    // a mock of Vitest is not for the packages that Vitest would not transform
+  if (g.E === U && g.view === U && en.places.length === 0 && en.eager) return U;    // the original, until the promise of the factory settles
+  if (required) return [exportsOf(g)];
   const view = viewOf(en);
-  try { exportsOf(g); } catch (e) { if (g.E === U && en.places.length === 0 && en.gen === g) en.gen = newGen(en); throw e; }
+  try { exportsOf(g); } catch (e) { if (g.E === U && en.gen === g) { en.gen = newGen(en); g.gone = true; } throw e; }    // the next import calls the factory again
   return [view];
 };
 
+// the path of a mocked module that is no file, for require.resolve()
+N.mockedPath = (spec, from) => { const key = keyOf(spec, from); return reg.has(key) && isFileKey(key) ? key : U; };
+
 // ---- mock.module, jest.mock, vi.mock, jest.doMock, vi.doMock
-const needs = m => new TypeError("mock(module, fn) requires " + m);
 const forget = en => {
   if (reg.get(en.key) !== en) return;
   reg.delete(en.key);
   const g = en.gen;
   unveil(en);
-  g.gone = true; g.E = U; g.waiting = U;
-  if (reg.size === 0) Q.on(false);
+  g.gone = true; g.waiting = U;
+  if (g.view !== U) evict(en.key);
+  if (reg.size === 0) { Q.on(false); edges.clear(); }
 };
-// api: the name in messages. Of flags: inPlace: a loaded module is mocked where it is; overlay: and keeps the names the
-// factory did not return; strict: reading a name the factory did not return throws; loose: no factory is fine;
-// common: the exports are those of a CommonJS module, so they are the default too
+// api: the name in messages. Of flags: inPlace: a loaded module is mocked where it is; strict: reading a name the
+// factory did not return throws; loose: no factory is fine; common: the exports are those of a CommonJS module, so
+// they are the default too
 const mockAs = (api, flags, argv) => {
   const spec = argv[0];
   let factory = argv[1], options = U;
-  if (argv.length < 1 || spec === "") throw needs("a module and function");
-  if (typeof spec !== "string") throw needs("a module name string");
-  if (spec.includes("\0")) throw needs("a module name without null bytes");
+  if (argv.length < 1 || spec === "") throw needs("mock(module, fn)", "a module and function");
+  checked("mock(module, fn)", spec);
   if (typeof factory !== "function") {
-    if (!flags.loose || (factory !== U && (typeof factory !== "object" || factory === null))) throw needs("a function");
+    if (!flags.loose || (factory !== U && (typeof factory !== "object" || factory === null))) throw needs("mock(module, fn)", "a function");
     options = factory;
     factory = U;
   }
-  const from = callerFile(), key = keyOf(spec, from);
+  const from = callerFile(), key = keyOf(plugged(plainSpec(spec), from), from);
   let en = reg.get(key);
   if (en === U) {
     en = { key, spec, from, api, factory: U, options: U, strict: false, loose: false, common: false, eager: false, bypass: 0, places: [], gen: U, token: 0, promise: U, keep: T.preloading === true };
     en.gen = newGen(en);
     reg.set(key, en);
     Q.on(true);
-  } else {
-    unpoke(en);
-    en.gen.E = U; en.gen.waiting = U;
   }
   en.spec = spec; en.from = from; en.api = api; en.options = options; en.loose = false; en.promise = U;
   en.common = flags.common === true;
   en.strict = flags.strict === true && factory !== U;
   en.factory = factory ?? automatic(en);
-  en.token = ++tokens;
+  const token = en.token = ++tokens;
   en.eager = false;
   if (!flags.inPlace && !isBuiltinKey(key)) {
     // only what is imported from now on gets the mock, in a view of its own
-    if (en.places.length > 0) { const g = en.gen; unveil(en); en.gen = newGen(en); g.gone = true; }
-    else if (en.gen.view !== U && recordsOf(key).length > 0) en.gen = newGen(en);
+    if (en.places.length > 0 || en.gen.view !== U || en.gen.E !== U || en.gen.waiting !== U) { const g = en.gen; unveil(en); en.gen = newGen(en); g.gone = true; g.waiting = U; }
     return en;
   }
   const loaded = recordsOf(key).length > 0 || en.places.length > 0;
-  if (!loaded && en.gen.view === U) return en;
-  // loaded: the factory is called now
+  if (!loaded && en.gen.view === U) { en.gen.E = U; en.gen.waiting = U; return en; }
+  // loaded: the factory is called now, and what was there stays until its exports are
   en.eager = true;
-  const g = en.gen, overlay = flags.overlay === true && en.gen.view === U;
+  const g = en.gen, current = () => en.token === token && reg.get(key) === en;
   let r;
-  try { r = callFactory(en); } catch (e) { forget(en); throw e; }
+  const fresh = g.E === U && en.places.length === 0;    // nothing was mocked before: a failure leaves nothing behind
+  try { r = callFactory(en); } catch (e) { if (fresh) forget(en); throw e; }
   if (isPromise(r)) {
-    const token = en.token;
     g.waiting = r;
-    en.promise = r.then(E => { if (en.token !== token || reg.get(key) !== en) return; g.waiting = U; veilPlaces(en, overlay); settle(en, g, E); },
-      e => { if (en.token === token && reg.get(key) === en) { g.waiting = U; forget(en); } throw e; });
+    en.promise = r.then(v => { if (!current()) return; try { g.strict = en.strict && !en.loose; g.common = en.common; install(en, accept(v)); } catch (e) { forget(en); throw e; } },
+      e => { if (!current()) return; forget(en); throw e; });
     return en;
   }
-  veilPlaces(en, overlay);
-  settle(en, g, r);
+  try { r = accept(r); g.strict = en.strict && !en.loose; g.common = en.common; install(en, r); } catch (e) { if (fresh) forget(en); throw e; }
   return en;
 };
-const unmock = argv => {
+const unmock = (api, argv) => {
   const spec = argv[0];
-  if (typeof spec !== "string") throw needs("a module name string");
+  checked(api, spec);
   const en = reg.get(keyOf(spec, callerFile()));
   if (en !== U) forget(en);
 };
 
 const X = {};
-const MOCK = { inPlace: true, overlay: true }, JEST = { inPlace: true, overlay: true, loose: true, common: true }, VI = { inPlace: true, overlay: true, strict: true, loose: true };
-const JESTDO = JEST, VIDO = { strict: true, loose: true };
+const MOCK = { inPlace: true }, JEST = { inPlace: true, loose: true, common: true }, VI = { inPlace: true, strict: true, loose: true }, VIDO = { strict: true, loose: true };
 X.mockModule = function (...a) { return mockAs("mock.module", MOCK, a).promise; };
-const self = me => me;    // what chains is the receiver: nothing for a call by a bare name
-X.jestMock = function (...a) { mockAs("jest.mock", JEST, a); return self(this, M.jest); };
+X.jestMock = function (...a) { mockAs("jest.mock", JEST, a); return this; };
 X.viMock = function (...a) { return mockAs("vi.mock", VI, a).promise; };
-X.jestDoMock = function (...a) { mockAs("jest.doMock", JESTDO, a); return self(this, M.jest); };
+X.jestDoMock = function (...a) { mockAs("jest.doMock", JEST, a); return this; };
 X.viDoMock = function (...a) {
   const en = mockAs("vi.doMock", VIDO, a), token = en.token, out = {};
   O.defineProperty(out, Symbol.dispose, { value() { if (reg.get(en.key) === en && en.token === token) forget(en); }, writable: true, enumerable: false, configurable: true });
   return out;
 };
-X.jestUnmock = function (...a) { unmock(a); return self(this, M.jest); };
-X.viUnmock = function (...a) { unmock(a); };
-X.viDoUnmock = function (...a) { unmock(a); };
+X.jestUnmock = function (...a) { unmock("unmock(module)", a); return this; };
+X.viUnmock = function (...a) { unmock("unmock(module)", a); };
+X.viDoUnmock = function (...a) { unmock("unmock(module)", a); };
 
 // ---- the original, and mocks that mock nothing
 const stranger = (spec, key, from) => ({ key, spec, from, api: "", factory: U, options: U, strict: false, loose: false, common: false, eager: false, bypass: 0, places: [], gen: U, token: 0, promise: U, keep: false });
-const entryFor = spec => { if (typeof spec !== "string") throw needs("a module name string"); const from = callerFile(), key = keyOf(spec, from); return [reg.get(key), key, from]; };
+const entryFor = (api, spec) => { checked(api, spec); const from = callerFile(), key = keyOf(spec, from); return [reg.get(key), key, from]; };
 X.importActual = function (spec) {
-  try {
-    const [en, key, from] = entryFor(spec);
-    return Promise.resolve(realNames(en ?? stranger(spec, key, from)));
-  } catch (e) { return Promise.reject(e); }
+  const [en, key, from] = entryFor("importActual(module)", spec);
+  try { return Promise.resolve(realNames(en ?? stranger(spec, key, from))); } catch (e) { return Promise.reject(e); }
 };
 X.requireActual = function (spec) {
-  const [en, key, from] = entryFor(spec);
+  const [en, key, from] = entryFor("requireActual(module)", spec);
   if (en !== U) return realExports(en);
   if (isBuiltinKey(key)) return N.builtin(key.slice(8));
   return K.load(from, plainSpec(spec), U);
 };
-const mockOf = spec => {
-  const [en, key, from] = entryFor(spec);
-  if (en !== U) return exportsOf(en.gen);
-  return automatic(stranger(spec, key, from))();
+// as: 0 what require() of the mock gives, 1 what import() of it gives: an object of its own with the names
+const mockOf = (api, spec, as) => {
+  const [en, key, from] = entryFor(api, spec);
+  if (en !== U) return () => exportsOf(en.gen);
+  const one = stranger(spec, key, from);
+  return () => {
+    const E = automatic(one)();
+    if (as === 0 || !isObject(E)) return E;
+    const out = {};
+    for (const k of O.keys(E)) O.defineProperty(out, k, O.getOwnPropertyDescriptor(E, k));
+    if (one.common) { if (!O.hasOwn(out, "default")) out.default = E; }
+    else O.defineProperty(out, Symbol.toStringTag, { value: "Module", writable: false, enumerable: false, configurable: false });
+    return out;
+  };
 };
-X.importMock = function (spec) { try { return Promise.resolve(mockOf(spec)); } catch (e) { return Promise.reject(e); } };
-X.requireMock = function (spec) { return mockOf(spec); };
-X.createMockFromModule = function (spec) { const [en, key, from] = entryFor(spec), one = stranger(spec, key, from); if (en !== U) one.places = en.places; return automatic(one)(); };
+X.importMock = function (spec) { const f = mockOf("importMock(module)", spec, 1); try { return Promise.resolve(f()); } catch (e) { return Promise.reject(e); } };
+X.requireMock = function (spec) { return mockOf("requireMock(module)", spec, 0)(); };
+X.createMockFromModule = function (spec) { const [en, key, from] = entryFor("createMockFromModule(module)", spec), one = stranger(spec, key, from); if (en !== U) one.places = en.places; return automatic(one, true)(); };
 
 // ---- resetModules: the next import of a file runs it again
 const resetModules = packages => {
@@ -369,13 +441,25 @@ const resetModules = packages => {
     if (r === U || r[2] !== 2 || views.has(r[0])) continue;
     K.drop(name);
   }
-  for (const en of reg.values()) if (en.places.length === 0 && !en.eager && en.gen.view !== U) en.gen = newGen(en);
+  for (const en of reg.values()) if (en.places.length === 0 && !en.eager && en.gen.view !== U) { const g = en.gen; en.gen = newGen(en); g.gone = true; }
 };
-X.viResetModules = function () { resetModules(false); return self(this, M.vi); };
-X.jestResetModules = function () { resetModules(true); return self(this, M.jest); };
+X.viResetModules = function () { resetModules(false); return this; };
+X.jestResetModules = function () { resetModules(true); return this; };
 
-// ---- spies on the names of a module (js/mocks.js)
-X.holderOf = (names, key) => { const g = views.get(names); return g === U || g.gone ? names : exportsOf(g); };
+// ---- spies on the names of a module (js/mocks.js): where the name is kept
+X.holderOf = (names, key) => {
+  for (let i = 0; i < 64; i++) {
+    const v = views.get(names);
+    if (v !== U) {
+      if (v.en !== U) return v.gone && v.E === U ? names : exportsOf(v);    // a view: the object the factory returned
+      return O.hasOwn(v.snap, key) ? v.snap : v.real;                       // a place: what the mock answers, else the module's own name
+    }
+    const src = Q.source(names, key);    // a name that another module exports again from a mocked one
+    if (src === U || src[1] !== key) return names;
+    names = src[0];
+  }
+  return names;
+};
 X.setExport = (names, key, v) => { Q.poke(names, key, v); };
 
 // ---- a file's mocks end with it

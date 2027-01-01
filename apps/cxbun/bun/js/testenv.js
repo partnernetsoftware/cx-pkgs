@@ -24,7 +24,7 @@ const WeakMapC = WeakMap, weakGet = WeakMap.prototype.get, weakSet = WeakMap.pro
 const PromiseC = Promise, then = Promise.prototype.then;
 const bind = Function.prototype.bind, ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
 const hasInstance = Symbol.hasInstance;
-const charCodeAt = StringC.prototype.charCodeAt, indexOf = StringC.prototype.indexOf, startsWith = StringC.prototype.startsWith, slice = StringC.prototype.slice, endsWith = StringC.prototype.endsWith, replace = StringC.prototype.replace;
+const charCodeAt = StringC.prototype.charCodeAt, replace = StringC.prototype.replace;    // the other methods of texts are called as they are
 const push = (a, v) => { a[a.length] = v; };
 const table = () => create(null);
 const clear = t => { for (const k in t) delete t[k]; };
@@ -33,14 +33,14 @@ const isObject = v => v !== null && (typeof v === "object" || typeof v === "func
 // ---- the comments of a file
 const isSpace = c => c === 32 || c >= 9 && c <= 13 || c === 0xa0 || c === 0xfeff || c === 0x1680 || c >= 0x2000 && c <= 0x200a || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000;
 const LINE_ENDS = ["\n", "\r", "\u2028", "\u2029"];
-const endOfLine = (s, i) => { let end = s.length; for (let k = 0; k < 4; k++) { const p = apply(indexOf, s, [LINE_ENDS[k], i]); if (p >= 0 && p < end) end = p; } return end; };
+const endOfLine = (s, i) => { let end = s.length; for (let k = 0; k < 4; k++) { const p = s.indexOf(LINE_ENDS[k], i); if (p >= 0 && p < end) end = p; } return end; };
 const isNamePart = c => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 45;
-const endOfRun = (s, i, is) => { const n = s.length; while (i < n && is(apply(charCodeAt, s, [i]))) i++; return i; };
+const endOfRun = (s, i, is) => { const n = s.length; while (i < n && is(s.charCodeAt(i))) i++; return i; };
 // the end of the comment a file starts with, as jest-docblock finds it
 const endOfLeadingDocblock = s => {
   const start = endOfRun(s, 0, isSpace);
-  if (!apply(startsWith, s, ["/*", start])) return 0;
-  const at = apply(indexOf, s, ["*/", start + 2]);
+  if (!s.startsWith("/*", start)) return 0;
+  const at = s.indexOf("*/", start + 2);
   return at < 0 ? 0 : at;
 };
 // As Vitest, the first `@vitest-environment NAME` and the first `@vitest-environment-options TEXT` anywhere in the text;
@@ -50,22 +50,22 @@ function find(s) {
   const docEnd = endOfLeadingDocblock(s);
   let environment, options, at = 0;
   for (;;) {
-    const p = apply(indexOf, s, [ENVIRONMENT, at]);
+    const p = s.indexOf(ENVIRONMENT, at);
     if (p < 0) break;
     at = p + ENVIRONMENT.length;
-    if (!(p >= 7 && apply(startsWith, s, ["@vitest", p - 7])) && !(p >= 5 && apply(startsWith, s, ["@jest", p - 5]) && at < docEnd)) continue;
-    const isOptions = apply(startsWith, s, [OPTIONS, at]);
+    if (!(p >= 7 && s.startsWith("@vitest", p - 7)) && !(p >= 5 && s.startsWith("@jest", p - 5) && at < docEnd)) continue;
+    const isOptions = s.startsWith(OPTIONS, at);
     if ((isOptions ? options : environment) !== undefined) continue;
     const spaces = isOptions ? at + OPTIONS.length : at;
     const start = endOfRun(s, spaces, isSpace);
     if (start === spaces) continue;
     if (isOptions) {
-      const line = apply(slice, s, [start, endOfLine(s, start)]);
-      if (line !== "") options = apply(endsWith, line, ["*/"]) ? apply(slice, line, [0, line.length - 2]) : line;
+      const line = s.slice(start, endOfLine(s, start));
+      if (line !== "") options = line.endsWith("*/") ? line.slice(0, line.length - 2) : line;
     } else {
       let end = endOfRun(s, start, isNamePart);
-      while (end > start && apply(charCodeAt, s, [end - 1]) === 45) end--;
-      if (end > start) environment = apply(slice, s, [start, end]);
+      while (end > start && s.charCodeAt(end - 1) === 45) end--;
+      if (end > start) environment = s.slice(start, end);
     }
     if (environment !== undefined && options !== undefined) break;
   }

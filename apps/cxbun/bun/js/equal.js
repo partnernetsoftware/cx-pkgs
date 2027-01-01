@@ -8,7 +8,27 @@
 const cls = N.cls, U = undefined;
 const isA = Symbol.for("cxbun.asymmetric");
 const own = (o, strict) => N.ownKeys(o).filter(k => Object.prototype.propertyIsEnumerable.call(o, k) && (strict || o[k] !== undefined));
-const isNode = v => v !== null && typeof v === "object" && typeof v.nodeType === "number" && typeof v.nodeName === "string" && typeof v.isEqualNode === "function";
+// The node of a document, as Jest knows one (domNodesDequal of Bun's bindings.cpp). No getter and no trap of a Proxy
+// runs unless the value has an `isEqualNode`; what the getters of a node throw goes through.
+const mayBeNode = v => { if (N.proxied(v, 0) !== U) return true; return typeof v === "object" && cls(v) === 0 && Object.getPrototypeOf(v) !== Object.prototype; };
+const nodeMethod = v => {
+  if (!mayBeNode(v)) return U;
+  let target = v;
+  for (;;) { const t = N.proxied(target, 0); if (t === U) break; if (N.proxied(target, 1) === null) return U; target = t; }
+  if (!("isEqualNode" in target)) return U;
+  if (typeof v.nodeType !== "number" || typeof v.nodeName !== "string") return U;
+  const f = v.isEqualNode;
+  return typeof f === "function" ? f : U;
+};
+// true or false, or undefined: the properties say. how: 0 equal, 1 strictly equal, 2 a match
+const nodesEqual = (a, b, how) => {
+  const f1 = nodeMethod(a), f2 = nodeMethod(b);
+  if (how === 2 ? !(f1 && f2) : !(f1 || f2)) return U;
+  if (Object.prototype.toString.call(a) !== Object.prototype.toString.call(b)) return false;
+  if (!f1 || !f2) return U;
+  if (how === 1 && a.constructor !== b.constructor) return false;
+  return !!f1.call(a, b);
+};
 const isObj = v => v !== null && (typeof v === "object" || typeof v === "function");
 const isProxy = v => N.proxied(v, 0) !== U;
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -278,7 +298,7 @@ function equal(a, b, m, seen, push) {
     if (!s1.length && !s2.length) return true;
     return namesEqual(m, seen, a, s1, b, s2);
   }
-  if (m.asym) { const n = isNode(a); if (n || isNode(b)) { if (n !== isNode(b)) return false; return (!m.strict || a.constructor === b.constructor) && !!a.isEqualNode(b); } }
+  if (m.asym && (mayBeNode(a) || mayBeNode(b))) { const r = nodesEqual(a, b, m.strict ? 1 : 0); if (r !== U) return r; }
   if (m.strict && !m.node && className(a) !== className(b)) return false;
   const lists = m.node || isSimple(a) && isSimple(b);
   return namesEqual(m, seen, a, lists ? ownNames(a) : allNames(a), b, lists ? ownNames(b) : allNames(b));
@@ -299,7 +319,9 @@ const below = (o, name) => {
 function deepMatch(obj, subset, state, asym, containing) {
   if (asym && !containing && custom) { const r = custom(obj, subset); if (r !== U) return r; }
   if (obj === subset) return true;
+  if (asym && mayBeNode(obj) && mayBeNode(subset)) { const r = nodesEqual(obj, subset, 2); if (r !== U) return r; }
   const names = allNames(subset);
+  if (Array.isArray(subset) && !Array.isArray(obj)) return false;
   if (Array.isArray(obj) && Array.isArray(subset)) {
     if (obj.length !== subset.length) return false;
     if (allNames(obj).length !== names.length) return false;

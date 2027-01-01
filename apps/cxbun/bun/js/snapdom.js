@@ -9,10 +9,12 @@ const MAX_INDENT = 4096;
 const byUnits = (a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
 const isObject = v => v !== null && (typeof v === "object" || typeof v === "function");
 const unquotable = k => k !== "__proto__" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k);
-const lengthOf = list => { const n = list.length; return typeof n === "number" ? n >>> 0 : 0; };
+// a number as an unsigned 32-bit one that stops at its ends
+const lengthOf = list => { const n = list.length; return typeof n === "number" && n > 0 ? Math.min(Math.floor(n), 4294967295) : 0; };
 const forEachItem = (list, each) => {
   if (!isObject(list)) return;
-  if (typeof list[Symbol.iterator] === "function") { for (const x of list) each(x); return; }
+  const iterator = list[Symbol.iterator];
+  if (iterator !== undefined && iterator !== null) { for (const x of list) each(x); return; }
   for (let i = 0, n = lengthOf(list); i < n; i++) { const x = list[i]; if (x === undefined) break; each(x); }
 };
 // the entries that follow each other with one name, as groups
@@ -20,7 +22,7 @@ const groups = entries => { const g = []; for (const e of entries) { const last 
 
 const print = (value, o) => {
   const layout = o.layout ?? "indented", format = o.format, pretty = format !== "bun", host = o.host;
-  const maxDepth = o.maxDepth ?? Infinity, maxWidth = o.maxWidth ?? Infinity;
+  const maxDepth = o.maxDepth ?? Infinity, maxWidth = o.maxWidth ?? Infinity, giveUpAt = o.giveUpAt ?? Infinity;
   let out = "";
   const line = indent => { if (layout === "inline") out += " "; else if (layout === "indented") out += "\n" + "  ".repeat(indent); };
   const itemLine = indent => { if (layout !== "indented") out += " "; else line(indent); };
@@ -43,7 +45,7 @@ const print = (value, o) => {
   };
   const readAttributes = (attributes, indent, depth, sorted) => {
     const entries = [];
-    forEachItem(attributes, a => { if (isObject(a)) entries.push([String(a.name), capture(a.value, indent, depth)]); });
+    forEachItem(attributes, a => { if (isObject(a)) entries.push(["" + a.name, capture(a.value, indent, depth)]); });    // a symbol as a name throws
     if (sorted) entries.sort(byUnits);
     return entries;
   };
@@ -125,7 +127,7 @@ const print = (value, o) => {
     if (isObject(children)) {
       for (let i = 0, n = lengthOf(children); i < n; i++) {
         const child = children[i];
-        if (child === undefined) break;
+        if (child === undefined || out.length >= giveUpAt) break;
         line(indent + 1);
         if (typeof child === "string") writeText(child); else printValue(child, indent + 1, depth);
       }
@@ -138,6 +140,7 @@ const print = (value, o) => {
   };
   function printDom(v, indent, depth) {
     if (indent > MAX_INDENT) throw new RangeError("Maximum call stack size exceeded.");
+    if (out.length >= giveUpAt) return true;    // the caller drops this text and prints again with less
     const dom = classify(v);
     if (!dom) return false;
     switch (dom.kind) {
@@ -157,4 +160,20 @@ const print = (value, o) => {
   }
   return printDom(value, o.indent ?? 0, o.depth ?? 0) ? out : undefined;
 };
-return { print };
+// A node in the message of a matcher (print_in_message): one line, at most 10 levels and 10 items of a list, and
+// half of that again and again while the text has 10,000 characters or more. printOther(value) prints what is no node.
+const MAX_LENGTH = 10000;
+const message = (value, depth, printOther) => {
+  try { if (!classify(value)) return undefined; } catch { return undefined; }    // what throws when it is asked is no node
+  const host = { print: v => printOther(v) };
+  for (let maxDepth = 10, maxWidth = 10; ;) {
+    const out = print(value, { indent: 0, depth, layout: "min", format: "jest", maxDepth, maxWidth, host, giveUpAt: maxDepth > 1 || maxWidth > 1 ? MAX_LENGTH * 3 : Infinity });
+    if (out === undefined) return undefined;
+    if (out.length >= MAX_LENGTH) {
+      if (maxDepth > 1) { maxDepth >>= 1; continue; }
+      if (maxWidth > 1) { maxWidth >>= 1; continue; }
+    }
+    return out;
+  }
+};
+return { print, message };
