@@ -141,7 +141,12 @@ const callFactory = en => {
   if (text.includes("Actual")) {
     for (const m of text.matchAll(asksOriginal)) { if (m[2] !== en.spec) continue; try { realNames(en); } catch { /* the factory gets the error when it asks */ } break; }
   }
-  const r = en.factory(importOriginalOf(en));
+  let r;
+  try { r = en.factory(importOriginalOf(en)); }
+  catch (e) {
+    if (e instanceof ReferenceError && /^Cannot access '.*' before initialization\.$/.test(e.message)) e.message += "\nnote: vi.mock() and jest.mock() are hoisted above the file's imports and top-level variables, so a factory can't use them. Declare what it needs with vi.hoisted().";
+    throw e;
+  }
   if (!isPromise(r)) return r;
   const [state, value] = N.promiseState(r);
   if (state === 0) return r;

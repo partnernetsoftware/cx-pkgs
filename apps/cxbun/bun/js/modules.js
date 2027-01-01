@@ -17,6 +17,36 @@ N.builtin = name => {
   return m;
 };
 const only = new Set(["test"]);    // found with `node:` alone
+// `import defer`: the names of a module that runs when one of them is first read. load(name) gives them.
+N.deferred = (load, name) => {
+  let names;
+  const to = () => names ??= load(name), tag = Symbol.toStringTag;
+  return new Proxy(Object.create(null), {
+    get(t, k) { return k === tag ? "Deferred Module" : typeof k === "symbol" || k === "then" ? undefined : to()[k]; },
+    has(t, k) { return k === tag || (typeof k !== "symbol" && k !== "then" && k in to()); },
+    ownKeys() { return [...Object.keys(to()), tag]; },
+    getOwnPropertyDescriptor(t, k) { return k === tag ? { value: "Deferred Module", writable: false, enumerable: false, configurable: true } : typeof k === "symbol" || !Object.hasOwn(to(), k) ? undefined : { value: to()[k], writable: true, enumerable: true, configurable: true }; },
+    set() { return false; }, defineProperty() { return false; }, setPrototypeOf(t, p) { return p === null; },
+  });
+};
+// `import x from "./file" with { type }`: the names of the file read as that type, or undefined when it is code
+const typed = new Map();
+N.typed = (path, type) => {
+  const key = type + ":" + path, had = typed.get(key);
+  if (had !== undefined) return had;
+  const text = () => { const t = N.mods.text(path); if (t === undefined) throw new Error("Cannot read file \"" + path + "\""); return t; };
+  let v;
+  if (type === "text") v = text();
+  else if (type === "json") v = JSON.parse(text());
+  else if (type === "jsonc" || type === "json5" || type === "toml" || type === "yaml") v = G.Bun[type.toUpperCase()].parse(text());
+  else if (type === "file") v = path;
+  else return undefined;
+  const ns = Object.create(null);
+  if (typeof v === "object" && v !== null && !Array.isArray(v)) for (const k of Object.keys(v).sort()) ns[k] = v[k];
+  ns.default = v;
+  typed.set(key, ns);
+  return ns;
+};
 N.isBuiltin = name => Object.hasOwn(makers, bare(name)) && !only.has(name);
 N.builtinNames = () => Object.keys(makers);
 let printer;
