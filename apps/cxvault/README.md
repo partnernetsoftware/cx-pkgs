@@ -31,7 +31,7 @@ Recipient and identity files skip empty lines and lines starting with `#`.
 
 ## Passphrases
 
-- Without `--passphrase-fd`, `-p` opens `/dev/tty`, disables terminal echo via `sys.tty`,
+- Without `--passphrase-fd`, `-p` uses `/dev/tty` on Unix and requires console stdin on Windows. It disables terminal echo,
   prompts for the passphrase (and confirms it when encrypting), and restores echo before
   continuing. If no terminal is available, `cxvault` exits 2 and suggests `--passphrase-fd N`.
 - With `--passphrase-fd N`, the passphrase is read as one line from descriptor `N` (up to the

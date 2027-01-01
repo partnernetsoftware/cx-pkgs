@@ -27,6 +27,7 @@
 #pragma cx use sys.fs
 #pragma cx use sys.posix
 #pragma cx use sys.proc
+#pragma cx use sys.winbridge
 #pragma cx use sys.tty
 #pragma cx use sys.io
 #pragma cx use sys.time
@@ -501,6 +502,130 @@ static int run_no_tty(char **a) {
 #endif
 }
 
+#if defined(_WIN32)
+static char g_self[2200];
+
+/* This process stays attached while cxvault runs so it can observe the
+   same console input mode before and after the real executable exits. */
+static int console_child(char **argv) {
+    unsigned long long h = sy_win_fd_handle(0);
+    unsigned long long get = sy_win_sym("GetConsoleMode");
+    unsigned long long set = sy_win_sym("SetConsoleMode");
+    unsigned int mode = 0, after = 0;
+    void *crt = LoadLibraryA("api-ms-win-crt-process-l1-1-0.dll");
+    unsigned long long spawn = crt ? (unsigned long long)GetProcAddress(crt, "_spawnv") : 0;
+    char program[2204];
+    char *exe = argv[1];
+    int code;
+    if (!h || !get || !set || !spawn ||
+        !(sy_win_call4(get, h, (unsigned long long)&mode, 0, 0) & 0xFFFFFFFFULL)) return 125;
+    mode = argv[0][0] == '1' ? (mode | 2U) & ~4U : mode | 6U;
+    if (!(sy_win_call4(set, h, mode, 0, 0) & 0xFFFFFFFFULL)) return 125;
+    /* Keep the vault in the helper's console group. The outer ConPTY
+       owner enforces the deadline. Only the executable path in this
+       fixture's argv can contain spaces, and _spawnv joins argv as given. */
+    if (cx_fmt(program, sizeof program, "\"%s\"", exe)) return 125;
+    argv[1] = program;
+    code = (int)sy_win_call4(spawn, 0 /* _P_WAIT */, (unsigned long long)exe, (unsigned long long)(argv + 1), 0);
+    if (code < 0) return 125;
+    if (!(sy_win_call4(get, h, (unsigned long long)&after, 0, 0) & 0xFFFFFFFFULL) || after != mode)
+        return 125;
+    sy_eprintf("CXVAULT_CONSOLE_ECHO_%s\n", (after & 4U) ? "ON" : "OFF");
+    return code;
+}
+
+/* Read the nonblocking ConPTY master, including after the child exits.
+   Refuse a truncated transcript since it could hide echoed input. */
+static int console_read(int fd, char *out, long cap, long *len) {
+    long n = sy_read(fd, out + *len, cap - *len - 1);
+    if (n == 0 || n == -EAGAIN) return 0;
+    if (n < 0) return -1;
+    *len += n;
+    out[*len] = 0;
+    return *len == cap - 1 ? -1 : 1;
+}
+
+static int console_wait_prompt(int fd, char *out, long cap, long *len, const char *prompt) {
+    long end = sy_now_ms() + 5000;
+    while (sy_now_ms() < end) {
+        int r = console_read(fd, out, cap, len);
+        if (r < 0) return 0;
+        if (tk_has(out, prompt)) return 1;
+        if (!r) sy_sleep_ms(10);
+    }
+    return 0;
+}
+
+static int console_send(int fd, const char *line) {
+    return sy_write_all(fd, line, tx_len(line, 4096)) == 0 && sy_write_all(fd, "\r", 1) == 0;
+}
+
+static int run_in_pty_ex(char **argv, const char *p1, const char *p2, int init_echo_off, int *after_echo,
+                         char *tty_out, long tty_cap, char *err_out, long err_cap) {
+    char name[64];
+    char *args[20] = {g_self, "--console-child", init_echo_off ? "1" : "0"};
+    sy_spawn_t o;
+    sy_child_t child;
+    sy_exit_t status;
+    int fd, i, rc = -1, setup;
+    const char *stage = "first prompt";
+    long len = 0, end;
+    tty_out[0] = err_out[0] = 0;
+    if (after_echo) *after_echo = -1;
+    for (i = 0; argv[i] && i < 16; i++) args[i + 3] = argv[i];
+    if (argv[i]) return -1;
+    setup = sy_pty_open(&fd, name, sizeof name);
+    if (setup != 0) {
+        sy_eprintf("cxvault passphrase fixture: cannot open ConPTY (rc=%d)\n", setup);
+        return -1;
+    }
+    sy_spawn_init(&o);
+    o.argv = args;
+    o.cwd = g_dir;
+    o.flags = SY_SPAWN_PTY;
+    o.pty_fd = fd;
+    o.deadline_ms = 20000;
+    setup = sy_fd_nonblock(fd, 1);
+    if (setup == 0) setup = sy_proc_spawn(&o, &child);
+    if (setup != 0) {
+        sy_eprintf("cxvault passphrase fixture: cannot start ConPTY child (rc=%d)\n", setup);
+        sy_close(fd);
+        return -1;
+    }
+    if (!console_wait_prompt(fd, tty_out, tty_cap, &len, "Enter passphrase:") || !console_send(fd, p1))
+        goto done;
+    stage = "confirmation prompt";
+    if (p2 && (!console_wait_prompt(fd, tty_out, tty_cap, &len, "Confirm passphrase:") || !console_send(fd, p2)))
+        goto done;
+    stage = "exit and mode restoration";
+    end = sy_now_ms() + 10000;
+    while (sy_now_ms() < end) {
+        int r = console_read(fd, tty_out, tty_cap, &len);
+        int waited = sy_proc_try_wait(&child, &status);
+        int echo_on = tk_has(tty_out, "CXVAULT_CONSOLE_ECHO_ON");
+        if (r < 0 || waited < 0) break;
+        /* The marker follows all vault output on the same console. */
+        if (waited == 1 && status.exited && !status.timed_out &&
+            (echo_on || tk_has(tty_out, "CXVAULT_CONSOLE_ECHO_OFF"))) {
+            if (after_echo) *after_echo = echo_on;
+            rc = status.code;
+            break;
+        }
+        if (!r) sy_sleep_ms(10);
+    }
+done:
+    if (rc < 0) {
+        sy_proc_kill(&child, 9);
+        sy_proc_wait(&child, 0);
+        sy_eprintf("cxvault passphrase fixture: %s failed (%ld console bytes)\n", stage, len);
+    }
+    sy_proc_close(&child);
+    sy_close(fd);
+    /* ConPTY multiplexes stdout and stderr on its output stream. */
+    cx_fmt(err_out, err_cap, "%s", tty_out);
+    return rc;
+}
+#else
 static int pty_wait_for(int mfd, char *buf, long cap, long *len, const char *needle, long ms) {
     long nlen = tx_len(needle, 1024);
     long deadline = sy_now_ms() + ms;
@@ -628,6 +753,8 @@ pty_ready:
     return exited ? code : -1;
 }
 
+#endif
+
 static int run_in_pty(char **argv, const char *p1, const char *p2, char *tty_out, long tty_cap, char *err_out, long err_cap) {
     return run_in_pty_ex(argv, p1, p2, 0, 0, tty_out, tty_cap, err_out, err_cap);
 }
@@ -689,7 +816,13 @@ static void case_tty_passphrase(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+#if defined(_WIN32)
+    if (argc >= 4 && !strcmp(argv[1], "--console-child")) return console_child(argv + 2);
+    if (sy_self_path(g_self, sizeof g_self) < 0) return 1;
+#else
+    (void)argc; (void)argv;
+#endif
     const char *driver = sy_env("CX_DRIVER");
     char extra[64];
     long i;
