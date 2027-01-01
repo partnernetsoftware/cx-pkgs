@@ -24,5 +24,5 @@ own machines), fewer Windows CI runners, and a small Windows computer an agent c
   a light environment and a full Windows VM, so a test can move between them (`--isolate` of 5a).
 - **No Wine code.** Public documentation and principles only, as for QEMU (plan 7.5).
 - **Next.** K: threads, console events. E: registry, more of advapi32. D: first window on the framebuffer.
-  Then win/arm64 images on arm64 Linux hosts, and x86_64 images on arm64 through the soft CPU,
-  as cx-darwin does.
+  Then win/arm64 images on x86_64 Linux hosts through the soft CPU, as cx-darwin does for osx/arm64 (after
+  `cx-linux`, section 0b), and x86_64 images on arm64 hosts.
