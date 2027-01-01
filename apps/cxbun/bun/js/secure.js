@@ -28,7 +28,7 @@ function context(o) {
   const keys = files(o.key, "key") ?? (o.keyFile ? [read(o.keyFile, "keyFile")] : []), certs = files(o.cert, "cert") ?? (o.certFile ? [read(o.certFile, "certFile")] : []), ca = files(o.ca, "ca") ?? (o.caFile ? [read(o.caFile, "caFile")] : U), crl = files(o.crl, "crl");
   const lo = version(o.minVersion, "minimum"), hi = version(o.maxVersion, "maximum");
   if (lo) c.min = Math.max(lo, T.V12);
-  if (hi) c.max = Math.min(hi, T.V13);
+  if (hi) c.max = Math.min(hi, T.V13);    // one below 1.2 is said to the peer, and then refused
   const ks = keys.map(k => K.privateKey(k, pass)), chains = certs.map(certsOf);
   for (const chain of chains) {
     const k = ks.find(k => K.same(K.spki(k), chain[0].spki) || k.n && chain[0].key.n && K.same(k.n, chain[0].key.n));
@@ -38,7 +38,7 @@ function context(o) {
   if (ca) { c.store = new T.Trust(); for (const t of ca) addCA(c, t); } else if (store) c.store = store;
   if (crl) c.crls = crl.map(t => { const p = K.pems(t).find(x => x[0] === "X509 CRL"); try { return T.readCrl(p[1]); } catch { throw crypto("Failed to parse CRL"); } });
   const ciphers = text(o.ciphers, "ciphers");
-  if (ciphers) { const s = T.ciphers(ciphers); if (!s.length && !/TLS_(AES|CHACHA)/.test(ciphers)) throw boring("Invalid ciphers"); c.suites12 = s; }
+  if (ciphers) { const s = T.ciphers(ciphers); if (!s.length && !s.known && !/TLS_(AES|CHACHA)/.test(ciphers)) throw ossl("ERR_SSL_NO_CIPHER_MATCH", "SSL routines", "NO_CIPHER_MATCH", "error:100000b1:SSL routines:OPENSSL_internal:NO_CIPHER_MATCH"); c.suites12 = s; }
   const curves = text(o.ecdhCurve, "ecdhCurve");
   if (curves && curves !== "auto") { const l = curves.split(":"), g = l.map(x => T.GROUPIDS[x]); if (l.some((x, i) => !g[i] && !/MLKEM|Kyber/i.test(x))) throw crypto("Failed to set ECDH curve"); c.groups = [...new Set(g.filter(Boolean))]; }
   const algs = text(o.sigalgs, "sigalgs");

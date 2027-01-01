@@ -3,7 +3,9 @@
 // order of the messages. Keys and certificates are js/keys.js, the arithmetic and the sealing of records bun/jspk.cx.
 // Our own work; the names of errors, ciphers and options are those of BoringSSL as Bun 1.5.0 shows them.
 //
-// Not there: compression, renegotiation, 0-RTT data, CBC suites, RSA key transport, TLS 1.0 and 1.1.
+// Not there: compression, renegotiation, 0-RTT data, TLS 1.0 and 1.1. Suites with CBC, with RSA key transport and with a key that
+// both sides know (RFC 4279, 5489) are used only where the program names them. Opening a CBC record takes the same steps whatever
+// is wrong with it, but this is JavaScript: a peer that can measure very well may still learn something, as RFC 7457 explains.
 N.library();
 const K = N.keys ?? N.load("keys")(N, G), { P, join, digest, hmac, random, same, coded, num, CURVES } = K, U = undefined, O = Object, B = G.Buffer;
 const V12 = 0x0303, V13 = 0x0304, MAX = 16384;
@@ -16,8 +18,18 @@ const SUITES = {
   0xc02c: { v: V12, h: 6, k: 32, alg: 0, ec: true, name: "ECDHE-ECDSA-AES256-GCM-SHA384" }, 0xc030: { v: V12, h: 6, k: 32, alg: 0, name: "ECDHE-RSA-AES256-GCM-SHA384" },
   0xcca9: { v: V12, h: 5, k: 32, alg: 1, ec: true, name: "ECDHE-ECDSA-CHACHA20-POLY1305" }, 0xcca8: { v: V12, h: 5, k: 32, alg: 1, name: "ECDHE-RSA-CHACHA20-POLY1305" },
 };
-for (const k in SUITES) { const s = SUITES[k]; s.id = +k; s.std = s.v === V13 ? s.name : "TLS_ECDHE_" + (s.ec ? "ECDSA" : "RSA") + "_WITH_" + (s.alg ? "CHACHA20_POLY1305_SHA256" : s.k === 16 ? "AES_128_GCM_SHA256" : "AES_256_GCM_SHA384"); }
-const NEW12 = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8], NEW13 = [0x1301, 0x1302, 0x1303];
+const SHA1 = K.HASH.sha1;
+for (const [id, kx, k, mac, name, std] of [
+  [0xc013, "", 16, SHA1, "ECDHE-RSA-AES128-SHA", "ECDHE_RSA_WITH_AES_128_CBC_SHA"], [0xc014, "", 32, SHA1, "ECDHE-RSA-AES256-SHA", "ECDHE_RSA_WITH_AES_256_CBC_SHA"],
+  [0xc009, "ec", 16, SHA1, "ECDHE-ECDSA-AES128-SHA", "ECDHE_ECDSA_WITH_AES_128_CBC_SHA"], [0xc00a, "ec", 32, SHA1, "ECDHE-ECDSA-AES256-SHA", "ECDHE_ECDSA_WITH_AES_256_CBC_SHA"],
+  [0xc027, "", 16, 5, "ECDHE-RSA-AES128-SHA256", "ECDHE_RSA_WITH_AES_128_CBC_SHA256"], [0xccac, "ecpsk", 32, 0, "ECDHE-PSK-CHACHA20-POLY1305", "ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256"],
+  [0xc035, "ecpsk", 16, SHA1, "ECDHE-PSK-AES128-CBC-SHA", "ECDHE_PSK_WITH_AES_128_CBC_SHA"], [0xc036, "ecpsk", 32, SHA1, "ECDHE-PSK-AES256-CBC-SHA", "ECDHE_PSK_WITH_AES_256_CBC_SHA"],
+  [0x009c, "rsa", 16, 0, "AES128-GCM-SHA256", "RSA_WITH_AES_128_GCM_SHA256"], [0x009d, "rsa", 32, 0, "AES256-GCM-SHA384", "RSA_WITH_AES_256_GCM_SHA384"],
+  [0x002f, "rsa", 16, SHA1, "AES128-SHA", "RSA_WITH_AES_128_CBC_SHA"], [0x0035, "rsa", 32, SHA1, "AES256-SHA", "RSA_WITH_AES_256_CBC_SHA"],
+  [0x008c, "psk", 16, SHA1, "PSK-AES128-CBC-SHA", "PSK_WITH_AES_128_CBC_SHA"], [0x008d, "psk", 32, SHA1, "PSK-AES256-CBC-SHA", "PSK_WITH_AES_256_CBC_SHA"],
+]) SUITES[id] = { v: V12, h: id === 0x009d ? 6 : 5, k, alg: mac ? 2 : id === 0xccac ? 1 : 0, mac, ec: kx === "ec", psk: /psk/.test(kx), kx: kx === "rsa" || kx === "psk" ? kx : "", old: true, name, full: "TLS_" + std };
+for (const k in SUITES) { const s = SUITES[k]; s.id = +k; s.std = s.full ?? s.v === V13 ? s.name : "TLS_ECDHE_" + (s.ec ? "ECDSA" : "RSA") + "_WITH_" + (s.alg ? "CHACHA20_POLY1305_SHA256" : s.k === 16 ? "AES_128_GCM_SHA256" : "AES_256_GCM_SHA384"); }
+const OLD12 = [0xccac, 0xc009, 0xc013, 0xc027, 0xc035, 0xc00a, 0xc014, 0xc036, 0x009c, 0x009d, 0x002f, 0x008c, 0x0035, 0x008d], NEW13 = [0x1301, 0x1302, 0x1303];
 const GROUPS = { 29: "X25519", 23: "prime256v1", 24: "secp384r1", 25: "secp521r1" }, GROUPIDS = { X25519: 29, x25519: 29, "P-256": 23, prime256v1: 23, "P-384": 24, secp384r1: 24, "P-521": 25, secp521r1: 25 };
 // signatures: [key, digest, PSS, name]
 const SCHEMES = { 0x0403: ["ec", 5, 0, "ECDSA+SHA256", 0], 0x0503: ["ec", 6, 0, "ECDSA+SHA384", 1], 0x0603: ["ec", 7, 0, "ECDSA+SHA512", 2], 0x0804: ["rsa", 5, 1, "RSA-PSS+SHA256"], 0x0805: ["rsa", 6, 1, "RSA-PSS+SHA384"], 0x0806: ["rsa", 7, 1, "RSA-PSS+SHA512"], 0x0401: ["rsa", 5, 0, "RSA+SHA256"], 0x0501: ["rsa", 6, 0, "RSA+SHA384"], 0x0601: ["rsa", 7, 0, "RSA+SHA512"], 0x0807: ["ed25519", null, 0, "Ed25519+UNDEF"] };
@@ -25,7 +37,7 @@ const ACCEPTED = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601
 
 // ---- errors, as BoringSSL numbers them
 const ALERTS = { 10: "SSLV3_ALERT_UNEXPECTED_MESSAGE", 20: "SSLV3_ALERT_BAD_RECORD_MAC", 21: "TLSV1_ALERT_DECRYPTION_FAILED", 22: "TLSV1_ALERT_RECORD_OVERFLOW", 30: "SSLV3_ALERT_DECOMPRESSION_FAILURE", 40: "SSLV3_ALERT_HANDSHAKE_FAILURE", 41: "SSLV3_ALERT_NO_CERTIFICATE", 42: "SSLV3_ALERT_BAD_CERTIFICATE", 43: "SSLV3_ALERT_UNSUPPORTED_CERTIFICATE", 44: "SSLV3_ALERT_CERTIFICATE_REVOKED", 45: "SSLV3_ALERT_CERTIFICATE_EXPIRED", 46: "SSLV3_ALERT_CERTIFICATE_UNKNOWN", 47: "SSLV3_ALERT_ILLEGAL_PARAMETER", 48: "TLSV1_ALERT_UNKNOWN_CA", 49: "TLSV1_ALERT_ACCESS_DENIED", 50: "TLSV1_ALERT_DECODE_ERROR", 51: "TLSV1_ALERT_DECRYPT_ERROR", 60: "TLSV1_ALERT_EXPORT_RESTRICTION", 70: "TLSV1_ALERT_PROTOCOL_VERSION", 71: "TLSV1_ALERT_INSUFFICIENT_SECURITY", 80: "TLSV1_ALERT_INTERNAL_ERROR", 86: "TLSV1_ALERT_INAPPROPRIATE_FALLBACK", 90: "TLSV1_ALERT_USER_CANCELLED", 100: "TLSV1_ALERT_NO_RENEGOTIATION", 110: "TLSV1_ALERT_UNSUPPORTED_EXTENSION", 111: "TLSV1_ALERT_CERTIFICATE_UNOBTAINABLE", 112: "TLSV1_ALERT_UNRECOGNIZED_NAME", 113: "TLSV1_ALERT_BAD_CERTIFICATE_STATUS_RESPONSE", 114: "TLSV1_ALERT_BAD_CERTIFICATE_HASH_VALUE", 115: "TLSV1_ALERT_UNKNOWN_PSK_IDENTITY", 116: "TLSV1_ALERT_CERTIFICATE_REQUIRED", 120: "TLSV1_ALERT_NO_APPLICATION_PROTOCOL", 121: "TLSV1_ALERT_ECH_REQUIRED" };
-const REASONS = { TLS13_DOWNGRADE: 297, BAD_ALERT: 102, BAD_SIGNATURE: 114, DECODE_ERROR: 137, DECRYPTION_FAILED_OR_BAD_RECORD_MAC: 139, DIGEST_CHECK_FAILED: 142, ENCRYPTED_LENGTH_TOO_LONG: 146, EXCESSIVE_MESSAGE_SIZE: 150, HTTPS_PROXY_REQUEST: 155, HTTP_REQUEST: 156, INVALID_ALPN_PROTOCOL: 259, MISSING_KEY_SHARE: 258, NO_APPLICATION_PROTOCOL: 307, NO_CERTIFICATE_SET: 174, NO_COMMON_SIGNATURE_ALGORITHMS: 253, NO_RENEGOTIATION: 182, NO_SHARED_CIPHER: 184, NO_SHARED_GROUP: 266, PEER_DID_NOT_RETURN_A_CERTIFICATE: 192, UNEXPECTED_MESSAGE: 223, UNEXPECTED_RECORD: 225, UNSUPPORTED_PROTOCOL: 240, WRONG_CIPHER_RETURNED: 242, WRONG_CURVE: 243, WRONG_SIGNATURE_TYPE: 245, WRONG_VERSION_NUMBER: 247 };
+const REASONS = { PSK_IDENTITY_NOT_FOUND: 195, NO_CIPHER_MATCH: 177, MISSING_RSA_CERTIFICATE: 165, TLS13_DOWNGRADE: 297, BAD_ALERT: 102, BAD_SIGNATURE: 114, DECODE_ERROR: 137, DECRYPTION_FAILED_OR_BAD_RECORD_MAC: 139, DIGEST_CHECK_FAILED: 142, ENCRYPTED_LENGTH_TOO_LONG: 146, EXCESSIVE_MESSAGE_SIZE: 150, HTTPS_PROXY_REQUEST: 155, HTTP_REQUEST: 156, INVALID_ALPN_PROTOCOL: 259, MISSING_KEY_SHARE: 258, NO_APPLICATION_PROTOCOL: 307, NO_CERTIFICATE_SET: 174, NO_COMMON_SIGNATURE_ALGORITHMS: 253, NO_RENEGOTIATION: 182, NO_SHARED_CIPHER: 184, NO_SHARED_GROUP: 266, PEER_DID_NOT_RETURN_A_CERTIFICATE: 192, UNEXPECTED_MESSAGE: 223, UNEXPECTED_RECORD: 225, UNSUPPORTED_PROTOCOL: 240, WRONG_CIPHER_RETURNED: 242, WRONG_CURVE: 243, WRONG_SIGNATURE_TYPE: 245, WRONG_VERSION_NUMBER: 247 };
 const sslText = (n, name) => "error:" + (0x10000000 + n).toString(16).padStart(8, "0") + ":SSL routines:OPENSSL_internal:" + name;
 class Halt { constructor(alert, error) { this.alert = alert; this.error = error; } }
 const stop = (alert, name) => { throw new Halt(alert, { code: "ERR_SSL_" + name, reason: sslText(REASONS[name] ?? 137, name) }); };
@@ -41,6 +53,11 @@ const nonce = (c) => { const n = c.iv.slice(); let s = c.seq; for (let i = 11; i
 const count8 = s => { const r = new Uint8Array(8); for (let i = 7; i >= 0 && s; i--) { r[i] = s % 256; s = Math.floor(s / 256); } return r; };
 const seal = (c, type, b) => {
   if (c.v13) { const p = new Uint8Array(b.length + 1), r = new Uint8Array(5 + p.length + 16), n = p.length + 16; p.set(b); p[b.length] = type; r[0] = 23; r[1] = r[2] = 3; r[3] = n >> 8; r[4] = n & 255; P.seal(c.alg, c.key, nonce(c), r.subarray(0, 5), p, r, 5); c.seq++; return r; }
+  if (c.alg === 2) {
+    const mac = hmac(c.mac, c.hide, count8(c.seq), [type, 3, 3], u16(b.length), b), pad = 16 - (b.length + mac.length) % 16, iv = random(16), e = num(P.aes(1, c.key, iv.slice(), join([b, mac, new Uint8Array(pad).fill(pad - 1)]), 1));
+    c.seq++;
+    return join([[type, 3, 3], u16(16 + e.length), iv, e]);
+  }
   const own = c.alg ? 0 : 8, q = count8(c.seq), n = own + b.length + 16, r = new Uint8Array(5 + n), aad = join([q, [type, 3, 3], u16(b.length)]);
   r[0] = type; r[1] = r[2] = 3; r[3] = n >> 8; r[4] = n & 255;
   if (own) r.set(q, 5);
@@ -50,6 +67,21 @@ const seal = (c, type, b) => {
 };
 // [type, bytes]; null for a record that is not whole
 const unseal = (c, head, b) => {
+  if (c.alg === 2) {
+    const z = K.size(c.mac), m = b.length - 16;
+    if (m < 16 || m % 16 || m < z + 1) return null;
+    const d = num(P.aes(1, c.key, b.slice(0, 16), b.subarray(16), 0));
+    let pad = d[m - 1], bad = pad + 1 + z > m ? 1 : 0;
+    if (bad) pad = 0;
+    for (let i = 1; i <= 256 && i <= m; i++) bad |= i <= pad + 1 ? d[m - i] ^ pad : 0;
+    if (bad) pad = 0;
+    const n = m - pad - 1 - z, mac = hmac(c.mac, c.hide, count8(c.seq), [head[0], 3, 3], u16(n), d.subarray(0, n));
+    hmac(c.mac, c.hide, d.subarray(0, pad));      // as much is hashed for short padding as for long
+    for (let i = 0; i < z; i++) bad |= mac[i] ^ d[n + i];
+    if (bad) return null;
+    c.seq++;
+    return [head[0], d.subarray(0, n)];
+  }
   const own = c.v13 || c.alg ? 0 : 8, n = b.length - own - 16;
   if (n < 0) return null;
   const out = new Uint8Array(n);
@@ -322,7 +354,7 @@ class Engine {
     if (max >= V13) l.push(ext(51, pre2(...share.map(s => join([u16(s.g), pre2(s.pub)])))), ext(45, [1, 1]), ext(43, pre1(...[V13, V12].filter(v => v >= min && v <= max).map(u16))));
     l.push(...extra);
     const suites = [...(max >= V13 ? c.suites13 : []), ...(min <= V12 ? c.suites12 : [])], past = this.past?.v13 && max >= V13 ? this.past : null;
-    const body = l => message(1, [3, 3], this.random, pre1(this.sid), pre2(...suites.map(u16)), [1, 0], pre2(...l));
+    const body = l => message(1, u16(Math.min(max, V12)), this.random, pre1(this.sid), pre2(...suites.map(u16)), [1, 0], pre2(...l));
     if (!past) return body(l);
     const s = SUITES[past.suite], n = K.size(s.h), age = (Date.now() - past.at + past.add) % 4294967296, id = pre2(pre2(past.ticket), u32(age)), m = body([...l, ext(41, id, pre2(pre1(new Uint8Array(n))))]), cut = m.length - n - 3;
     const first = hmac(s.h, zeros(s.h), past.secret), bk = derive(s.h, first, "res binder", digest(s.h));
@@ -424,28 +456,56 @@ class Engine {
       if (!ticketed) this.latest = this.o.raw?.();
       return this.done();
     }
-    let m = yield* this.next(11);
-    this.tr.push(m);
-    this.peer = this.certificates(m);
-    if (!this.peer.length) stop(50, "DECODE_ERROR");
-    this.judge();
-    m = yield* this.next(12, 22);
-    if (m[0] === 22) { this.tr.push(m); m = yield* this.next(12); }
-    this.tr.push(m);
-    const q = new In(m, 4), kind = q.n(1), g = q.n(2), pub = q.list(1).slice(), signed = m.subarray(4, q.at), scheme = q.n(2), sig = q.list(2), a = SCHEMES[scheme], k = this.leafKey();
-    q.over();
-    if (kind !== 3 || !this.ctx.groups.includes(g)) stop(47, "WRONG_CURVE");
-    if (!a || !ACCEPTED.includes(scheme) || !fits(k, scheme, V12) || (k.t === "rsa") !== !s.ec) stop(47, "WRONG_SIGNATURE_TYPE");
-    if (!K.verify(k, a[1], join([this.random, this.peerRandom, signed]), sig, { pss: !!a[2], salt: -1 })) stop(51, "BAD_SIGNATURE");
+    let m;
+    if (!s.psk) {
+      m = yield* this.next(11);
+      this.tr.push(m);
+      this.peer = this.certificates(m);
+      if (!this.peer.length) stop(50, "DECODE_ERROR");
+      this.judge();
+    }
+    m = yield* this.next(12, 13, 14, 22);
+    if (m[0] === 22) { this.tr.push(m); m = yield* this.next(12, 13, 14); }
+    let g = 0, pub, hint = null;
+    if (m[0] === 12) {
+      if (s.kx === "rsa") stop(10, "UNEXPECTED_MESSAGE");
+      this.tr.push(m);
+      const q = new In(m, 4);
+      if (s.psk) hint = q.list(2).slice();
+      if (s.kx !== "psk") {
+        const kind = q.n(1); g = q.n(2); pub = q.list(1).slice();
+        if (kind !== 3 || !this.ctx.groups.includes(g)) stop(47, "WRONG_CURVE");
+        if (!s.psk) {
+          const signed = m.subarray(4, q.at), scheme = q.n(2), sig = q.list(2), a = SCHEMES[scheme], k = this.leafKey();
+          if (!a || !ACCEPTED.includes(scheme) || !fits(k, scheme, V12) || (k.t === "rsa") !== !s.ec) stop(47, "WRONG_SIGNATURE_TYPE");
+          if (!K.verify(k, a[1], join([this.random, this.peerRandom, signed]), sig, { pss: !!a[2], salt: -1 })) stop(51, "BAD_SIGNATURE");
+        }
+      }
+      q.over();
+      m = yield* this.next(13, 14);
+    } else if (s.kx === "") stop(10, "UNEXPECTED_MESSAGE");
     this.group = g;
     let asked = null;
-    m = yield* this.next(13, 14);
-    if (m[0] === 13) { const c = new In(m, 4); c.list(1); asked = shorts(c.list(2)); this.tr.push(m); m = yield* this.next(14); }
+    if (m[0] === 13) { if (s.psk) stop(10, "UNEXPECTED_MESSAGE"); const c = new In(m, 4); c.list(1); asked = shorts(c.list(2)); this.tr.push(m); m = yield* this.next(14); }
     this.tr.push(m);
     let id = null;
     if (asked) { id = this.ctx.ids.find(i => asked.some(x => fits(i.key, x, V12))); this.put(this.certificate(id)); this.sentCert = id; }
-    const mine = agree.start(g), shared = agree.finish(mine, pub);
-    this.put(message(16, pre1(mine.pub)));
+    let shared;
+    if (s.kx === "rsa") {
+      const k = this.leafKey(), n = k.n?.length, pm = random(48), fill = n && random(n - 51);
+      if (k.t !== "rsa" || n < 64) stop(47, "MISSING_RSA_CERTIFICATE");
+      for (let i = 0; i < fill.length; i++) while (!fill[i]) fill[i] = random(1)[0];
+      pm[0] = pm[1] = 3;
+      this.put(message(16, pre2(num(P.power(join([[0, 2], fill, [0], pm]), k.e, k.n)))));
+      shared = pm;
+    } else {
+      const ask = s.psk ? this.o.psk?.(hint?.length ? hint : null) : null;
+      if (s.psk && (!ask?.psk?.length || ask.identity === U)) stop(40, "PSK_IDENTITY_NOT_FOUND");
+      const mine = g ? agree.start(g) : null;
+      this.put(message(16, ...(s.psk ? [pre2(ask.identity)] : []), ...(mine ? [pre1(mine.pub)] : [])));
+      shared = mine && agree.finish(mine, pub);
+      if (s.psk) shared = join([pre2(shared ?? new Uint8Array(ask.psk.length)), pre2(ask.psk)]);
+    }
     this.make12(shared, ems);
     if (id) { const x = choose(id.key, asked, V12, this.ctx.signs), y = SCHEMES[x]; this.put(message(15, u16(x), pre2(K.sign(id.key, y[1], join(this.tr), { pss: !!y[2], salt: -1 })))); }
     const ks = this.keys12();
@@ -458,8 +518,8 @@ class Engine {
   }
   make12(shared, ems) { const h = this.suite.h; this.ems = ems; this.master12 = ems ? prf(h, shared, "extended master secret", this.hash(), 48) : prf(h, shared, "master secret", join(this.server ? [this.peerRandom, this.random] : [this.random, this.peerRandom]), 48); this.log("CLIENT_RANDOM", this.master12); }
   keys12() {     // the client's and the server's
-    const s = this.suite, n = s.alg ? 12 : 4, b = prf(s.h, this.master12, "key expansion", join(this.server ? [this.random, this.peerRandom] : [this.peerRandom, this.random]), 2 * (s.k + n)), k = (a, i) => ({ v13: false, alg: s.alg, key: b.slice(a, a + s.k), iv: b.slice(i, i + n), seq: 0 });
-    return [k(0, 2 * s.k), k(s.k, 2 * s.k + n)];
+    const s = this.suite, n = s.mac ? 0 : s.alg ? 12 : 4, z = s.mac ? K.size(s.mac) : 0, b = prf(s.h, this.master12, "key expansion", join(this.server ? [this.random, this.peerRandom] : [this.peerRandom, this.random]), 2 * (z + s.k + n)), k = (w) => { const a = 2 * z + w * s.k, i = 2 * (z + s.k) + w * n; return { v13: false, alg: s.alg, mac: s.mac, hide: b.slice(w * z, w * z + z), key: b.slice(a, a + s.k), iv: b.slice(i, i + n), seq: 0 }; };
+    return [k(0), k(1)];
   }
   verify12(m, name) { const want = prf(this.suite.h, this.master12, name, this.hash(), 12); if (!same(m.subarray(4), want)) stop(51, "DIGEST_CHECK_FAILED"); this.theirFinished = want; }
   end12(k, name) { this.record(20, [1]); this.wr = k; this.ownFinished = prf(this.suite.h, this.master12, name, this.hash(), 12); this.put(message(20, this.ownFinished)); }
@@ -568,11 +628,11 @@ class Engine {
   *serve12(q) {
     const c = this.ctx, g = c.groups.find(x => (q.groups ?? [23]).includes(x)), ems = q.ext.has(23), algs = q.algs ?? [0x0401];
     if (c.max >= V13) this.random.set(DOWN, 24);
-    const usable = s => c.suites12.includes(s) && g && c.ids.some(i => SUITES[s].ec ? i.key.t !== "rsa" : i.key.t === "rsa");
-    const past = q.ext.get(35)?.length && q.sid.length ? this.unticket(q.ext.get(35), false) : null, reuse = past && past.ems === ems && q.suites.includes(past.suite) && c.suites12.includes(past.suite) && past.name === (this.name ?? "") ? past : null;
+    const usable = n => { const s = SUITES[n]; return c.suites12.includes(n) && (s.kx !== "" || g) && (s.psk ? !!this.o.psk : c.ids.some(i => s.ec ? i.key.t !== "rsa" : i.key.t === "rsa")); };
+    const past = q.ext.get(35)?.length && q.sid.length && !(this.o.psk && !c.idContext) ? this.unticket(q.ext.get(35), false) : null, reuse = past && past.ems === ems && q.suites.includes(past.suite) && c.suites12.includes(past.suite) && past.name === (this.name ?? "") ? past : null;
     const id0 = reuse ? reuse.suite : c.ownOrder ? c.suites12.find(s => q.suites.includes(s) && usable(s)) : q.suites.find(usable);
-    if (!id0) stop(40, !c.ids.length ? "NO_CERTIFICATE_SET" : "NO_SHARED_CIPHER");
-    const s = this.suite = SUITES[id0], tickets = q.ext.has(35) && !c.noTickets, extra = yield* this.alpn(q);
+    if (!id0) stop(40, !c.ids.length && !this.o.psk ? "NO_CERTIFICATE_SET" : "NO_SHARED_CIPHER");
+    const s = this.suite = SUITES[id0], tickets = q.ext.has(35) && !c.noTickets && !(this.o.psk && !c.idContext), extra = yield* this.alpn(q);
     const hello = sid => message(2, [3, 3], this.random, pre1(sid), u16(s.id), [0], pre2(ext(0xff01, [0]), ...(ems ? [ext(23)] : []), ...(tickets ? [ext(35)] : []), ...(q.ext.has(11) && !reuse ? [ext(11, [1, 0])] : []), extra));
     if (reuse) {
       this.reused = true; this.ems = ems; this.master12 = reuse.secret; this.peer = reuse.peer; this.error = reuse.error;
@@ -587,19 +647,44 @@ class Engine {
       return this.done();
     }
     this.put(hello(random(32)));
-    const id = c.ids.find(i => (i.key.t === "rsa") === !s.ec && choose(i.key, algs, V12, c.signs)) ?? stop(40, "NO_COMMON_SIGNATURE_ALGORITHMS"), a = choose(id.key, algs, V12, c.signs), y = SCHEMES[a];
-    this.sentCert = id;
-    this.put(this.certificate(id));
-    const mine = agree.start(g), params = join([[3], u16(g), pre1(mine.pub)]);
-    this.group = g;
-    this.put(message(12, params, u16(a), pre2(K.sign(id.key, y[1], join([this.peerRandom, this.random, params]), { pss: !!y[2], salt: -1 }))));
-    if (this.o.request) this.put(message(13, pre1([1, 64]), pre2(...c.accepted.map(u16)), pre2(...(c.names ?? []).map(n => pre2(n)))));
+    let mine = null, rsa = null;
+    const ask = this.o.request && !s.psk;
+    if (!s.psk) {
+      const id = s.kx === "rsa" ? c.ids.find(i => i.key.t === "rsa") : c.ids.find(i => (i.key.t === "rsa") === !s.ec && choose(i.key, algs, V12, c.signs)) ?? stop(40, "NO_COMMON_SIGNATURE_ALGORITHMS");
+      this.sentCert = id; rsa = id.key;
+      this.put(this.certificate(id));
+    }
+    const hint = s.psk && this.o.hint?.length ? utf(this.o.hint) : K.NONE;
+    if (s.kx === "") {
+      mine = agree.start(g);
+      this.group = g;
+      const params = join([[3], u16(g), pre1(mine.pub)]);
+      if (s.psk) this.put(message(12, pre2(hint), params));
+      else { const a = choose(rsa, algs, V12, c.signs), y = SCHEMES[a]; this.put(message(12, params, u16(a), pre2(K.sign(rsa, y[1], join([this.peerRandom, this.random, params]), { pss: !!y[2], salt: -1 })))); }
+    } else if (hint.length) this.put(message(12, pre2(hint)));
+    if (ask) this.put(message(13, pre1([1, 64]), pre2(...c.accepted.map(u16)), pre2(...(c.names ?? []).map(n => pre2(n)))));
     this.put(message(14));
     this.flush();
-    if (this.o.request) { const m = yield* this.next(11); this.peer = this.certificates(m); this.tr.push(m); if (!this.peer.length) { this.peer = null; if (this.o.reject) stop(40, "PEER_DID_NOT_RETURN_A_CERTIFICATE"); this.error = NOCERT; } else this.judge(); }
-    let m = yield* this.next(16);
-    const r = new In(m, 4), pub = r.list(1).slice(); r.over(); this.tr.push(m);
-    this.make12(agree.finish(mine, pub), ems);
+    if (ask) { const m = yield* this.next(11); this.peer = this.certificates(m); this.tr.push(m); if (!this.peer.length) { this.peer = null; if (this.o.reject) stop(40, "PEER_DID_NOT_RETURN_A_CERTIFICATE"); this.error = NOCERT; } else this.judge(); }
+    let m = yield* this.next(16), shared, psk;
+    const r = new In(m, 4);
+    if (s.psk) { const who = r.list(2).slice(); psk = this.o.psk(who)?.psk; if (!psk?.length) stop(115, "PSK_IDENTITY_NOT_FOUND"); }
+    if (mine) shared = agree.finish(mine, r.list(1).slice());
+    else if (s.kx === "rsa") {
+      // whatever is wrong with what the client sent shows only at the end, as a wrong key does (RFC 5246, 7.4.7.1)
+      const sent = r.list(2), n = rsa.n.length;
+      let t = null, bad = sent.length === n ? 0 : 1;
+      shared = random(48);
+      try { t = bad ? null : K.rsaRaw(rsa, sent.slice()); } catch { }
+      if (t?.length !== n) { t = new Uint8Array(n); bad = 1; }
+      bad |= t[0] | t[1] ^ 2 | t[n - 49] | t[n - 48] ^ q.legacy >> 8 | t[n - 47] ^ q.legacy & 255;
+      for (let i = 2; i < n - 49; i++) bad |= t[i] ? 0 : 1;
+      const keep = bad ? 0 : 255;
+      for (let i = 0; i < 48; i++) shared[i] = shared[i] & ~keep | t[n - 48 + i] & keep;
+    }
+    r.over(); this.tr.push(m);
+    if (s.psk) shared = join([pre2(shared ?? new Uint8Array(psk.length)), pre2(psk)]);
+    this.make12(shared, ems);
     if (this.peer) { m = yield* this.next(15); const v = new In(m, 4), x = v.n(2), sig = v.list(2), z = SCHEMES[x], k = this.leafKey(); if (!z || !fits(k, x, V12)) stop(47, "WRONG_SIGNATURE_TYPE"); if (!K.verify(k, z[1], join(this.tr), sig, { pss: !!z[2], salt: -1 })) stop(51, "BAD_SIGNATURE"); this.tr.push(m); }
     const k = this.keys12();
     this.nextRd = k[0];
@@ -646,16 +731,19 @@ const save = (e, t) => pack({ ...t, suite: e.suite.id, version: e.version, at: D
 
 // ---- what the options of a context choose
 const DEF12 = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8];
-const WORDS = { ALL: () => true, DEFAULT: () => true, HIGH: () => true, FIPS: s => !s.alg, ECDHE: () => true, EECDH: () => true, kECDHE: () => true, kEECDH: () => true, ECDSA: s => s.ec, aECDSA: s => s.ec, RSA: () => false, kRSA: () => false, aRSA: s => !s.ec, AES: s => !s.alg, AESGCM: s => !s.alg, AES128: s => s.k === 16, AES256: s => s.k === 32 && !s.alg, CHACHA20: s => s.alg, SHA256: s => s.h === 5, SHA384: s => s.h === 6, "TLSv1.2": () => true };
+const OLDWORDS = new Set(["RSA", "kRSA", "PSK", "kPSK", "aPSK", "SHA", "SHA1"]), GONE = /^(DES-CBC3-SHA|3DES)$/;
+const WORDS = { PSK: s => s.psk, kPSK: s => s.kx === "psk", aPSK: s => s.psk, SHA: s => s.mac === SHA1, SHA1: s => s.mac === SHA1, ALL: () => true, DEFAULT: () => true, HIGH: () => true, FIPS: s => !s.alg, ECDHE: s => !s.kx, EECDH: s => !s.kx, kECDHE: s => !s.kx, kEECDH: s => !s.kx, ECDSA: s => s.ec, aECDSA: s => s.ec, RSA: s => s.kx === "rsa", kRSA: s => s.kx === "rsa", aRSA: s => !s.ec && !s.psk, AES: s => s.alg !== 1, AESGCM: s => !s.alg, AES128: s => s.k === 16, AES256: s => s.k === 32 && s.alg !== 1, CHACHA20: s => s.alg === 1, SHA256: s => s.h === 5, SHA384: s => s.h === 6, "TLSv1.2": () => true };
 const ciphers = text => {
-  let on = [], dead = new Set();
+  let on = [], dead = new Set(), known = false;
   for (let w of text.split(/[:, ;]+/)) {
     if (!w || w[0] === "@") continue;
     const op = /^[!+-]/.test(w) ? w[0] : "";
     if (op) w = w.slice(1);
-    const parts = w.split("+"), hit = DEF12.filter(i => { const s = SUITES[i]; return s.name === w || s.std === w || parts.every(p => WORDS[p]?.(s)); });
+    const parts = w.split("+"), older = op || parts.some(p => OLDWORDS.has(p)), hit = [...DEF12, ...OLD12].filter(i => { const s = SUITES[i]; return s.name === w || s.std === w || (!s.old || older) && parts.every(p => WORDS[p]?.(s)); });
+    if (GONE.test(w) && !op) known = true;
     if (op === "!") { for (const i of hit) dead.add(i); on = on.filter(i => !hit.includes(i)); } else if (op === "-") on = on.filter(i => !hit.includes(i)); else if (op === "+") on = [...on.filter(i => !hit.includes(i)), ...on.filter(i => hit.includes(i))]; else on.push(...hit.filter(i => !on.includes(i) && !dead.has(i)));
   }
+  on.known = known;
   return on;
 };
 const SIGNAMES = { ecdsa_secp256r1_sha256: 0x0403, ecdsa_secp384r1_sha384: 0x0503, ecdsa_secp521r1_sha512: 0x0603, rsa_pss_rsae_sha256: 0x0804, rsa_pss_rsae_sha384: 0x0805, rsa_pss_rsae_sha512: 0x0806, rsa_pkcs1_sha256: 0x0401, rsa_pkcs1_sha384: 0x0501, rsa_pkcs1_sha512: 0x0601, ed25519: 0x0807 };
