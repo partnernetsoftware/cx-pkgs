@@ -155,9 +155,10 @@ const dim = s => s;
 const run1 = async (f, ms, self) => {
   if (!f) return;
   let r;
-  if (f.length > 0 && self !== "hookless") r = new Promise((ok, bad) => { const d = e => e ? bad(e) : ok(); const q = f(d); if (q && typeof q.then === "function") q.then(undefined, bad); });
-  else r = f();
-  if (r && typeof r.then === "function") { let t; try { await Promise.race([r, new Promise((_, bad) => { t = setTimeout(() => bad(new Failure("timed out after " + ms + "ms")), ms); })]); } finally { clearTimeout(t); } }
+  if (f.length > 0 && self !== "hookless") r = new Promise((ok, bad) => { const d = e => e ? bad(e) : ok(); const q = N.within(f, ms, d); if (q && typeof q.then === "function") q.then(undefined, bad); });
+  else r = N.within(f, ms);
+  if (r && typeof r.then === "function") { let t; try { await Promise.race([r, new Promise((_, bad) => { t = setTimeout(() => bad(new Failure("timed out after " + ms + "ms")), ms); })]); } finally { clearTimeout(t); N.within(); } }
+  N.within();
 };
 const mode = t => { for (let q = t; q; q = q.up) if (q.mode === "skip" || q.mode === "todo") return q.mode; return t.mode; };
 const isOnly = t => { for (let q = t; q; q = q.up) if (q.mode === "only") return true; return false; };

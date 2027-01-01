@@ -2057,6 +2057,8 @@ The files of `bun/js` are built in as `bun/jstext.cx`, which `bun/js/pack.cx` wr
 There are `fs`, `path`, `os`, `events`, `util`, `assert`, `url`, `child_process`, `process`, `Buffer` and
 the `Bun` object, each with the part that programs and Bun's tests use most.
 
+A program may take 2 GB (`CXBUN_HEAP_MB` changes it), then it ends with "out of memory"; a test that never ends is stopped at its time limit, also inside an endless loop.
+
 Not there yet: freeing memory (it only grows while a program runs); `crypto`, streams, `http`, `net`,
 `tls`, `zlib`, `vm`, `worker_threads`, `fetch`; `declare enum`, BigInt as a property key. `util.inspect`
 prints in the layout of `console.log`, not in that of Node.js. All code runs
