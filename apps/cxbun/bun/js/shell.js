@@ -506,7 +506,7 @@ const builtins = {
       const p = N.which(s, { PATH, cwd: c.env.cwd });
       const line = p !== null ? p + "\n" : (fd ? "" : "which: ") + s + " not found\n";
       if (p === null) missing = true;
-      if (fd) { const rc = await c.out.write(enc(line)); if (rc) return rc; } else all += line;
+      if (fd) { const rc = await c.out.write(enc(line)); if (rc) return 65536 - rc; } else all += line;
     }
     if (!fd) await c.out.write(enc(all));
     return missing ? 1 : 0;
