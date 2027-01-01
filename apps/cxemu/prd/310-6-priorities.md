@@ -17,3 +17,7 @@
 7. **Containers:** C0 + C1 core on Linux in [#56] (`apps/cx-ctr`, `pkgs/ctr`). Next: seccomp +
    capability drop, `exec`/`logs`/detach, `-p` over `vm.unet`, then C2 (cx-ctr inside a cxemu
    Linux guest on macOS/Windows hosts).
+8. **Software CPU x87 precision.** `vm.x86` computes x87 in binary64 (no 80-bit extended precision, no full
+   exception behavior); MMX, SSE and SSE2 are complete for what Windows 64-bit uses. Enough to boot Windows, not exact for
+   programs that depend on extended precision. Open: an 80-bit soft-float path with the documented rounding and
+   exception rules, and tests with results compared against a real processor.

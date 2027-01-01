@@ -482,6 +482,8 @@ static void xc_tlb_flush_page(xc_cpu *c, uint64_t la) {
 }
 
 enum { XC_ACC_R = 0, XC_ACC_W = 1, XC_ACC_X = 2 };
+enum { XC_PHYS_BITS = 40 };
+#define XC_PA_RESERVED (((1ULL << 52) - 1) & ~((1ULL << XC_PHYS_BITS) - 1))
 
 static int xc_pf(xc_cpu *c, uint64_t la, uint32_t err) {
     c->cr2 = la;
@@ -545,6 +547,7 @@ static int xc_walk(xc_cpu *c, uint64_t la, int acc, int user, uint64_t *pa, int 
         nlev = 2;
         xc_phys_rd(c, (c->cr3 & 0xffffffe0ULL) + ((la >> 30) & 3) * 8, 8, &pdpte);
         if (!(pdpte & 1)) return xc_pf(c, la, err);
+        if (pdpte & XC_PA_RESERVED) return xc_pf(c, la, err | 9);
         base = pdpte & 0x000ffffffffff000ULL;
     }
     e = 0;
@@ -554,7 +557,7 @@ static int xc_walk(xc_cpu *c, uint64_t la, int acc, int user, uint64_t *pa, int 
         xc_phys_rd(c, ea, 8, &e);
         pte_addr[lvl] = ea;
         if (!(e & 1)) return xc_pf(c, la, err);
-        if (e & (0x7ffULL << 52) & ~(1ULL << 63) & 0) return xc_pf(c, la, err | 8);
+        if (e & XC_PA_RESERVED) return xc_pf(c, la, err | 9);
         rw &= (int)(e >> 1) & 1;
         us &= (int)(e >> 2) & 1;
         if (nxe && (e >> 63)) nx = 1;
@@ -1423,7 +1426,7 @@ static void xc_cpuid(xc_cpu *c, uint32_t leaf, uint32_t sub, uint32_t *a, uint32
         *d = 1u << 8; /* invariant TSC */
         break;
     case 0x80000008:
-        *a = 0x3028; /* 40-bit physical, 48-bit linear */
+        *a = (48u << 8) | XC_PHYS_BITS;
         break;
     default:
         break;
@@ -1470,7 +1473,7 @@ static int xc_rdmsr(xc_cpu *c, uint32_t m, uint64_t *v) {
     case 0x1b: *v = c->apic_base; return 0;
     case 0x3a: *v = 1; return 0;                  /* feature control: locked, no VMX */
     case 0x8b: *v = 0; return 0;                  /* microcode revision */
-    case 0x10a: *v = 0x0d07c179ULL; return 0;     /* arch capabilities: not affected by the CPU bugs */
+    case 0x10a: *v = 0x0d02c179ULL; return 0;     /* Arch capabilities without MCU enumeration or FB_CLEAR_CTRL. */
     case 0x174: *v = c->msr[XC_MSR_SE_CS]; return 0;
     case 0x175: *v = c->msr[XC_MSR_SE_ESP]; return 0;
     case 0x176: *v = c->msr[XC_MSR_SE_EIP]; return 0;
@@ -2500,6 +2503,150 @@ static int xc_fenv_rd(xc_cpu *c, uint64_t la, int opsz,
     return 0;
 }
 
+static int xc_x87_arithmetic(xc_cpu *c, int op, int dst, double src, int pop) {
+    double a = xc_fst(c, dst), result;
+    switch (op) {
+    case 0: result = a + src; break;
+    case 1: result = a * src; break;
+    case 4: result = a - src; break;
+    case 5: result = src - a; break;
+    case 6: result = a / src; break;
+    default: result = src / a; break;
+    }
+    xc_fset(c, dst, result);
+    if (pop) xc_fpop(c);
+    return 0;
+}
+
+static double xc_x87_scale(double x, double n) {
+    int exponent;
+    if (n != n) return n;
+    exponent = n > 2200 ? 2200 : n < -2200 ? -2200 : (int)n;
+    while (exponent > 512) { x *= 0x1p512; exponent -= 512; }
+    while (exponent < -512) { x *= 0x1p-512; exponent += 512; }
+    return x * pow(2.0, (double)exponent);
+}
+
+static double xc_x87_round(double x, int mode) {
+    double integer;
+    if (x == 0 || fabs(x) >= 0x1p52 || x != x) return x;
+    if (mode == 1) return floor(x);
+    if (mode == 2) integer = ceil(x);
+    else if (mode == 3) integer = trunc(x);
+    else {
+        integer = floor(x);
+        if (x - integer > 0.5 || (x - integer == 0.5 && ((int64_t)integer & 1)))
+            integer += 1.0;
+    }
+    return integer == 0 && x < 0 ? -0.0 : integer;
+}
+
+static void xc_x87_remainder(xc_cpu *c, double x, double y, int nearest) {
+    double a = fabs(x), b = fabs(y), r, q;
+    int ex = 0, ey = 0, bits, gap;
+    c->fp.fsw &= ~0x0400;
+    if (b == 0 || x != x || y != y || a > 0x1.fffffffffffffp1023) {
+        xc_fset(c, 0, fmod(x, y));
+        return;
+    }
+    if (b > 0x1.fffffffffffffp1023 || a == 0) {
+        c->fp.fsw &= ~0x4300;
+        return;
+    }
+    frexp(a, &ex);
+    frexp(b, &ey);
+    gap = ex - ey;
+    if (gap >= 64) {
+        c->fp.fsw |= 0x0400;
+        xc_fset(c, 0, fmod(x, xc_x87_scale(b, (double)(gap - 32))));
+        return;
+    }
+    /* Reduce modulo eight divisors to recover only the quotient bits we need. */
+    r = ex >= ey + 3 ? fmod(a, b * 8.0) : a;
+    q = fmod(r, b);
+    bits = (int)floor((r - q) / b + 0.5);
+    r = q;
+    if (nearest && (r > b - r || (r == b - r && (bits & 1)))) {
+        bits++;
+        r -= b;
+    }
+    c->fp.fsw = (uint16_t)((c->fp.fsw & ~0x4300) |
+                         ((bits & 4) << 6) | ((bits & 2) << 13) | ((bits & 1) << 9));
+    xc_fset(c, 0, x < 0 ? -r : r);
+}
+
+static int xc_x87_function(xc_cpu *c, int op) {
+    const double ln2 = 0.69314718055994530942;
+    double x = xc_fst(c, 0), y, result, z;
+    int exponent, i;
+    if (c->d.lock) return xc_ud(c);
+    if (c->fp.fsw & 0x80) return xc_raise(c, XC_V_MF, 0, 0);
+    if (op == 0xf2 || op == 0xfb || op >= 0xfe) {
+        c->fp.fsw &= ~0x0400;
+        if (fabs(x) >= 0x1p63 && fabs(x) <= 0x1.fffffffffffffp1023) {
+            c->fp.fsw |= 0x0400;
+            return 0;
+        }
+    }
+    switch (op) {
+    case 0xf0: /* F2XM1: series avoids subtraction near zero. */
+        if (x == 0 || x == 1 || x == -1) { result = x == -1 ? -0.5 : x; break; }
+        z = x * ln2;
+        if (fabs(x) <= 1.0) {
+            result = 1.0;
+            for (i = 20; i >= 2; i--) result = 1.0 + z * result / i;
+            result *= z;
+        } else result = exp(z) - 1.0;
+        break;
+    case 0xf1: /* FYL2X */
+        result = xc_fst(c, 1) * (log(x) / ln2);
+        xc_fset(c, 1, result);
+        xc_fpop(c);
+        return 0;
+    case 0xf2: /* FPTAN */
+        xc_fset(c, 0, tan(x));
+        xc_fpush(c, 1.0);
+        return 0;
+    case 0xf3: /* FPATAN */
+        xc_fset(c, 1, atan2(xc_fst(c, 1), x));
+        xc_fpop(c);
+        return 0;
+    case 0xf4: /* FXTRACT */
+        if (x == 0) {
+            xc_fset(c, 0, -1.0 / 0.0);
+            xc_fpush(c, x);
+        } else if (fabs(x) > 0x1.fffffffffffffp1023 || x != x) {
+            xc_fset(c, 0, fabs(x));
+            xc_fpush(c, x);
+        } else {
+            y = frexp(x, &exponent);
+            xc_fset(c, 0, (double)(exponent - 1));
+            xc_fpush(c, 2.0 * y);
+        }
+        return 0;
+    case 0xf5: case 0xf8: /* FPREM1, FPREM */
+        xc_x87_remainder(c, x, xc_fst(c, 1), op == 0xf5);
+        return 0;
+    case 0xf9: /* FYL2XP1: correct for rounding in 1 + x. */
+        z = 1.0 + x;
+        y = z == 1.0 ? x : log(z) * (x / (z - 1.0));
+        xc_fset(c, 1, xc_fst(c, 1) * (y / ln2));
+        xc_fpop(c);
+        return 0;
+    case 0xfa: result = sqrt(x); break;
+    case 0xfb: /* FSINCOS */
+        xc_fset(c, 0, sin(x));
+        xc_fpush(c, cos(x));
+        return 0;
+    case 0xfc: result = xc_x87_round(x, (c->fp.fcw >> 10) & 3); break;
+    case 0xfd: result = xc_x87_scale(x, xc_fst(c, 1)); break;
+    case 0xfe: result = sin(x); break;
+    default: result = cos(x); break;
+    }
+    xc_fset(c, 0, result);
+    return 0;
+}
+
 static int xc_x87(xc_cpu *c, int op) {
     xc_dec *d = &c->d;
     uint64_t v, la = 0;
@@ -2525,8 +2672,13 @@ static int xc_x87(xc_cpu *c, int op) {
         }
         if (op == 0xdd && k == 3) { xc_fset(c, st, xc_fst(c, 0)); xc_fpop(c); return 0; } /* FSTP st(i) */
         if (op == 0xdd && k == 2) { xc_fset(c, st, xc_fst(c, 0)); return 0; }   /* FST st(i) */
-        if (op == 0xde && k == 0) { xc_fset(c, st, xc_fst(c, st) + xc_fst(c, 0)); xc_fpop(c); return 0; } /* FADDP */
-        if (op == 0xd8 && k == 0) { xc_fset(c, 0, xc_fst(c, 0) + xc_fst(c, st)); return 0; }
+        if ((op == 0xd8 || op == 0xdc || op == 0xde) && (k < 2 || k >= 4)) {
+            if (d->lock) return xc_ud(c);
+            if (c->fp.fsw & 0x80) return xc_raise(c, XC_V_MF, 0, 0);
+            if (op == 0xd8) return xc_x87_arithmetic(c, k, 0, xc_fst(c, st), 0);
+            return xc_x87_arithmetic(c, k >= 4 ? k ^ 1 : k, st, xc_fst(c, 0), op == 0xde);
+        }
+        if (op == 0xd9 && b >= 0xf0 && b != 0xf6 && b != 0xf7) return xc_x87_function(c, b);
         if (op == 0xd9 && b == 0xe8) { xc_fpush(c, 1.0); return 0; }
         if (op == 0xd9 && b == 0xee) { xc_fpush(c, 0.0); return 0; }
         if (op == 0xd9 && b == 0xe0) { xc_fset(c, 0, -xc_fst(c, 0)); return 0; }
@@ -2670,17 +2822,23 @@ static int xc_x87(xc_cpu *c, int op) {
         xc_fpop(c);
         return 0;
     }
-    case 0xd80: case 0xdc0: /* FADD m32 / m64 */
-        if (xc_rd(c, la, op == 0xdc ? 8 : 4, &v)) return 1;
+    case 0xd80: case 0xd81: case 0xd84: case 0xd85: case 0xd86: case 0xd87:
+    case 0xdc0: case 0xdc1: case 0xdc4: case 0xdc5: case 0xdc6: case 0xdc7:
+    case 0xda0: case 0xda1: case 0xda4: case 0xda5: case 0xda6: case 0xda7:
+    case 0xde0: case 0xde1: case 0xde4: case 0xde5: case 0xde6: case 0xde7:
+        if (d->lock) return xc_ud(c);
+        if (c->fp.fsw & 0x80) return xc_raise(c, XC_V_MF, 0, 0);
+        if (xc_rd(c, la, op == 0xdc ? 8 : op == 0xde ? 2 : 4, &v)) return 1;
         if (op == 0xdc) memcpy(&x, &v, 8);
+        else if (op == 0xda) x = (double)(int32_t)v;
+        else if (op == 0xde) x = (double)(int16_t)v;
         else {
             float f;
             uint32_t w = (uint32_t)v;
             memcpy(&f, &w, 4);
             x = f;
         }
-        xc_fset(c, 0, xc_fst(c, 0) + x);
-        return 0;
+        return xc_x87_arithmetic(c, k, 0, x, 0);
     default:
         return xc_unimpl(c, "x87 memory form", (op << 4) | k);
     }
@@ -2978,6 +3136,22 @@ static int64_t xc_cvt_i(xc_cpu *c, double x, int sz, int trunc) {
     return (int64_t)r;
 }
 
+/* RCP and RSQRT ignore MXCSR rounding and do not signal SIMD exceptions. */
+static uint32_t xc_sse_recip_lane(uint32_t bits, int root) {
+    uint32_t sign = bits & 0x80000000u;
+    uint32_t mag = bits & 0x7fffffffu;
+    uint32_t result;
+    double x;
+    if (mag > 0x7f800000u) return bits | 0x00400000u;
+    if (mag < 0x00800000u) return sign | 0x7f800000u;
+    if (root && sign) return 0xffc00000u;
+    if (mag == 0x7f800000u) return sign;
+    x = (double)xc_f(bits);
+    result = (uint32_t)xc_fu((float)(1.0 / (root ? sqrt(x) : x)));
+    if ((result & 0x7f800000u) == 0) return sign;
+    return result;
+}
+
 static int xc_sse(xc_cpu *c, int op) {
     xc_dec *d = &c->d;
     int pfx = d->rep ? d->rep : (d->pfx66 ? 0x66 : 0), dst, i, k;
@@ -3032,8 +3206,26 @@ static int xc_sse(xc_cpu *c, int op) {
         xc_unpack(c, dst, s, pfx == 0x66 ? 8 : 4, op == 0x15);
         return 0;
     case 0x28: case 0x6f: case 0x7f: case 0x29:
-        if (op == 0x6f && pfx == 0) return xc_unimpl(c, "mmx", op);
-        if (op == 0x7f && pfx == 0) return xc_unimpl(c, "mmx", op);
+        if ((op == 0x6f || op == 0x7f) && pfx == 0) {
+            unsigned char *out = 0;
+            if (c->fp.fsw & 0x80) return xc_raise(c, XC_V_MF, 0, 0);
+            if (op == 0x6f) {
+                if (d->mod == 3) v = xc_ld(c->fp.regs[d->rm & 7], 8);
+                else if (xc_rd(c, xc_ea_lin(c), 8, &v)) return 1;
+                out = c->fp.regs[dst & 7];
+            } else {
+                v = xc_ld(c->fp.regs[dst & 7], 8);
+                if (d->mod == 3) out = c->fp.regs[d->rm & 7];
+                else if (xc_wr(c, xc_ea_lin(c), 8, v)) return 1;
+            }
+            if (out) {
+                xc_st(out, 8, v);
+                out[8] = out[9] = 0xff;
+            }
+            c->fp.fsw &= ~0x3800;
+            c->fp.ftw = 0;
+            return 0;
+        }
         if (op == 0x28 || op == 0x6f) {
             if (xc_xrm_rd(c, s, 16)) return 1;
             c->fp.xmm[dst][0] = s[0];
@@ -3041,6 +3233,20 @@ static int xc_sse(xc_cpu *c, int op) {
             return 0;
         }
         return xc_xrm_wr(c, c->fp.xmm[dst], 16);
+    case 0xf7: { /* MASKMOVDQU */
+        uint64_t la;
+        unsigned char *data, *mask;
+        if (pfx != 0x66 || d->mod != 3 || d->lock || !(c->cr4 & (1 << 9)))
+            return xc_ud(c);
+        la = xc_lin(c, d->seg >= 0 ? d->seg : XC_DS, c->r[7] & XC_MASK(d->adsz));
+        data = xc_xb(c, dst);
+        mask = xc_xb(c, d->rm);
+        for (i = 0; i < 16; i++)
+            if ((mask[i] & 0x80) && xc_wprobe(c, la + i, 1)) return 1;
+        for (i = 0; i < 16; i++)
+            if ((mask[i] & 0x80) && xc_wr(c, la + i, 1, data[i])) return 1;
+        return 0;
+    }
     case 0x2b: case 0xe7: /* movntps / movntdq */
         if (d->mod == 3) return xc_ud(c);
         return xc_xrm_wr(c, c->fp.xmm[dst], 16);
@@ -3075,6 +3281,18 @@ static int xc_sse(xc_cpu *c, int op) {
         else
             for (i = 0; i < 4; i++) m |= ((xc_ld(xc_xb(c, d->rm) + 4 * i, 4) >> 31) & 1) << i;
         xc_setr(c, dst, 4, m);
+        return 0;
+    }
+    case 0x52: case 0x53: { /* RSQRTPS/SS, RCPPS/SS */
+        int size = pfx == 0xf3 ? 4 : 16;
+        if ((pfx != 0 && pfx != 0xf3) || d->lock || !(c->cr4 & (1 << 9)))
+            return xc_ud(c);
+        if (size == 16 && d->mod != 3 && (xc_ea_lin(c) & 15)) return xc_gp(c, 0);
+        if (xc_xrm_rd(c, s, size)) return 1;
+        for (i = 0; i < size; i += 4) {
+            uint32_t bits = (uint32_t)xc_ld((unsigned char *)s + i, 4);
+            xc_st(xc_xb(c, dst) + i, 4, xc_sse_recip_lane(bits, op == 0x52));
+        }
         return 0;
     }
     case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
@@ -4394,8 +4612,13 @@ static int xc_t_21(xc_cpu *c, int op) {
     uint64_t v;
     int k;
     if (xc_modrm(c)) return 1;
-    if (xc_need_cpl0(c)) return 1;
+    if (d->lock) return xc_ud(c);
     k = d->reg & 7;
+    if (k == 4 || k == 5) {
+        if (c->cr4 & (1 << 3)) return xc_ud(c);
+        k += 2;
+    }
+    if (xc_need_cpl0(c)) return 1;
     if (op == 0x21) {
         v = k == 6 ? (c->dr[6] | 0xffff0ff0ULL) : k == 7 ? (c->dr[7] | 0x400) : c->dr[k];
         xc_setr(c, d->rm, c->code64 ? 8 : 4, v);
