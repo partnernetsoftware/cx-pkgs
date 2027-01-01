@@ -75,14 +75,22 @@ const KEYWORD = new Set(["if", "else", "elif", "then", "fi"]);
 const nulError = (what, s) => N.coded(TE, "ERR_INVALID_ARG_VALUE", "The shell " + what + " must be a string without null bytes. Received " + (what === "argument" ? "\"" + s + "\"" : JSON.stringify(s)));
 const parseScript = (raw, args) => { const b = build(raw, args); return parseText(b.src, b.strs, b.objs); };
 function build(raw, args) {
-  let src = "";
-  const strs = [], objs = [];
+  const strs = [], objs = [], parts = [];
+  const src = { set add(t) { if (t !== "") parts.push(t); } };
+  // whether the text so far ends in a $ and the letters of a name, which what comes next would lengthen
+  const afterDollar = () => {
+    for (let k = parts.length - 1; k >= 0; k--) {
+      const t = parts[k];
+      for (let i = t.length; i > 0; i--) { const c = t.charCodeAt(i - 1); if (!(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95)) return c === 36; }
+    }
+    return false;
+  };
   const text = (s, esc) => {
     if (s.includes("\0")) throw nulError("argument", s);
     if (!s.isWellFormed()) throw new Error("Shell script string contains invalid UTF-16");
-    if (esc && (native.escape(s) !== s || KEYWORD.has(s) || /\$[A-Za-z0-9_]*$/.test(src))) { src += "\b__bunstr_" + strs.length + "\b"; strs.push(s); } else src += s;
+    if (esc && (native.escape(s) !== s || KEYWORD.has(s) || afterDollar())) { src.add = "\b__bunstr_" + strs.length + "\b"; strs.push(s); } else src.add = s;
   };
-  const obj = v => { src += "\b__bun_" + objs.length + "\b"; objs.push(v); };
+  const obj = v => { src.add = "\b__bun_" + objs.length + "\b"; objs.push(v); };
   const value = (v, depth) => {
     if (typeof v === "string") return text(v, true);
     if (v === null || typeof v !== "object" && typeof v !== "function") return text(`${v}`, true);
@@ -94,7 +102,7 @@ function build(raw, args) {
     if (K && v instanceof K) return obj(v);
     if (Array.isArray(v)) {
       if (depth >= 100) throw new Error("Shell script template arrays cannot be nested more than 100 levels deep");
-      for (let i = 0; i < v.length; i++) { value(v[i], depth + 1); if (i < v.length - 1) src += " "; }
+      for (let i = 0; i < v.length; i++) { value(v[i], depth + 1); if (i < v.length - 1) src.add = " "; }
       return;
     }
     const r = Object.hasOwn(v, "raw") ? v.raw : undefined;
@@ -107,7 +115,7 @@ function build(raw, args) {
     text(`${raw[i]}`, false);
     if (i < n - 1) { if (i >= args.length) throw new Error("Shell script template has fewer values than placeholders"); value(args[i], 0); }
   }
-  return { src, strs, objs };
+  return { src: parts.join(""), strs, objs };
 }
 function parseText(src, strs, objs) {
   const r = native.shell(src, strs, objs.length, 0);
@@ -148,7 +156,23 @@ const argvN = (it, n) => {
   return n === 0 ? process.execPath : n === 1 ? N.main ?? "" : process.argv[n] ?? "";
 };
 // one word of the script to the words it stands for: {words, qe, code} or {err: the message} or {fail: true}
-async function expand(it, env, word, assign) {
+// A word without $(...) is done at once, so that a command without one starts before the script first waits, as in Bun.
+function expand(it, env, word, assign) {
+  const atoms = word.simple ? [word.simple] : word.compound.atoms;
+  if (!atoms.some(a => a.cmd_subst !== undefined)) return expandWith(it, env, word, assign, null);
+  return (async () => {
+    const subs = new Map();
+    for (const a of atoms) {
+      if (a.cmd_subst === undefined) continue;
+      const sub = new Env(env);
+      const rc = await script(it, sub, a.cmd_subst.script, { in: it.io.in, out: new Mem(sub.out), err: it.io.err instanceof Mem ? new Mem(sub.err) : it.io.err });
+      if (it.failed) return { fail: true };
+      subs.set(a, { rc, b: Buffer.concat(sub.out) });
+    }
+    return expandWith(it, env, word, assign, subs);
+  })();
+}
+function expandWith(it, env, word, assign, subs) {
   const atoms = word.simple ? [word.simple] : word.compound.atoms, lead = !word.simple && atoms[0]?.tilde !== undefined;
   const meta = new Set();
   let list = [], total = 0, cur = "", qe = false, code = 0;
@@ -167,10 +191,8 @@ async function expand(it, env, word, assign) {
     else if (a.comma) mark(",");
     else if (a.tilde) cur += env.home();
     else if (a.cmd_subst) {
-      const sub = new Env(env), quoted = a.cmd_subst.quoted;
-      const rc = await script(it, sub, a.cmd_subst.script, { in: it.io.in, out: new Mem(sub.out), err: it.io.err instanceof Mem ? new Mem(sub.err) : it.io.err });
-      if (it.failed) return { fail: true };
-      let b = Buffer.concat(sub.out);
+      const quoted = a.cmd_subst.quoted, { rc } = subs.get(a);
+      let { b } = subs.get(a);
       const nul = b.includes(0);
       if (nul) b = b.filter(x => x !== 0);
       let s = Buffer.from(b.buffer, b.byteOffset, b.length).toString();
@@ -237,7 +259,7 @@ async function expr(it, env, e, io) {
   return 0;
 }
 async function assigns(it, env, list, local) {
-  for (const a of list) { const x = await expand(it, env, a.value, true); if (x.err || x.fail) return 1; env.assign(a.label, x.words.join(" "), local); }
+  for (const a of list) { let x = expand(it, env, a.value, true); if (x instanceof Promise) x = await x; if (x.err || x.fail) return 1; env.assign(a.label, x.words.join(" "), local); }
   return 0;
 }
 async function cond(it, env, n, io) {
@@ -256,7 +278,7 @@ async function cond(it, env, n, io) {
 }
 async function test(it, env, n, io) {
   const a = [];
-  for (const w of n.args) { const x = await expand(it, env, w, false); if (x.fail) return 1; if (x.err) { await put(io.err, x.err + "\n"); return 1; } a.push(x.words.join("")); }
+  for (const w of n.args) { let x = expand(it, env, w, false); if (x instanceof Promise) x = await x; if (x.fail) return 1; if (x.err) { await put(io.err, x.err + "\n"); return 1; } a.push(x.words.join("")); }
   const kind = k => { if (!a[0]) return 1; try { return (fs.statSync(env.abs(a[0])).mode & 61440) === k ? 0 : 1; } catch { return 1; } };
   switch (n.op) {
     case "-c": return kind(8192);
@@ -296,14 +318,16 @@ async function cmd(it, env, n, io) {
   if (n.assigns.length && await assigns(it, env, n.assigns, true) !== 0) return 1;
   let target, code;
   if (n.redirect_file?.atom) {
-    const x = await expand(it, env, n.redirect_file.atom, false);
+    let x = expand(it, env, n.redirect_file.atom, false);
+    if (x instanceof Promise) x = await x;
     if (x.fail) return 1;
     if (x.err) return failing(io, x.err + "\n");
     target = x.words.length <= 1 ? x.words[0] ?? "" : "";
   }
   const args = [], all = n.name_and_args;
   for (let i = 0; i < all.length; i++) {
-    const x = await expand(it, env, all[i], i > 0 && isExport(all[0]) && isAssignWord(all[i]));
+    let x = expand(it, env, all[i], i > 0 && isExport(all[0]) && isAssignWord(all[i]));
+    if (x instanceof Promise) x = await x;
     if (x.fail) return 1;
     if (x.err) return failing(io, x.err + "\n");
     if (i === 0 && all.length === 1 && all[0].simple?.cmd_subst) code = x.code;
@@ -317,7 +341,12 @@ async function cmd(it, env, n, io) {
   if (!run) {
     exe = N.which(first, { PATH: env.local.get("PATH") ?? env.exp.get("PATH") ?? process.env.PATH ?? "", cwd: env.cwd });
     if (exe === null && (first === "bun" || first === "bun-debug")) exe = process.execPath;
-    if (exe === null) return failing(io, "bun: command not found: " + first + "\n");
+    if (exe === null) {
+      // when not even this can be written, the script fails with the reason
+      const rc = await io.err.write(enc("bun: command not found: " + first + "\n"));
+      if (rc && io.err instanceof FdOut) throw new Error(words(N.sysError(-rc, "write")));
+      return 1;
+    }
   }
   // where it reads and writes
   const f = n.redirect, shuts = [];
@@ -334,12 +363,12 @@ async function cmd(it, env, n, io) {
       const v = it.objs[n.redirect_file.jsbuf.idx], R = loaded("Response"), Q = loaded("Request");
       if (n.redirect_file.jsbuf.idx >= it.objs.length) throw new Error("Invalid JS object reference in shell");
       if (isBytes(v)) {
-        if (f.stdin) cin = { bytes: N.bytesOf(v) };
+        if (f.stdin) { const i = n.redirect_file.jsbuf.idx; cin = { bytes: it.snap?.get(i) ?? N.bytesOf(v).slice() }; it.snap?.delete(i); }
         if (f.duplicate_out || f.stdout) out = new ArrOut(v);
         if (f.duplicate_out || f.stderr) err = new ArrOut(v);
       } else if (v instanceof Blob || R && v instanceof R || Q && v instanceof Q) {
         const w = v instanceof Blob ? v.where_?.() : undefined;
-        if ((f.stdout || f.stderr || f.duplicate_out) && w === undefined) throw new Error("Cannot redirect stdout/stderr to an immutable blob. Expected a file");
+        if ((f.stdout || f.stderr || f.duplicate_out) && w === undefined) throw run ? new Error("Cannot redirect stdout/stderr to an immutable blob. Expected a file") : new TE("Blobs are immutable, and cannot be used for stdout/stderr");
         if (f.stdin) {
           const inner = v instanceof Blob ? v : N.bodyBlob?.(v), at = inner?.where_?.();
           if (v instanceof Blob && typeof w === "number") cin = { fd: w };
@@ -402,7 +431,7 @@ async function spawn(it, env, argv, cin, out, err) {
 
 // ---- the commands that run here. (what it was called with and where it writes, its arguments): the exit code
 const WRITE_CODE = new Set(["echo", "which", "cat", "rm"]);
-const finish = async (c, sink, s, code) => { const rc = await sink.write(typeof s === "string" ? enc(s) : s); return rc && sink instanceof FdOut ? WRITE_CODE.has(c.name) ? rc : 1 : code; };
+const finish = async (c, sink, s, code) => { const rc = await sink.write(typeof s === "string" ? enc(s) : s); return rc && sink instanceof FdOut ? c.name === "echo" || c.name === "which" ? 65536 - rc : WRITE_CODE.has(c.name) ? rc : 1 : code; };
 const fail = (c, s) => finish(c, c.err, c.name + ": " + s, 1);
 const badFlag = (c, flag, unsupported) => fail(c, (unsupported ? "unsupported option, please open a GitHub issue" : "illegal option") + " -- " + flag + "\n");
 const ESCAPES = { "\\": 92, a: 7, b: 8, e: 27, E: 27, f: 12, n: 10, r: 13, t: 9, v: 11 };
@@ -834,6 +863,19 @@ function start(parsed, resolve, reject, argv) {
   if (parsed.env) root.exp = new Map(parsed.env); else for (const k of Object.keys(process.env)) root.exp.set(k, String(process.env[k]));
   root.cwd = root.prev = process.cwd();
   if (parsed.cwd !== undefined) root.chdir(parsed.cwd, true);
+  // the buffers of the script stay attached while it runs, and what the first command reads from one is what is in it now
+  const held = [];
+  for (const v of parsed.objs) if (isBytes(v)) { const b = N.bufInfo(v, 0) !== undefined ? v : v.buffer; N.pin(b, 1); held.push(b); }
+  const free = () => { for (const b of held.splice(0)) N.pin(b, -1); };
+  const ok = resolve, bad = reject;
+  resolve = (...a) => { free(); ok(...a); };
+  reject = e => { free(); bad(e); };
+  let head = parsed.ast.stmts[0]?.exprs[0];
+  while (head?.binary) head = head.binary.left;
+  for (const x of head?.cmd ? [head.cmd] : head?.pipeline ? head.pipeline.items.map(i => i.cmd) : []) {
+    const r = x?.redirect_file?.jsbuf, v = r && x.redirect.stdin ? parsed.objs[r.idx] : undefined;
+    if (isBytes(v)) (it.snap ??= new Map()).set(r.idx, N.bytesOf(v).slice());
+  }
   it.io = { in: null, out: parsed.quiet ? new Mem(root.out) : new FdOut(1, root.out, false, it), err: parsed.quiet ? new Mem(root.err) : new FdOut(2, root.err, false, it) };
   script(it, root, parsed.ast, it.io).then(code => { if (!it.failed) resolve(code, Buffer.concat(root.out), Buffer.concat(root.err)); }, e => it.fail(e));
 }
@@ -971,7 +1013,12 @@ Object.defineProperties(BunShell, {
     const how = o?.tokenize ? 1 : o?.parse ? 2 : 0;
     return !how && !s.includes("{") ? [s] : native.braces(s, how);
   }), enumerable: true, writable: true, configurable: true },
-  escape: { value: N.named("escape", function (s) { return native.escape(`${s}`); }), enumerable: true, writable: true, configurable: true },
+  escape: { value: N.named("escape", function (s) {
+    // a half of a pair has no UTF-8: what needs no escaping does not go through it
+    s = `${s}`;
+    const w = s.toWellFormed(), e = native.escape(w);
+    return e === w ? s : e;
+  }), enumerable: true, writable: true, configurable: true },
 });
 // `bun run FILE.sh`: the text of a file as a script; the exit code
 const runFile = (text, argv) => new Promise((ok, bad) => { const p = parseText(text, [], []); start(p, code => ok(code), bad, argv); });
