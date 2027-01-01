@@ -688,7 +688,7 @@ Object.assign(builtins, {
       const forgive = (e, q) => { if (e.code !== "ENOENT" || !force) throw pathError(e, q); said(q); };
       const isDir = q => { try { return fs.lstatSync(c.env.abs(q)).isDirectory(); } catch { return false; } };
       // true when it is gone, false when it is a directory
-      const file = q => { try { fs.unlinkSync(c.env.abs(q)); said(q); } catch (e) { if (e.code === "EISDIR" || e.code === "EPERM" && process.platform !== "linux" && isDir(q)) return false; forgive(e, q); } return true; };
+      const file = q => { try { fs.unlinkSync(c.env.abs(q)); said(q); } catch (e) { if (e.code === "EISDIR" || (e.code === "EPERM" && process.platform !== "linux" || e.code === "EACCES" && win) && isDir(q)) return false; forgive(e, q); } return true; };
       const tree = q => {
         let list;
         try { list = fs.readdirSync(c.env.abs(q), { withFileTypes: true }); } catch (e) { if (e.code === "ENOTDIR") file(q); else forgive(e, q); return; }
