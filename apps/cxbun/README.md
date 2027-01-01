@@ -2051,6 +2051,13 @@ refused. `cxrun.cx` is the engine alone, with the same command line.
 | `bun/jsregex.cx` | regular expressions |
 | `bun/jshash.cx` | digests, HMAC, key derivation, random bytes, over `pkgs/crypto` |
 | `bun/jszip.cx` | deflate and inflate as streams, for `zlib` and `Bun.gzipSync` |
+| `bun/jshttp.cx` | the HTTP/1 parser of `node:http`, ported from Bun's `src/http1` |
+| `bun/js/serve.js` | `Bun.serve`, and the listener under `http.Server`: each connection is a `net.Socket` read by that parser |
+| `bun/js/client.js` | `fetch`: kept connections, redirects, proxies, bodies as streams |
+| `bun/js/cookie.js` | `Bun.Cookie`, `Bun.CookieMap`, the request of a route |
+| `bun/js/plugin.js` | `Bun.plugin` |
+| `bun/jssum.cx` | the hashes of `Bun.hash` |
+| `bun/js/extra.js` | `Bun.hash`, `navigator`, `escape`, `DisposableStack` and other small names |
 | `bun/jsup.cx`, `bun/jsin.cx` | files of Bun's own library (`src/js`), as text |
 | `bun/jslib.cx`, `bun/js/*.js` | the library: natives in cx, the rest in JavaScript |
 | `bun/jsnet.cx`, `bun/js/socket.js` | the event loop over `sys.aio` (epoll, kqueue, a completion port) and the sockets of `Bun.listen`, `Bun.connect` and `node:net` |
@@ -2080,9 +2087,10 @@ Nth allocation and fills what it frees, which shows a root that was forgotten. `
 
 Not there yet: ciphers, signatures and
 key pairs; Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `dgram`,
-`tls`, `http`, `https`, `http2` and `cluster` load, and say so when a connection is asked for, as `fetch` does;
-`declare enum`, BigInt as a property key. All code runs as strict code; a script of `vm` may make global names. Its
-context has a global object of its own and shares `Array`, `Error` and the like with the program. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
+`tls`, `https`, `http2` and `cluster` load, and say so when a connection is asked for, as `fetch` of `https:` does.
+`Bun.serve` has no TLS, no WebSocket and no HTML bundles yet;
+`declare enum`, BigInt as a property key. CommonJS files, `Function()` and scripts run as loose code unless
+they say "use strict"; of that, `with` and the tie between `arguments` and the parameters are not there. The context of a script of `vm` has a global object of its own and shares `Array`, `Error` and the like with the program. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
 
 `cx run apps/cxbun/tests/check-cxbun-run.cx` compares it with what Bun 1.5.0 prints.
 

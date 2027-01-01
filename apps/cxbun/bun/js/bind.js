@@ -215,7 +215,8 @@ file("rare_data.bind.ts", { getTLSDefaultCiphers: () => "TLS_AES_256_GCM_SHA384:
 file("NodeTLS.cpp", { loadExtraCACertificates: () => [] });
 file("Listener.bind.ts", { addServerName: noTLS, setSecureContext: noTLS });
 let maxHeader = 16384;
-file("node_http_binding.bind.ts", { httpConnectionOf: () => undefined, insecureHTTPParser: () => false, setMaxHTTPHeaderSize: n => { maxHeader = n; }, getMaxHTTPHeaderSize: () => maxHeader });
+for (const a of N.execArgv) { const m = /^--max-http-header-size=(\d+)$/.exec(a); if (m) maxHeader = +m[1] || 16384; }
+file("node_http_binding.bind.ts", { setServerAppFlags() {}, setServerCustomOptions() {}, setServerMaxHeadersCount() {}, setBunServerSocketHandlers: (...a) => N.servePart().handlers(...a), httpConnectionOf: () => undefined, insecureHTTPParser: N.execArgv.includes("--insecure-http-parser"), setMaxHTTPHeaderSize: n => { maxHeader = n; }, getMaxHTTPHeaderSize: () => maxHeader });
 file("jest.bind.ts", { fileGeneration: () => 0, nodeTestMarkResult() {} });
 file("environment.bind.ts", { isInPreload: () => false });
 file("NodeVM.cpp", { "Bun::createNodeVMBinding": () => N.load("vm")(N, G), jsFunctionSetNewContextsHaveGC() {} });
@@ -224,8 +225,10 @@ file("NodeHTTP.cpp", { createNodeHTTPInternalBinding: () => ({ drainMicrotasks()
 file("node/NodeTimers.cpp", { functionSetImmediate: G.setImmediate });
 file("Worker.bind.ts", { postMessageToParent() {} });
 O.defineProperty(out, "Worker.bind.ts:binding", { get: () => { G.MessagePort; return N.workerBinding; }, enumerable: true });
-const METHODS = "DELETE GET HEAD POST PUT CONNECT OPTIONS TRACE COPY LOCK MKCOL MOVE PROPFIND PROPPATCH SEARCH UNLOCK BIND REBIND UNBIND ACL REPORT MKACTIVITY CHECKOUT MERGE M-SEARCH NOTIFY SUBSCRIBE UNSUBSCRIBE PATCH PURGE MKCALENDAR LINK UNLINK SOURCE QUERY".split(" ");
-N.httpParser = () => ({ methods: METHODS.slice(), allMethods: [...METHODS, "PRI", "DESCRIBE", "ANNOUNCE", "SETUP", "PLAY", "PAUSE", "TEARDOWN", "GET_PARAMETER", "SET_PARAMETER", "REDIRECT", "RECORD", "FLUSH"], HTTPParser: class HTTPParser { constructor() { throw new Error("cxbun: HTTPParser is not there yet"); } }, ConnectionsList: class ConnectionsList { all() { return []; } idle() { return []; } active() { return []; } expired() { return []; } } });
+file("SSLConfig.bind.ts", { protocolVersionCode: n => ({ "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 })[n] ?? 0 });
+let parser;
+N.maxHTTPHeader = () => maxHeader;
+N.httpParser = () => parser ??= N.load("http")(N, G);
 file("node_crypto_binding.cpp", { createNodeCryptoBinding: () => { N.cryptoPart(); return N.cryptoBinding; } });
 Object.defineProperty(out, "node_crypto_binding.bind.ts:crypto", { get: () => { N.cryptoPart(); return N.cryptoRest; }, enumerable: true });
 for (const k of ["NativeZlib", "crc32"]) Object.defineProperty(out, "node_zlib_binding.bind.ts:" + k, { get: () => N.zipPart()[k], enumerable: true });

@@ -19,13 +19,17 @@ N.isBuiltin = name => Object.hasOwn(makers, bare(name)) && !only.has(name);
 N.builtinNames = () => Object.keys(makers);
 let printer;
 N.inspect = (v, o, old) => (printer ??= N.load("inspect")(N, G))(v, o, old);
-const late = (names, part) => { let all; for (const k of names) Object.defineProperty(G, k, { get() { all ??= part(); const v = all[k]; N.define(G, k, { value: v, writable: true, configurable: true, enumerable: false }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: false, configurable: true }); };
+// a part that is asked for one of its names while it loads shows what it has by then (N.early); it never loads twice
+const late = (names, part) => { let all, busy = false; for (const k of names) Object.defineProperty(G, k, { get() { if (!all) { if (busy) return N.early?.[k]; busy = true; try { all = part(); } finally { busy = false; } } const v = all[k]; N.define(G, k, { value: v, writable: true, configurable: true, enumerable: false }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: false, configurable: true }); };
 late(["ArrayBuffer", "SharedArrayBuffer", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView", "Atomics", "TextEncoder", "TextDecoder", "atob", "btoa"], () => N.load("bytes")(N, G));
 late(["Buffer"], () => N.builtin("buffer"));
 late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorEvent", "CloseEvent", "EventTarget", "AbortSignal", "AbortController", "structuredClone"], () => N.load("web")(N, G));
 late(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController", "ReadableByteStreamController", "ReadableStreamBYOBRequest", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream"], () => N.load("streams")(N, G));
 late(["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming", "PerformanceServerTiming", "PerformanceTiming", "PerformanceObserver", "PerformanceObserverEntryList"], () => N.load("perf")(N, G));
 late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G));
+let client;
+N.client = () => client ??= N.load("client")(N, G);
+late(["fetch"], () => N.client());
 let cryptoAll;
 let zipAll;
 late(["WebSocket", "MessageChannel", "MessagePort", "BroadcastChannel", "Worker"], () => N.load("ports")(N, G));
@@ -39,7 +43,8 @@ let bunAll;
 late(["Bun", "Blob", "File"], () => bunAll ??= bun());
 for (const [k, f] of Object.entries(N.load("node")(N, G))) makers[k] = f;
 makers["bun:test"] = () => N.load("test")(N, G);
-const library = () => N.load("intr")(N, G);
+let core;    // once: a second one would load every file of the library again, with symbols of its own
+const library = () => core ??= N.load("intr")(N, G);
 let numbers;
 N.consts = () => numbers ??= N.load("consts")(N, G);
 N.library = library;
@@ -54,6 +59,9 @@ N.matchObject = (...a) => { equality(); return N.matchObject(...a); };
 // ---- the loop. A watcher: {ref, fds(), ready(fd), check(), over()}
 const watchers = new Set(), timer = N.tick, L = N.net;
 let sockets, turns = 0;
+let serving, plugins;
+N.pluginPart = () => plugins ??= N.load("plugin")(N, G);
+N.servePart = () => serving ??= N.load("serve")(N, G);
 N.socketPart = () => sockets ??= N.load("socket")(N, G);
 N.watch = w => { watchers.add(w); };
 N.ready = fd => { for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); w.check(); break; } };
@@ -115,3 +123,10 @@ N.paths = (from, name) => {
 };
 
 N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = f => { const s = P.stat(f, true); return typeof s !== "number" && (s[2] & 61440) === 32768 && (win || P.access(f, 1) === 0); }; if (c === "") return null; const cwd = o.cwd ?? process.cwd(); if (c.includes("/")) { const f = P.path(0, 5, cwd, c); return ok(f) ? f : null; } for (const d of String(o.PATH ?? process.env.PATH ?? "").split(win ? ";" : ":")) { if (d === "") continue; const f = P.path(win ? 1 : 0, 4, P.path(win ? 1 : 0, 5, cwd, d), c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; } return null; };
+// the code of -e and -p names the modules without asking for them
+if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
+let more, jar;
+N.cookies = () => jar ??= N.load("cookie")(N, G);
+N.extra = () => more ??= N.load("extra")(N, G);
+late(["navigator", "self", "escape", "unescape", "SuppressedError", "DisposableStack", "AsyncDisposableStack", "addEventListener", "removeEventListener", "dispatchEvent"], () => N.extra().out);
+if (N.testing) N.builtin("bun:test");    // its names are global in a test file

@@ -21,6 +21,8 @@ const family = make => {
   mods(f, "");
   for (const m of ["skip", "todo", "only", "failing", "concurrent", "serial"]) { f[m] = make(m === "concurrent" || m === "serial" ? "" : m); mods(f[m], m === "concurrent" || m === "serial" ? "" : m); f[m].if = c => c ? f[m] : f; }
   for (const m of ["concurrent", "serial", "only", "failing"]) { const g = f[m]; g.skip = f.skip; g.todo = f.todo; g.only = f.only; g.failing = f.failing; g.skipIf = c => c ? f.skip : g; g.todoIf = c => c ? f.todo : g; g.failingIf = c => c ? f.failing : g; g.if = c => c ? g : m === "only" || m === "failing" ? f : f.skip; }
+  // each of them can be followed by any other: what is skipped or a todo stays so
+  for (const m of ["skip", "todo"]) { const g = f[m]; for (const k of ["concurrent", "serial", "only", "failing", "skip", "todo"]) g[k] ??= g; g.skipIf = c => c ? f.skip : g; g.todoIf = c => c ? f.todo : g; g.failingIf = g.concurrentIf = g.serialIf = () => g; }
   f.concurrent.each = f.serial.each = f.each;
   f.if = c => c ? f : f.skip;
   f.skipIf = c => c ? f.skip : f;
