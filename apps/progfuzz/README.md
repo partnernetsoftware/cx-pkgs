@@ -45,7 +45,7 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   argument) and prints through printf, fprintf(stdout), snprintf+fputs and fprintf to a file the
   program opened (padded widths, strings, floats). Values are dyadic and in range, so the
   reference output is the only valid one. `--c-run RUNNER` puts a prefix before each built program:
-  `--c-flags "-b win/x86_64" --c-run cx-win32` for the Windows calling convention on Linux,
+  `--c-flags "-b win/x86_64" --c-run cx-windows` for the Windows calling convention on Linux,
   `--c-flags "-b lnx/arm64" --c-run qemu-aarch64` for arm64. Against v0.5.148 it reports
   wrong values in 99 of 100 cases (default) and 73 (`--via-tape`); v0.5.149 reports none.
 - `--gen typedef`: integer parameters and locals whose type is a typedef (of unsigned long, long long,

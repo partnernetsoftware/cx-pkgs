@@ -1,6 +1,9 @@
-# cx-win32: Windows programs on Linux without a Windows guest
+# cx-windows: Windows simulation on Linux
 
-`cx-win32` loads a Windows x86_64 console program (a PE image) on a Linux x86_64 host and runs
+For the transition release, the same executable is also shipped as `cx-win32`.
+Fatal unimplemented and load diagnostics use the name invoked.
+
+`cx-windows` loads a Windows x86_64 console program (a PE image) on a Linux x86_64 host and runs
 its code natively. Nothing boots: the program's calls into the system DLLs are answered by the
 `vm.win32` module (`pkgs/vm/win32.cx`), which is written in cx from the public Windows
 documentation. It is the Windows counterpart of `cx-darwin`.
@@ -14,9 +17,9 @@ built it, before (not instead of) the run on real Windows.
 
 ```
 cx build -b win/x86_64 hello.cx -o hello.exe
-cx-win32 hello.exe a b                      # C: is the host root
-cx-win32 --root ENV --mount 'C:\work=/srv/repo' 'C:\work\hello.exe'
-cx-win32 --imports hello.exe                # which imports are answered, which are not
+cx-windows hello.exe a b                      # C: is the host root
+cx-windows --root ENV --mount 'C:\work=/srv/repo' 'C:\work\hello.exe'
+cx-windows --imports hello.exe                # which imports are answered, which are not
 ```
 
 Exit status: the program's (low 8 bits), 2 usage, 125 the program called something that is not
@@ -28,7 +31,7 @@ implemented, 126 the image could not be loaded. A caller that gates on this run 
 A pass here is evidence, not proof. So the layer never answers a call it does not implement:
 
 - an unimplemented function, flag, information class or option ends the run with
-  `cx-win32: unimplemented DLL!Name` (or the argument value) and exit status 125;
+  `cx-windows: unimplemented DLL!Name` (or the argument value) and exit status 125;
 - `W32_UNK=FILE` collects those names, one a line, over a whole test run;
 - `W32_TRACE=1` prints every call with its arguments and result; `W32_TRACE=/path` writes them to
   `/path.<pid>`, one file per process and one whole line per call with a time and the thread, which is
@@ -146,8 +149,8 @@ called).
 `/Run` asks: in its own process group, with no console and its standard handles on the null device;
 `/End` ends that group. Other schedules and switches end the run by name. `taskkill /F` with `/IM name`
 or `/PID n` ends processes that another process of the same environment started; the program given to
-`cx-win32` itself is not in its reach. These four arguments are split as `CommandLineToArgvW` splits them.
-A built-in program can also be the program `cx-win32` is given, by its path in `System32`.
+`cx-windows` itself is not in its reach. These four arguments are split as `CommandLineToArgvW` splits them.
+A built-in program can also be the program `cx-windows` is given, by its path in `System32`.
 
 Alternate data streams (`file:name`, `file:name:$DATA`) are kept in the host file's extended
 attribute `user.cx.ads.<name>`: a stream follows its file through a rename, goes with it, is
@@ -632,7 +635,7 @@ exception, an unwind that collides with one in progress, a throw from a catch bl
 - An exception cannot cross a callback out of a function here (a window procedure, a thread's
   first function, a `qsort` comparison): the search ends there as unhandled, and an unwind that
   would have to cross it ends the run by name.
-- A fault inside a function of cx-win32 itself (a bad pointer passed to a system call) goes to
+- A fault inside a function of cx-windows itself (a bad pointer passed to a system call) goes to
   the vectored handlers and the unhandled filter only; Windows would show it to the frames of
   the caller.
 - A stack that runs out is not turned into an exception for the frames.
@@ -792,11 +795,11 @@ for, and the script tests the Windows build unchanged:
 
 ```
 #!/bin/sh
-# wcx SRC.cx -o OUT: OUT.exe is the win/x86_64 program, OUT runs it under cx-win32
+# wcx SRC.cx -o OUT: OUT.exe is the win/x86_64 program, OUT runs it under cx-windows
 src=; out=
 while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2;; *.cx) src=$1; shift;; *) shift;; esac; done
 sh cx.com build -b win/x86_64 "$src" -o "$out.exe" || exit 1
-printf '#!/bin/sh\nexec cx-win32 "%s.exe" "$@"\n' "$out" > "$out"; chmod +x "$out"
+printf '#!/bin/sh\nexec cx-windows "%s.exe" "$@"\n' "$out" > "$out"; chmod +x "$out"
 ```
 
 Measured this way on 2026-12-23 (cx 0.5.152, the products' main branches), every program the script starts being the
@@ -815,7 +818,7 @@ program runs here against the same `cx.com`:
 
 ```
 cp cx.com cx.exe
-cx-win32 --root ENV --mount "C:\w=$PWD" 'C:\w\ci-ape-matrix-win.exe' win/x86_64 windows-x86_64 receipt.tsv
+cx-windows --root ENV --mount "C:\w=$PWD" 'C:\w\ci-ape-matrix-win.exe' win/x86_64 windows-x86_64 receipt.tsv
 ```
 
 With cx 0.5.148 this passes in about 6 seconds, as do `--win-tape-stdio` and `--win-tape-socket`.
@@ -825,13 +828,13 @@ environment does not hold (loading the DLL itself works).
 ## Checking against native Windows
 
 ```
-cx build apps/cx-win32/cx-win32.cx -o cx-win32
-cx build apps/cx-win32/wincheck.cx -o wincheck
+cx build apps/cx-windows/cx-windows.cx -o cx-windows
+cx build apps/cx-windows/wincheck.cx -o wincheck
 wincheck --mkroot ENV /path/to/cx.com         # environment: C:\cx\bin\cx.exe, host tool placeholders
-CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WORK ./cx-win32
+CX_DRIVER=/path/to/cx.com wincheck apps/cx-windows/fixtures/native-pass.txt ENV WORK ./cx-windows
 ```
 
-`apps/cx-win32/fixtures/native-pass.txt` lists the checks that pass on the win/x86_64 job of the CI run
+`apps/cx-windows/fixtures/native-pass.txt` lists the checks that pass on the win/x86_64 job of the CI run
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s by default, with per-check limits in `wc_limit_ms`), and prints
 `CHECK path rc=N` per check, then `WIN32_CHECK total=T pass=P known=K not_for_lane=N`, the log tails of the ones that did not pass and the
