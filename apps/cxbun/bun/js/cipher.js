@@ -113,7 +113,7 @@ class Cipher {
   setAuthTag(t, enc) {
     const b = typeof t === "string" || ArrayBuffer.isView(t) || t instanceof ArrayBuffer ? data(t, "buffer", enc, ["ArrayBuffer"]) : (() => { throw E("ERR_INVALID_ARG_TYPE", "buffer", ["string", "ArrayBuffer", ...KINDS], t); })();
     if (this.#c.mode !== GCM || this.#seal || this.#done || this.#tag) throw state("setAuthTag");
-    if (!tagSize(b.length) || this.#size !== U && b.length !== this.#size) throw badTag(b.length);
+    if (!tagSize(b.length) || this.#size === U && b.length !== 16 || this.#size !== U && b.length !== this.#size) throw badTag(b.length);
     this.#tag = b.slice();
   }
   setAAD(v, o) {

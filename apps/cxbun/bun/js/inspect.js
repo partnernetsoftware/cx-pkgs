@@ -85,7 +85,7 @@ function inspect(v, opt, old) {
     const j = N.jsonShown?.(v);
     if (j) { const was = quoted; quoted = true; go(j); quoted = was; return; }
     const f = v[custom];
-    if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max - depth, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
+    if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
     if (c === 2) {
       const n = typeof v.name === "string" ? v.name : "";
       if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w("[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]"); return; }

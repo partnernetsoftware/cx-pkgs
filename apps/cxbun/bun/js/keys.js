@@ -71,6 +71,18 @@ const same = (a, b) => { if (a.length !== b.length) return false; let x = 0; for
 // ---- keys: { t, priv } and n e d p q dp dq qi, or c (curve), pub and k
 const CURVES = [["prime256v1", "P-256", "1.2.840.10045.3.1.7", 32], ["secp384r1", "P-384", "1.3.132.0.34", 48], ["secp521r1", "P-521", "1.3.132.0.35", 66], ["secp256k1", "secp256k1", "1.3.132.0.10", 32]];
 const RSA = "1.2.840.113549.1.1.1", PSS = "1.2.840.113549.1.1.10", EC = "1.2.840.10045.2.1", ED = { "1.3.101.110": "x25519", "1.3.101.112": "ed25519" }, EDOID = { x25519: "1.3.101.110", ed25519: "1.3.101.112" };
+// keys of lattices: [object identifier, k of ML-KEM or 3 below the level of ML-DSA, bytes of the seed, of the public key]
+const Q = N.pq, PQ = { __proto__: null, "ml-dsa-44": ["2.16.840.1.101.3.4.3.17", 0, 32, 1312], "ml-dsa-65": ["2.16.840.1.101.3.4.3.18", 1, 32, 1952], "ml-dsa-87": ["2.16.840.1.101.3.4.3.19", 2, 32, 2592], "ml-kem-768": ["2.16.840.1.101.3.4.4.2", 3, 64, 1184], "ml-kem-1024": ["2.16.840.1.101.3.4.4.3", 4, 64, 1568] };
+const PQOID = O.fromEntries(O.entries(PQ).map(([t, x]) => [x[0], t]));
+// a key from its bytes alone; null when they are not one
+const rawKey = (t, b, priv) => {
+  const q = PQ[t];
+  if (b.length !== (q ? q[priv ? 2 : 3] : 32)) return null;
+  if (!priv) return q?.[1] > 2 && Q.kemSeal(q[1], b, NONE) !== true ? null : { t, priv, pub: b.slice() };
+  const k = b.slice();
+  return { t, priv, k, pub: num(q ? q[1] > 2 ? Q.kemKey(q[1], k) : Q.dsaKey(q[1], k) : t === "ed25519" ? P.ed(k) : P.x25519(k)) };
+};
+const noSeed = () => { throw coded(Error, "ERR_OSSL_EVP_PRIVATE_KEY_WAS_NOT_SEED", "error:0600008b:public key routines:OPENSSL_internal:PRIVATE_KEY_WAS_NOT_SEED"); };
 const unknown = () => { throw coded(Error, "ERR_OSSL_EVP_UNSUPPORTED_ALGORITHM", "error:06000080:public key routines:OPENSSL_internal:UNSUPPORTED_ALGORITHM"); };
 const curveOf = o => { const c = CURVES.findIndex(x => x[2] === o); if (c < 0) throw coded(Error, "ERR_OSSL_EC_UNKNOWN_GROUP", "error:0f00007b:elliptic curve routines:OPENSSL_internal:UNKNOWN_GROUP"); return c; };
 const point = (c, p) => { const r = num(P.whole(c, p)); if (!r) throw coded(Error, "ERR_OSSL_EC_POINT_IS_NOT_ON_CURVE", "error:0f00006f:elliptic curve routines:OPENSSL_internal:POINT_IS_NOT_ON_CURVE"); return r; };
@@ -98,7 +110,7 @@ const fromSpki = (b, r = root(b)) => {
   if (id === RSA) return rsaPublic(raw);
   if (id === PSS) return O.assign(rsaPublic(raw), { t: "rsa-pss", pss: pssOf(b, p) });
   if (id === EC) { const c = curveOf(oid(b, p)); return { t: "ec", priv: false, c, pub: point(c, raw) }; }
-  if (ED[id]) { if (raw.length !== 32) bad(); return { t: ED[id], priv: false, pub: raw.slice() }; }
+  if (ED[id] || PQOID[id]) return p ? bad() : rawKey(ED[id] ?? PQOID[id], raw, false) ?? bad();
   return unknown();
 };
 const fromPkcs8 = (b, r = root(b)) => {
@@ -106,7 +118,8 @@ const fromPkcs8 = (b, r = root(b)) => {
   if (id === RSA) return rsaPrivate(raw);
   if (id === PSS) return O.assign(rsaPrivate(raw), { t: "rsa-pss", pss: pssOf(b, p) });
   if (id === EC) return ecPrivate(raw, p && p[0] === 6 ? curveOf(oid(b, p)) : U);
-  if (ED[id]) { const k = body(raw, root(raw, 4)).slice(); if (k.length !== 32) bad(); return { t: ED[id], priv: true, k, pub: num(id === "1.3.101.112" ? P.ed(k) : P.x25519(k)) }; }
+  if (ED[id]) return rawKey(ED[id], body(raw, root(raw, 4)), true) ?? bad();
+  if (PQOID[id]) return rawKey(PQOID[id], raw[0] === 0x80 ? body(raw, root(raw, 0x80)) : noSeed(), true) ?? bad();
   return unknown();
 };
 const open8 = (b, pass) => {     // EncryptedPrivateKeyInfo with PBES2
@@ -138,9 +151,9 @@ const pkcs1 = k => k.priv ? seq(int([0]), ...["n", "e", "d", "p", "q", "dp", "dq
 const sec1 = (k, named = true) => seq(int([1]), put(4, k.k), named ? put(0xa0, putOid(CURVES[k.c][2])) : NONE, put(0xa1, put(3, [0], k.pub)));
 const pssAlg = p => { const h = a => seq(putOid(HASHOID[a]), put(5)); return p ? [seq(p.hash === 3 ? NONE : put(0xa0, h(p.hash)), p.mgf === 3 ? NONE : put(0xa1, seq(putOid("1.2.840.113549.1.1.8"), h(p.mgf))), p.salt === 20 ? NONE : put(0xa2, int(whole4(p.salt))))] : []; };
 const whole4 = n => cut(new Uint8Array([n >>> 24, n >>> 16 & 255, n >>> 8 & 255, n & 255]));
-const alg = k => k.t === "rsa" ? seq(putOid(RSA), put(5)) : k.t === "rsa-pss" ? seq(putOid(PSS), ...pssAlg(k.pss)) : k.t === "ec" ? seq(putOid(EC), putOid(CURVES[k.c][2])) : seq(putOid(EDOID[k.t]));
+const alg = k => k.t === "rsa" ? seq(putOid(RSA), put(5)) : k.t === "rsa-pss" ? seq(putOid(PSS), ...pssAlg(k.pss)) : k.t === "ec" ? seq(putOid(EC), putOid(CURVES[k.c][2])) : seq(putOid(EDOID[k.t] ?? PQ[k.t][0]));
 const spki = k => seq(alg(k), put(3, [0], k.n ? pkcs1(open(k)) : k.pub));
-const pkcs8 = k => seq(int([0]), alg(k), put(4, k.n ? pkcs1(k) : k.t === "ec" ? sec1(k, false) : put(4, k.k)));
+const pkcs8 = k => seq(int([0]), alg(k), put(4, k.n ? pkcs1(k) : k.t === "ec" ? sec1(k, false) : put(PQ[k.t] ? 0x80 : 4, k.k)));
 
 // ---- signatures
 const INFO = { 3: "1.3.14.3.2.26", ...HASHOID, 10: "2.16.840.1.101.3.4.2.7", 11: "2.16.840.1.101.3.4.2.8", 12: "2.16.840.1.101.3.4.2.9", 13: "2.16.840.1.101.3.4.2.10" }, modBits = k => k.n.length * 8 - Math.clz32(k.n[0]) + 24;
@@ -176,16 +189,19 @@ const checkPss = (k, a, h, mg, sl, em) => {
 };
 const rsSeq = (rs, n = rs.length / 2) => seq(int(rs.subarray(0, n)), int(rs.subarray(n))), rsRaw = (b, n) => { try { const [r, s, more] = kids(b, root(b)); if (more || root(b)[3] !== b.length) return null; const x = uint(b, r), y = uint(b, s); if (x.length > n || y.length > n) return null; return join([wide(x, n), wide(y, n)]); } catch { return null; } };
 // a: index of the digest, null for a message that is signed as it is. o: pss, salt, mgf, raw (r and s without DER)
+const noSign = () => { throw coded(Error, "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "error:0600007d:public key routines:OPENSSL_internal:OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE"); };
 const sign = (k, a, m, o = {}) => {
   if (k.t === "ed25519") return num(P.ed(k.k, m));
-  if (k.t === "x25519") throw coded(Error, "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "error:06000074:public key routines:OPENSSL_internal:OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE");
+  if (/^ml-dsa/.test(k.t)) return num(Q.dsaSign(PQ[k.t][1], k.k, random(32), o.context ?? NONE, m));
+  if (k.t === "x25519" || PQ[k.t]) noSign();
   const h = o.hashed ? m : digest(a, m);
   if (k.t === "ec") { const r = num(P.sign(k.c, k.k, h)); return !r || o.raw ? r : rsSeq(r); }
   return rsaRaw(k, o.pss || k.t === "rsa-pss" ? padPss(k, a, h, o.mgf ?? a, o.salt ?? -2) : pad1(k, a, h));
 };
 const verify = (k, a, m, s, o = {}) => {
   if (k.t === "ed25519") return s.length === 64 && P.ed(k.pub, m, s);
-  if (k.t === "x25519") return false;
+  if (/^ml-dsa/.test(k.t)) return Q.dsaVerify(PQ[k.t][1], k.pub, o.context ?? NONE, m, s);
+  if (k.t === "x25519" || PQ[k.t]) noSign();
   const h = o.hashed ? m : digest(a, m);
   if (k.t === "ec") { const n = CURVES[k.c][3], r = o.raw ? s.length === 2 * n ? s : null : rsRaw(s, n); return !!r && P.verify(k.c, k.pub, h, r); }
   const em = rsaOpen(k, s);
@@ -267,4 +283,4 @@ const legacy = c => {
   else if (k.t === "ec") { r.bits = [256, 384, 521, 256][k.c]; r.pubkey = B.from(k.pub); r.asn1Curve = CURVES[k.c][0]; if (k.c < 3) r.nistCurve = CURVES[k.c][1]; }
   return O.assign(r, { valid_from: stamp(c.from), valid_to: stamp(c.to), fingerprint: print(3, c), fingerprint256: print(5, c), fingerprint512: print(7, c), ext_key_usage: c.uses, serialNumber: serialOf(c), raw: B.from(c.raw), ca: c.ca });
 };
-return N.keys = { P, Cert, node, root, kids, body, whole, uint, bits, oid, put, seq, int, putOid, join, cut, wide, pems, pem, digest, hmac, random, size, same, HASH, CURVES, fromSpki, fromPkcs8, rsaPublic, rsaPrivate, ecPrivate, open8, passOf, privateKey, publicKey, open, pkcs1, sec1, spki, pkcs8, sign, verify, rsSeq, rsRaw, mgf, rsaRaw, rsaOpen, pad1, modBits, cert, certs, signedBy, legacy, stamp, hex, print, sanText, accessOf, serialOf, SIGS, num, coded, NONE, point };
+return N.keys = { P, Q, PQ, rawKey, Cert, node, root, kids, body, whole, uint, bits, oid, put, seq, int, putOid, join, cut, wide, pems, pem, digest, hmac, random, size, same, HASH, CURVES, fromSpki, fromPkcs8, rsaPublic, rsaPrivate, ecPrivate, open8, passOf, privateKey, publicKey, open, pkcs1, sec1, spki, pkcs8, sign, verify, rsSeq, rsRaw, mgf, rsaRaw, rsaOpen, pad1, modBits, cert, certs, signedBy, legacy, stamp, hex, print, sanText, accessOf, serialOf, SIGS, num, coded, NONE, point };

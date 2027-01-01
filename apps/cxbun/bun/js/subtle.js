@@ -169,9 +169,31 @@ const importers = {
     if (!k) fail(DATA, "Invalid keyData");
     return key(a.id, k.priv ? "private" : "public", ext, use, k);
   },
-  AKP(f, d, a) { fail(NS, "cxbun: crypto.subtle has no " + a.id + " yet"); },
+  AKP(f, d, a, ext, use) {
+    const [pub, priv] = PAIR[a.id], t = a.id.toLowerCase(), may = m => only(use, m) || fail(SYN, "Unsupported key usage for a " + a.id + " key");
+    let k = null;
+    if (f === "jwk") {
+      if (d.kty === U) fail(DATA, "Invalid keyData");
+      if (d.kty !== "AKP") fail(DATA, "Invalid JWK \"kty\" Parameter");
+      if (d.alg === U || d.pub === U) fail(DATA, "Invalid keyData");
+      if (use && d.use !== U && d.use !== (isDsa(a.id) ? "sig" : "enc")) fail(DATA, "Invalid JWK \"use\" Parameter");
+      if (d.twice) fail(DATA, "Duplicate key operation");
+      if (d.key_ops && (d.uses & use) !== use) fail(DATA, "Key operations and usage mismatch");
+      if (d.ext === false && ext) fail(DATA, "JWK \"ext\" Parameter and extractable mismatch");
+      if (d.alg !== a.id) fail(DATA, "JWK \"alg\" Parameter and algorithm name mismatch");
+      may(d.priv === U ? pub : priv);
+      const p = b64(d.pub), s = d.priv === U ? U : b64(d.priv);
+      if (p && s !== null) { k = K.rawKey(t, s ?? p, s !== U); if (k && !K.same(k.pub, p)) k = null; }
+    } else if (f === "spki") { may(pub); k = parsed(() => K.fromSpki(d), t); } else if (f === "pkcs8") {
+      may(priv);
+      if (d.length === { "ML-DSA-44": 2588, "ML-DSA-65": 4060, "ML-DSA-87": 4924, "ML-KEM-768": 2428, "ML-KEM-1024": 3196 }[a.id]) fail(NS, "Importing an " + a.id.slice(0, 6) + " PKCS#8 key without a seed is not supported");
+      k = parsed(() => K.fromPkcs8(d), t);
+    } else if (f === "raw-public") { may(pub); k = K.rawKey(t, d, false); } else if (f === "raw-seed") { may(priv); k = K.rawKey(t, d, true); } else fail(NS, "Unable to import " + a.id + " using " + f + " format");
+    if (!k) fail(DATA, "Invalid keyData");
+    return key(a.id, k.priv ? "private" : "public", ext, use, k);
+  },
 };
-const PAIR = { "RSASSA-PKCS1-v1_5": [VERIFY, SIGN], "RSA-PSS": [VERIFY, SIGN], "RSA-OAEP": [ENCRYPT | WRAP, DECRYPT | UNWRAP], ECDSA: [VERIFY, SIGN], ECDH: [0, DERIVE], Ed25519: [VERIFY, SIGN], X25519: [0, DERIVE] };
+const PAIR = { "RSASSA-PKCS1-v1_5": [VERIFY, SIGN], "RSA-PSS": [VERIFY, SIGN], "RSA-OAEP": [ENCRYPT | WRAP, DECRYPT | UNWRAP], ECDSA: [VERIFY, SIGN], ECDH: [0, DERIVE], Ed25519: [VERIFY, SIGN], X25519: [0, DERIVE], ...set(DSA, [VERIFY, SIGN]), ...set(KEM, [ENCAPKEY | ENCAPBITS, DECAPKEY | DECAPBITS]) };
 const okp = (t, k) => ({ t, priv: true, k, pub: K.num(t === "ed25519" ? P.ed(k) : P.x25519(k)) });
 const parsed = (f, t) => { let k; try { k = f(); } catch { return null; } if (k.t !== t) fail(DATA, "Invalid key type"); return k; };
 const rsaAlg = (id, h) => h[3] !== "-" ? U : id === "RSA-OAEP" ? "RSA-OAEP" + (h === "SHA-1" ? "" : "-" + h.slice(4)) : (id === "RSA-PSS" ? "PS" : "RS") + h.slice(4);
@@ -220,6 +242,13 @@ const give = (f, k) => {
     if (f === "raw-secret" || f === "raw" && kind !== "ChaCha") return d.slice();
     return fail(NS);
   }
+  if (kind === "AKP") {
+    const no = () => fail(NS, "Unable to export " + k.id + " " + k.type + " key using " + f + " format"), secret = k.type === "private";
+    if (f === "jwk") return jwkOut({ ...A.jwk(d), ...common });
+    if (f === "spki" || f === "raw-public") return secret ? no() : f === "spki" ? K.spki(d) : d.pub.slice();
+    if (f === "pkcs8" || f === "raw-seed") return !secret ? no() : f === "pkcs8" ? K.pkcs8(d) : d.k.slice();
+    return no();
+  }
   if (f === "jwk") return jwkOut({ ...A.jwk(d), alg: kind === "RSA" ? rsaAlg(k.id, k.hash) : k.id === "Ed25519" ? "Ed25519" : U, ...common });
   if (f === "spki") return k.type === "public" ? K.spki(d) : fail(ACC);
   if (f === "pkcs8") return k.type === "private" ? K.pkcs8(d) : fail(ACC);
@@ -229,13 +258,13 @@ const give = (f, k) => {
 const exportable = (k, f) => { if (kindOf(k.id) === "derive") throw new DOMException(ATONCE[NS], NS); if (!k.ext) fail(ACC, "key is not extractable"); return exportForm(k, f); };
 
 // ---- new keys
-const pairOf = (a, ext, use, k, more) => { const [pub, priv] = PAIR[a.id], r = { publicKey: key(a.id, "public", true, use & pub, K.open(k), more), privateKey: key(a.id, "private", ext, use & priv, k, more) }; checked(r.privateKey, MAKING); return { publicKey: wrapped(r.publicKey), privateKey: wrapped(r.privateKey) }; };
+const pairOf = (a, ext, use, k, more) => { const [pub, priv] = PAIR[a.id], secret = checked(key(a.id, "private", ext, use & priv, k, more), MAKING); return { privateKey: wrapped(secret), publicKey: wrapped(key(a.id, "public", true, use & pub, K.open(k), more)) }; };
 const make = (a, ext, use) => {
   const kind = kindOf(a.id), single = (ok, text, d, more) => wrapped(checked(key(a.id, "secret", ext, use, d, more), MAKING));
   if (kind === "AES") { if (!only(use, aesUses(a.id))) fail(SYN, "Unsupported key usage for an AES key"); if (!AESBITS.includes(a.bits)) fail(OP); return single(0, 0, K.random(a.bits / 8)); }
   if (kind === "HMAC") { if (!only(use, SIGN | VERIFY)) fail(SYN, "Unsupported key usage for an HMAC key"); if (a.bits === 0 || a.bits % 8) fail(OP); return single(0, 0, K.random((a.bits ?? BLOCK[a.h]) / 8), { hash: a.h }); }
   if (kind === "ChaCha") { if (!only(use, ENCRYPT | DECRYPT | WRAP | UNWRAP)) fail(SYN, "Unsupported key usage for a ChaCha20-Poly1305 key"); return single(0, 0, K.random(32)); }
-  if (kind === "AKP") return importers.AKP(0, 0, a);
+  if (kind === "AKP") { const t = a.id.toLowerCase(); if (!only(use, PAIR[a.id][0] | PAIR[a.id][1])) fail(SYN, "Unsupported key usage for an " + a.id + " key"); return pairOf(a, ext, use, K.rawKey(t, K.random(K.PQ[t][2]), true)); }
   if (!only(use, PAIR[a.id][0] | PAIR[a.id][1])) fail(SYN, kind === "RSA" ? "Unsupported key usage for a RSA key" : "");
   if (kind === "RSA") {
     const e = K.cut(a.e.length ? a.e : new Uint8Array(1)), x = e.length > 4 ? 0 : e.reduce((s, y) => s * 256 + y, 0), n = a.bits - a.bits % 128;
@@ -295,18 +324,24 @@ const count = (b, t) => { for (let i = 7; t; i--, t = Math.floor(t / 256)) b[i] 
 const kwSeal = (k, d) => { if (d.length % 8 || d.length < 16) fail(OP); const f = aesBlocks(k), n = d.length / 8, r = K.join([kwMark, d]), b = new Uint8Array(16); b.set(kwMark); for (let j = 0, t = 1; j < 6; j++) for (let i = 1; i <= n; i++, t++) { b.set(r.subarray(8 * i, 8 * i + 8), 8); b.set(f(b, true)); r.set(b.subarray(8), 8 * i); count(b, t); } r.set(b.subarray(0, 8)); return r; };
 const kwOpen = (k, d) => { if (d.length % 8 || d.length < 24) fail(OP); const f = aesBlocks(k), n = d.length / 8 - 1, r = d.slice(), b = new Uint8Array(16); b.set(r.subarray(0, 8)); for (let j = 5, t = 6 * n; j >= 0; j--) for (let i = n; i >= 1; i--, t--) { count(b, t); b.set(r.subarray(8 * i, 8 * i + 8), 8); b.set(f(b, false)); r.set(b.subarray(8), 8 * i); } return K.same(b.subarray(0, 8), kwMark) ? r.slice(8) : fail(OP); };
 
+// ---- keys that are sent: ML-KEM
+const sealed = (a, k, use, text) => { if (a.id !== k.id) fail(ACC, "key algorithm mismatch"); if (!(k.uses & use)) fail(ACC, "encapsulationKey does not have " + text + " usage"); const r = K.Q.kemSeal(K.PQ[k.data.t][1], k.data.pub, K.random(32)); if (!r) fail(OP); const b = new Uint8Array(r), n = b.length - 32; return [b.slice(n), b.slice(0, n)]; };
+const unsealed = (a, k, c, use, text) => { if (a.id !== k.id) fail(ACC, "key algorithm mismatch"); if (!(k.uses & use)) fail(ACC, "decapsulationKey does not have " + text + " usage"); const r = K.Q.kemOpen(K.PQ[k.data.t][1], k.data.k, c); return r ? new Uint8Array(r) : fail(OP); };
+const shared = (b, t, ext, use) => wrapped(checked(importers[kindOf(t.id)](secretForm(t), b, t, ext, use)));
+
 // ---- signatures
-const sigOf = a => a.id === "ECDSA" ? { raw: true } : a.id === "RSA-PSS" ? { pss: true, salt: a.salt } : {};
+const longContext = () => { throw new DOMException(LATER[OP], { name: OP, cause: coded(RangeError, "ERR_OUT_OF_RANGE", "context string must be at most 255 bytes") }); };
+const sigOf = a => isDsa(a.id) ? { context: a.context } : a.id === "ECDSA" ? { raw: true } : a.id === "RSA-PSS" ? { pss: true, salt: a.salt } : {};
 const signed = (a, k, d) => {
   if (a.id === "HMAC") return K.hmac(HASH[k.hash], k.data, d);
-  if (isAkp(a.id)) importers.AKP(0, 0, a);
-  if (k.type !== "private") fail(ACC);
+  if (a.context?.length > 255) longContext();
+  if (k.type !== "private") fail(ACC, isAkp(a.id) ? "Key must be a private key" : "");
   let r; try { r = K.sign(k.data, HASH[a.h ?? k.hash] ?? null, d, sigOf(a)); } catch { } return r ?? fail(OP);
 };
 const verified = (a, k, s, d) => {
   if (a.id === "HMAC") return K.same(K.hmac(HASH[k.hash], k.data, d), s);
-  if (isAkp(a.id)) importers.AKP(0, 0, a);
-  if (k.type !== "public") fail(ACC);
+  if (a.context?.length > 255) longContext();
+  if (k.type !== "public") fail(ACC, isAkp(a.id) ? "Key must be a public key" : "");
   try { return !!K.verify(k.data, HASH[a.h ?? k.hash] ?? null, d, s, sigOf(a)); } catch { return false; }
 };
 
@@ -373,10 +408,10 @@ const methods = {
     return wrapped(bring(f, b, i, ext, use));
   }],
   getPublicKey: [2, [["key", 1], uses], (k, use) => { if (k.type !== "private") fail(k.type === "secret" ? NS : ACC, "key must be a private key"); const more = { h: k.hash, curve: k.data.c === U ? U : CURVES[k.data.c][1], id: k.id }; return wrapped(importers[kindOf(k.id)]("spki", K.spki(K.open(k.data)), more, true, use)); }],
-  encapsulateBits: [2, [pick, ["encapsulationKey"]], a => importers.AKP(0, 0, normal(a, "encapsulate"))],
-  encapsulateKey: [5, [pick, ["encapsulationKey"], pick, Boolean, uses], a => importers.AKP(0, 0, normal(a, "encapsulate"))],
-  decapsulateBits: [3, [pick, ["decapsulationKey"], view], a => importers.AKP(0, 0, normal(a, "decapsulate"))],
-  decapsulateKey: [6, [pick, ["decapsulationKey"], view, pick, Boolean, uses], a => importers.AKP(0, 0, normal(a, "decapsulate"))],
+  encapsulateBits: [2, [pick, ["encapsulationKey"]], (a, k) => { const [s, c] = sealed(normal(a, "encapsulate"), k, ENCAPBITS, "encapsulateBits"); return { sharedKey: s.buffer, ciphertext: c.buffer }; }],
+  encapsulateKey: [5, [pick, ["encapsulationKey"], pick, Boolean, uses], (a, k, t, ext, use) => { a = normal(a, "encapsulate"); t = normal(t, "importKey"); const [s, c] = sealed(a, k, ENCAPKEY, "encapsulateKey"); return { ciphertext: c.buffer, sharedKey: shared(s, t, ext, use) }; }],
+  decapsulateBits: [3, [pick, ["decapsulationKey"], view], (a, k, c) => unsealed(normal(a, "decapsulate"), k, c, DECAPBITS, "decapsulateBits")],
+  decapsulateKey: [6, [pick, ["decapsulationKey"], view, pick, Boolean, uses], (a, k, c, t, ext, use) => { a = normal(a, "decapsulate"); t = normal(t, "importKey"); return shared(unsealed(a, k, c, DECAPKEY, "decapsulateKey"), t, ext, use); }],
 };
 const few = () => { throw coded(TE, "ERR_MISSING_ARGS", "Not enough arguments"); };
 const keyArg = (v, i, arg, name) => slot(v, true) ?? (() => { throw coded(TE, "ERR_INVALID_ARG_TYPE", "Argument " + (i + 1) + " ('" + arg + "') to SubtleCrypto." + name + " must be an instance of CryptoKey"); })();
