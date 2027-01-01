@@ -52,7 +52,8 @@ class Env {
   constructor(p) { this.shell = new Map(p?.shell); this.exp = new Map(p?.exp); this.local = new Map(); this.cwd = p?.cwd; this.prev = p?.prev; this.out = []; this.err = []; }
   get(k) { return this.shell.get(k) ?? this.exp.get(k); }
   home() { return this.get(win ? "USERPROFILE" : "HOME") ?? ""; }
-  abs(p) { return path.resolve(this.cwd, p); }
+  // the path as the system resolves it from the directory of the script: "" names nothing and "d/." stays "d/."
+  abs(p) { if (p === "") throw sysErr("ENOENT", "open"); return path.isAbsolute(p) ? p : this.cwd + (this.cwd.endsWith(path.sep) ? "" : path.sep) + p; }
   chdir(to, init) {
     let d = to;
     if (!path.isAbsolute(to)) { d = path.join(this.cwd, to); while (d.length > 1 && (d.endsWith("/") || win && d.endsWith("\\"))) d = d.slice(0, -1); }
@@ -578,8 +579,8 @@ Object.assign(builtins, {
     }
     const now = Math.floor(Date.now() / 1000), queue = paths.length ? paths.map(p => [p, paths.length > 1]) : [[".", false]];
     const one = (p, head) => {
-      const full = c.env.abs(p);
-      let list;
+      let list, full;
+      try { full = c.env.abs(p); } catch (e) { return { err: taskError(c, e, p) }; }
       try { list = fs.readdirSync(full, { withFileTypes: true }); } catch (e) {
         try { if (fs.statSync(full).isDirectory()) return { err: taskError(c, e, p) }; } catch (e2) { if (e2.code !== "ENOENT" && e2.code !== "ELOOP") return { err: taskError(c, e2, p) }; }
         try { const s = fs.lstatSync(full); return { out: long ? longLine(p, s, now) : p + "\n" }; } catch (e3) { return { err: taskError(c, e3, p) }; }
@@ -680,20 +681,38 @@ Object.assign(builtins, {
     let keep = false;
     for (const f of flags) for (const ch of f.slice(1)) { if (ch === "n") keep = true; else if (ch === "f") keep = false; else if (!"hiv".includes(ch)) return badFlag(c, "-"); }
     if (ops.length < 2) return finish(c, c.err, "usage: mv [-f | -i | -n] [-hv] source target\n       mv [-f | -i | -n] [-v] source ... directory\n", 1);
-    const target = ops[ops.length - 1], sources = ops.slice(0, -1), T = c.env.abs(target);
-    let dir = false;
-    try { dir = fs.statSync(T).isDirectory(); } catch (e) {
+    const target = ops[ops.length - 1], sources = ops.slice(0, -1);
+    let dir = false, T = "";
+    try { T = c.env.abs(target); dir = fs.statSync(T).isDirectory(); } catch (e) {
       if (e.code !== "ENOENT" && e.code !== "ENOTDIR") return fail(c, target + ": " + words(e) + "\n");
       if (e.code === "ENOENT" && sources.length > 1) return fail(c, target + ": No such file or directory\n");
     }
     if (!dir && sources.length > 1) return fail(c, target + " is not a directory\n");
-    const across = (from, to) => {
+    const same = (x, y) => x.ino !== 0 && x.dev === y.dev && x.ino === y.ino;
+    // the directory that `to` is made in, which is not the source nor inside it: up by ".." to the root
+    const madeIn = (to, s) => {
+      let at = path.dirname(to), d = fs.statSync(at), below = d;
+      if (same(s, d)) throw sysErr("EINVAL", "rename");
+      while (at.length < 4096) {
+        at += "/..";
+        let up;
+        try { up = fs.statSync(at); } catch { break; }
+        if (up.dev === below.dev && up.ino === below.ino) break;
+        if (same(s, up)) throw sysErr("EINVAL", "rename");
+        below = up;
+      }
+      return d;
+    };
+    const across = (from, to, output) => {
       const s = fs.lstatSync(from);
+      if (output && s.isDirectory() && same(s, output)) throw sysErr("EINVAL", "rename");
+      try { const d = fs.lstatSync(to); if (d.dev === s.dev && d.ino === s.ino) return; } catch {}
       if (s.isSymbolicLink()) { const l = fs.readlinkSync(from); try { fs.unlinkSync(to); } catch {} fs.symlinkSync(l, to); fs.unlinkSync(from); return; }
       if (s.isDirectory()) {
-        if ((to + path.sep).startsWith(from + path.sep)) throw sysErr("EINVAL", "rename");
+        const names = fs.readdirSync(from);    // before anything is made: a directory that cannot be read stays alone
+        output ??= madeIn(to, s);
         try { fs.mkdirSync(to, s.mode & 0o7777 | 0o700); } catch (e) { if (e.code !== "EEXIST") throw e; fs.rmdirSync(to); fs.mkdirSync(to, s.mode & 0o7777 | 0o700); }
-        for (const name of fs.readdirSync(from)) across(under(from, name), under(to, name));
+        for (const name of names) across(under(from, name), under(to, name), output);
         try { fs.chmodSync(to, s.mode & 0o7777); } catch {}
         fs.rmdirSync(from);
         return;
@@ -710,13 +729,101 @@ Object.assign(builtins, {
     };
     for (const src of sources) {
       let e;
-      if (dir) { const base = path.basename(src); try { rename(src, c.env.abs(src), base === "" || base === "." || base === ".." ? T : under(T, base)); } catch (x) { e = pathError(x, path.join(target, base)); } }
-      else try { rename(src, c.env.abs(src), T); } catch (x) { e = x.at !== undefined ? x : pathError(x, x.code === "ENOTDIR" ? target : src); }
+      if (dir) { const base = path.basename(src); try { if (base === "" || base === "." || base === "..") throw sysErr("ENOENT", "rename"); rename(src, c.env.abs(src), under(T, base)); } catch (x) { e = pathError(x, path.join(target, base)); } }
+      else try { if (T === "") throw sysErr("ENOENT", "rename"); rename(src, c.env.abs(src), T); } catch (x) { e = x.at !== undefined ? x : pathError(x, x.code === "ENOTDIR" ? target : src); }
       if (e) return finish(c, c.err, taskError(c, e, e.at), Math.abs(e.errno ?? Y.errno(e.code)) || 1);
     }
     return 0;
   },
 });
+// cp, after builtin/cp.rs; the copy itself is what node:fs cp does there: links stay links, a missing directory is made
+const SKIP = Symbol("skip"), LONGEST = win ? 32767 : process.platform === "linux" ? 4096 : 1024;
+builtins.cp = (c, a) => {
+  const [flags, ops] = splitFlags(a);
+  let deep = false, verbose = false, keep = false;
+  for (const f of flags) {
+    const k = f[1];
+    if (k === undefined) return badFlag(c, f);
+    if ("fHiLP".includes(k)) return badFlag(c, f.slice(0, 2), true);
+    if (k === "p") return badFlag(c, "-P", true);
+    if (!"Rvn".includes(k)) return badFlag(c, f.slice(1));
+    for (const ch of f) { if (ch === "R") deep = true; else if (ch === "v") verbose = true; else if (ch === "n") keep = true; }
+  }
+  if (ops.length < 2) return finish(c, c.err, "usage: cp [-R [-H | -L | -P]] [-fi | -n] [-aclpsvXx] source_file target_file\n       cp [-R [-H | -L | -P]] [-fi | -n] [-aclpsvXx] source_file ... target_directory\n", 1);
+  const target = ops[ops.length - 1];
+  const say = s => ({ say: s }), sys = (e, p) => say(words(e) + (p ? ": " + p : ""));
+  const sized = p => { if (Buffer.byteLength(p) >= LONGEST) throw sys({ code: "ENAMETOOLONG" }, p); return p; };
+  const resolve = op => { if (op === "") throw sys({ code: "ENOENT" }); return sized(path.isAbsolute(op) ? path.join(op) : path.join(c.env.cwd, op)); };
+  const there = p => { try { fs.lstatSync(p); return true; } catch { return false; } };
+  const same = (x, y) => x.ino !== 0 && x.ino === y.ino && x.dev === y.dev;
+  return batch(c, ops.slice(0, -1), s => {
+    let out = "";
+    const said = (x, y) => { if (verbose) out += x + " -> " + y + "\n"; };
+    const make = (how, from, to) => {
+      try { how(); } catch (e) {
+        if (e.code !== "ENOENT") throw sys(e, to);
+        if (!there(from)) throw sys(e, from);
+        try { fs.mkdirSync(path.dirname(to), { recursive: true }); how(); } catch (e2) { throw sys(e2, to); }
+      }
+    };
+    const one = (from, to, st) => {
+      if (st.isDirectory()) {
+        said(from, to);
+        let names;
+        try { names = fs.readdirSync(from); } catch (e) { throw sys(e, from); }
+        try { fs.mkdirSync(to, { recursive: true }); } catch (e) { throw sys(e, to); }
+        for (const n of names) { const f = under(from, n); let s2; try { s2 = fs.lstatSync(f); } catch (e) { throw sys(e, f); } one(f, under(to, n), s2); }
+        return;
+      }
+      if (keep && there(to)) return;
+      if (st.isSymbolicLink()) {
+        const l = path.resolve(path.dirname(from), fs.readlinkSync(from));
+        make(() => { try { fs.symlinkSync(l, to); } catch (e) { if (e.code !== "EEXIST") throw e; fs.unlinkSync(to); fs.symlinkSync(l, to); } }, from, to);
+      } else make(() => fs.copyFileSync(from, to), from, to);
+      said(from, to);
+    };
+    const check = (src, tgt, appended) => {
+      let ss, ts;
+      try { ss = fs.lstatSync(src); } catch { return; }
+      const srcDir = ss.isDirectory(), shown = () => appended === undefined ? target : under(target, appended);
+      try { ts = fs.lstatSync(tgt); } catch {}
+      if (ts) {
+        if (keep && !srcDir) return SKIP;
+        if (same(ss, ts) || src === tgt) { if (keep || appended !== undefined || src !== tgt) return SKIP; throw say(s + " and " + shown() + " are identical (not copied)"); }
+        if (srcDir && !ts.isDirectory()) throw say("cannot overwrite non-directory " + shown() + " with directory " + s);
+        if (!srcDir && ts.isDirectory()) throw say("cannot overwrite directory " + shown() + " with non-directory " + s);
+      }
+      if (!srcDir) return;
+      const into = () => say("cannot copy a directory, '" + s + "', into itself, '" + shown() + "'");
+      let from = src;
+      while (from.length > 1 && (from.endsWith("/") || win && from.endsWith("\\"))) from = from.slice(0, -1);
+      if (tgt.length > from.length + 1 && tgt.startsWith(from) && (tgt[from.length] === "/" || win && tgt[from.length] === "\\")) throw into();
+      const stop = path.dirname(from);
+      for (let p = path.dirname(tgt); p !== stop;) {
+        let st;
+        try { st = fs.statSync(p); } catch {}
+        if (st && same(ss, st)) throw into();
+        const up = path.dirname(p);
+        if (up === p) break;
+        p = up;
+      }
+    };
+    try {
+      const src = resolve(s);
+      let tgt = resolve(target), srcDir, tgtDir, exists = true, appended;
+      try { srcDir = fs.lstatSync(src).isDirectory(); } catch (e) { throw sys(e, src); }
+      if (srcDir && !deep) throw say(s + " is a directory (not copied)");
+      try { tgtDir = fs.lstatSync(tgt).isDirectory(); } catch (e) { if (e.code !== "ENOENT") throw sys(e, tgt); exists = false; tgtDir = tgt.endsWith("/") || win && tgt.endsWith("\\"); }
+      const join = () => { appended = path.basename(src); tgt = sized(path.join(tgt, appended)); };
+      if (!srcDir && !tgtDir && ops.length === 2) {}
+      else if (deep) { if (exists) join(); else if (ops.length !== 2) throw say("directory " + target + " does not exist"); }
+      else { if (!exists || !tgtDir) throw say(target + " is not a directory"); join(); }
+      if (check(src, tgt, appended) === SKIP) return { out };
+      one(src, tgt, fs.lstatSync(src));
+    } catch (e) { if (e?.say === undefined) throw e; return { err: "cp: " + e.say + "\n", out }; }
+    return { out };
+  });
+};
 // a number as Rust prints an f32: the shortest text that reads back to it
 const f32 = x => { if (Number.isInteger(x) && Math.abs(x) < 1e16) return String(x); for (let p = 1; p < 10; p++) { const s = x.toPrecision(p); if (Math.fround(Number(s)) === x) return String(Number(s)); } return String(x); };
 
