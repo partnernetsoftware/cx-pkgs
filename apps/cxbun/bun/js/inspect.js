@@ -68,6 +68,7 @@ function inspect(v, opt, old) {
     return i;
   };
   const go = (v, top) => {
+    if (v === N.cacheProxy && v) v = Object.fromEntries(Object.keys(v).map(k => [k, v[k]]));
     for (let t; typeof v === "object" && v !== null && (t = N.proxied(v, 0)) !== undefined;) v = t;
     switch (typeof v) {
       case "string": if (top && opt?.raw) { w(v); return; } est += v.length; w(quote(v)); return;

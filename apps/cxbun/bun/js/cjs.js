@@ -1,6 +1,6 @@
 // CommonJS as a program sees it: `module`, `require`, node:module, and the errors of a name that is not found.
 // Finding and running files is in jsrun.cx: N.mods is its side of it.
-const K = N.mods, O = Object, win = G.process.platform === "win32", sep = win ? "\\" : "/", sys = N.sys;
+const K = N.mods, O = Object, sys = N.sys, sep = sys.path(0, 4, "a", "b")[1];
 const dirname = p => sys.path(0, 1, p), coded = (C, code, m) => { const e = new C(m); N.define(e, "code", { value: code, writable: true, configurable: true, enumerable: false }); return e; };
 const str = (v, n) => { if (typeof v !== "string") throw N.codeError("ERR_INVALID_ARG_TYPE", n, "string", v); return v; };
 const at = p => p === undefined || p === null ? undefined : p.filename ?? (p.id === "." ? undefined : p.id);
@@ -59,10 +59,10 @@ const extensions = new Proxy(O.assign(O.create(null), handlers), { set(t, k, v) 
 const cache = new Proxy(O.create(null), {
   get: (t, k) => typeof k === "string" ? K.get(k) : undefined,
   set(t, k, v) { if (v === undefined || v === null) K.drop(String(k)); else K.put(String(k), v); return true; },
-  has: (t, k) => typeof k === "string" && K.get(k) !== undefined,
+  has: (t, k) => typeof k === "string" && K.names().includes(k),
   deleteProperty(t, k) { if (typeof k === "string") K.drop(k); return true; },
   ownKeys: () => K.names(),
-  getOwnPropertyDescriptor(t, k) { const v = typeof k === "string" ? K.get(k) : undefined; return v === undefined ? undefined : { value: v, writable: true, configurable: true, enumerable: true }; },
+  getOwnPropertyDescriptor(t, k) { return typeof k === "string" && K.names().includes(k) ? { value: undefined, writable: false, configurable: true, enumerable: true } : undefined; },
   defineProperty(t, k, d) { K.put(String(k), d.value); return true; },
 });
 function load(id, parent, isMain) {
@@ -97,6 +97,9 @@ function requireFor(from, mod) {
 N.hiddenModule = from => { const m = new Module(from); m.filename = from; return m; };
 N.requireFor = requireFor;
 N.requireOf = m => m[FOR];
+N.requireCache = () => cache;
+N.cacheProxy = cache;
+N.requireExtensions = () => extensions;
 // the module of a file that is about to run
 N.moduleFor = (path, parent, main) => { const m = new Module(path, main ? null : parent); if (!main) parent?.children?.push(m); if (main) N.define(m, "id", { value: ".", writable: true, configurable: true, enumerable: false }); m.filename = path; const r = m[FOR] = requireFor(path, m); m.require = function require(id) { return Module.prototype.require.call(m, id); }; N.define(m, FOR, { value: r, enumerable: false, writable: true }); if (main) N.define(r, "main", { value: m, writable: true, configurable: true, enumerable: false }); return m; };
 // import.meta.resolve

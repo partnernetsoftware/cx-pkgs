@@ -6,6 +6,7 @@ const str = p => {
   if (typeof p === "string") { if (p.includes("\0")) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received " + N.inspect(p)); return p; }
   if (N.viewInfo(p, 0) >= 0) return N.decode(p, 0, 0, p.length);
   if (p instanceof URL) return N.builtin("url").fileURLToPath(p);
+  if (p instanceof String) return str(String(p));
   throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or TypedArray");
 };
 const coded = N.coded;
@@ -56,7 +57,7 @@ const fs = {
     if (typeof p === "number") fdOf(p);
     const e = encOf(o);
     if (typeof p === "number") return text(all(p, 0), e);
-    if (typeof p !== "string" && N.viewInfo(p, 0) === undefined && !(p instanceof URL)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or a file descriptor");
+    if (typeof p !== "string" && N.viewInfo(p, 0) === undefined && !(p instanceof URL) && !(p instanceof String)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or a file descriptor");
     p = str(p);
     const fd = ok(Y.open(p, flags(o?.flag, RD), 0o666), "open", p);
     try { const s = Y.stat(fd, true); if (typeof s !== "number" && (s[2] & 61440) === 16384) fail(-Y.errno("EISDIR"), "read"); return text(all(fd, typeof s === "number" ? 0 : s[7]), e); } finally { Y.close(fd); }

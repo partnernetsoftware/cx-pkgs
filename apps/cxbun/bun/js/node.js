@@ -18,13 +18,14 @@ const M = {};
 const FN = ["basename", "dirname", "extname", "normalize", "join", "resolve", "relative", "toNamespacedPath", "isAbsolute", "format", "parse"];
 M.path = () => {
   const one = w => {
-    const str = (v, n) => { if (typeof v !== "string") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + n + "\" property must be of type string, got " + typeof v); return v; };
+    const str = (v, n) => { if (typeof v === "string") return v; if (v instanceof String) return String(v); throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + n + "\" property must be of type string, got " + (Array.isArray(v) ? "array" : typeof v)); };
+    const list = a => { for (let i = 0; i < a.length; i++) if (typeof a[i] !== "string") a[i] = str(a[i], "paths[" + i + "]"); return a; };
     const c = (k, ...a) => Y.path(w, k, ...a);
     return {
-      resolve(...a) { a.forEach((v, i) => str(v, "paths[" + i + "]")); return c(5, ...a); }, normalize(p) { return c(3, str(p, "path")); }, isAbsolute(p) { return c(8, str(p, "path")); },
-      join(...a) { a.forEach((v, i) => str(v, "paths[" + i + "]")); return c(4, ...a); }, relative(a, b) { return c(6, str(a, "from"), str(b, "to")); }, toNamespacedPath(p) { return typeof p === "string" ? c(7, p) : p; },
-      dirname(p) { return c(1, str(p, "path")); }, basename(p, s) { if (s !== undefined) str(s, "ext"); str(p, "path"); return s === undefined ? c(0, p) : c(0, p, s); }, extname(p) { return c(2, str(p, "path")); },
-      format(o) { if (o === null || typeof o !== "object") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"pathObject\" property must be of type object, got " + typeof o); let e = o.ext ? String(o.ext) : ""; if (e && e[0] !== ".") e = "." + e; return c(9, o.root ?? "", o.dir ?? "", o.base ?? "", e, o.name ?? ""); },
+      resolve(...a) { return c(5, ...list(a)); }, normalize(p) { return c(3, str(p, "path")); }, isAbsolute(p) { return c(8, str(p, "path")); },
+      join(...a) { return c(4, ...list(a)); }, relative(a, b) { return c(6, str(a, "from"), str(b, "to")); }, toNamespacedPath(p) { return typeof p === "string" ? c(7, p) : p; },
+      dirname(p) { return c(1, str(p, "path")); }, basename(p, s) { if (s !== undefined) s = str(s, "ext"); p = str(p, "path"); return s === undefined ? c(0, p) : c(0, p, s); }, extname(p) { return c(2, str(p, "path")); },
+      format(o) { if (o === null || typeof o !== "object") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"pathObject\" property must be of type object, got " + typeof o); let e = o.ext ? String(o.ext) : ""; if (e && e[0] !== ".") e = "." + e; return c(9, String(o.root ?? ""), String(o.dir ?? ""), String(o.base ?? ""), e, String(o.name ?? "")); },
       parse(p) { const [root, dir, base, ext, name] = c(10, str(p, "path")); return { root, dir, base, ext, name }; },
       matchesGlob(p, g) { return N.builtin("bun").Glob ? new (N.builtin("bun").Glob)(g).match(p) : false; },
       sep: w ? "\\" : "/", delimiter: w ? ";" : ":", win32: null, posix: null, _makeLong: null,
