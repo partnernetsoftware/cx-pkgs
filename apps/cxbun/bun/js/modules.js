@@ -82,7 +82,7 @@ N.conn = new Map();       // what is read and written besides sockets: the numbe
 N.awaits = new Map();     // a descriptor that N.net.watch() looks at, to what is called once it can be read
 N.held = { n: 0 };        // how many of them, and of the children, keep the program running
 N.due = [];               // what has a turn of its own, before the events
-N.children = () => 0;     // js/child.js: 1 when the end of a child was told, -1 when one will be told soon
+N.children = () => 0;     // js/child.js: 1 when the end of a child was told, -1 when one will be told soon, -2: before the timers
 N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.ready(e[1]); else N.conn.get(e[1])?.(e[0], e[2], e[3] && N.builtin("buffer").Buffer.from(e[3])); return true; };    // js/socket.js knows more kinds
 N.holds = N.listens = () => false;
 // One event, or else one timer and a look at what came. What an event brings about at once is told after the timers, as in Bun,
@@ -93,6 +93,7 @@ N.tick = () => {
   turns = 0;
   const ends = N.children();
   if (ends > 0) return 0;
+  if (ends === -2) { L.step(0); N.children(true); turns = Math.min(L.pending(), 64); return 0; }
   let live = N.holds() || N.held.n > 0 || ends < 0, ms = -1;
   for (const w of watchers) if (w.over()) watchers.delete(w); else if (w.ref) live = true;
   if (N.signals) N.signals();

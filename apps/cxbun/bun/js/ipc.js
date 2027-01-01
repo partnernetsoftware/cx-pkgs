@@ -7,6 +7,9 @@ const turn = f => { N.due.push(f); }, tick = (f, v) => { N.ticks.push({ f, a: [v
 const broken = () => { const e = new Error("write EPIPE"); e.syscall = "write"; e.errno = -Y.errno("EPIPE"); e.code = "EPIPE"; return e; };
 const room = Buffer.allocUnsafeSlow(65536);
 const MORE = 65536 * 16;
+// the longest string there is, and with it the longest message
+let longest = 2147483647;
+for (const e of Y.env()) if (e.startsWith("BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT=")) longest = +e.slice(40) || longest;
 // one thing to send: {b, at, pass: a descriptor or -1, calls, ack: an answer for a descriptor, native: what closes once it is over there}
 class Channel {
   q = []; waits = null; tries = 0; inbox = []; rest = []; fds = []; open = true; id = 0; told = false; closing = false; after = false; refd = false; seq = 0; replies = new Map(); worker = null; heard = null; held = null;
@@ -18,12 +21,15 @@ class Channel {
       const r = Y.recvmsg(this.fd, room), k = typeof r === "number" ? r : r[0];
       if (typeof r !== "number") this.fds.push(...r.slice(1));
       if (again(k)) break;
-      if (k <= 0) { this.shut(); return; }
+      if (k <= 0) { this.last(); return; }
       n += k;
       this.take(Buffer.from(room.subarray(0, k)));
     }
     if (!last) this.listen();
   }
+  // the other side has closed: what it said before is told first, each message in its turn
+  last() { turn(() => { if (this.inbox.length) this.last(); else this.shut(); }); }
+  long() { N.sys.write(2, Buffer.from("IPC message is too long.\n"), 0, 25, -1); this.rest = []; this.last(); }
   take(b) {
     try {
       if (!this.advanced) {
@@ -35,7 +41,7 @@ class Channel {
           const inner = l[0] === 2;
           this.got(JSON.parse(l.toString("utf8", +inner)), inner);
         }
-        if (at < b.length) this.rest.push(b.subarray(at));
+        if (at < b.length) { this.rest.push(b.subarray(at)); this.tail = (this.rest.length > 1 ? this.tail : 0) + b.length - at; if (this.tail > longest * 3 + 1) this.long(); }
         return;
       }
       this.size = (this.size ?? 0) + b.length;
@@ -44,14 +50,15 @@ class Channel {
         b = this.rest.length === 1 ? this.rest[0] : Buffer.concat(this.rest);
         const t = b[0], n = b.readUInt32LE(1);
         if (t < 1 || t > 4) throw null;
+        if (t !== 1 && n > longest) throw null;
         if (t === 1) this.want = 5; else if (b.length < (this.want = 5 + n)) { this.rest = [b]; break; }
         const used = this.want;
         this.rest = [b.subarray(used)]; this.size -= used; this.want = 5;
         if (t === 1) continue;
-        const v = N.clone().deserialize(b.subarray(5, used));
+        const v = N.clone().deserialize(b.subarray(5, used), true);
         this.got(t === 4 ? N.up("internal/serialization_buffers").restoreBuffers(v) : v, t === 3);
       }
-    } catch { this.rest = []; this.shut(); }
+    } catch (e) { this.rest = []; this.size = 0; if (e !== null && this.advanced) N.throwOut(e); this.last(); }
   }
   got(v, inner) { this.inbox.push([v, inner]); turn(() => { const m = this.inbox.shift(); if (m) this.handle(m[0], m[1]); }); }
   handle(v, inner) {
@@ -146,12 +153,8 @@ class Channel {
     this.replies.clear(); this.heard = null;
     this.o.closed();
   }
-  // the other side has ended: what it still said comes first
-  finish() {
-    if (this.told) return;
-    if (this.id) { this.read(true); while (this.inbox.length) { const m = this.inbox.shift(); this.handle(m[0], m[1]); } this.shut(); }
-    this.end();
-  }
+  // the other side has ended. Somebody else may still have the channel: its end is only told after the exit
+  finish() { if (this.id) turn(() => this.shut()); }
 }
 // ---- send(message[, handle][, options][, callback]). own: process.send
 function send(c, [m, h, o, f], own, closed = "Channel closed") {
@@ -216,6 +219,8 @@ const quit = () => { if (process.listenerCount("disconnect") > 0) process.emit("
 
 const begin = () => {
   if (child.chan || !N.parent) return child.chan;
+  const s = Y.stat(N.parent[0]);
+  if (typeof s === "number" || process.platform !== "win32" && (s[2] & 0o170000) !== 0o140000) { N.parent = null; const w = Buffer.from("warn: Unable to start IPC socket\n"); Y.write(2, w, 0, w.length, -1); return null; }
   return child.chan = new Channel(N.parent[0], N.parent[1], {
     hold: (m, fd) => { if (!child.holds || isOur(fd === undefined ? m : m.msg)) return false; child.held.push([m, fd]); return true; },
     message: safely(emit), inner: safely(fromPrimary),

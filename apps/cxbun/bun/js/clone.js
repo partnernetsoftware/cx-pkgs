@@ -90,7 +90,8 @@ function serialize(v, at = 0) {
   go(v);
   return b.subarray(0, n);
 }
-function deserialize(b) {
+// foreign: from another program, which has no blobs to give
+function deserialize(b, foreign) {
   const strings = [], objects = [];
   let n = 0;
   if (b.length === 0) return null;
@@ -151,7 +152,7 @@ function deserialize(b) {
         return e;
       }
       case 0xfe: {
-        if (u8() > 4) throw bad();
+        if (foreign || u8() > 4) throw bad();
         const at = u64(), type = plain();
         u8();
         if (u8() !== 1) throw bad();
