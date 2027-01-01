@@ -2065,6 +2065,8 @@ Bun. `fs`, `path`, `os`, `url`, `child_process`, `process`, `Buffer`, the stream
 `Request`, `Response`, `FormData` and the `Bun` object are written here, each with the part that programs
 and Bun's tests use most. `crypto` has digests, HMAC, PBKDF2, scrypt, HKDF, random bytes and secret keys.
 
+A program may take 2 GB (`CXBUN_HEAP_MB` changes it), then it ends with "out of memory"; a test that never ends is stopped at its time limit, also inside an endless loop.
+
 Not there yet: freeing memory (it only grows while a program runs); ciphers, signatures and
 key pairs; Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `net`, `dgram`, `dns`,
 `tls`, `http`, `https`, `http2` and `cluster` load, and say so when a connection is asked for, as `fetch` does;
