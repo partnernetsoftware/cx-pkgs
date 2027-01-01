@@ -1,212 +1,545 @@
-// bun:test: describe, test, hooks, expect. The runner calls N.runTests() when the file has been read.
-const AF = f => f;
-const root = { name: "", kids: [], before: [], after: [], beforeEach: [], afterEach: [], up: null };
-let at = root, total = 0;
-const result = { pass: 0, fail: 0, skip: 0, todo: 0, expects: 0, only: false };
-const fmt = (name, a) => { let i = 0; const n = String(name).replace(/%([%sdifjoOp#])/g, (m, c) => { if (c === "%") return "%"; if (c === "#") return m; if (i >= a.length) return m; const v = a[i++]; return c === "s" ? (typeof v === "string" ? v : typeof v === "object" || typeof v === "function" ? N.inspect(v) : String(v)) : c === "d" || c === "i" ? String(+v) : c === "f" ? String(parseFloat(v)) : c === "j" ? JSON.stringify(v) : N.inspect(v); }); return n; };
-const table = (rows, name, one) => { rows.forEach((r, k) => { const a = Array.isArray(r) ? r : [r]; let n = typeof name === "function" ? name.name : String(name); if (!Array.isArray(r) && r !== null && typeof r === "object") n = n.replace(/\$([A-Za-z_][\w.]*)/g, (m, p) => { let v = r; for (const q of p.split(".")) v = v?.[q]; return v === undefined ? m : typeof v === "string" ? v : N.inspect(v); }); one(fmt(n, a).replace(/%#/g, k), a); }); };
-const addTest = mode => (name, f, opt) => { if (typeof f !== "function" && typeof opt === "function") [f, opt] = [opt, f]; if (typeof name === "function" && f === undefined) f = name; if (mode === "only") result.only = true; at.kids.push({ test: true, name: typeof name === "function" ? name.name : String(name), f, mode: f === undefined && mode === "" ? "todo" : mode, up: at, opt: typeof opt === "number" ? { timeout: opt } : opt ?? {} }); };
-const addGroup = mode => (name, f, opt) => {
-  if (typeof name === "function" && f === undefined) { f = name; name = f.name; }
-  if (typeof f !== "function" && typeof opt === "function") f = opt;
-  const g = { name: typeof name === "function" ? name.name : String(name), kids: [], before: [], after: [], beforeEach: [], afterEach: [], up: at, mode }, was = at;
-  if (mode === "only") result.only = true;
-  at.kids.push(g);
-  at = g;
-  try { const r = f?.(); if (r && typeof r.then === "function") N.wait(r); } finally { at = was; }
+// bun:test, the runner: scopes, collection, the order of hooks and tests, execution and the lines it prints.
+// Follows src/runtime/test_runner of Bun (Collection.rs, Order.rs, Execution.rs, ScopeFunctions.rs, bun_test.rs).
+// The other parts load when they are first used: js/expect.js, js/mocks.js, js/snapshot.js, js/faketimers.js;
+// js/testcli.js is the command `bun test`.
+//
+// N.T is what the parts share:
+//   T.cur       the sequence (a test with its hooks) whose callback runs, or null. Of it: .entry (the test, or null for
+//               beforeAll/afterAll), .name (the names of the scopes and the test, joined by " "), .expects, .assertions
+//               (null, -1 for "at least one", or the count), .file, .pending (matchers that wait)
+//   T.file      the path of the test file that loads or runs
+//   T.expects   every expect() call of the run
+//   T.opt       the options of the command line
+//   T.snap      counts of snapshots {total, passed, failed, added}
+//   T.part(n)   a part: "expect", "mocks", "snapshot", "faketimers"
+//   T.atFileEnd callbacks after each file (the snapshots are written there), T.atRunEnd after the last
+//   T.real      setTimeout, clearTimeout, Date and so on as they were before anybody faked them
+const T = N.T = {
+  cur: null, file: null, expects: 0,
+  opt: { timeout: 5000, todo: false, only: false, bail: 0, retry: 0, rerun: 1, filter: null, concurrent: false, maxConcurrency: 20, update: false, ci: false, agent: false, dots: false, onlyFailures: false, randomize: false, seed: 0, isolate: false, passWithNoTests: false, concurrentGlob: null },
+  sum: { pass: 0, fail: 0, skip: 0, todo: 0, label: 0, errors: 0, files: 0, shuffled: 0 },
+  snap: { total: 0, passed: 0, failed: 0, added: 0 },
+  atFileEnd: [], atRunEnd: [], atTestStart: [], atTestEnd: [],
+  real: { setTimeout: G.setTimeout, clearTimeout: G.clearTimeout, setInterval: G.setInterval, clearInterval: G.clearInterval, setImmediate: G.setImmediate, Date: G.Date, now: N.mono },
+  repeat: { fail: [], skip: [], todo: [] }, junit: null, colors: false, lastDot: false,
 };
-const family = make => {
-  const f = make("");
-  const mods = (t, mode) => { t.each = rows => (name, fn, opt) => table([...rows], name, (n, a) => make(mode)(n, function () { return fn.apply(this, a); }, opt)); };
-  mods(f, "");
-  for (const m of ["skip", "todo", "only", "failing", "concurrent", "serial"]) { f[m] = make(m === "concurrent" || m === "serial" ? "" : m); mods(f[m], m === "concurrent" || m === "serial" ? "" : m); f[m].if = c => c ? f[m] : f; }
-  for (const m of ["concurrent", "serial", "only", "failing"]) { const g = f[m]; g.skip = f.skip; g.todo = f.todo; g.only = f.only; g.failing = f.failing; g.skipIf = c => c ? f.skip : g; g.todoIf = c => c ? f.todo : g; g.failingIf = c => c ? f.failing : g; g.if = c => c ? g : m === "only" || m === "failing" ? f : f.skip; }
-  // each of them can be followed by any other: what is skipped or a todo stays so
-  for (const m of ["skip", "todo"]) { const g = f[m]; for (const k of ["concurrent", "serial", "only", "failing", "skip", "todo"]) g[k] ??= g; g.skipIf = c => c ? f.skip : g; g.todoIf = c => c ? f.todo : g; g.failingIf = g.concurrentIf = g.serialIf = () => g; }
-  f.concurrent.each = f.serial.each = f.each;
-  f.if = c => c ? f : f.skip;
-  f.skipIf = c => c ? f.skip : f;
-  f.todoIf = c => c ? f.todo : f;
-  f.failingIf = c => c ? f.failing : f;
-  f.concurrentIf = f.serialIf = () => f;
+const parts = new Map();
+T.part = n => { let p = parts.get(n); if (!p) { p = N.load(n)(N, G); parts.set(n, p); } return p; };
+const env = () => G.process.env;
+
+// ---- what is printed
+const codes = { r: "\x1b[0m", d: "\x1b[2m", b: "\x1b[1m", red: "\x1b[31m", green: "\x1b[32m", yellow: "\x1b[33m", magenta: "\x1b[35m", blue: "\x1b[34m", cyan: "\x1b[36m", i: "\x1b[3m", u: "\x1b[4m" };
+const pretty = T.pretty = s => s.replace(/<(\/?)(r|d|b|red|green|yellow|magenta|blue|cyan|i|u)>/g, (m, c, k) => T.colors ? (c ? codes.r : codes[k]) : "");
+const err = T.err = s => { N.write(2, pretty(s)); };
+const raw = T.raw = s => { N.write(2, s); };
+T.flushOut = () => { const c = G.console; if (c && c.flush_) c.flush_(); };
+T.showError = e => { let s; try { s = N.inspect(e, { raw: true, colors: T.colors }); } catch (x) { s = "error: " + String(x); } return (N.cls(e) === 3 || /^\s*(\d+ \| |error: |\w*Error: )/.test(s) || s.startsWith("\x1b") ? "" : "error: ") + s + "\n"; };
+const printError = T.printError = e => { T.flushOut(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e)); };
+const elapsed = ms => ms > 0.01 ? (T.colors ? " \x1b[0m\x1b[2m[" + (ms > 1000 ? "\x1b[0m\x1b[33m" : "") + ms.toFixed(2) + "ms" + "\x1b[0m\x1b[2m]\x1b[0m" : " [" + ms.toFixed(2) + "ms]") : "";
+T.elapsed = elapsed;
+
+// ---- scopes and entries
+const newHooks = () => ({ beforeAll: [], afterAll: [], beforeEach: [], afterEach: [], aroundEach: [], aroundAll: [] });
+const newScope = (name, parent, cfg) => ({ scope: true, name, parent, entries: [], hooks: newHooks(), mode: cfg.mode, only: cfg.only ? 1 : 0, concurrent: cfg.concurrent, failed: false, has: false, line: 0, retry: cfg.retry, repeats: cfg.repeats, timeout: cfg.timeout });
+let F = null;    // the file: {path, root, active, phase, queue, now}
+const preload = newHooks();
+T.preloading = false;
+const newFile = path => ({ path, root: newScope("", null, { mode: "normal" }), active: null, phase: "collection", queue: [], waiting: [], groups: null, hasOnly: false, live: new Set() });
+T.begin = path => { F = newFile(path); F.active = F.root; T.file = path; return F; };
+T.fileOf = () => F;
+
+const fullName = (name, scope, sep) => { const p = [name]; for (let q = scope; q && q.parent; q = q.parent) if (q.name !== "") p.unshift(q.name); return p.join(sep); };
+const inherited = (scope, k) => { for (let q = scope; q; q = q.parent) if (q[k] !== undefined && q[k] !== null) return q[k]; return undefined; };
+const modeOf = (mode, scope) => { for (let q = scope; q; q = q.parent) if (q.mode === "skip" || q.mode === "todo") return mode === "todo" ? mode : q.mode; return mode; };
+const markOnly = scope => { for (let q = scope; q; q = q.parent) { if (q.only === 0) q.only = 2; } F.hasOnly = true; };
+const markHas = scope => { for (let q = scope; q && !q.has; q = q.parent) q.has = true; };
+
+const phaseError = what => {
+  if (!F || F.phase === "done") return new Error("Cannot call " + what + "() after the test run has completed");
+  if (F.phase === "execution") return new Error("Cannot call " + what + "() inside a test. Call it inside describe() instead.");
+  return null;
+};
+const inCI = () => { const c = env().CI; return c !== undefined && c !== "false" && c !== "0" && c !== ""; };
+T.inCI = inCI;
+
+const nameOf = (v, sig) => {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "bigint") return String(v);
+  if (typeof v === "function") { if (v.name) return v.name; }
+  if (v === undefined || v === null) return undefined;
+  throw new TypeError(sig + "() expects first argument to be a named class, named function, number, or string");
+};
+const optionsOf = (o, sig) => {
+  const r = { timeout: undefined, retry: undefined, repeats: undefined };
+  if (o === undefined || o === null) return r;
+  if (typeof o === "number") { r.timeout = o; return r; }
+  if (typeof o === "function") throw new TypeError(sig + "() expects options to be a number or object, not a function");
+  if (typeof o !== "object") throw new TypeError(sig + "() expects options to be a number or object");
+  if (o.timeout !== undefined) { if (typeof o.timeout !== "number") throw new TypeError(sig + "() expects timeout to be a number"); r.timeout = o.timeout; }
+  if (o.retry !== undefined) { if (typeof o.retry !== "number") throw new TypeError(sig + "() expects retry to be a number"); r.retry = o.retry; }
+  if (o.repeats !== undefined) { if (typeof o.repeats !== "number") throw new TypeError(sig + "() expects repeats to be a number"); r.repeats = o.repeats; }
+  if (r.retry !== undefined && r.repeats !== undefined && r.retry !== 0 && r.repeats !== 0) throw new TypeError(sig + "(): Cannot set both retry and repeats");
+  for (const k of ["concurrent", "skip", "todo", "only", "fails", "sequential"]) if (o[k] !== undefined) r[k] = o[k];
+  return r;
+};
+const ordinal = ["first", "second", "third", "fourth"];
+
+const addDescribe = (cfg, sig, name, fn, opt) => {
+  const bad = phaseError("describe");
+  if (bad) throw bad;
+  if (typeof fn !== "function" && typeof opt === "function") [fn, opt] = [opt, fn];
+  if (typeof name === "function" && fn === undefined && !name.name) { fn = name; name = undefined; }
+  const n = nameOf(name, sig) ?? "";
+  if (fn !== undefined && typeof fn !== "function") throw new TypeError(sig + "() expects a function as the second argument");
+  const o = optionsOf(opt, sig);
+  if (cfg.only) { if (inCI()) throw new Error(".only is disabled in CI environments to prevent accidentally skipping tests. To override, set the environment variable CI=false."); }
+  const s = newScope(n, F.active, { mode: cfg.mode, only: cfg.only, concurrent: cfg.concurrent, retry: o.retry, repeats: o.repeats, timeout: o.timeout });
+  if (cfg.only) markOnly(F.active);
+  F.active.entries.push(s);
+  if (fn) F.waiting.push({ fn, from: F.active, scope: s, args: cfg.args });
+};
+const addTest = (cfg, sig, name, fn, opt) => {
+  const bad = phaseError("test");
+  if (bad) throw bad;
+  if (typeof fn !== "function" && typeof opt === "function") [fn, opt] = [opt, fn];
+  else if (fn !== undefined && fn !== null && typeof fn !== "function" && opt === undefined) { opt = fn; fn = undefined; }
+  if (typeof name === "function" && fn === undefined && opt === undefined && cfg.mode !== "todo") { fn = name; }
+  const n = nameOf(name, sig);
+  const o = optionsOf(opt, sig);
+  let mode = cfg.mode;
+  if (o.skip) mode = "skip"; else if (o.todo) mode = "todo"; else if (o.fails) mode = "failing";
+  if (typeof fn !== "function") {
+    if (mode !== "todo") throw new TypeError(sig + " expects a function as the second argument");
+    fn = undefined;
+  }
+  const only = cfg.only || !!o.only;
+  if (only && inCI()) throw new Error(".only is disabled in CI environments to prevent accidentally skipping tests. To override, set the environment variable CI=false.");
+  const scope = F.active;
+  let concurrent = cfg.concurrent ?? (o.concurrent === undefined ? (o.sequential ? false : undefined) : !!o.concurrent) ?? inherited(scope, "concurrent") ?? (T.opt.concurrent || F.concurrentFile || false);
+  const e = {
+    kind: "test", name: n, parent: scope, fn, mode: modeOf(mode, scope), only: only ? 1 : 0, concurrent,
+    timeout: o.timeout ?? inherited(scope, "timeout") ?? T.opt.timeout, retry: o.retry ?? inherited(scope, "retry") ?? T.opt.retry, repeats: o.repeats ?? inherited(scope, "repeats") ?? 0,
+    args: cfg.args, done: false, label: false, line: 0, vitest: cfg.vitest, whole: cfg.whole,
+  };
+  if (fn) e.done = fn.length > (cfg.args ? cfg.args.length : 0) && !cfg.vitest;
+  if (T.opt.filter && !T.opt.filter.test(fullName(n ?? "", scope, " "))) { e.fn = undefined; e.label = true; }
+  if (e.fn && !(e.mode === "todo" && !T.opt.todo)) markHas(scope);
+  else if (e.fn && e.mode === "todo") markHas(scope);
+  if (only) markOnly(scope);
+  scope.entries.push(e);
+};
+
+// `%s` and `$name` in the name of a row
+const fmtName = (name, a, index) => {
+  let i = 0;
+  let s = String(name);
+  if (a.length === 1 && a[0] !== null && typeof a[0] === "object" && !Array.isArray(a[0]) || a.length === 1 && Array.isArray(a[0]) && false) {
+    const o = a[0];
+    s = s.replace(/\$(#|[A-Za-z_$][\w$]*(?:\.[\w$]+|\[\d+\])*)/g, (m, p) => {
+      if (p === "#") return String(index);
+      let v = o;
+      for (const q of p.replace(/\[(\d+)\]/g, ".$1").split(".")) { if (v === null || v === undefined || !(q in Object(v))) return m; v = v[q]; }
+      return typeof v === "string" ? v : T.part("snapshot").oneLine(v);
+    });
+  } else s = s.replace(/\$#/g, String(index));
+  return s.replace(/%([%sdifjoOp#])/g, (m, c) => {
+    if (c === "%") return "%";
+    if (c === "#") return String(index);
+    if (i >= a.length) return m;
+    const v = a[i++];
+    switch (c) {
+      case "s": return typeof v === "string" ? v : typeof v === "symbol" ? String(v) : typeof v === "object" && v !== null || typeof v === "function" ? N.inspect(v, { depth: 0, compact: true }) : Object.is(v, -0) ? "-0" : String(v);
+      case "d": return typeof v === "bigint" ? v + "n" : typeof v === "symbol" ? "NaN" : String(Number(v));
+      case "i": return typeof v === "bigint" ? v + "n" : typeof v === "symbol" ? "NaN" : String(parseInt(v));
+      case "f": return typeof v === "symbol" ? "NaN" : String(parseFloat(v));
+      case "j": try { return JSON.stringify(v) ?? "undefined"; } catch { return "[Circular]"; }
+      case "p": return T.part("snapshot").oneLine(v);
+      default: return N.inspect(v, { depth: c === "o" ? 4 : 2 });
+    }
+  });
+};
+T.fmtName = fmtName;
+
+// ---- test, describe and what can follow them
+const CFG = Symbol("cfg");
+const SP = Object.create(Function.prototype);
+const show = c => c.kind + (c.only ? ".only" : "") + (c.mode !== "normal" ? "." + c.mode : "") + (c.concurrent === true ? ".concurrent" : c.concurrent === false ? ".serial" : "");
+const make = cfg => {
+  const sig = show(cfg);
+  const f = function (name, a, b) {
+    if (cfg.kind === "describe") addDescribe(cfg, sig, name, a, b); else addTest(cfg, sig, name, a, b);
+  };
+  N.define(f, CFG, { value: cfg });
+  N.define(f, "name", { value: cfg.kind, configurable: true });
+  Object.setPrototypeOf(f, SP);
   return f;
 };
-const test = family(addTest), describe = family(addGroup);
-const hook = k => f => { (at ?? root)[k].push(f); };
-const finished = [];
-
-// ---- equality
-const { cls, isA, own, equals, matches } = N.load("equal")(N, G);
-const asym = (test, show) => { const o = { not_: false, [isA]: test, toString: () => show, [Symbol.for("nodejs.util.inspect.custom")]: () => show }; return o; };
-const typed = (v, T) => T === String ? typeof v === "string" || v instanceof String : T === Number ? typeof v === "number" || v instanceof Number : T === Boolean ? typeof v === "boolean" || v instanceof Boolean : T === Function ? typeof v === "function" : T === Object ? typeof v === "object" : T === Symbol ? typeof v === "symbol" : typeof BigInt !== "undefined" && T === BigInt ? typeof v === "bigint" : v instanceof T;
-const asymmetric = not => {
-  const w = f => not ? v => !f(v) : f, p = not ? "Not" : "";
-  return {
-    any: T => asym(w(v => typed(v, T)), "Any<" + T.name + ">"),
-    anything: () => asym(w(v => v != null), "Anything"),
-    stringContaining: s => asym(w(v => typeof v === "string" && v.includes(s)), "String" + p + "Containing " + JSON.stringify(s)),
-    stringMatching: r => asym(w(v => typeof v === "string" && (typeof r === "string" ? v.includes(r) : r.test(v))), "String" + p + "Matching " + r),
-    arrayContaining: a => asym(w(v => Array.isArray(v) && a.every(x => v.some(y => equals(y, x)))), "Array" + p + "Containing " + N.inspect(a)),
-    objectContaining: o => asym(w(v => v != null && own(o, true).every(k => k in Object(v) && equals(v[k], o[k]))), "Object" + p + "Containing " + N.inspect(o)),
-    closeTo: (n, d = 2) => asym(w(v => typeof v === "number" && (v === n || Math.abs(v - n) < 10 ** -d / 2)), "NumberCloseTo " + n),
+const derive = (name, how) => Object.defineProperty(SP, name, { get() { const c = this[CFG]; const v = make(how(c)); return v; }, configurable: true, enumerable: false });
+derive("skip", c => ({ ...c, mode: "skip" }));
+derive("todo", c => ({ ...c, mode: c.mode === "skip" ? "skip" : "todo" }));
+derive("only", c => ({ ...c, only: true }));
+derive("failing", c => ({ ...c, mode: c.mode === "skip" || c.mode === "todo" ? c.mode : "failing" }));
+derive("fails", c => ({ ...c, mode: c.mode === "skip" || c.mode === "todo" ? c.mode : "failing" }));
+derive("concurrent", c => ({ ...c, concurrent: true }));
+derive("serial", c => ({ ...c, concurrent: false }));
+derive("sequential", c => ({ ...c, concurrent: false }));
+const cond = (name, how) => N.define(SP, name, { value(c) { return make(how(this[CFG], !!c)); }, writable: true, configurable: true });
+cond("if", (c, y) => y ? c : { ...c, mode: "skip" });
+cond("runIf", (c, y) => y ? c : { ...c, mode: "skip" });
+cond("skipIf", (c, y) => y ? { ...c, mode: "skip" } : c);
+cond("todoIf", (c, y) => y ? { ...c, mode: c.mode === "skip" ? "skip" : "todo" } : c);
+cond("failingIf", (c, y) => y && c.mode === "normal" ? { ...c, mode: "failing" } : c);
+cond("concurrentIf", (c, y) => y ? { ...c, concurrent: true } : c);
+cond("serialIf", (c, y) => y ? { ...c, concurrent: false } : c);
+const rowsOf = (table, rest, sig) => {
+  if (Array.isArray(table) && table.raw && Array.isArray(table.raw)) {    // a template: a | b | expected \n ${1} | ${2} | ${3}
+    const heads = table.join("").split("|").map(s => s.trim()).filter(s => s !== "");
+    const rows = [];
+    for (let i = 0; i + heads.length <= rest.length; i += heads.length) { const o = {}; heads.forEach((h, k) => { o[h] = rest[i + k]; }); rows.push(o); }
+    return rows;
+  }
+  if (table === null || typeof table !== "object" || typeof table[Symbol.iterator] !== "function" && typeof table.length !== "number") throw new Error("Expected array, got " + T.part("snapshot").oneLine(table));
+  return Array.isArray(table) ? table : Array.from(table);
+};
+const eachOf = spread => function (table, ...rest) {
+  const c = this[CFG], sig = show(c) + (spread ? ".each" : ".for");
+  const rows = rowsOf(table, rest, sig);
+  return (name, fn, opt) => {
+    if (typeof fn !== "function" && typeof opt === "function") [fn, opt] = [opt, fn];
+    rows.forEach((row, k) => {
+      const a = spread && Array.isArray(row) ? row : [row];
+      const n = typeof name === "function" ? name.name : fmtName(name, a, k);
+      const g = typeof fn === "function" ? (c.kind === "describe" ? function () { return fn.apply(this, a); } : fn) : fn;
+      make({ ...c, args: a })(n, g, opt);
+    });
   };
 };
+N.define(SP, "each", { value: eachOf(true), writable: true, configurable: true });
+N.define(SP, "for", { value: eachOf(false), writable: true, configurable: true });
+const test = make({ kind: "test", mode: "normal", only: false, concurrent: undefined });
+const describe = make({ kind: "describe", mode: "normal", only: false, concurrent: undefined });
 
-// ---- expect
-class Failure extends Error { constructor(m) { super(m); this.name = "Error"; } }
-const show = v => { N.domDepth = 0; try { return N.inspect(v, { depth: 8 }); } finally { N.domDepth = -1; } };
-let asserts = null, snapshots = null, snapCount;
-const strip = s => { const l = s.split("\n"); if (l.length < 2 || l[0].trim() !== "") return s; l.shift(); if (l[l.length - 1].trim() === "") l.pop(); const n = Math.min(...l.filter(x => x.trim()).map(x => /^\s*/.exec(x)[0].length)); return l.map(x => x.slice(n)).join("\n"); };
-const pretty = (v, pad = "") => {    // the layout of snapshots
-  const p2 = pad + "  ";
-  if (typeof v === "string") return '"' + v.replace(/\\/g, "\\\\").replace(/"/g, '"') + '"';
-  if (v === null || typeof v !== "object") return typeof v === "function" ? "[Function" + (v.name ? ": " + v.name : "") + "]" : Object.is(v, -0) ? "-0" : String(v);
-  if (v[isA]) return String(v);
-  const c = cls(v);
-  if (c === 1) return v.length ? "[\n" + Array.from(v, x => p2 + pretty(x, p2) + ",\n").join("") + pad + "]" : "[]";
-  if (c === 3) return "[" + v.name + ": " + v.message + "]";
-  if (c === 8) return v.toISOString();
-  if (c === 15) return String(v);
-  if (c === 9) return v.size ? "Map {\n" + [...v].map(([k, x]) => p2 + pretty(k, p2) + " => " + pretty(x, p2) + ",\n").join("") + pad + "}" : "Map {}";
-  if (c === 10) return v.size ? "Set {\n" + [...v].map(x => p2 + pretty(x, p2) + ",\n").join("") + pad + "}" : "Set {}";
-  const ks = Object.keys(v).sort(), n = Object.getPrototypeOf(v) === null ? "" : v.constructor?.name, h = n && n !== "Object" ? n + " " : "";
-  return ks.length ? h + "{\n" + ks.map(k => p2 + '"' + k + '": ' + pretty(v[k], p2) + ",\n").join("") + pad + "}" : h + "{}";
-};
-const thrown = (e, want) => {
-  if (want === undefined) return true;
-  const m = e !== null && typeof e === "object" && "message" in e ? String(e.message) : String(e);
-  if (typeof want === "string") return m.includes(want);
-  if (cls(want) === 15) return want.test(m);
-  if (typeof want === "function") return e instanceof want;
-  if (want[isA]) return want[isA](e);
-  if (want instanceof Error) return m === want.message;
-  return matches(e, want);
-};
-const matchers = {
-  toBe: (a, b) => [Object.is(a, b), b], toEqual: (a, b) => [equals(a, b), b], toStrictEqual: (a, b) => [equals(a, b, true), b],
-  toBeUndefined: a => [a === undefined], toBeDefined: a => [a !== undefined], toBeNull: a => [a === null], toBeTruthy: a => [!!a], toBeFalsy: a => [!a], toBeNaN: a => [a !== a], toBeNil: a => [a == null],
-  toBeTrue: a => [a === true], toBeFalse: a => [a === false], toBeArray: a => [Array.isArray(a)], toBeArrayOfSize: (a, n) => [Array.isArray(a) && a.length === n, n], toBeString: a => [typeof a === "string"], toBeNumber: a => [typeof a === "number"], toBeBoolean: a => [typeof a === "boolean"],
-  toBeFunction: a => [typeof a === "function"], toBeObject: a => [typeof a === "object" && a !== null], toBeSymbol: a => [typeof a === "symbol"], toBeInteger: a => [Number.isInteger(a)], toBeFinite: a => [Number.isFinite(a)], toBePositive: a => [a > 0], toBeNegative: a => [a < 0], toBeOdd: a => [Math.abs(a % 2) === 1], toBeEven: a => [a % 2 === 0],
-  toBeDate: a => [cls(a) === 8], toBeValidDate: a => [cls(a) === 8 && !isNaN(a)], toBeTypeOf: (a, t) => [typeof a === t, t], toBeWithin: (a, x, y) => [a >= x && a < y, x], toBeOneOf: (a, l) => [[...l].some(x => equals(a, x)), l], toSatisfy: (a, f) => [!!f(a)],
-  toBeEmpty: a => [a == null ? false : typeof a === "string" || Array.isArray(a) ? a.length === 0 : a.size !== undefined ? a.size === 0 : typeof a[Symbol.iterator] === "function" ? a[Symbol.iterator]().next().done : Object.keys(a).length === 0], toBeEmptyObject: a => [Object.keys(a).length === 0],
-  toBeInstanceOf: (a, T) => [a instanceof T, T], toBeGreaterThan: (a, b) => [a > b, b], toBeGreaterThanOrEqual: (a, b) => [a >= b, b], toBeLessThan: (a, b) => [a < b, b], toBeLessThanOrEqual: (a, b) => [a <= b, b],
-  toBeCloseTo: (a, b, d = 2) => [a === b || Math.abs(a - b) < 10 ** -d / 2, b],
-  toContain: (a, b) => [typeof a === "string" ? a.includes(b) : [...a].some(x => Object.is(x, b) || x === b), b], toContainEqual: (a, b) => [typeof a === "string" ? a.includes(b) : [...a].some(x => equals(x, b)), b],
-  toInclude: (a, b) => [a.includes(b), b], toIncludeRepeated: (a, b, n) => [a.split(b).length - 1 === n, b], toStartWith: (a, b) => [a.startsWith(b), b], toEndWith: (a, b) => [a.endsWith(b), b], toEqualIgnoringWhitespace: (a, b) => [a.replace(/\s/g, "") === b.replace(/\s/g, ""), b],
-  toContainKey: (a, k) => [Object.hasOwn(a, k), k], toContainKeys: (a, k) => [k.every(x => Object.hasOwn(a, x)), k], toContainAllKeys: (a, k) => [Object.keys(a).length === k.length && k.every(x => Object.hasOwn(a, x)), k], toContainAnyKeys: (a, k) => [k.some(x => Object.hasOwn(a, x)), k],
-  toContainValue: (a, v) => [Object.values(a).some(x => equals(x, v)), v], toContainValues: (a, v) => [v.every(y => Object.values(a).some(x => equals(x, y))), v], toContainAllValues: (a, v) => [Object.values(a).length === v.length && v.every(y => Object.values(a).some(x => equals(x, y))), v], toContainAnyValues: (a, v) => [v.some(y => Object.values(a).some(x => equals(x, y))), v],
-  toHaveLength: (a, n) => [a.length === n, n], toMatch: (a, r) => [typeof r === "string" ? a.includes(r) : r.test(a), r], toMatchObject: (a, b) => [matches(a, b), b],
-  toHaveProperty: (a, p, ...v) => { let o = a; const ks = Array.isArray(p) ? p : String(p).replace(/\[(\w+)\]/g, ".$1").split(".").filter(x => x !== ""); for (const k of ks) { if (o == null || !(k in Object(o))) return [false, p]; o = o[k]; } return [!v.length || equals(o, v[0]), v.length ? v[0] : p]; },
-  toThrow: (a, want) => { let e, did = false; if (typeof a === "function") { try { const r = a(); if (r && typeof r.then === "function" && cls(r) === 11) { try { N.wait(r); } catch (x) { e = x; did = true; } } } catch (x) { e = x; did = true; } } else if (a instanceof Error) { e = a; did = true; } return [did && thrown(e, want), want, did ? e : undefined]; },
-  toHaveBeenCalled: f => [f.mock.calls.length > 0], toHaveBeenCalledTimes: (f, n) => [f.mock.calls.length === n, n], toHaveBeenCalledOnce: f => [f.mock.calls.length === 1], toHaveBeenCalledWith: (f, ...a) => [f.mock.calls.some(c => equals(c, a)), a], toHaveBeenLastCalledWith: (f, ...a) => [equals(f.mock.calls.at(-1), a), a], toHaveBeenNthCalledWith: (f, n, ...a) => [equals(f.mock.calls[n - 1], a), a],
-  toHaveReturned: f => [f.mock.results.some(r => r.type === "return")], toHaveReturnedWith: (f, v) => [f.mock.results.some(r => r.type === "return" && equals(r.value, v)), v], toHaveReturnedTimes: (f, n) => [f.mock.results.filter(r => r.type === "return").length === n, n],
-  toMatchInlineSnapshot: (a, p, s) => { if (typeof p === "string") s = p; if (s === undefined) return [true]; const t = strip(s), g = pretty(a); return [g === t || g.trim() === t.trim(), t]; },
-  toMatchSnapshot: (a, hint) => { const n = typeof hint === "string" ? name(now) + ": " + hint : name(now), k = (snapCount.get(n) ?? 0) + 1; snapCount.set(n, k); const s = snapshot()?.[n + " " + k]; if (s === undefined) return [true]; const t = strip(s), g = pretty(a); return [g === t || g.trim() === t.trim(), t]; },
-  toThrowErrorMatchingInlineSnapshot: (f, s) => { try { f(); } catch (e) { return s === undefined ? [true] : [pretty(e.message).trim() === strip(s).trim() || "[" + e.name + ": " + e.message + "]" === strip(s).trim(), s]; } return [false]; },
-  toThrowErrorMatchingSnapshot: f => { try { f(); } catch { return [true]; } return [false]; },
-  pass: () => [true], fail: (a, m) => [false, m],
-};
-matchers.toThrowError = matchers.toThrow; matchers.toBeCalled = matchers.toHaveBeenCalled; matchers.toBeCalledTimes = matchers.toHaveBeenCalledTimes; matchers.toBeCalledWith = matchers.toHaveBeenCalledWith; matchers.lastCalledWith = matchers.toHaveBeenLastCalledWith;
-let now = null;
-const name = t => { const p = []; for (let q = t; q && q !== root; q = q.up) p.unshift(q.name); return p.join(" "); };
-const snapshot = () => { if (snapshots === null) { snapshots = {}; try { const m = N.builtin("fs"), i = N.main.lastIndexOf("/"); const t = m.readFileSync(N.main.slice(0, i) + "/__snapshots__" + N.main.slice(i) + ".snap", "utf8"); new Function("exports", t)(snapshots); } catch {} } return snapshots; };
-class Expect {
-  constructor(v, msg) { this.v_ = v; this.m_ = msg; this.not_ = false; this.mode_ = ""; }
-  get not() { const e = new Expect(this.v_, this.m_); e.not_ = !this.not_; e.mode_ = this.mode_; return e; }
-  get resolves() { const e = new Expect(this.v_, this.m_); e.not_ = this.not_; e.mode_ = "resolves"; return e; }
-  get rejects() { const e = new Expect(this.v_, this.m_); e.not_ = this.not_; e.mode_ = "rejects"; return e; }
-}
-const judge = (x, k, v, args) => {
-  const r = matchers[k](v, ...args), ok = r[0];
-  if (ok === x.not_) throw new Failure((x.m_ ? x.m_ + "\n\n" : "") + "expect(received)" + (x.not_ ? ".not" : "") + "." + k + "(" + (args.length ? "expected" : "") + ")\n\n" + (args.length ? "Expected: " + (x.not_ ? "not " : "") + show(r[1]) + "\n" : "") + "Received: " + show(r.length > 2 ? r[2] : v) + "\n");
-};
-const install = k => N.define(Expect.prototype, k, { configurable: true, writable: true, value(...args) {
-  result.expects++;
-  if (asserts) asserts.n++;
-  if (!this.mode_) return judge(this, k, this.v_, args);
-  const p = typeof this.v_ === "function" ? this.v_() : this.v_, yes = this.mode_ === "resolves";
-  return Promise.resolve(p).then(v => { if (!yes) throw new Failure("expect(received).rejects." + k + "()\n\nExpected promise that rejects\nReceived promise that resolved: " + show(v) + "\n"); return judge(this, k, v, args); }, e => { if (yes) throw new Failure("expect(received).resolves." + k + "()\n\nExpected promise that resolves\nReceived promise that rejected: " + show(e) + "\n"); return judge(this, k, k === "toThrow" || k === "toThrowError" ? () => { throw e; } : e, args); });
-} });
-for (const k of Object.keys(matchers)) install(k);
-const expect = (v, m) => new Expect(v, m);
-Object.assign(expect, asymmetric(false), {
-  not: asymmetric(true), assertions(n) { asserts = { want: n, n: 0 }; }, hasAssertions() { asserts = { want: -1, n: 0 }; }, unreachable(m) { throw new Failure(m ? String(m) : "reached unreachable code"); }, addSnapshotSerializer() {},
-  extend(o) { for (const k of Object.keys(o)) { matchers[k] = (a, ...args) => { let r = o[k].call({ equals, utils: { stringify: show, printReceived: show, printExpected: show, matcherHint: x => x }, isNot: false }, a, ...args); if (r && typeof r.then === "function") r = N.wait(r); return [r.pass, r.message]; }; install(k); expect[k] = (...args) => asym(v => o[k].call({ equals }, v, ...args).pass, k); } },
+// ---- hooks
+const hookOf = (tag) => N.named(tag, function (fn, opt) {
+  if (T.preloading && !F) { if (typeof fn !== "function") throw new TypeError(tag + "() expects a function as the first argument"); preload[tag].push({ kind: tag, fn, parent: null, timeout: typeof opt === "number" ? opt : opt?.timeout ?? T.opt.timeout, done: fn.length > 0, pre: true }); return; }
+  if (!F || F.phase === "done") throw new Error("Cannot call " + tag + "() after the test run has completed");
+  if (typeof fn !== "function") throw new TypeError(tag + "() expects a function as the first argument");
+  if (opt !== undefined && typeof opt !== "number" && (typeof opt !== "object" || opt === null)) throw new TypeError(tag + "() expects a number or object as the second argument");
+  const e = { kind: tag, fn, parent: F.active, timeout: typeof opt === "number" ? opt : opt?.timeout ?? T.opt.timeout, done: fn.length > 0 };
+  if (F.phase === "execution") {
+    const s = T.cur;
+    if (tag === "beforeAll" || tag === "beforeEach") throw new Error("Cannot call " + tag + "() inside a test. Call it inside describe() instead.");
+    if (!s) throw new Error("Cannot call " + tag + "() here. It cannot be called inside a concurrent test. Call it inside describe() instead.");
+    if (tag === "afterAll") { e.parent = s.scope; (s.scope.late ??= []).push(e); return; }
+    s.extra.push(e);
+    return;
+  }
+  F.active.hooks[tag].push(e);
+});
+const deferOf = (tag, key) => N.named(tag, function (fn, opt) {
+  if (T.preloading && !F) throw new Error("Cannot call " + tag + "() in preload. It can only be called inside a test.");
+  if (!F || F.phase === "done") throw new Error("Cannot call " + tag + "() after the test run has completed");
+  if (F.phase !== "execution") throw new Error("Cannot call " + tag + "() here. It can only be called inside a test.");
+  const s = T.cur;
+  if (!s) throw new Error("Cannot call " + tag + "() here. It cannot be called inside a concurrent test. Use test.serial or remove test.concurrent.");
+  if (typeof fn !== "function") throw new TypeError(tag + "() expects a function as the first argument");
+  s.deferred.push({ when: key, e: { kind: tag, fn, parent: s.scope, timeout: typeof opt === "number" ? opt : opt?.timeout ?? T.opt.timeout, done: false, vitest: true } });
 });
 
-// ---- mocks
-const spies = [];
-const mock = impl => {
-  let once = [];
-  const st = { calls: [], results: [], instances: [], contexts: [], invocationCallOrder: [], get lastCall() { return st.calls.at(-1); } };
-  const f = function (...a) {
-    st.calls.push(a); st.instances.push(this); st.contexts.push(this); st.invocationCallOrder.push(++total);
-    const g = once.length ? once.shift() : impl;
-    try { const v = g ? new.target ? new g(...a) : g.apply(this, a) : undefined; st.results.push({ type: "return", value: v }); return v; } catch (e) { st.results.push({ type: "throw", value: e }); throw e; }
-  };
-  const first = impl;
-  f.mock = st;
-  return Object.assign(f, { mockImplementation(g) { impl = g; return f; }, mockImplementationOnce(g) { once.push(g); return f; }, mockReturnValue(v) { impl = () => v; return f; }, mockReturnValueOnce(v) { once.push(() => v); return f; }, mockResolvedValue(v) { impl = async () => v; return f; }, mockResolvedValueOnce(v) { once.push(async () => v); return f; }, mockRejectedValue(e) { impl = async () => { throw e; }; return f; }, mockRejectedValueOnce(e) { once.push(async () => { throw e; }); return f; }, mockReturnThis() { impl = function () { return this; }; return f; }, mockClear() { st.calls = []; st.results = []; st.instances = []; st.contexts = []; st.invocationCallOrder = []; return f; }, mockReset() { f.mockClear(); once = []; impl = undefined; return f; }, mockRestore() { f.mockReset(); impl = first; }, getMockImplementation: () => impl, mockName(n) { f.n_ = n; return f; }, getMockName: () => f.n_ ?? "mock" });
-};
-const spyOn = (o, k) => { const was = o[k], own = Object.hasOwn(o, k), f = mock(was); f.mockRestore = () => { if (own) o[k] = was; else delete o[k]; }; spies.push(f); o[k] = f; return f; };
-mock.restore = () => { for (const s of spies) s.mockRestore(); spies.length = 0; };
-mock.clearAllMocks = () => { for (const s of spies) s.mockClear(); };
-mock.module = () => { throw new Error("mock.module is not in cxbun yet"); };
-
-// ---- running
-const dim = s => s;
-const run1 = async (f, ms, self) => {
-  if (!f) return;
-  let r;
-  if (f.length > 0 && self !== "hookless") r = new Promise((ok, bad) => { const d = e => e ? bad(e) : ok(); const q = N.within(f, ms, d); if (q && typeof q.then === "function") q.then(undefined, bad); });
-  else r = N.within(f, ms);
-  if (r && typeof r.then === "function") { let t; try { await Promise.race([r, new Promise((_, bad) => { t = setTimeout(() => bad(new Failure("timed out after " + ms + "ms")), ms); })]); } finally { clearTimeout(t); N.within(); } }
-  N.within();
-};
-const mode = t => { for (let q = t; q; q = q.up) if (q.mode === "skip" || q.mode === "todo") return q.mode; return t.mode; };
-const isOnly = t => { for (let q = t; q; q = q.up) if (q.mode === "only") return true; return false; };
-const hasOnly = g => g.test ? isOnly(g) : isOnly(g) || g.kids.some(hasOnly);
-const filter = N.testFilter ? new RegExp(N.testFilter) : null;
-const chosen = t => !filter || filter.test(name(t));
-const active = g => g.test ? chosen(g) && mode(g) !== "skip" && mode(g) !== "todo" && (!result.only || isOnly(g)) : g.kids.some(active);
-let defaultTimeout = Number(N.testLimit) || 5000;
-let left = 0;    // tests whose names the option -t does not take
-const runTest = async t => {
-  const m = mode(t), label = (() => { const p = []; for (let q = t; q && q !== root; q = q.up) p.unshift(q.name); return p.join(" > "); })();
-  if (!chosen(t)) { left++; return; }
-  if (m === "skip" || m === "todo" || (result.only && !isOnly(t))) { if (m === "todo") result.todo++; else result.skip++; N.write(2, (m === "todo" ? "(todo) " : "(skip) ") + label + "\n"); return; }
-  const chain = [];
-  for (let q = t.up; q; q = q.up) chain.unshift(q);
-  let err, bad = false;
-  now = t;
-  asserts = null;
-  const ms = t.opt?.timeout || defaultTimeout, tries = 1 + (t.opt?.retry ?? 0);
-  for (let k = 0; k < tries; k++) {
-    bad = false;
-    try { for (const g of chain) for (const f of g.beforeEach) await run1(f, ms); await run1(t.f, ms); if (asserts && (asserts.want < 0 ? asserts.n === 0 : asserts.n !== asserts.want)) throw new Failure("expected " + (asserts.want < 0 ? "at least 1" : asserts.want) + " assertion" + (asserts.want === 1 ? "" : "s") + ", but test ended with " + asserts.n); } catch (e) { err = e; bad = true; }
-    try { for (const g of [...chain].reverse()) for (const f of g.afterEach) await run1(f, ms); while (finished.length) await finished.pop()(); } catch (e) { if (!bad) { err = e; bad = true; } }
-    if (!bad) break;
+// ---- collection: the callback of a describe runs after the one that holds it, a child before the next sibling
+const isThenable = v => v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function";
+const collect = async () => {
+  for (;;) {
+    for (let i = F.waiting.length - 1; i >= 0; i--) if (!F.waiting[i].scope.failed) F.queue.push(F.waiting[i]);
+    F.waiting.length = 0;
+    let q;
+    do q = F.queue.pop(); while (q && q.from.failed);
+    if (!q) break;
+    F.active = q.scope;
+    F.collecting = q;
+    try {
+      const r = q.fn.apply(undefined, q.args ?? []);
+      if (isThenable(r)) await r;
+    } catch (e) {
+      q.scope.failed = true;
+      T.unhandled(e, true);
+    }
+    F.collecting = null;
+    F.active = q.from;
   }
-  if (m === "failing") { bad = !bad; if (bad) err = new Failure("this test is marked as failing but it passed"); }
-  if (bad) { result.fail++; N.write(2, N.inspect(err, { raw: true }) + "\n(fail) " + label + "\n"); } else { result.pass++; N.write(2, "(pass) " + label + "\n"); }
-  now = null;
 };
-const runGroup = async g => {
-  const go = active(g);
-  let bad = null;
-  if (go) for (const f of g.before) try { await run1(f, defaultTimeout * 2); } catch (e) { bad = e; N.write(2, N.inspect(e, { raw: true }) + "\n(fail) " + (g.name || "beforeAll") + " (beforeAll)\n"); }
-  for (const k of g.kids) { if (bad) { const fail = q => { if (q.test) { if (chosen(q)) result.fail++; else left++; } else q.kids.forEach(fail); }; fail(k); } else if (k.test) await runTest(k); else await runGroup(k); }
-  if (go) for (const f of g.after) try { await run1(f, defaultTimeout * 2); } catch (e) { result.fail++; N.write(2, N.inspect(e, { raw: true }) + "\n(fail) (afterAll)\n"); }
+
+// ---- the order: groups of sequences
+const newSeq = (chain, at, e, scope) => ({ chain, at, entry: e, scope, result: "pending", attempt: 0, expects: 0, assertions: null, deferred: [], extra: [], pending: 0, name: e ? fullName(e.name ?? "", scope, " ") : "", file: F.path, start: 0, snaps: null, retry: e ? e.retry : 0, repeats: e ? e.repeats : 0, run: 0, done: false, ctx: undefined });
+const order = () => {
+  const groups = [];
+  let wasConcurrent = false;
+  const all = (hooks, scope) => { const a = groups.length; for (const h of hooks) { groups.push({ seqs: [newSeq([h], -1, null, scope)], skipTo: groups.length + 1 }); wasConcurrent = false; } return [a, groups.length]; };
+  const skipTo = r => { if (r[0] === r[1]) return; for (let i = r[0]; i < r[1]; i++) groups[i].skipTo = groups.length; };
+  const walk = (scope, open) => {
+    if (scope.failed) return;
+    const use = scope.has;
+    const before = use ? all([...(scope.parent ? [] : preloadOnce("beforeAll")), ...scope.hooks.beforeAll], scope) : [0, 0];
+    let kids = scope.entries;
+    if (T.opt.randomize) { kids = kids.slice(); T.shuffle(kids); }
+    open.push(scope);
+    for (const k of kids) {
+      if (scope.only === 2 && k.only === 0) continue;
+      if (k.scope) { walk(k, open); continue; }
+      const chain = [];
+      let at = 0;
+      if (k.fn) {
+        const up = open.slice().reverse();
+        for (const p of [...up.map(s => s.hooks), preload]) for (let i = p.beforeEach.length - 1; i >= 0; i--) chain.unshift(p.beforeEach[i]);
+        at = chain.length;
+        chain.push(k);
+        for (const p of [...up.map(s => s.hooks), preload]) for (const h of p.afterEach) chain.push(h);
+      } else chain.push(k);
+      const s = newSeq(chain, at, k, scope);
+      const last = groups[groups.length - 1];
+      if (k.concurrent && wasConcurrent && last) last.seqs.push(s);
+      else groups.push({ seqs: [s], skipTo: groups.length + 1 });
+      wasConcurrent = !!k.concurrent;
+    }
+    open.pop();
+    skipTo(before);
+    if (use) { const after = all(scope.hooks.afterAll, scope); skipTo(after); groups[groups.length - 1] && (scope.lastGroup = groups.length); scope.afterAt = groups.length; }
+  };
+  walk(F.root, []);
+  return groups;
 };
-snapCount = new Map();
-N.runTests = async () => {
-  await runGroup(root);
-  const r = result, n = r.pass + r.fail + r.skip + r.todo;
-  if (filter && !n) { N.write(2, "error: regex " + JSON.stringify(N.testFilter) + " matched 0 tests. Searched 1 file (skipping " + left + " test" + (left === 1 ? "" : "s") + ")\n"); return 1; }
-  N.write(2, "\n " + r.pass + " pass\n" + (r.skip ? " " + r.skip + " skip\n" : left ? " " + left + " filtered out\n" : "") + (r.todo ? " " + r.todo + " todo\n" : "") + " " + r.fail + " fail\n" + (r.expects ? " " + r.expects + " expect() calls\n" : "") + "Ran " + n + " test" + (n === 1 ? "" : "s") + " across 1 file.\n");
-  return r.fail ? 1 : 0;
+let preloadRan = false;
+const preloadOnce = k => { if (k !== "beforeAll" || preloadRan) return []; preloadRan = true; return preload.beforeAll; };
+
+// ---- execution
+const isFail = r => r.startsWith("fail");
+const label = s => { const e = s.entry, n = e ? e.name ?? "(unnamed)" : "(unnamed)"; let o = ""; const p = []; for (let q = s.scope; q && q.parent; q = q.parent) if (q.name !== "") p.unshift(q.name); for (const x of p) o += T.colors ? " \x1b[0m" + x + "\x1b[2m >" : " " + x + " >"; return o + (T.colors ? "\x1b[0m\x1b[1m " + n + "\x1b[0m" : " " + n); };
+const status = { pass: ["(pass)", "<r><green>\u2713<r>"], fail: ["(fail)", "<r><red>\u2717<r>"], skip: ["(skip)", "<r><yellow>\u00bb<r>"], todo: ["(todo)", "<r><magenta>\u270e<r>"] };
+const report = (s, ms) => {
+  const r = s.result, e = s.entry, sum = T.sum;
+  const basic = r === "pass" ? "pass" : r === "skip" ? "skip" : r === "todo" ? "todo" : r === "label" ? "label" : "fail";
+  if (basic === "label") { sum.label++; return; }
+  sum[basic]++;
+  for (const f of T.atTestEnd) f(s, basic, ms);
+  if (T.junit) T.junit.add(s, basic, ms);
+  const o = T.opt;
+  let line = "";
+  if (o.dots && basic !== "fail") { T.flushOut(); raw(pretty(basic === "pass" ? "<r><green>.<r>" : basic === "skip" ? "<r><yellow>.<d>" : "<r><magenta>.<r>")); T.lastDot = true; return; }
+  if (basic !== "fail" && (o.onlyFailures || o.agent)) return;
+  if (r === "fail-assertions") printRaw("AssertionError: expected " + pretty("<green>") + s.assertions + " assertion" + (s.assertions === 1 ? "" : "s") + pretty("<r>") + ", but test ended with " + pretty("<red>") + s.expects + " assertion" + (s.expects === 1 ? "" : "s") + pretty("<r>") + "\n");
+  else if (r === "fail-has-assertions") printRaw("AssertionError: received " + pretty("<red>0 assertions<r>") + ", but expected " + pretty("<green>at least one assertion<r>") + " to be called\n");
+  else if (r.startsWith("fail-timeout") && env().GITHUB_ACTIONS && !o.agent) printRaw("::error title=error: Test \"" + (e?.name ?? "(unnamed)") + "\" timed out after " + (e?.timeout) + "ms::\n");
+  line = pretty(status[basic][T.colors ? 1 : 0]) + label(s);
+  if (s.attempt > 1 && basic !== "skip" && basic !== "todo") line += pretty(" <d>(attempt " + s.attempt + ")<r>");
+  if (s.run > 1) line += pretty(" <d>(run " + s.run + ")<r>");
+  if (basic === "pass" || basic === "fail") line += elapsed(ms);
+  line += "\n";
+  const t = (e ?? s.chain[0]).timeout;
+  if (r === "fail-failing-passed") line += pretty("  <d>^<r> <red>this test is marked as failing but it passed.<r> <d>Remove `.failing` if tested behavior now works<r>\n");
+  else if (r === "fail-todo-passed") line += pretty("  <d>^<r> <red>this test is marked as todo but passes.<r> <d>Remove `.todo` if tested behavior now works<r>\n");
+  else if (r === "fail-timeout") line += pretty("  <d>^<r> <red>this test timed out after " + t + "ms.<r>\n");
+  else if (r === "fail-hook-timeout") line += pretty("  <d>^<r> <red>a beforeEach/afterEach hook timed out for this test.<r>\n");
+  else if (r === "fail-timeout-done") line += pretty("  <d>^<r> <red>this test timed out after " + t + "ms, before its done callback was called.<r> <d>If a done callback was not intended, remove the last parameter from the test callback function<r>\n");
+  else if (r === "fail-hook-timeout-done") line += pretty("  <d>^<r> <red>a beforeEach/afterEach hook timed out before its done callback was called.<r> <d>If a done callback was not intended, remove the last parameter from the hook callback function<r>\n");
+  T.flushOut();
+  if (T.lastDot) { raw("\n"); T.lastDot = false; }
+  raw(line);
+  if (basic !== "pass") T.repeat[basic].push(line);
+  if (basic === "fail" && o.bail && sum.fail >= o.bail) { T.bailed(); }
 };
-const jest = { fn: mock, spyOn, restoreAllMocks: mock.restore, clearAllMocks: mock.clearAllMocks, setTimeout(ms) { defaultTimeout = ms; }, useFakeTimers() { throw new Error("fake timers are not in cxbun yet"); }, useRealTimers() {} };
-const exports = { test, it: test, describe, expect, mock, spyOn, jest, vi: jest, beforeAll: hook("before"), afterAll: hook("after"), beforeEach: hook("beforeEach"), afterEach: hook("afterEach"), onTestFinished(f) { finished.push(f); }, setDefaultTimeout(ms) { defaultTimeout = ms; }, xit: test.skip, xtest: test.skip, xdescribe: describe.skip, expectTypeOf: () => new Proxy(() => {}, {}) };
-for (const k of ["test", "it", "describe", "expect", "beforeAll", "afterAll", "beforeEach", "afterEach", "jest", "xit", "xtest", "xdescribe"]) N.define(G, k, { value: exports[k], writable: true, configurable: true });
+const printRaw = s => { T.flushOut(); if (T.lastDot) { raw("\n"); T.lastDot = false; } raw(s); };
+T.bailed = () => { T.flushOut(); err("\nBailed out after " + T.sum.fail + " failure" + (T.sum.fail === 1 ? "" : "s") + "<r>\n"); for (const f of T.atRunEnd) try { f(); } catch {} N.exit(1); };
+
+// one callback of a sequence: "ok", "fail" or "timeout"
+const runEntry = (s, e, single) => new Promise(resolve => {
+  let over = false, timer, returned = false, doneCalled = false, doneError, settled = false;
+  const end = (how, x) => {
+    if (over) return;
+    over = true;
+    if (timer !== undefined) T.real.clearTimeout(timer);
+    if (single) N.within();
+    s.fail = null;
+    if (how === "fail" && e.kind === "test" && s.entry === e && (e.mode === "failing" || e.mode === "todo")) { s.threw = true; resolve("threw"); return; }
+    if (how === "fail") printError(x);
+    resolve(how);
+  };
+  s.fail = x => end("fail", x);
+  const ms = e.timeout;
+  if (ms > 0 && ms < 2 ** 31) timer = T.real.setTimeout(() => end("timeout"), ms);
+  const finish = () => { if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
+  const args = e.args ? e.args.slice() : [];
+  if (e.kind === "test" && e.whole) args.length = 0, args.push(e.args[0]);
+  if (e.done) args.push(function done(x) {
+    if (doneCalled) return;
+    doneCalled = true;
+    if (arguments.length > 0 && x !== undefined && x !== null) doneError = { e: x };
+    if (returned && settled) finish();
+  });
+  else if (e.kind === "test" && !e.args || e.vitest) args.push(context(s));
+  const was = T.cur;
+  T.cur = s;
+  let r;
+  try {
+    r = single && ms > 0 ? N.within(e.fn, ms + 50, ...args) : e.fn.apply(undefined, args);
+  } catch (x) {
+    if (!single) T.cur = was;
+    end("fail", x);
+    return;
+  }
+  if (!single) T.cur = was;
+  returned = true;
+  if (isThenable(r)) {
+    r.then(v => { settled = true; if (e.kind === "beforeEach" && typeof v === "function") s.deferred.push({ when: 0, e: { kind: "afterEach", fn: v, parent: e.parent, timeout: e.timeout, done: false, vitest: true } }); if (!e.done || doneCalled) finish(); }, x => end("fail", x));
+  } else {
+    settled = true;
+    if ((e.kind === "beforeEach" || e.kind === "beforeAll") && typeof r === "function" && e.vitestHook) s.deferred.push({ when: 0, e: { kind: "afterEach", fn: r, parent: e.parent, timeout: e.timeout, done: false, vitest: true } });
+    if (!e.done || doneCalled) finish();
+  }
+});
+const context = s => s.ctx ??= T.part("mocks").context?.(s);
+const checkAssertions = s => {
+  if (s.assertions === null) return;
+  const bad = s.assertions < 0 ? s.expects === 0 : s.expects !== s.assertions;
+  if (bad && !isFail(s.result) && s.result !== "skip") s.result = s.assertions < 0 ? "fail-has-assertions" : "fail-assertions";
+  else if (!bad) s.assertions = null;
+};
+const runSeq = async (g, s, single) => {
+  const e = s.entry;
+  const t0 = N.mono();
+  if (e) {
+    if (e.label) { s.result = "label"; report(s, 0); return; }
+    if (e.mode === "skip") { s.result = "skip"; report(s, 0); return; }
+    if (e.mode === "todo" && (!T.opt.todo || !e.fn)) { s.result = "todo"; report(s, 0); return; }
+  }
+  for (;;) {
+    s.attempt++;
+    s.result = "pending"; s.expects = 0; s.assertions = null; s.deferred = []; s.extra = []; s.pending = 0; s.ctx = undefined; s.failures = undefined; s.threw = false;
+    s.start = N.mono();
+    if (e) for (const f of T.atTestStart) f(s);
+    const chain = s.chain;
+    let i = 0;
+    while (i < chain.length) {
+      const c = chain[i];
+      const how = await runEntry(s, c, single);
+      if (i === s.at && e) {
+        if (s.pending > 0 && how === "ok") await waitMatchers(s);
+        checkAssertions(s);
+      }
+      if (how === "ok") { i++; continue; }
+      if (how === "threw") { i = s.at + 1; continue; }
+      if (how === "timeout") s.result = i === s.at && e ? (c.done ? "fail-timeout-done" : "fail-timeout") : !e ? "fail-timeout" : c.done ? "fail-hook-timeout-done" : "fail-hook-timeout";
+      else if (!isFail(s.result)) s.result = "fail";
+      if (i <= s.at) i = s.at + 1; else break;
+    }
+    for (const x of s.extra) { const how = await runEntry(s, x, single); if (how !== "ok" && !isFail(s.result)) s.result = how === "timeout" ? "fail-hook-timeout" : "fail"; }
+    while (s.deferred.length) {
+      let k = -1;
+      for (let j = s.deferred.length - 1; j >= 0; j--) if (k < 0 || s.deferred[j].when < s.deferred[k].when) k = j;
+      const d = s.deferred.splice(k, 1)[0];
+      if (d.when === 3 && !isFail(s.result)) continue;
+      const how = await runEntry(s, d.e, single);
+      if (how !== "ok" && !isFail(s.result)) s.result = how === "timeout" ? "fail-hook-timeout" : "fail";
+    }
+    if (e) {
+      if (e.mode === "failing") { if (s.result === "pending") s.result = s.threw ? "pass" : "fail-failing-passed"; }
+      else if (e.mode === "todo") { if (s.result === "pending") s.result = s.threw ? "todo" : "fail-todo-passed"; else if (isFail(s.result)) s.result = "todo"; }
+    }
+    const failed = isFail(s.result);
+    if (failed && s.retry > 0) { s.retry--; continue; }
+    if (!failed && s.repeats > 0 && s.result !== "skip" && s.result !== "todo") { s.repeats--; s.run++; s.retry = e ? e.retry : 0; s.attempt = 0; continue; }
+    break;
+  }
+  if (s.run > 0) s.run++;
+  checkAssertions(s);
+  if (s.result === "pending") s.result = "pass";
+  s.done = true;
+  if (e || s.result !== "pass") report(s, N.mono() - s.start);
+  if (single) T.cur = null;
+  if (!e && isFail(s.result)) g.failed = true;
+};
+const waitMatchers = s => new Promise(ok => { s.wake = ok; });
+T.matcherDone = s => { if (--s.pending <= 0 && s.wake) { const w = s.wake; s.wake = null; w(); } };
+const runGroups = async groups => {
+  let i = 0;
+  while (i < groups.length) {
+    const g = groups[i];
+    if (g.seqs.length === 1) await runSeq(g, g.seqs[0], true);
+    else {
+      const max = Math.max(1, T.opt.maxConcurrency);
+      let next = 0;
+      const worker = async () => { while (next < g.seqs.length) { const s = g.seqs[next++]; await runSeq(g, s, false); } };
+      const w = [];
+      for (let k = 0; k < Math.min(max, g.seqs.length); k++) w.push(worker());
+      await Promise.all(w);
+      T.cur = null;
+    }
+    i = g.failed ? g.skipTo : i + 1;
+  }
+};
+
+// an error that nobody caught: it fails the test that runs, else it is told between the tests
+T.unhandled = (e, inDescribe) => {
+  T.flushOut();
+  if (T.lastDot) { raw("\n"); T.lastDot = false; }
+  err("\n<r><d>#<r> <red><b>Unhandled error<r><d> between tests<r>\n<d>-------------------------------<r>\n");
+  raw(T.showError(e));
+  err("<r><d>-------------------------------<r>\n\n");
+  T.sum.errors++;
+  if (T.junit) T.junit.unhandled(F?.path, e);
+};
+T.caught = e => {
+  if (!F) return false;
+  const s = T.cur;
+  if (F.phase === "execution" && s && s.fail) { s.fail(e); return true; }
+  if (F.phase === "execution" && !s && F.live.size) { for (const q of F.live) if (q.fail) { q.fail(e); return true; } }
+  T.unhandled(e, false);
+  return true;
+};
+{
+  const a = N.uncaught, b = N.rejected;
+  N.uncaught = e => a(e) || T.caught(e);
+  N.rejected = e => b(e) || T.caught(e);
+}
+
+// a file that has been read: collect, order, run
+T.runFile = async () => {
+  const f = F;
+  await collect();
+  f.phase = "execution";
+  f.active = f.root;
+  const groups = f.groups = order();
+  await runGroups(groups);
+  f.phase = "done";
+  T.cur = null;
+  for (const g of T.atFileEnd) await g(f);
+};
+T.preloadAfterAll = async () => { for (const h of preload.afterAll) { const s = newSeqFree(h); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
+const newSeqFree = h => ({ chain: [h], at: -1, entry: null, scope: null, result: "pending", attempt: 1, expects: 0, assertions: null, deferred: [], extra: [], pending: 0, name: "", file: "", start: N.mono(), run: 0 });
+
+// ---- the module
+const lazy = (o, names, part, key) => { for (const k of names) Object.defineProperty(o, k, { get() { const p = T.part(part); const v = (key ? p[key] : p)[k]; return v; }, set(v) { N.define(o, k, { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: true }); return o; };
+const expect = function expect(v, m) { return T.part("expect").make(arguments.length, v, m); };
+T.expect = expect;
+for (const k of ["extend", "any", "anything", "arrayContaining", "objectContaining", "stringContaining", "stringMatching", "closeTo", "arrayOf", "not", "resolvesTo", "rejectsTo", "assertions", "hasAssertions", "unreachable", "addSnapshotSerializer", "getState", "setState", "addEqualityTesters", "soft", "poll", "element"]) Object.defineProperty(expect, k, { get() { T.part("expect"); return Object.getOwnPropertyDescriptor(expect, k).get ? undefined : expect[k]; }, configurable: true, enumerable: false });
+const mockNames = ["module", "restore", "clearAllMocks", "resetAllMocks", "restoreAllMocks"];
+const mock = function mock(impl) { return T.part("mocks").mock.apply(this, arguments); };
+T.mock = mock;
+for (const k of mockNames) Object.defineProperty(mock, k, { get() { return T.part("mocks").mock[k]; }, configurable: true, enumerable: false });
+const spyOn = function spyOn(o, k, a) { return T.part("mocks").spyOn.apply(this, arguments); };
+const viNames = ["fn", "spyOn", "mock", "unmock", "doMock", "doUnmock", "module", "restoreAllMocks", "clearAllMocks", "resetAllMocks", "resetModules", "isMockFunction", "mocked", "requireActual", "importActual", "importMock", "hoisted", "stubEnv", "unstubAllEnvs", "stubGlobal", "unstubAllGlobals", "waitFor", "waitUntil", "setConfig", "resetConfig", "dynamicImportSettled",
+  "useFakeTimers", "useRealTimers", "isFakeTimers", "setSystemTime", "getRealSystemTime", "getMockedSystemTime", "advanceTimersByTime", "advanceTimersByTimeAsync", "advanceTimersToNextTimer", "advanceTimersToNextTimerAsync", "advanceTimersToNextFrame", "runAllTimers", "runAllTimersAsync", "runOnlyPendingTimers", "runOnlyPendingTimersAsync", "runAllTicks", "clearAllTimers", "getTimerCount", "now", "setTimerTickMode"];
+const jest = lazy({}, [...viNames, "setTimeout", "retryTimes", "getSeed", "isEnvironmentTornDown", "setMock", "createMockFromModule", "replaceProperty", "restoreMocks"], "mocks", "jest");
+const vi = lazy({}, [...viNames, "setConfig"], "mocks", "vi");
+const exports = {
+  test, it: test, describe, expect, mock, spyOn, jest, vi,
+  beforeAll: hookOf("beforeAll"), afterAll: hookOf("afterAll"), beforeEach: hookOf("beforeEach"), afterEach: hookOf("afterEach"),
+  onTestFinished: deferOf("onTestFinished", 2), onTestFailed: deferOf("onTestFailed", 3),
+  setDefaultTimeout(ms) { T.opt.timeout = ms; },
+  xit: test.skip, xtest: test.skip, xdescribe: describe.skip,
+  expectTypeOf: function expectTypeOf(v) { return T.part("expect").expectTypeOf.apply(this, arguments); },
+  assertType: function assertType() {},
+};
+T.exports = exports;
+T.globals = () => { for (const k of ["test", "it", "describe", "expect", "beforeAll", "afterAll", "beforeEach", "afterEach", "jest", "xit", "xtest", "xdescribe", "vi", "mock", "spyOn", "onTestFinished", "onTestFailed", "setDefaultTimeout", "expectTypeOf"]) N.define(G, k, { value: exports[k], writable: true, configurable: true }); };
+if (N.testing) T.globals();
 return exports;
