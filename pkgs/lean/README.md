@@ -37,6 +37,8 @@ library written for Lean can be used as it is, without rewriting its proofs.
 | `fixtures/shapes.lean.txt` | the Lean source of the nested types in those cases |
 | `fixtures/let-cases.txt` | 10 cases for names bound by `let` and for `eagerReduce`: one accepted (a value that is never computed, a name replaced by its value, a type that mentions the name, arithmetic computed on request), three refused that differ from it in one number; then the scope of such a name: one accepted, five refused, among them proofs of `2 = 1` that repeat a comparison from an earlier declaration or from the `let` beside it |
 | `fixtures/lets.lean.txt`, `fixtures/let-scope.lean.txt` | the Lean source of those cases |
+| `fixtures/unfold-cases.txt` | 8 cases for unfolding a definition with universe parameters that is applied to arguments: the valid forms in one accepted case, seven false statements refused; three of those are each accepted by one wrong form of the unfolding pass (levels left out, arguments in the opposite order, arguments past the binders dropped) |
+| `fixtures/unfold.lean.txt` | the Lean source of those cases |
 | `fixtures/arena-verdicts.txt` | verdicts on a public collection of test files, see below; a record, no check reads it |
 
 ## Use
