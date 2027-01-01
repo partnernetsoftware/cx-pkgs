@@ -8,10 +8,10 @@ const str = p => {
   if (p instanceof URL) return N.builtin("url").fileURLToPath(p);
   throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or TypedArray");
 };
-const coded = (E, code, m) => { const e = new E(m); e.code = code; return e; };
+const coded = N.coded;
 const fail = (rc, call, p, to) => { throw N.sysError(rc, call, p, to); };
 const ok = (rc, call, p, to) => { if (typeof rc === "number" && rc < 0) fail(rc, call, p, to); return rc; };
-const fdOf = fd => { if (typeof fd !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"fd\" argument must be of type number. Received " + N.received(fd)); return fd; };
+const fdOf = fd => { if (typeof fd !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"fd\" argument must be of type number. Received " + N.received(fd)); if (!Number.isInteger(fd)) throw N.codeError("ERR_OUT_OF_RANGE", "fd", "an integer", fd); if (fd < 0 || fd > 2147483647) throw N.codeError("ERR_OUT_OF_RANGE", "fd", ">= 0 && <= 2147483647", fd); return fd; };
 const encOf = o => { const e = typeof o === "string" ? o : o?.encoding; if (e != null && e !== "buffer" && !Buffer.isEncoding(e)) throw coded(TE, "ERR_INVALID_ARG_VALUE", "encoding '" + e + "' is an invalid encoding"); return e; };
 const mode = (m, d) => m === undefined || m === null ? d : typeof m === "string" ? parseInt(m, 8) : m;
 const names = ["O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND"], bits = process.platform === "linux" ? [0, 1, 2, 64, 128, 512, 1024] : process.platform === "darwin" ? [0, 1, 2, 512, 2048, 1024, 8] : [0, 1, 2, 256, 1024, 512, 8];
@@ -53,6 +53,7 @@ const fs = {
     return ok(Y.write(fd, b, at, n, pos == null ? -1 : pos), "write");
   },
   readFileSync(p, o) {
+    if (typeof p === "number") fdOf(p);
     const e = encOf(o);
     if (typeof p === "number") return text(all(p, 0), e);
     if (typeof p !== "string" && N.viewInfo(p, 0) === undefined && !(p instanceof URL)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or a file descriptor");
@@ -62,7 +63,7 @@ const fs = {
   },
   writeFileSync(p, v, o, d = "w") {
     const e = encOf(o), b = bytes(v, e ?? "utf8");
-    if (typeof p === "number") { writeAll(p, b, "write"); return; }
+    if (typeof p === "number") { writeAll(fdOf(p), b, "write"); return; }
     p = str(p);
     const fd = ok(Y.open(p, flags(o?.flag, FLAGS[d]), mode(o?.mode, 0o666)), "open", p);
     try { writeAll(fd, b, "write", p); } finally { Y.close(fd); }
@@ -105,7 +106,7 @@ const fs = {
     a = str(a); b = str(b);
     if (o?.filter && !o.filter(a, b)) return;
     const s = Y.stat(a, !!o?.dereference);
-    ok(s, "cp", a, b);
+    ok(s, "lstat", a);
     const t = s[2] & 61440;
     if (t === 16384) { if (!o?.recursive) throw coded(Error, "ERR_FS_EISDIR", "Recursive option not enabled, cannot copy a directory: cp returned EISDIR (" + a + " is a directory (not copied)) " + a); fs.mkdirSync(b, { recursive: true }); for (const k of Y.readdir(a)) fs.cpSync(path.join(a, k), path.join(b, k), o); return; }
     if (o?.force === false && fs.existsSync(b)) { if (o.errorOnExist) throw coded(Error, "ERR_FS_CP_EEXIST", "Target already exists: cp returned EEXIST (" + b + " already exists) " + b); return; }

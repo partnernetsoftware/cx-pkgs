@@ -1,7 +1,7 @@
 // The native handles of node:zlib and Bun.gzipSync and its relatives, over bun/jszip.cx. The rules and the messages
 // follow src/runtime/node/node_zlib_binding.rs and zlib/NativeZlib.rs.
 const Z = N.zip, U = undefined, TE = TypeError, E = (...a) => N.codeError(...a), later = G.setImmediate;
-const coded = (C, code, m) => { const e = new C(m); e.code = code; return e; };
+const coded = N.coded;
 const int = (v, name) => { N.natives["node_validators.bind.ts:validateInteger"](v, name, -2147483648, 2147483647); return v; };
 const view = v => v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v);
 const CODES = { "-2": "Z_STREAM_ERROR", "-3": "Z_DATA_ERROR", "-4": "Z_MEM_ERROR", "-5": "Z_BUF_ERROR", 2: "Z_NEED_DICT" };

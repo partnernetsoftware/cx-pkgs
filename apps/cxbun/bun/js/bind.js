@@ -1,7 +1,7 @@
 // The functions that src/js takes from Bun's native code, by "file:name". The rules and the messages follow
 // src/runtime/node: util/parse_args.rs, util/validators.rs, assert/myers_diff.rs, node_assert.rs.
 const Y = N.sys, O = Object, TE = TypeError, cls = N.cls, E = N.codeError, object = v => typeof v === "object" ? v !== null : typeof v === "function";
-const coded = (C, code, m) => { const e = new C(m); e.code = code; return e; };
+const coded = N.coded;
 const out = {}, file = (name, all) => { for (const k of O.keys(all)) out[name + ":" + k] = all[k]; };
 
 // ---- validators

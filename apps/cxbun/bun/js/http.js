@@ -8,7 +8,7 @@ const kBegin = 0, kHeaders = 1, kHead = 2, kBody = 3, kComplete = 4;
 const Buffer = N.builtin("buffer").Buffer, none = new Uint8Array(0);
 const bytes = v => new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
 const copy = (v, a, b) => Buffer.from(v.slice(a, b).buffer);
-const coded = (C, code, m) => { const e = new C(m); e.code = code; return e; };
+const coded = N.coded;
 const expired = () => {};
 const uninitialized = () => coded(Error, "ERR_INVALID_STATE", "HTTPParser is not initialized");
 const errorOf = (k, n) => { const e = new Error("Parse Error"), [code, reason] = H.error(k); e.bytesParsed = n; e.code = code; e.reason = reason; return e; };

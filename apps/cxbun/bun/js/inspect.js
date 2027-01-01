@@ -113,6 +113,7 @@ function inspect(v, opt, old) {
     seen.add(v);
     try {
       if (c === 1 || c === 16) return array(v, c);
+      if (c === 3 && v instanceof DOMException) { const o = Object.create(DOMException.prototype), all = { code: v.code, name: v.name, message: v.message, ...DOMException, toString: Error.prototype.toString }; for (const k in all) N.define(o, k, { value: all[k], enumerable: true }); return go(o, top); }
       if (c === 3) return error(v);
       if (c === 9 || c === 10) return map(v, c);
       if (c === 11) { const s = N.promiseState(v); w("Promise { "); if (s[0] === 0) w("<pending>"); else w(s[0] === 2 ? "<rejected>" : "<resolved>"); w(" }"); return; }
@@ -165,9 +166,10 @@ function inspect(v, opt, old) {
   };
   const error = e => {
     w(frame(e) + errorHead(e));
-    const pad = "  ".repeat(ind);
-    const ks = Object.keys(e).filter(k => k !== "stack" && k !== "message" && k !== "name");
-    ks.forEach((k, i) => { w("\n" + pad + " " + k + ": "); go(e[k]); w(i === ks.length - 1 ? "\n" : ","); });
+    const text = typeof e.code === "string", ks = Object.keys(e).filter(k => k !== "stack" && k !== "message" && k !== "name" && !(text && k === "code"));
+    if (text) ks.push("code");
+    const wide = Math.max(...ks.map(k => k.length));
+    ks.forEach((k, i) => { w("\n " + k.padStart(wide) + ": "); go(e[k]); w(i === ks.length - 1 ? "\n" : ","); });
     const st = typeof e.stack === "string" ? e.stack : "", at = st.indexOf("\n    at ");
     if (at >= 0) w("\n" + st.slice(at + 1).split("\n").map(l => "      " + l.trim()).join("\n"));
     if (e.cause !== undefined) { w("\n\n"); go(e.cause); }

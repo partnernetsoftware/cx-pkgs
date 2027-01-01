@@ -5,15 +5,15 @@ const O = Object, TE = TypeError, U = undefined, B = G.Buffer, H = N.hash, E = (
 const { CryptoKey, slot, ME, hkdfRaw } = N.cryptoParts, A = N.asymParts(), K = N.keys, { P, CURVES } = K, { coded } = K;
 const NS = "NotSupportedError", OP = "OperationError", DATA = "DataError", SYN = "SyntaxError", ACC = "InvalidAccessError";
 // what goes wrong inside: a name, and a text or none; who calls knows the text for none
-class Fail { constructor(name, text) { this.name = name; this.text = text; } }
+class Fail { constructor(name, text, cause) { this.name = name; this.text = text; this.cause = cause; } }
 const fail = (name, text = "") => { throw new Fail(name, text); };
 const LATER = { [NS]: "The algorithm is not supported", [ACC]: "The requested operation is not valid for the provided key", [DATA]: "Data provided to an operation does not meet requirements", [OP]: "The operation failed for an operation-specific reason", [SYN]: "A required parameter was missing or out-of-range" };
 const ATONCE = { [NS]: "The operation is not supported.", [DATA]: "Provided data is inadequate.", [OP]: "The operation failed for an operation-specific reason.", [SYN]: "The string did not match the expected pattern.", [ACC]: "The object does not support the operation or argument." };
-const shown = (e, texts = LATER) => e instanceof Fail ? new DOMException(e.text || texts[e.name], e.name) : e;
+const shown = (e, texts = LATER) => e instanceof Fail ? new DOMException(e.text || texts[e.name], e.cause ? { name: e.name, cause: e.cause } : e.name) : e;
 
 // ---- arguments
 const plain = () => { throw new TE("Type error"); };
-const view = v => v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? N.bytesOf(v).slice() : plain();
+const view = v => v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? (v.buffer ?? v).detached ? new Uint8Array(0) : N.bytesOf(v).slice() : plain();
 const ranged = (v, max) => { const n = Number(v); if (Number.isFinite(n)) { const t = Math.trunc(n); if (t >= 0 && t <= max) return t; } if (max === 255) plain(); throw new TE("Value " + n + " is outside the range [0, " + max + "]"); };
 const member = (o, k, dict, kind, f, shownAs = k) => { const v = o[k]; if (v === U) throw coded(TE, "ERR_MISSING_OPTION", "Member " + dict + "." + shownAs + " is required and must be an instance of " + kind); return f(v); };
 const maybe = (o, k, f) => { const v = o[k]; return v === U ? U : f(v); };
@@ -184,10 +184,10 @@ const importers = {
       may(d.priv === U ? pub : priv);
       const p = b64(d.pub), s = d.priv === U ? U : b64(d.priv);
       if (p && s !== null) { k = K.rawKey(t, s ?? p, s !== U); if (k && !K.same(k.pub, p)) k = null; }
-    } else if (f === "spki") { may(pub); k = parsed(() => K.fromSpki(d), t); } else if (f === "pkcs8") {
+    } else if (f === "spki") { may(pub); k = parsedWhy(() => K.fromSpki(d), t); } else if (f === "pkcs8") {
       may(priv);
       if (d.length === { "ML-DSA-44": 2588, "ML-DSA-65": 4060, "ML-DSA-87": 4924, "ML-KEM-768": 2428, "ML-KEM-1024": 3196 }[a.id]) fail(NS, "Importing an " + a.id.slice(0, 6) + " PKCS#8 key without a seed is not supported");
-      k = parsed(() => K.fromPkcs8(d), t);
+      k = parsedWhy(() => K.fromPkcs8(d), t);
     } else if (f === "raw-public") { may(pub); k = K.rawKey(t, d, false); } else if (f === "raw-seed") { may(priv); k = K.rawKey(t, d, true); } else fail(NS, "Unable to import " + a.id + " using " + f + " format");
     if (!k) fail(DATA, "Invalid keyData");
     return key(a.id, k.priv ? "private" : "public", ext, use, k);
@@ -195,7 +195,9 @@ const importers = {
 };
 const PAIR = { "RSASSA-PKCS1-v1_5": [VERIFY, SIGN], "RSA-PSS": [VERIFY, SIGN], "RSA-OAEP": [ENCRYPT | WRAP, DECRYPT | UNWRAP], ECDSA: [VERIFY, SIGN], ECDH: [0, DERIVE], Ed25519: [VERIFY, SIGN], X25519: [0, DERIVE], ...set(DSA, [VERIFY, SIGN]), ...set(KEM, [ENCAPKEY | ENCAPBITS, DECAPKEY | DECAPBITS]) };
 const okp = (t, k) => ({ t, priv: true, k, pub: K.num(t === "ed25519" ? P.ed(k) : P.x25519(k)) });
-const parsed = (f, t) => { let k; try { k = f(); } catch { return null; } if (k.t !== t) fail(DATA, "Invalid key type"); return k; };
+// as above, with the reason that the parser had; only for the keys of lattices, as bun does
+const parsedWhy = (f, t) => { try { return parsed(f, t, true); } catch (e) { throw e instanceof Fail ? e : new Fail(DATA, "Invalid keyData", e.code === "ERR_OSSL_EVP_PRIVATE_KEY_WAS_NOT_SEED" ? e : coded(Error, "ERR_OSSL_EVP_DECODE_ERROR", "error:06000066:public key routines:OPENSSL_internal:DECODE_ERROR")); } };
+const parsed = (f, t, why) => { let k; try { k = f(); } catch (e) { if (why) throw e; return null; } if (k.t !== t) fail(DATA, "Invalid key type"); return k; };
 const rsaAlg = (id, h) => h[3] !== "-" ? U : id === "RSA-OAEP" ? "RSA-OAEP" + (h === "SHA-1" ? "" : "-" + h.slice(4)) : (id === "RSA-PSS" ? "PS" : "RS") + h.slice(4);
 const rsaJwk = j => {
   if (j.kty !== "RSA" || j.oth || j.n === U || j.e === U) return null;

@@ -2,18 +2,26 @@
 // 5915, 8017, 8410), signatures, and X.509. The arithmetic is bun/jspk.cx. Our own work; names and texts are those of Bun 1.5.0.
 N.library();
 const P = N.pk, H = N.hash, U = undefined, B = G.Buffer, O = Object, NONE = new Uint8Array(0);
-const coded = (C, code, m, more) => { const e = new C(m); e.code = code; return O.assign(e, more); };
+const coded = (C, code, m, more) => {
+  const p = more ? null : /^error:[0-9a-f]+:([^:]+):([^:]+):(\w+)$/i.exec(m);
+  if (!p && !more) return N.coded(C, code, m);
+  const e = new C(m);
+  if (p) { e.library = p[1]; e.function = p[2]; e.reason = p[3]; } else for (const k in more) e[k] = more[k];
+  e.code = code;
+  return e;
+};
 const num = b => typeof b === "number" ? null : new Uint8Array(b);
 
 // ---- DER: a node is [tag, from, at, end] in bytes
-const bad = m => { throw coded(Error, "ERR_OSSL_ASN1_DECODE_ERROR", m ?? "error:0c000000:ASN.1 encoding routines:OPENSSL_internal:DECODE_ERROR"); };
+const bad = m => { throw coded(Error, "ERR_OSSL_ASN1_DECODE_ERROR", m ?? "error:0c00006d:ASN.1 encoding routines:OPENSSL_internal:DECODE_ERROR"); };
+const few = () => { throw coded(Error, "ERR_OSSL_ASN1_NOT_ENOUGH_DATA", "error:0c0000a2:ASN.1 encoding routines:OPENSSL_internal:NOT_ENOUGH_DATA"); };
 const node = (b, from, end) => {
-  if (from + 2 > end) bad();
+  if (from + 2 > end) few();
   const tag = b[from];
   let n = b[from + 1], at = from + 2;
   if ((tag & 31) === 31 || n === 128 || n > 132) bad();
   if (n > 128) { let k = n - 128; n = 0; if (at + k > end || !b[at]) bad(); while (k--) n = n * 256 + b[at++]; if (n < 128) bad(); }
-  if (at + n > end) bad();
+  if (at + n > end) few();
   return [tag, from, at, at + n];
 };
 const root = (b, tag = 0x30) => { const r = node(b, 0, b.length); if (r[0] !== tag) bad(); return r; };
@@ -69,7 +77,7 @@ const size = a => Math.floor(H.info(a) / 1000);
 const same = (a, b) => { if (a.length !== b.length) return false; let x = 0; for (let i = 0; i < a.length; i++) x |= a[i] ^ b[i]; return x === 0; };
 
 // ---- keys: { t, priv } and n e d p q dp dq qi, or c (curve), pub and k
-const CURVES = [["prime256v1", "P-256", "1.2.840.10045.3.1.7", 32], ["secp384r1", "P-384", "1.3.132.0.34", 48], ["secp521r1", "P-521", "1.3.132.0.35", 66], ["secp256k1", "secp256k1", "1.3.132.0.10", 32]];
+const CURVES = [["prime256v1", "P-256", "1.2.840.10045.3.1.7", 32], ["secp384r1", "P-384", "1.3.132.0.34", 48], ["secp521r1", "P-521", "1.3.132.0.35", 66], ["secp256k1", "secp256k1", "1.3.132.0.10", 32], ["secp224r1", U, "1.3.132.0.33", 28]];
 const RSA = "1.2.840.113549.1.1.1", PSS = "1.2.840.113549.1.1.10", EC = "1.2.840.10045.2.1", ED = { "1.3.101.110": "x25519", "1.3.101.112": "ed25519" }, EDOID = { x25519: "1.3.101.110", ed25519: "1.3.101.112" };
 // keys of lattices: [object identifier, k of ML-KEM or 3 below the level of ML-DSA, bytes of the seed, of the public key]
 const Q = N.pq, PQ = { __proto__: null, "ml-dsa-44": ["2.16.840.1.101.3.4.3.17", 0, 32, 1312], "ml-dsa-65": ["2.16.840.1.101.3.4.3.18", 1, 32, 1952], "ml-dsa-87": ["2.16.840.1.101.3.4.3.19", 2, 32, 2592], "ml-kem-768": ["2.16.840.1.101.3.4.4.2", 3, 64, 1184], "ml-kem-1024": ["2.16.840.1.101.3.4.4.3", 4, 64, 1568] };
@@ -105,11 +113,15 @@ const pssOf = (b, n) => {      // the parameters that an RSASSA-PSS key is tied 
   return r;
 };
 const SIGHASH = { "1.3.14.3.2.26": 3, "2.16.840.1.101.3.4.2.4": 4, "2.16.840.1.101.3.4.2.1": 5, "2.16.840.1.101.3.4.2.2": 6, "2.16.840.1.101.3.4.2.3": 7 }, HASHOID = O.fromEntries(O.entries(SIGHASH).map(([a, b]) => [b, a]));
+// DSA: read and written, but BoringSSL signs nothing with it. { dsa: [p, q, g], pub: y, k: x }
+const DSA = "1.2.840.10040.4.1", dsaOf = (b, p, more) => ({ t: "dsa", dsa: kids(b, want(p, 0x30)).map(x => cut(uint(b, x))), ...more });
+const dsaPrivate = (b, r = root(b)) => { const k = kids(b, r); if (k.length < 6) bad(); const g = i => cut(uint(b, k[i])); return { t: "dsa", priv: true, dsa: [g(1), g(2), g(3)], pub: g(4), k: g(5) }; };
 const fromSpki = (b, r = root(b)) => {
   const [a, v] = kids(b, r), [o, p] = kids(b, want(a, 0x30)), id = oid(b, o), raw = bits(b, v);
   if (id === RSA) return rsaPublic(raw);
   if (id === PSS) return O.assign(rsaPublic(raw), { t: "rsa-pss", pss: pssOf(b, p) });
   if (id === EC) { const c = curveOf(oid(b, p)); return { t: "ec", priv: false, c, pub: point(c, raw) }; }
+  if (id === DSA) return dsaOf(b, p, { priv: false, pub: cut(uint(raw, node(raw, 0, raw.length))) });
   if (ED[id] || PQOID[id]) return p ? bad() : rawKey(ED[id] ?? PQOID[id], raw, false) ?? bad();
   return unknown();
 };
@@ -118,18 +130,23 @@ const fromPkcs8 = (b, r = root(b)) => {
   if (id === RSA) return rsaPrivate(raw);
   if (id === PSS) return O.assign(rsaPrivate(raw), { t: "rsa-pss", pss: pssOf(b, p) });
   if (id === EC) return ecPrivate(raw, p && p[0] === 6 ? curveOf(oid(b, p)) : U);
+  if (id === DSA) { const k = dsaOf(b, p, { priv: true, k: cut(uint(raw, node(raw, 0, raw.length))) }); k.pub = num(P.power(k.dsa[2], k.k, k.dsa[0])) ?? bad(); return k; }
   if (ED[id]) return rawKey(ED[id], body(raw, root(raw, 4)), true) ?? bad();
   if (PQOID[id]) return rawKey(PQOID[id], raw[0] === 0x80 ? body(raw, root(raw, 0x80)) : noSeed(), true) ?? bad();
   return unknown();
 };
+// CBC of triple DES (a key of 24 bytes) and of RC2 (16)
+const old8 = (n, k, iv, b, on) => { if (b.length % 8 || iv.length !== 8) return null; const c = N.ciphers, v = new Uint8Array(16); v.set(iv); return new Uint8Array(c.run(c.make(n === 24 ? 1 : 3, k, 8 * n), 1, on, v, b, 0)); };
 const open8 = (b, pass) => {     // EncryptedPrivateKeyInfo with PBES2
+  if (pass.length > 1024) throw coded(Error, "ERR_OSSL_PEM_BAD_PASSWORD_READ", "error:09000068:PEM routines:OPENSSL_internal:BAD_PASSWORD_READ");
   const [a, v] = kids(b, root(b)), [o, p] = kids(b, a);
   if (oid(b, o) !== "1.2.840.113549.1.5.13") unknown();
   const [kdf, enc] = kids(b, p), [, kp] = kids(b, kdf), l = kids(b, kp), [eo, iv] = kids(b, enc), prf = l.find(x => x[0] === 0x30);
-  const a5 = { "1.2.840.113549.2.7": 3, "1.2.840.113549.2.8": 4, "1.2.840.113549.2.9": 5, "1.2.840.113549.2.10": 6, "1.2.840.113549.2.11": 7 }[prf ? oid(b, kids(b, prf)[0]) : "1.2.840.113549.2.7"], n = { "2.16.840.1.101.3.4.1.2": 16, "2.16.840.1.101.3.4.1.22": 24, "2.16.840.1.101.3.4.1.42": 32 }[oid(b, eo)];
+  const a5 = { "1.2.840.113549.2.7": 3, "1.2.840.113549.2.8": 4, "1.2.840.113549.2.9": 5, "1.2.840.113549.2.10": 6, "1.2.840.113549.2.11": 7 }[prf ? oid(b, kids(b, prf)[0]) : "1.2.840.113549.2.7"], n = { "2.16.840.1.101.3.4.1.2": 16, "2.16.840.1.101.3.4.1.22": 24, "2.16.840.1.101.3.4.1.42": 32, "1.2.840.113549.3.7": 24, "1.2.840.113549.3.2": 16 }[oid(b, eo)], wide8 = oid(b, eo).startsWith("1.2.840.113549.3.");
   if (!a5 || !n) unknown();
-  const iter = uint(b, l[1]).reduce((x, y) => x * 256 + y, 0), k = new Uint8Array(H.pbkdf2(a5, pass, body(b, l[0]).slice(), iter, n)), d = num(P.aes(1, k, body(b, iv).slice(), body(b, v), 0)), z = d ? d[d.length - 1] : 0;
-  if (!d || !z || z > 16 || !d.subarray(d.length - z).every(x => x === z)) throw coded(Error, "ERR_OSSL_BAD_DECRYPT", "error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT", { library: "Cipher functions", function: "OPENSSL_internal", reason: "BAD_DECRYPT" });
+  if (oid(b, eo) === "1.2.840.113549.3.2" && iv[0] === 0x30) unknown();
+  const iter = uint(b, l[1]).reduce((x, y) => x * 256 + y, 0), k = new Uint8Array(H.pbkdf2(a5, pass, body(b, l[0]).slice(), iter, n)), d = wide8 ? old8(n, k, body(b, iv), body(b, v), 0) : num(P.aes(1, k, body(b, iv).slice(), body(b, v), 0)), z = d ? d[d.length - 1] : 0;
+  if (!d || !z || z > (wide8 ? 8 : 16) || !d.subarray(d.length - z).every(x => x === z)) throw coded(Error, "ERR_OSSL_BAD_DECRYPT", "error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT", { library: "Cipher functions", function: "OPENSSL_internal", reason: "BAD_DECRYPT" });
   return d.subarray(0, d.length - z);
 };
 const noPass = () => { throw coded(TypeError, "ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key"); };
@@ -137,8 +154,8 @@ const passOf = p => p === U || p === null ? null : typeof p === "string" ? new U
 // a private key from one PEM block; null for a block of another kind
 const fromBlock = ([label, b, head], pass) => {
   if (label === "ENCRYPTED PRIVATE KEY") return pass === null ? noPass() : fromPkcs8(open8(b, pass));
-  if (/ENCRYPTED/.test(head)) { if (pass === null) noPass(); throw coded(Error, "ERR_OSSL_UNSUPPORTED", "cxbun: keys in the old encrypted PEM form (DEK-Info) are not read; convert them to PKCS#8"); }
-  return label === "PRIVATE KEY" ? fromPkcs8(b) : label === "RSA PRIVATE KEY" ? rsaPrivate(b) : label === "EC PRIVATE KEY" ? ecPrivate(b) : null;
+  if (/ENCRYPTED/.test(head)) { if (pass === null) noPass(); if (pass.length > 1024) throw coded(Error, "ERR_OSSL_PEM_BAD_PASSWORD_READ", "error:09000068:PEM routines:OPENSSL_internal:BAD_PASSWORD_READ"); throw coded(Error, "ERR_OSSL_UNSUPPORTED", "cxbun: keys in the old encrypted PEM form (DEK-Info) are not read; convert them to PKCS#8"); }
+  return label === "PRIVATE KEY" ? fromPkcs8(b) : label === "RSA PRIVATE KEY" ? rsaPrivate(b) : label === "EC PRIVATE KEY" ? ecPrivate(b) : label === "DSA PRIVATE KEY" ? dsaPrivate(b) : null;
 };
 const noStart = () => { throw coded(Error, "ERR_OSSL_PEM_NO_START_LINE", "error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE", { library: "PEM routines", function: "OPENSSL_internal", reason: "NO_START_LINE" }); };
 const privateKey = (s, pass) => { for (const x of pems(s)) { const k = fromBlock(x, passOf(pass)); if (k) return k; } return noStart(); };
@@ -151,9 +168,9 @@ const pkcs1 = k => k.priv ? seq(int([0]), ...["n", "e", "d", "p", "q", "dp", "dq
 const sec1 = (k, named = true) => seq(int([1]), put(4, k.k), named ? put(0xa0, putOid(CURVES[k.c][2])) : NONE, put(0xa1, put(3, [0], k.pub)));
 const pssAlg = p => { const h = a => seq(putOid(HASHOID[a]), put(5)); return p ? [seq(p.hash === 3 ? NONE : put(0xa0, h(p.hash)), p.mgf === 3 ? NONE : put(0xa1, seq(putOid("1.2.840.113549.1.1.8"), h(p.mgf))), p.salt === 20 ? NONE : put(0xa2, int(whole4(p.salt))))] : []; };
 const whole4 = n => cut(new Uint8Array([n >>> 24, n >>> 16 & 255, n >>> 8 & 255, n & 255]));
-const alg = k => k.t === "rsa" ? seq(putOid(RSA), put(5)) : k.t === "rsa-pss" ? seq(putOid(PSS), ...pssAlg(k.pss)) : k.t === "ec" ? seq(putOid(EC), putOid(CURVES[k.c][2])) : seq(putOid(EDOID[k.t] ?? PQ[k.t][0]));
-const spki = k => seq(alg(k), put(3, [0], k.n ? pkcs1(open(k)) : k.pub));
-const pkcs8 = k => seq(int([0]), alg(k), put(4, k.n ? pkcs1(k) : k.t === "ec" ? sec1(k, false) : put(PQ[k.t] ? 0x80 : 4, k.k)));
+const alg = k => k.t === "rsa" ? seq(putOid(RSA), put(5)) : k.t === "rsa-pss" ? seq(putOid(PSS), ...pssAlg(k.pss)) : k.t === "ec" ? seq(putOid(EC), putOid(CURVES[k.c][2])) : k.t === "dsa" ? seq(putOid(DSA), seq(...k.dsa.map(int))) : seq(putOid(EDOID[k.t] ?? PQ[k.t][0]));
+const spki = k => seq(alg(k), put(3, [0], k.n ? pkcs1(open(k)) : k.t === "dsa" ? int(k.pub) : k.pub));
+const pkcs8 = k => seq(int([0]), alg(k), put(4, k.n ? pkcs1(k) : k.t === "ec" ? sec1(k, false) : k.t === "dsa" ? int(k.k) : put(PQ[k.t] ? 0x80 : 4, k.k)));
 
 // ---- signatures
 const INFO = { 3: "1.3.14.3.2.26", ...HASHOID, 10: "2.16.840.1.101.3.4.2.7", 11: "2.16.840.1.101.3.4.2.8", 12: "2.16.840.1.101.3.4.2.9", 13: "2.16.840.1.101.3.4.2.10" }, modBits = k => k.n.length * 8 - Math.clz32(k.n[0]) + 24;
@@ -191,6 +208,7 @@ const rsSeq = (rs, n = rs.length / 2) => seq(int(rs.subarray(0, n)), int(rs.suba
 // a: index of the digest, null for a message that is signed as it is. o: pss, salt, mgf, raw (r and s without DER)
 const noSign = () => { throw coded(Error, "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "error:0600007d:public key routines:OPENSSL_internal:OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE"); };
 const sign = (k, a, m, o = {}) => {
+  if (k.t === "dh") noSign(); if (k.t === "dsa") unknown();
   if (k.t === "ed25519") return num(P.ed(k.k, m));
   if (/^ml-dsa/.test(k.t)) return num(Q.dsaSign(PQ[k.t][1], k.k, random(32), o.context ?? NONE, m));
   if (k.t === "x25519" || PQ[k.t]) noSign();
@@ -199,6 +217,7 @@ const sign = (k, a, m, o = {}) => {
   return rsaRaw(k, o.pss || k.t === "rsa-pss" ? padPss(k, a, h, o.mgf ?? a, o.salt ?? -2) : pad1(k, a, h));
 };
 const verify = (k, a, m, s, o = {}) => {
+  if (k.t === "dh") noSign(); if (k.t === "dsa") unknown();
   if (k.t === "ed25519") return s.length === 64 && P.ed(k.pub, m, s);
   if (/^ml-dsa/.test(k.t)) return Q.dsaVerify(PQ[k.t][1], k.pub, o.context ?? NONE, m, s);
   if (k.t === "x25519" || PQ[k.t]) noSign();
@@ -245,7 +264,9 @@ function cert(der) {
   N.define(c, "key", { get() { return key ??= fromSpki(c.spki); } });
   const ext = id => c.ext.get(id)?.v, san = ext("2.5.29.17"), bc = ext("2.5.29.19"), ku = ext("2.5.29.15"), eku = ext("2.5.29.37"), aia = ext("1.3.6.1.5.5.7.1.1"), skid = ext("2.5.29.14"), akid = ext("2.5.29.35");
   c.names = san && kids(san, root(san)).map(x => general(san, x));
-  if (bc) { const x = kids(bc, root(bc)); c.ca = x.length > 0 && x[0][0] === 1 && bc[x[0][2]] !== 0; const p = x.find(y => y[0] === 2); if (p) c.depth = uint(bc, p).reduce((m, y) => m * 256 + y, 0); } else c.ca = false;
+  c.ca = false;
+  // constraints that cannot be read make no authority, and no path may use such a certificate
+  if (bc) try { const x = kids(bc, root(bc)), p = x.find(y => y[0] === 2); if (p) c.depth = uint(bc, p).reduce((m, y) => m * 256 + y, 0); c.ca = x.length > 0 && x[0][0] === 1 && bc[x[0][2]] !== 0; } catch { c.broken = true; }
   c.basic = !!bc;
   if (ku) { const x = bits(ku, root(ku, 3)); c.usage = x[0] | (x[1] ?? 0) << 8; }
   if (eku) c.uses = kids(eku, root(eku)).map(x => oid(eku, x));
@@ -280,7 +301,7 @@ const legacy = c => {
   const a = accessOf(c);
   if (a) { r.infoAccess = { __proto__: null }; for (const [n, v] of a) (r.infoAccess[n] ??= []).push(v); }
   if (k.n) { r.modulus = hex(k.n); r.exponent = "0x" + hex(k.e).replace(/^0+/, "").toLowerCase(); r.bits = modBits(k); r.pubkey = B.from(c.spki); }
-  else if (k.t === "ec") { r.bits = [256, 384, 521, 256][k.c]; r.pubkey = B.from(k.pub); r.asn1Curve = CURVES[k.c][0]; if (k.c < 3) r.nistCurve = CURVES[k.c][1]; }
+  else if (k.t === "ec") { r.bits = [256, 384, 521, 256, 224][k.c]; r.pubkey = B.from(k.pub); r.asn1Curve = CURVES[k.c][0]; if (k.c !== 3) r.nistCurve = CURVES[k.c][1] ?? "P-224"; }
   return O.assign(r, { valid_from: stamp(c.from), valid_to: stamp(c.to), fingerprint: print(3, c), fingerprint256: print(5, c), fingerprint512: print(7, c), ext_key_usage: c.uses, serialNumber: serialOf(c), raw: B.from(c.raw), ca: c.ca });
 };
-return N.keys = { P, Q, PQ, rawKey, Cert, node, root, kids, body, whole, uint, bits, oid, put, seq, int, putOid, join, cut, wide, pems, pem, digest, hmac, random, size, same, HASH, CURVES, fromSpki, fromPkcs8, rsaPublic, rsaPrivate, ecPrivate, open8, passOf, privateKey, publicKey, open, pkcs1, sec1, spki, pkcs8, sign, verify, rsSeq, rsRaw, mgf, rsaRaw, rsaOpen, pad1, modBits, cert, certs, signedBy, legacy, stamp, hex, print, sanText, accessOf, serialOf, SIGS, num, coded, NONE, point };
+return N.keys = { old8, P, Q, PQ, rawKey, Cert, node, root, kids, body, whole, uint, bits, oid, put, seq, int, putOid, join, cut, wide, pems, pem, digest, hmac, random, size, same, HASH, CURVES, fromSpki, fromPkcs8, rsaPublic, rsaPrivate, ecPrivate, open8, passOf, privateKey, publicKey, open, pkcs1, sec1, spki, pkcs8, sign, verify, rsSeq, rsRaw, mgf, rsaRaw, rsaOpen, pad1, modBits, cert, certs, signedBy, legacy, stamp, hex, print, sanText, accessOf, serialOf, SIGS, num, coded, NONE, point };

@@ -2,7 +2,7 @@
 // bun/jshash.cx; the sorts of keys and ciphers that are not written yet say so.
 N.library();
 const O = Object, TE = TypeError, U = undefined, H = N.hash, E = (...a) => N.codeError(...a), B = G.Buffer, { validateInteger: whole, validateUint32: u32 } = { validateInteger: (...a) => N.natives["node_validators.bind.ts:validateInteger"](...a), validateUint32: (...a) => N.natives["node_validators.bind.ts:validateUint32"](...a) };
-const coded = (C, code, m) => { const e = new C(m); e.code = code; return e; };
+const coded = N.coded;
 const NAMES = ["md4", "md5", "ripemd160", "sha1", "sha224", "sha256", "sha384", "sha512", "sha512-224", "sha512-256", "sha3-224", "sha3-256", "sha3-384", "sha3-512", "shake128", "shake256", "blake2b256", "blake2b512", "blake2s256"];
 const ALGS = "blake2b256 blake2b512 blake2s256 md4 md5 ripemd160 sha1 sha224 sha256 sha384 sha512 sha512-224 sha512-256 sha3-224 sha3-256 sha3-384 sha3-512 shake128 shake256".split(" ");
 const HASHES = "RSA-MD5 RSA-RIPEMD160 RSA-SHA1 RSA-SHA1-2 RSA-SHA224 RSA-SHA256 RSA-SHA3-224 RSA-SHA3-256 RSA-SHA3-384 RSA-SHA3-512 RSA-SHA384 RSA-SHA512 RSA-SHA512/224 RSA-SHA512/256 blake2b-512 blake2b512 id-rsassa-pkcs1-v1_5-with-sha3-224 id-rsassa-pkcs1-v1_5-with-sha3-256 id-rsassa-pkcs1-v1_5-with-sha3-384 id-rsassa-pkcs1-v1_5-with-sha3-512 md4 md5 md5-sha1 md5WithRSAEncryption ripemd ripemd-160 ripemd160 ripemd160WithRSA rmd160 sha-1 sha-224 sha-256 sha-384 sha-512 sha-512/224 sha-512/256 sha1 sha1WithRSAEncryption sha2-224 sha2-256 sha2-384 sha2-512 sha2-512/224 sha2-512/256 sha224 sha224WithRSAEncryption sha256 sha256WithRSAEncryption sha3-224 sha3-256 sha3-384 sha3-512 sha384 sha384WithRSAEncryption sha512 sha512-224 sha512-224WithRSAEncryption sha512-256 sha512-256WithRSAEncryption sha512WithRSAEncryption ssl3-md5 ssl3-sha1".split(" ");
@@ -32,10 +32,10 @@ class Hash {
 const keyBytes = (k, enc, name = "key") => isKeyObject(k) ? secretOf(k) : isCryptoKey(k) ? secretOf(asObject(k)) : typeof k === "string" ? N.bytesOf(B.from(k, enc)) : k instanceof ArrayBuffer || ArrayBuffer.isView(k) ? N.bytesOf(k) : bad(name, k);
 const bad = (name, k) => { throw E("ERR_INVALID_ARG_TYPE", name, ["ArrayBuffer", "Buffer", "TypedArray", "DataView", "string", "KeyObject", "CryptoKey"], k); };
 class Hmac {
-  #s; #done;
-  constructor(a, key, o) { if (typeof a !== "string") throw E("ERR_INVALID_ARG_TYPE", "hmac", "string", a); const k = keyBytes(key, o?.encoding), n = find(a); if (n < 0) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + a); this.#s = H.make(n, k); }
-  update(self, v, enc) { if (this.#done) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); H.update(this.#s, data(v, "data", enc)); return self; }
-  digest(enc) { if (this.#done) return give(B.alloc(0), enc); this.#done = true; return give(buf(H.final(this.#s)), enc); }
+  #s; #done; #two;
+  constructor(a, key, o) { if (typeof a !== "string") throw E("ERR_INVALID_ARG_TYPE", "hmac", "string", a); const k = keyBytes(key, o?.encoding), n = find(a); if (n === -1) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + a); if (n === MD5SHA1) { const [i, o] = pads(k); this.#two = [[H.make(1), H.make(3)], o]; for (const s of this.#two[0]) H.update(s, i); } else this.#s = H.make(n, k); }
+  update(self, v, enc) { if (this.#done) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); const d = data(v, "data", enc); if (this.#two) for (const s of this.#two[0]) H.update(s, d); else H.update(this.#s, d); return self; }
+  digest(enc) { if (this.#done) return give(B.alloc(0), enc); this.#done = true; if (this.#two) return give(B.from(both(this.#two[1], ...this.#two[0].map(s => new Uint8Array(H.final(s))))), enc); return give(buf(H.final(this.#s)), enc); }
 }
 const oneShotDigest = (a, v, enc, n, had) => { const h = new Hash(a, n === U ? U : { outputLength: n }); h.update(h, v); return h.digest(enc ?? "hex"); };
 
@@ -64,7 +64,8 @@ N.define(CryptoHasher.prototype, Symbol.toStringTag, { value: "CryptoHasher", co
 const fill = (v, at = 0, n) => { const b = N.bytesOf(v); H.random(b, at, n ?? b.length - at); return v; };
 const hex = b => { let s = ""; for (const x of b) s += (x < 16 ? "0" : "") + x.toString(16); return s; };
 const dash = h => h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
-const randomUUID = o => { if (o !== U) { if (o === null || typeof o !== "object") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (o.disableEntropyCache !== U && typeof o.disableEntropyCache !== "boolean") throw E("ERR_INVALID_ARG_TYPE", "options.disableEntropyCache", "boolean", o.disableEntropyCache); } const b = fill(new Uint8Array(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; return dash(hex(b)); };
+const uuidOptions = o => { if (o !== U) { if (o === null || typeof o !== "object") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (o.disableEntropyCache !== U && typeof o.disableEntropyCache !== "boolean") throw E("ERR_INVALID_ARG_TYPE", "options.disableEntropyCache", "boolean", o.disableEntropyCache); } };
+const randomUUID = o => { uuidOptions(o); const b = fill(new Uint8Array(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; return dash(hex(b)); };
 let last = 0, seq = 0;
 const uuid7 = (enc, t = Date.now()) => {
   if (enc !== null && typeof enc === "object") enc = U; if (t instanceof Date) t = +t; const b = fill(new Uint8Array(16)); if (t === last) seq = seq + 1 & 4095; else { last = t; seq = (b[6] & 7) << 8 | b[7]; } for (let i = 5, x = t; i >= 0; i--) { b[i] = x % 256; x = Math.floor(x / 256); } b[6] = 112 | seq >> 8; b[7] = seq & 255; b[8] = b[8] & 63 | 128; return enc === U || enc === "hex" ? dash(hex(b)) : enc === "buffer" ? B.from(b) : B.from(b).toString(enc); };
@@ -90,14 +91,20 @@ const randomInt = (a, b, cb) => {
 
 // ---- derivation
 const text = (v, name) => typeof v === "string" ? N.bytesOf(B.from(v)) : v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v) ? N.bytesOf(v) : (() => { throw E("ERR_INVALID_ARG_TYPE", name, ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], v); })();
-const digestOf = d => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); const n = find(d); if (n < 0) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + d); return n; };
+const digestOf = d => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); const n = find(d); if (n === -1) throw coded(TE, "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + d); return n; };
 const pbkdf2Args = (pw, salt, iter, len, d) => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); pw = text(pw, "password"); salt = text(salt, "salt"); whole(iter, "iterations", 1, 2147483647); whole(len, "keylen", 0, 2147483647); return [digestOf(d), pw.slice(), salt.slice(), iter, len]; };
-const pbkdf2Sync = (...a) => buf(H.pbkdf2(...pbkdf2Args(...a)));
-const pbkdf2 = (pw, salt, iter, len, d, cb) => { if (typeof d === "function") { cb = d; d = U; } cbIs(cb); const a = pbkdf2Args(pw, salt, iter, len, d); call(cb, () => buf(H.pbkdf2(...a))); };
+const derive = (a, pw, salt, iter, len) => {
+  if (a !== MD5SHA1) return buf(H.pbkdf2(a, pw, salt, iter, len));
+  const r = B.alloc(len);
+  for (let i = 1, at = 0; at < len; i++, at += 36) { const t = mac(a, pw, salt, new Uint8Array([i >>> 24, i >>> 16, i >>> 8, i])); let u = t; for (let j = 1; j < iter; j++) { u = mac(a, pw, u); for (let x = 0; x < 36; x++) t[x] ^= u[x]; } r.set(t.subarray(0, Math.min(36, len - at)), at); }
+  return r;
+};
+const pbkdf2Sync = (...a) => derive(...pbkdf2Args(...a));
+const pbkdf2 = (pw, salt, iter, len, d, cb) => { if (typeof d === "function") { cb = d; d = U; } cbIs(cb); const a = pbkdf2Args(pw, salt, iter, len, d); call(cb, () => derive(...a)); };
 const scryptArgs = (pw, salt, len, o) => {
   pw = text(pw, "password"); salt = text(salt, "salt"); whole(len, "keylen", 0, 2147483647);
   let NN = 16384, r = 8, p = 1, max = 33554432;
-  if (o) { const two = (a, b, d) => { if (o[a] !== U && o[b] !== U) throw coded(TE, "ERR_INCOMPATIBLE_OPTION_PAIR", "Option \"" + a + "\" cannot be used in combination with option \"" + b + "\""); const k = o[a] !== U ? a : b; if (o[k] === U) return d; u32(o[k], k); return o[k] || d; }; NN = two("N", "cost", NN); r = two("r", "blockSize", r); p = two("p", "parallelization", p); if (o.maxmem !== U) { whole(o.maxmem, "maxmem", 0); max = o.maxmem; } }
+  if (o) { const two = (a, b, d) => { if (o[a] !== U && o[b] !== U) throw coded(TE, "ERR_INCOMPATIBLE_OPTION_PAIR", "Option \"" + a + "\" cannot be used in combination with option \"" + b + "\""); const k = o[a] !== U ? a : b; if (o[k] === U) return d; const v = o[k]; u32(v, k); return v || d; }; NN = two("N", "cost", NN); r = two("r", "blockSize", r); p = two("p", "parallelization", p); if (o.maxmem !== U) { whole(o.maxmem, "maxmem", 0); max = o.maxmem; } }
   const fail = why => coded(RangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "Invalid scrypt params: " + why), lg = Math.log2(NN);
   if (NN < 2 || lg >= 16 * r || !Number.isInteger(lg) || p * r >= 2 ** 30) throw fail("error:06000085:public key routines:OPENSSL_internal:INVALID_PARAMETERS");
   if (128 * NN * r + 128 * r * p > max) throw fail("error:060000AC:public key routines:OPENSSL_internal:MEMORY_LIMIT_EXCEEDED");
@@ -106,9 +113,12 @@ const scryptArgs = (pw, salt, len, o) => {
 const scryptRun = a => { if (a[6] === 0) return B.alloc(0); const r = H.scrypt(...a); if (typeof r === "number") throw N.sysError(r, "scrypt"); return buf(r); };
 const scryptSync = (pw, salt, len, o) => scryptRun(scryptArgs(pw, salt, len, o));
 const scrypt = (pw, salt, len, o, cb) => { if (typeof o === "function") { cb = o; o = U; } const a = scryptArgs(pw, salt, len, o); cbIs(cb); call(cb, () => scryptRun(a)); };
-const mac = (a, k, ...d) => { const s = H.make(a, k); for (const x of d) H.update(s, x); return new Uint8Array(H.final(s)); };
-const hkdfRaw = (a, key, salt, info, len) => { const n = size(a), prk = mac(a, salt.length ? salt : new Uint8Array(n), key), out = new Uint8Array(len); let t = new Uint8Array(0); for (let i = 1, at = 0; at < len; i++, at += n) { t = mac(a, prk, t, info, new Uint8Array([i])); out.set(t.subarray(0, Math.min(n, len - at)), at); } return out.buffer; };
-const hkdfArgs = (d, key, salt, info, len) => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); const k = keyBytes(key, U, "ikm").slice(), s = text(salt, "salt").slice(), i = text(info, "info").slice(); whole(len, "length", 0, 2147483647); if (i.length > 1024) throw coded(RangeError, "ERR_OUT_OF_RANGE", "The value of \"info\" is out of range. It must be must not contain more than 1024 bytes. Received " + i.length); const a = digestOf(d); if (len > size(a) * 255) throw coded(RangeError, "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length"); return [a, k, s, i, len]; };
+// HMAC over MD5 and SHA-1 side by side: a hash of 36 bytes
+const both = (...d) => { const r = new Uint8Array(36); [1, 3].forEach((a, i) => { const s = H.make(a); for (const x of d) H.update(s, x); r.set(new Uint8Array(H.final(s)), 16 * i); }); return r; };
+const pads = k => { if (k.length > 64) k = both(k); return [0x36, 0x5c].map(x => { const p = new Uint8Array(64).fill(x); for (let i = 0; i < k.length; i++) p[i] ^= k[i]; return p; }); };
+const mac = (a, k, ...d) => { if (a === MD5SHA1) { const [i, o] = pads(k); return both(o, both(i, ...d)); } const s = H.make(a, k); for (const x of d) H.update(s, x); return new Uint8Array(H.final(s)); };
+const hkdfRaw = (a, key, salt, info, len) => { const n = a === MD5SHA1 ? 36 : size(a), prk = mac(a, salt.length ? salt : new Uint8Array(n), key), out = new Uint8Array(len); let t = new Uint8Array(0); for (let i = 1, at = 0; at < len; i++, at += n) { t = mac(a, prk, t, info, new Uint8Array([i])); out.set(t.subarray(0, Math.min(n, len - at)), at); } return out.buffer; };
+const hkdfArgs = (d, key, salt, info, len) => { if (typeof d !== "string") throw E("ERR_INVALID_ARG_TYPE", "digest", "string", d); const k = keyBytes(key, U, "ikm").slice(), s = text(salt, "salt").slice(), i = text(info, "info").slice(); whole(len, "length", 0, 2147483647); if (i.length > 1024) throw coded(RangeError, "ERR_OUT_OF_RANGE", "The value of \"info\" is out of range. It must be must not contain more than 1024 bytes. Received " + i.length); const a = digestOf(d); if (len > (a === MD5SHA1 ? 36 : size(a)) * 255) throw coded(RangeError, "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length"); return [a, k, s, i, len]; };
 const hkdfSync = (...a) => hkdfRaw(...hkdfArgs(...a)), hkdf = (d, k, s, i, n, cb) => { const a = hkdfArgs(d, k, s, i, n); cbIs(cb); call(cb, () => hkdfRaw(...a)); };
 const timingSafeEqual = (a, b) => { for (const [v, n] of [[a, "buf1"], [b, "buf2"]]) if (!(v instanceof ArrayBuffer || ArrayBuffer.isView(v))) throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + n + "\" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView."); a = N.bytesOf(a); b = N.bytesOf(b); if (a.length !== b.length) throw coded(RangeError, "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", "Input buffers must have the same byte length"); let d = 0; for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i]; return d === 0; };
 
@@ -127,7 +137,7 @@ class KeyObject {
   static { objectSlot = k => k !== null && typeof k === "object" && #d in k ? k.#d : U; }
   constructor(t, h, d) { if (t !== "secret" && t !== "public" && t !== "private") throw E("ERR_INVALID_ARG_VALUE", "type", t); if (h !== ME) throw E("ERR_INVALID_ARG_TYPE", "handle", "object", h); this.#t = t; this.#d = d; }
   static from(k) { if (!isCryptoKey(k)) throw coded(TE, "ERR_INVALID_ARG_TYPE", 'The "key" argument must be an instance of CryptoKey. Received ' + N.received(k)); if (!cryptoSlot(k).ext) old(204, "Passing a non-extractable CryptoKey to KeyObject.from() is deprecated."); return ofCrypto(k); }
-  equals(k) { if (!isKeyObject(this)) throw called("KeyObject", "equals"); if (!isKeyObject(k)) throw E("ERR_INVALID_ARG_TYPE", "otherKeyObject", "KeyObject", k); if (this.#t !== k.#t) return false; const a = this.#d, b = k.#d; return this.#t === "secret" ? a.length === b.length && timingSafeEqual(a, b) : N.asymParts().same(a, b); }
+  equals(k) { if (!isKeyObject(this)) throw called("KeyObject", "equals"); if (!isKeyObject(k)) throw coded(TE, "ERR_INVALID_ARG_TYPE", 'The "otherKeyObject" argument must be an instance of KeyObject. Received ' + N.received(k)); if (this.#t !== k.#t) return false; const a = this.#d, b = k.#d; return this.#t === "secret" ? a.length === b.length && timingSafeEqual(a, b) : N.asymParts().same(a, b); }
   get type() { if (!isKeyObject(this)) throw notThis(this); return this.#t; }
 }
 class SecretKeyObject extends KeyObject {
@@ -151,7 +161,7 @@ class CryptoKey {
   get usages() { if (!isCryptoKey(this)) throw getterOf("usages"); return this.#u ??= subtleParts().useNames(this.#d.uses); }
 }
 N.define(CryptoKey.prototype, Symbol.for("nodejs.util.inspect.custom"), { value(depth, o) { if (!isCryptoKey(this)) throw called("CryptoKey", "inspect"); if (depth < 0) return this; const d = cryptoSlot(this), p = subtleParts(); return "CryptoKey " + N.builtin("util").inspect({ type: d.type, extractable: d.ext, algorithm: p.algorithmOf(d), usages: p.useNames(d.uses) }, { ...o, depth: o?.depth === null || o?.depth === U ? null : o.depth - 1 }); }, writable: true, configurable: true });
-N.cloneKey = v => { const c = cryptoSlot(v); if (c) return new CryptoKey(ME, c); const d = objectSlot(v); return d === U ? U : d instanceof Uint8Array ? new SecretKeyObject(d) : N.asymParts().wrap(d); };
+N.cloneKey = v => { const c = cryptoSlot(v); if (c) return new CryptoKey(ME, c); const d = objectSlot(v); return d === U ? N.cloneCert?.(v) : d instanceof Uint8Array ? new SecretKeyObject(d) : N.asymParts().wrap(d); };
 
 // ---- crypto.subtle is js/subtle.js
 let webParts;
@@ -178,17 +188,18 @@ class Crypto {
 for (const [C, n] of [[Crypto, "Crypto"], [SubtleCrypto, "SubtleCrypto"], [CryptoKey, "CryptoKey"], [KeyObject, "KeyObject"]]) { N.define(C.prototype, Symbol.toStringTag, { value: n, configurable: true }); N.shown.add(C); }
 for (const C of [Crypto, SubtleCrypto, CryptoKey, KeyObject, SecretKeyObject]) for (const k of Reflect.ownKeys(C.prototype)) if (typeof k === "string" && k !== "constructor") N.define(C.prototype, k, { ...O.getOwnPropertyDescriptor(C.prototype, k), enumerable: true });
 const missing = name => N.named(name, function () { throw new Error("cxbun: crypto." + name + " is not there yet"); });
-const binding = { getCurves: () => ["secp224r1", "prime256v1", "secp384r1", "secp521r1", "secp256k1"], getHashes: () => HASHES.slice(), oneShotDigest,  Hmac, Hash, hkdf, hkdfSync, KeyObject, createSecretKey, generateKey: (t, o, cb) => { cbIs(cb); const k = genSecret(t, o); setImmediate(() => cb(null, k)); }, generateKeySync: genSecret };
-for (const k of "certVerifySpkac certExportPublicKey certExportChallenge".split(" ")) binding[k] = missing(k);
+const binding = { getCurves: () => ["prime256v1", "secp224r1", "secp256k1", "secp384r1", "secp521r1"], getHashes: () => HASHES.slice(), oneShotDigest,  Hmac, Hash, hkdf, hkdfSync, KeyObject, createSecretKey, generateKey: (t, o, cb) => { cbIs(cb); const k = genSecret(t, o); setImmediate(() => cb(null, k)); }, generateKeySync: genSecret };
 let ciphers;
 N.cipherPart = () => ciphers ??= N.load("cipher")(N, G);
 N.cryptoParts = { data, keyBytes, coded, KeyObject, SecretKeyObject, CryptoKey, slot, isKeyObject, isCryptoKey, asObject, hkdfRaw, ME, find, NAMES, call, cbIs, secretOf };
 let pairs;
 const asym = () => pairs ??= N.load("asym")(N, G);
 N.asymParts = () => asym().parts;
-for (const k of "Sign sign Verify verify ECDH DiffieHellman DiffieHellmanGroup diffieHellman checkPrime checkPrimeSync generatePrime generatePrimeSync publicEncrypt publicDecrypt privateEncrypt privateDecrypt createPublicKey createPrivateKey generateKeyPair generateKeyPairSync X509Certificate".split(" ")) N.define(binding, k, { enumerable: true, configurable: true, get: () => asym().binding[k] });
+for (const k of "certVerifySpkac certExportPublicKey certExportChallenge Sign sign Verify verify ECDH DiffieHellman DiffieHellmanGroup diffieHellman checkPrime checkPrimeSync generatePrime generatePrimeSync publicEncrypt publicDecrypt privateEncrypt privateDecrypt createPublicKey createPrivateKey generateKeyPair generateKeyPairSync X509Certificate".split(" ")) N.define(binding, k, { enumerable: true, configurable: true, get: () => asym().binding[k] });
 for (const k of ["Cipher", "getCiphers", "getCipherInfo"]) N.define(binding, k, { enumerable: true, configurable: true, get: () => N.cipherPart()[k] });
 N.cryptoBinding = binding; N.isKeyObject = isKeyObject; N.isCryptoKey = isCryptoKey;
-N.cryptoRest = { pbkdf2, pbkdf2Sync, randomInt, randomUUID, randomUUIDv7: uuid7, randomBytes, randomFillSync, randomFill, secureHeapUsed: () => ({ total: 0, used: 0, utilization: 0, min: 0 }), getFips: () => 0, setFips() {}, setEngine() {}, scrypt, scryptSync, argon2: missing("argon2"), argon2Sync: missing("argon2Sync") };
+N.cryptoRest = { pbkdf2, pbkdf2Sync, randomInt, randomUUID, randomUUIDv7: o => (uuidOptions(o), uuid7()), randomBytes, randomFillSync, randomFill, secureHeapUsed: () => ({ total: 0, used: 0, utilization: 0, min: 0 }), getFips: () => 0, setFips() {}, setEngine() {}, scrypt, scryptSync, argon2: missing("argon2"), argon2Sync: missing("argon2Sync") };
 N.timingSafeEqual = timingSafeEqual;
-return { crypto: new Crypto(ME), Crypto, SubtleCrypto, CryptoKey, bun: { ...bunClasses, randomUUIDv7: uuid7 } };
+const noNew = (C, m) => new Proxy(C, { apply() { throw coded(TE, "ERR_ILLEGAL_CONSTRUCTOR", m); } }), web = { CryptoKey: noNew(CryptoKey, "Illegal constructor"), SubtleCrypto: noNew(SubtleCrypto, "Illegal constructor"), Crypto: noNew(Crypto, "Crypto constructor cannot be invoked without 'new'") };
+for (const n in web) N.define(web[n].prototype, "constructor", { value: web[n], writable: true, configurable: true });
+return { crypto: new Crypto(ME), ...web, bun: { ...bunClasses, randomUUIDv7: uuid7 } };

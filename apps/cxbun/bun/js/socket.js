@@ -1,7 +1,7 @@
 // The sockets of Bun.listen and Bun.connect, which are also the handles of node:net, over N.net (jsnet.cx).
 // Messages and the order of the callbacks follow Bun's src/runtime/socket: Listener.rs, socket_body.rs, and node/net/BlockList.rs.
 const X = N.net, O = Object, TE = TypeError, Buffer = N.builtin("buffer").Buffer, E = N.codeError, V6ONLY = 2, REUSEPORT = 4;
-const coded = (C, code, m) => { const e = new C(m); e.code = code; return e; };
+const coded = N.coded;
 const bad = m => coded(TE, "ERR_INVALID_ARG_TYPE", m);
 const fault = (rc, call, m, more) => { const e = new Error(m ?? N.sysError(rc, call).message), c = N.sysError(rc, call).code; e.code = c; e.syscall = call; e.errno = rc; return O.assign(e, more); };
 const bytesOf = s => { const b = typeof s === "string" && /^[0-9a-fA-F:.]+(%.*)?$/.test(s) ? X.parse(s) : 0; return typeof b === "number" ? null : Buffer.from(b); };

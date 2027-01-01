@@ -122,4 +122,4 @@ class Cipher {
     this.#sum.add(b);
   }
 }
-return { Cipher, getCiphers, getCipherInfo, C, AES, DES, BF, RC2, RC4 };
+return { find, Cipher, getCiphers, getCipherInfo, C, AES, DES, BF, RC2, RC4 };

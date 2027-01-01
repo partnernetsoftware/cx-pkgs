@@ -182,6 +182,7 @@ const check = (certs, trust, purpose, { partial = false, crls } = {}) => {
   for (let i = chain.length - 1, below; i >= 0; i--) {
     const c = chain[i];
     for (const [id, e] of c.ext) if (e.critical && !KNOWN.has(id)) err = "UNHANDLED_CRITICAL_EXTENSION";
+    if (c.broken) err = "INVALID_EXTENSION";
     if (i > 0) { if (c.basic ? !c.ca : !(own(c) && sure.has(c) && !c.ext.size)) err = "INVALID_CA"; if (c.depth !== U && chain.slice(1, i).filter(x => !own(x)).length > c.depth) err = "PATH_LENGTH_EXCEEDED"; for (const x of chain.slice(0, i)) err = constrained(c, x) ?? err; }
     if (c.uses && !c.uses.includes(purpose) && !c.uses.includes("2.5.29.37.0")) err = "INVALID_PURPOSE";
     if (i === 0 && c.usage !== U && !(c.usage & 0xa8)) err = "INVALID_PURPOSE";
