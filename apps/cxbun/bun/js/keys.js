@@ -105,7 +105,7 @@ const ecPrivate = (b, c, r = root(b)) => {
   if (c === U) bad();
   const k = wide(body(b, want(l[1], 4)), CURVES[c][3]), pub = num(P.point(c, k));
   if (!pub) bad();
-  return { t: "ec", priv: true, c, k, pub: open ? point(c, bits(b, node(b, open[2], open[3]))) : pub };
+  return { t: "ec", priv: true, c, k, pub: open ? point(c, bits(b, node(b, open[2], open[3]))) : pub, alone: !open };
 };
 const pssOf = (b, n) => {      // the parameters that an RSASSA-PSS key is tied to
   if (!n || n[0] !== 0x30) return U;
@@ -258,12 +258,12 @@ const publicKey = s => {
   return noStart();
 };
 const pkcs1 = k => k.priv ? seq(int([0]), ...["n", "e", "d", "p", "q", "dp", "dq", "qi"].map(x => int(k[x]))) : seq(int(k.n), int(k.e));
-const sec1 = (k, named = true) => seq(int([1]), put(4, k.k), named ? put(0xa0, putOid(CURVES[k.c][2])) : NONE, put(0xa1, put(3, [0], k.pub)));
+const sec1 = (k, named = true, full = false) => seq(int([1]), put(4, k.k), named ? put(0xa0, putOid(CURVES[k.c][2])) : NONE, k.alone && !full ? NONE : put(0xa1, put(3, [0], k.pub)));    // a key that came without its public half goes out without it
 const pssAlg = p => { const h = a => seq(putOid(HASHOID[a]), put(5)); return p ? [seq(p.hash === 3 ? NONE : put(0xa0, h(p.hash)), p.mgf === 3 ? NONE : put(0xa1, seq(putOid("1.2.840.113549.1.1.8"), h(p.mgf))), p.salt === 20 ? NONE : put(0xa2, int(whole4(p.salt))))] : []; };
 const whole4 = n => cut(new Uint8Array([n >>> 24, n >>> 16 & 255, n >>> 8 & 255, n & 255]));
 const alg = k => k.t === "rsa" ? seq(putOid(RSA), put(5)) : k.t === "rsa-pss" ? seq(putOid(PSS), ...pssAlg(k.pss)) : k.t === "ec" ? seq(putOid(EC), putOid(CURVES[k.c][2])) : k.t === "dsa" ? seq(putOid(DSA), seq(...k.dsa.map(int))) : seq(putOid(EDOID[k.t] ?? PQ[k.t][0]));
 const spki = k => seq(alg(k), put(3, [0], k.n ? pkcs1(open(k)) : k.t === "dsa" ? int(k.pub) : k.pub));
-const pkcs8 = k => seq(int([0]), alg(k), put(4, k.n ? pkcs1(k) : k.t === "ec" ? sec1(k, false) : k.t === "dsa" ? int(k.k) : put(PQ[k.t] ? 0x80 : 4, k.k)));
+const pkcs8 = (k, full) => seq(int([0]), alg(k), put(4, k.n ? pkcs1(k) : k.t === "ec" ? sec1(k, false, full) : k.t === "dsa" ? int(k.k) : put(PQ[k.t] ? 0x80 : 4, k.k)));
 
 // ---- signatures
 const INFO = { 1: "1.2.840.113549.2.5", 2: "1.3.36.3.2.1", ...HASHOID, 8: "2.16.840.1.101.3.4.2.5", 9: "2.16.840.1.101.3.4.2.6", 10: "2.16.840.1.101.3.4.2.7", 11: "2.16.840.1.101.3.4.2.8", 12: "2.16.840.1.101.3.4.2.9", 13: "2.16.840.1.101.3.4.2.10" }, modBits = k => k.n.length * 8 - Math.clz32(k.n[0]) + 24;
@@ -331,7 +331,8 @@ const time = (b, n) => {
   const s = text(b, n), m = (n[0] === 23 ? /^(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/ : /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/).exec(s);
   if (!m || n[0] !== 23 && n[0] !== 24) bad();
   const y = +m[1];
-  return Date.UTC(n[0] === 23 ? y < 50 ? 2000 + y : 1900 + y : y, m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  const d = new Date(Date.UTC(2000, m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+  return d.setUTCFullYear(n[0] === 23 ? y < 50 ? 2000 + y : 1900 + y : y, m[2] - 1, +m[3]);
 };
 const ipText = b => b.length === 4 ? b.join(".") : Array.from({ length: 8 }, (_, i) => (b[2 * i] << 8 | b[2 * i + 1]).toString(16).toUpperCase()).join(":");
 const general = (b, n) => {     // [kind, text]

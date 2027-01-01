@@ -8,14 +8,14 @@ const isBytes = v => ArrayBuffer.isView(v) || v instanceof ArrayBuffer || v inst
 const read = (p, name) => { let b; try { b = N.builtin("fs").readFileSync(p, "latin1"); } catch { throw arg("Unable to access " + name + " path"); } return b; };
 // key, cert, ca, crl: what each of them says, as text
 const files = (v, name) => {
-  if (v === U || v === null || v === false || v === "") return U;
+  if (v === U || v === null || name !== "crl" && (v === false || v === "" || v === 0)) return U;
   const one = (x, last) => {
     if (typeof x === "string") return x;
     if (isBytes(x)) return B.from(N.bytesOf(x)).toString("latin1");
     if (x instanceof Blob) { if (typeof x.name === "string" && !(x instanceof File)) return read(x.name, name); throw arg("TLSOptions." + name + " must be a file"); }
     throw arg("TLSOptions." + name + " must be of type string, ArrayBuffer, Blob, array of <string, ArrayBuffer, or Blob>, or null");
   };
-  return (Array.isArray(v) ? v.map(one) : [one(v)]).filter(x => x !== "");
+  return (Array.isArray(v) ? v.map(one) : [one(v)]);
 };
 const version = (v, bound) => { if (v === U || v === null || v === 0) return U; if (typeof v === "string") { const n = versionCode(v); if (!n) throw coded(TE, "ERR_TLS_INVALID_PROTOCOL_VERSION", JSON.stringify(v) + " is not a valid " + bound + " TLS protocol version"); return n; } return Number(v); };
 const versionCode = n => ({ "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 })[n] ?? 0;
@@ -53,7 +53,7 @@ function context(o) {
   if (so & 0x20000000) c.max = Math.min(c.max, T.V12);
   if (so & 0x08000000) c.min = Math.max(c.min, T.V13);
   c.partial = !!o.allowPartialTrustChain;
-  if (o.sessionTimeout > 0) c.life = Number(o.sessionTimeout);
+  if (o.sessionTimeout > 0) c.life = c.cap = Number(o.sessionTimeout);
   c.request = !!o.requestCert; c.reject = o.rejectUnauthorized;
   return c;
 }
@@ -67,6 +67,7 @@ class SecureContext {
     const t = files(v, "ca"), c = this[CTX];
     if (!t) throw arg("addCACert requires a certificate");
     if (!c.owned) { c.owned = true; c.store = new T.Trust((c.store ?? T.roots()).list); }
+    c.marked = U;
     try { for (const x of t) addCA(c, x); } catch { throw new Error("Invalid CA certificate"); }
   }
   getTicketKeys() { return B.from(this[CTX].ticketKeys()); }
@@ -110,7 +111,7 @@ const strict = t => { if (t !== null && typeof t === "object") for (const k of [
 const aimed = (t, host, who) => O.assign(new Ready, t, { name: t.name ?? host, who: t.reject ? who : () => null });
 // whether a certificate is for this host: null, or the error that node:tls makes of it
 const identity = (c, host) => N.builtin("tls").checkServerIdentity(host, K.legacy(c)) ?? null;
-const named = (map, name) => { name = name.toLowerCase(); let v = map.get(name); if (v !== U) return v;
+const named = (map, name) => { name = name.toLowerCase().replace(/\.$/, ""); let v = map.get(name); if (v !== U) return v;
   // "*" stands for one label; a name that says more of its labels comes first
   const a = name.split(".");
   let best = -1;

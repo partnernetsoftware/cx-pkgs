@@ -163,7 +163,7 @@ const importers = {
       if (d.kty === "OKP" && d.crv !== U && d.x !== U && allows(d, use, ext)) {
         const x = new Uint8Array(B.from(d.x, "base64"));
         if (d.d === U) k = x.length === 32 ? { t, priv: false, pub: x } : null;
-        else { const s = new Uint8Array(B.from(d.d, "base64")); if (s.length === 32) { k = okp(t, s); if (!K.same(k.pub, x)) k = null; } }
+        else { let s = new Uint8Array(B.from(d.d, "base64")); if (ed && s.length === 64 && K.same(s.subarray(32), x)) s = s.slice(0, 32); if (s.length === 32) { k = okp(t, s); if (!K.same(k.pub, x)) k = null; } }
       }
     } else if (f === "raw") { if (!only(use, pub)) stop(); k = d.length === 32 ? { t, priv: false, pub: d } : null; } else if (f === "spki") { if (!only(use, pub)) stop(); k = parsed(() => K.fromSpki(d), t); } else if (f === "pkcs8") { if (!only(use, priv)) stop(); k = parsed(() => K.fromPkcs8(d), t); } else fail(NS);
     if (!k) fail(DATA, "Invalid keyData");
@@ -253,7 +253,7 @@ const give = (f, k) => {
   }
   if (f === "jwk") return jwkOut({ ...A.jwk(d), alg: kind === "RSA" ? rsaAlg(k.id, k.hash) : k.id === "Ed25519" ? "Ed25519" : U, ...common });
   if (f === "spki") return k.type === "public" ? K.spki(d) : fail(ACC);
-  if (f === "pkcs8") return k.type === "private" ? K.pkcs8(d) : fail(ACC);
+  if (f === "pkcs8") return k.type === "private" ? K.pkcs8(d, true) : fail(ACC);
   if (f === "raw" && kind !== "RSA") return k.type === "public" ? d.pub.slice() : fail(ACC);
   return fail(NS);
 };
@@ -406,7 +406,7 @@ const methods = {
     may(n, w, UNWRAP, "Unable to use this key to unwrapKey");
     importForm(i.id, f);
     let b = plainly ? kwOpen(w.data, d) : crypted(n, w, d, false);
-    if (f === "jwk") b = jwkIn(JSON.parse(B.from(b).toString("latin1")));
+    if (f === "jwk") { let j; try { j = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(b)); } catch { fail(DATA, "WrappedKey cannot be converted to a JSON object"); } if (j !== null && typeof j !== "object") throw new TE("Type error"); b = jwkIn(j); }
     return wrapped(bring(f, b, i, ext, use));
   }],
   getPublicKey: [2, [["key", 1], uses], (k, use) => { if (k.type !== "private") fail(k.type === "secret" ? NS : ACC, "key must be a private key"); const more = { h: k.hash, curve: k.data.c === U ? U : CURVES[k.data.c][1], id: k.id }; return wrapped(importers[kindOf(k.id)]("spki", K.spki(K.open(k.data)), more, true, use)); }],

@@ -259,7 +259,7 @@ const verify = (a, data, key, sig, cb) => {
   if (cb !== U) cbIs(cb);
   if (a !== null && a !== U) str(a, "algorithm");
   bytes(data, "data");
-  const g = bytes(sig, "signature"), [k, n, m, s, ready] = inOne(a, data, key, "public"), f = () => (ready(), K.verify(k, n, m, g, s));
+  const g = bytes(sig, "signature").slice(), [k, n, m, s, ready] = inOne(a, data, key, "public"), f = () => (ready(), K.verify(k, n, m, g, s));
   return cb ? call(cb, f) : f();
 };
 
@@ -369,7 +369,7 @@ const generateKeyPair = (t, o, cb) => { if (typeof o === "function") { cb = o; o
 
 // ---- primes
 const numIn = (v, n) => { if (typeof v === "bigint") { if (v < 0n) throw E("ERR_OUT_OF_RANGE", n, ">= 0", v); return fromBig(v); } if (isBytes(v)) return N.bytesOf(v); throw E("ERR_INVALID_ARG_TYPE", n, ["ArrayBuffer", "TypedArray", "Buffer", "DataView", "bigint"], v); };
-const checkArgs = (v, o) => { const b = numIn(v, "candidate"); if (b.length > 67108856) throw coded(Error, "ERR_OSSL_BN_BIGNUM_TOO_LONG", "error:03000066:bignum routines:OPENSSL_internal:BIGNUM_TOO_LONG"); if (o !== U) obj(o, "options"); const c = o?.checks ?? 0; if (typeof c !== "number") throw E("ERR_INVALID_ARG_TYPE", "options.checks", "number", c); if (!Number.isInteger(c)) throw E("ERR_OUT_OF_RANGE", "options.checks", "an integer", c); if (c < 0 || c > 2147483647) throw E("ERR_OUT_OF_RANGE", "options.checks", ">= 0 && <= 2147483647", c); return () => P.isPrime(b, c || 64) === true; };
+const checkArgs = (v, o) => { const b = numIn(v, "candidate").slice(); if (b.length > 67108856) throw coded(Error, "ERR_OSSL_BN_BIGNUM_TOO_LONG", "error:03000066:bignum routines:OPENSSL_internal:BIGNUM_TOO_LONG"); if (o !== U) obj(o, "options"); const c = o?.checks ?? 0; if (typeof c !== "number") throw E("ERR_INVALID_ARG_TYPE", "options.checks", "number", c); if (!Number.isInteger(c)) throw E("ERR_OUT_OF_RANGE", "options.checks", "an integer", c); if (c < 0 || c > 2147483647) throw E("ERR_OUT_OF_RANGE", "options.checks", ">= 0 && <= 2147483647", c); return () => P.isPrime(b, c || 64) === true; };
 const checkPrimeSync = (v, o = {}) => checkArgs(v, o)(), checkPrime = (v, o, cb) => { if (typeof o === "function") { cb = o; o = {}; } cbIs(cb); call(cb, checkArgs(v, o), true); };
 const primeArgs = (n, o = {}) => {
   if (typeof n !== "number") throw E("ERR_INVALID_ARG_TYPE", "size", "number", n); if (!Number.isInteger(n)) throw E("ERR_OUT_OF_RANGE", "size", "an integer", n); if (n < 1 || n > 2147483647) throw E("ERR_OUT_OF_RANGE", "size", ">= 1 && <= 2147483647", n);
@@ -381,7 +381,9 @@ const primeArgs = (n, o = {}) => {
   return () => {
     for (;;) {
       let x;
-      if (a === U && n >= 32) x = big(new Uint8Array(P.prime(n)));
+      if (o.safe && a === U && n > 64) return out(2n * big(new Uint8Array(P.prime(n - 1, 0, 0, true))) + 1n);
+      if (n >= 64 && (a === U || a < 1n << 30n)) x = big(new Uint8Array(a === U ? P.prime(n) : P.prime(n, Number(a), Number(r ?? 1n))));
+      else if (a === U && n >= 32) x = big(new Uint8Array(P.prime(n)));
       else {
         const b = K.random(Math.ceil(n / 8)); x = big(b) & (1n << BigInt(n)) - 1n;
         if (n > 2) x |= 3n << BigInt(n - 2); else x |= 2n >> BigInt(2 - n);
@@ -403,7 +405,7 @@ class ECDH {
   static convertKey(key, curve, inEnc, outEnc, form) {
     str(curve, "curve");
     const c = curveNamed(curve), b = bytes(key, "key", inEnc);
-    if (!b.length) return plain(b, outEnc);
+    if (!b.length) return "";
     const p = K.num(P.whole(c, b));
     if (!p) throw coded(Error, "ERR_CRYPTO_OPERATION_FAILED", "Failed to convert Buffer to EC_POINT");
     return plain(shaped(p, form), outEnc);
@@ -448,7 +450,7 @@ class DiffieHellman {
       if (size < 2) throw coded(Error, "ERR_OSSL_BN_BITS_TOO_SMALL", "error:03000067:bignum routines:OPENSSL_internal:BITS_TOO_SMALL", { library: "bignum routines", reason: "BITS_TOO_SMALL" });
       low();
       const [a, r] = g === 2 ? [24n, 23n] : g === 5 ? [60n, 59n] : [12n, 11n];     // such that g makes the large group, as OpenSSL does
-      for (;;) { const q = size < 40 ? primeArgs(size, { bigint: true })() : big(new Uint8Array(P.prime(size - 1, Number(a / 2n), Number(r / 2n)))), x = size < 40 ? q : 2n * q + 1n; if (x.toString(2).length === size && P.isPrime(fromBig(x), 20) === true) { this.#p = fromBig(x); break; } }
+      for (;;) { const q = size < 40 ? primeArgs(size, { bigint: true })() : big(new Uint8Array(P.prime(size - 1, Number(a / 2n), Number(r / 2n), size > 64))), x = size < 40 ? q : 2n * q + 1n; if (x.toString(2).length === size && P.isPrime(fromBig(x), 20) === true) { this.#p = fromBig(x); break; } }
     } else { this.#p = bytes(size, "sizeOrKey", keyEnc).slice(); low(); if (!(this.#p[this.#p.length - 1] & 1)) throw noDh("ERR_CRYPTO_OPERATION_FAILED", "Checking DH parameters failed"); if (BigInt(g) >= big(this.#p)) throw noDh("ERR_CRYPTO_OPERATION_FAILED", "Checking DH parameters failed"); }
     this.#g = typeof gen === "number" ? fromBig(BigInt(gen)) : N.bytesOf(gen).slice();
   }
@@ -498,8 +500,9 @@ const hostOk = (pattern, host, wild, partial) => {
   return b[0].length >= a[0].length && b[0].startsWith(a[0].slice(0, i)) && b[0].endsWith(a[0].slice(i + 1));
 };
 const nameLines = l => l.length ? l.map(([k, v]) => k + "=" + v.replace(/[\x00-\x1f\x7f]/g, x => "\\" + x.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")).replace(/[,+"\\<>;]/g, "\\$&")).join("\n") : U;
-const checkOptions = o => { if (o === U) return {}; obj(o, "options"); if (o.subject !== U) { str(o.subject, "options.subject"); if (!["always", "never", "default"].includes(o.subject)) throw E("ERR_INVALID_ARG_VALUE", "options.subject", o.subject); } for (const k of ["wildcards", "partialWildcards", "multiLabelWildcards", "singleLabelSubdomains"]) if (o[k] !== U && typeof o[k] !== "boolean") throw E("ERR_INVALID_ARG_TYPE", "options." + k, "boolean", o[k]); return o; };
-const pkeyIn = (k, t) => { if (!(isKeyObject(k))) throw E("ERR_INVALID_ARG_TYPE", "pkey", "KeyObject", k); if (k.type !== t) throw E("ERR_INVALID_ARG_VALUE", "pkey", k); return slot(k); };
+const checkOptions = o => { if (o === U) return {}; if (typeof o === "function") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); obj(o, "options"); o = { __proto__: null, ...o }; if (o.subject !== U) { str(o.subject, "options.subject"); if (!["always", "never", "default"].includes(o.subject)) throw E("ERR_INVALID_ARG_VALUE", "options.subject", o.subject); } for (const k of ["wildcards", "partialWildcards", "multiLabelWildcards", "singleLabelSubdomains"]) if (o[k] !== U && typeof o[k] !== "boolean") throw E("ERR_INVALID_ARG_TYPE", "options." + k, "boolean", o[k]); return o; };
+const instance = (name, of, v) => coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be an instance of " + of + ". Received " + N.received(v));
+const pkeyIn = (k, t) => { if (!(isKeyObject(k))) throw instance("pkey", "KeyObject", k); if (k.type !== t) throw E("ERR_INVALID_ARG_VALUE", "pkey", k); return slot(k); };
 const issued = (c, by) => K.same(c.issuerRaw, by.subjectRaw) && (!c.akid || !by.skid || K.same(c.akid, by.skid)) && (by.usage === U || (by.usage & 4) !== 0);
 const badName = () => coded(TE, "ERR_INVALID_ARG_VALUE", "Invalid name"), clean = s => { if (s.includes("\0")) throw badName(); };
 class X509Certificate {
@@ -508,8 +511,10 @@ class X509Certificate {
     if (!c) {
       if (typeof v !== "string" && !isBytes(v)) throw E("ERR_INVALID_ARG_TYPE", "buffer", ["string", "Buffer", "TypedArray", "DataView"], v);
       const b = bytes(v), one = K.pems(b).find(x => /CERTIFICATE$/.test(x[0]));
-      if (!one && b[0] !== 0x30) throw coded(Error, "ERR_OSSL_PEM_NO_START_LINE", "error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE");
-      c = K.cert(one ? one[1] : b.slice());
+      const broken = (why, n) => coded(Error, "ERR_OSSL_PEM_" + why, "error:090000" + n + ":PEM routines:OPENSSL_internal:" + why, { library: "PEM routines", function: "OPENSSL_internal", reason: why });
+      if (one) { if (!one[1].length) throw broken("NO_DATA", "74"); c = K.cert(one[1]); }
+      else if (/-----BEGIN [A-Z0-9 ]*CERTIFICATE-----[^]*-----END /.test(B.from(b).toString("latin1"))) throw broken("BAD_BASE64_DECODE", "64");
+      else try { c = K.cert(b.slice()); } catch { throw broken("NO_START_LINE", "6e"); }
     }
     N.define(this, CERT, { value: c });
   }
@@ -534,7 +539,7 @@ class X509Certificate {
     return subject === "always" || subject === "default" && !l.length ? c.subject.filter(x => x[0] === "CN").map(x => x[1]).find(x => hostOk(x, h, wildcards, partialWildcards)) : U;
   }
   checkIP(ip) { str(ip, "ip"); const b = ip.includes("\0") || ip.includes("%") ? 0 : N.net.parse(ip); if (typeof b === "number") throw badName(); const x = new Uint8Array(b); return (this[CERT].names ?? []).some(n => n[0] === 7 && K.same(n[2], x)) ? ip : U; }
-  checkIssued(c) { if (!(c instanceof X509Certificate)) throw E("ERR_INVALID_ARG_TYPE", "otherCert", "X509Certificate", c); return issued(this[CERT], c[CERT]); }
+  checkIssued(c) { if (!(c instanceof X509Certificate)) throw instance("otherCert", "X509Certificate", c); return issued(this[CERT], c[CERT]); }
   checkPrivateKey(k) { const x = pkeyIn(k, "private"); return K.same(K.spki(K.open(x)), K.spki(this[CERT].key)); }
   toJSON() { return this.toString(); } toString() { return K.pem("CERTIFICATE", this[CERT].raw); } toLegacyObject() { return K.legacy(this[CERT]); }
   verify(k) { return K.signedBy(this[CERT], pkeyIn(k, "public")); }
@@ -560,4 +565,4 @@ const spkac = v => {
 const certVerifySpkac = v => { const x = spkac(v); return x === U ? U : x ? K.signedBy(x, x.key) : N.bytesOf(v).length ? false : ""; };
 const certExportPublicKey = v => { const x = spkac(v); return x ? B.from(K.pem("PUBLIC KEY", K.spki(x.key))) : ""; };
 const certExportChallenge = v => { const x = spkac(v); return x ? buf(x.challenge) : ""; };
-return { issued, hostOk, CERT, parts: { isX509: v => isObj(v) && v[CERT] instanceof K.Cert, big, jwk, oaep, unoaep, makeRsa, makeEc, wrap, same: (a, b) => { if (a.t === "dh") return b.t === "dh" && ["m", "g", "pub"].every(x => K.same(a[x], b[x])); const f = a.priv ? K.pkcs8 : K.spki; return a.t === b.t && K.same(f(a), f(b)); } }, binding: { certVerifySpkac, certExportPublicKey, certExportChallenge, Sign, sign, Verify, verify, ECDH: loose(ECDH), DiffieHellman: loose(DiffieHellman), DiffieHellmanGroup: loose(DiffieHellmanGroup), diffieHellman, checkPrime, checkPrimeSync, generatePrime, generatePrimeSync, publicEncrypt, publicDecrypt, privateEncrypt, privateDecrypt, createPublicKey, createPrivateKey, generateKeyPair, generateKeyPairSync, X509Certificate } };
+return { issued, hostOk, CERT, parts: { isX509: v => isObj(v) && v[CERT] instanceof K.Cert, big, jwk, oaep, unoaep, makeRsa, makeEc, wrap, same: (a, b) => { if (a.t === "dh") return b.t === "dh" && ["m", "g", "pub"].every(x => K.same(a[x], b[x])); const f = a.priv ? K.pkcs8 : K.spki; return a.t === b.t && K.same(f(a, true), f(b, true)); } }, binding: { certVerifySpkac, certExportPublicKey, certExportChallenge, Sign, sign, Verify, verify, ECDH: loose(ECDH), DiffieHellman: loose(DiffieHellman), DiffieHellmanGroup: loose(DiffieHellmanGroup), diffieHellman, checkPrime, checkPrimeSync, generatePrime, generatePrimeSync, publicEncrypt, publicDecrypt, privateEncrypt, privateDecrypt, createPublicKey, createPrivateKey, generateKeyPair, generateKeyPairSync, X509Certificate } };

@@ -98,7 +98,7 @@ class TCPSocket {
     return k;
   }
   flush() {}
-  shutdown(reading) { const s = this[S]; if (s.state !== OPEN || s.shut) return; s.shut = true; if (s.e && !s.early.length) s.e.end(); if (!left(s)) fin(this); }
+  shutdown(reading) { const s = this[S]; if (s.state !== OPEN || s.shut) return; s.shut = true; if (hears(s)) { s.mute = true; X.shutdown(s.id); want(s); return; } if (s.e && !s.early.length) s.e.end(); if (!left(s)) fin(this); }
   close() { const s = this[S]; if (s.state !== GONE || s.id) { if (s.e?.open && !s.early.length) s.e.end(); gone(this, undefined, 0); } }
   terminate() { if (this[S].state !== GONE || this[S].id) gone(this, undefined, 1); }
   pause() { const s = this[S]; s.paused = true; s.pipe?.pause(); }
@@ -133,9 +133,12 @@ function run(o, k, ...a) {
   try { const r = f.call(h, o, ...a); if (r && typeof r.then === "function" && h.error) r.then(undefined, e => h.error.call(h, o, e)); return r; } catch (e) { if (!h.error || k === "error") throw e; return h.error.call(h, o, e); }
 }
 const fin = o => { const s = o[S]; X.shutdown(s.id); if (s.eof) gone(o, undefined, 0); };
+const hears = s => s.server && s.e && s.e.gen && !s.e.open && !s.e.dead && !s.eof && !s.pipe;
 const over = o => {
   const s = o[S];
   if (s.closing) return;
+  // a server hears the rest of the handshake, though it can answer no more
+  if (hears(s)) { s.ending = s.mute = true; if (!s.shut) { s.shut = true; X.shutdown(s.id); } want(s); return; }
   if (!s.e || !s.e.open || s.eof) { if (!s.shut) { s.shut = true; X.shutdown(s.id); } gone(o, undefined, 0); return; }
   // TLS says goodbye, and the connection is there until the other side has gone too
   s.shut = true; s.ending = true;
@@ -159,11 +162,11 @@ function gone(o, err, reset) {
   if (t) { s.twin = null; O.assign(t[S], { id: 0, state: GONE, main: null }); run(t, "close"); }
   // a write that was still waiting is told that it will not happen
   if (s.tells) { s.tells = false; run(o, "writeComplete", -N.sys.errno("ECANCELED")); }
-  if (was === OPEN) { if (err && !s.e) run(o, "close", err); else run(o, "close"); }
+  if (was === OPEN) { if (err && (!s.e || s.e.open)) run(o, "close", err); else run(o, "close"); }
 }
 function begin(o, id, r, owner) {
   const s = o[S];
-  O.assign(s, { id, h: r.h, half: r.half, state: OPEN, paused: r.paused, got: null, eof: false, shut: false, ending: false, later: [], wants: false, queued: false, sent: 0, read: 0, owner, seen: {}, e: null, inbox: null, early: null, told: false, reading: false });
+  O.assign(s, { id, h: r.h, half: r.half, state: OPEN, paused: r.paused, got: null, eof: false, shut: false, ending: false, later: [], wants: false, queued: false, sent: 0, read: 0, owner, seen: {}, e: null, inbox: null, early: null, told: false, reading: false, mute: false });
   if (id > 0) live.set(id, o);
   count(s);
 }
@@ -203,6 +206,7 @@ const toError = e => {
   return r;
 };
 const send = (s, b) => {       // what the engine wrote
+  if (s.mute) return;
   if (s.pipe) {
     const p = s.pipe;
     if (p.destroyed || p.writableEnded) return;
@@ -234,6 +238,7 @@ const asks = (o, s) => s.h?.pskCallback && (name => {
 });
 function attach(o, t, server, more) {
   const s = o[S], { T } = parts();
+  const byName = name => name !== undefined && s.names?.size ? secure().named(s.names, name) : undefined;
   s.t = t; s.inbox = []; s.early = []; s.fail = 0; s.server = server; s.defer = !!more?.defer; s.authorized = false; s.verdict = server ? T.NOCERT : null; s.names = more?.names; s.hint = more?.host;
   if (t.name) s.hint = t.name;
   const say = (...a) => { s.inbox.push(a); };
@@ -242,19 +247,20 @@ function attach(o, t, server, more) {
   if (server) {
     hooks.sni = (name, go) => {
       if (h.serverName && name !== undefined) {
+        s.placed = false;
         const owner = s.owner && !s.adopted && !s.owner[S].foreign ? s.owner.data : o.data, r = h.serverName.call(owner, owner, name, o);
-        if (r === true) { s.sni = go; return; }
+        if (r === true) { s.sni = c => go(c ?? (s.placed ? undefined : byName(name))); return; }
         if (r instanceof Error) return go(new T.Halt(0, LOST));
         if (r !== undefined && r !== null) return go(r[secure().CTX]);
+        if (s.placed) return go(undefined);
       }
-      const c = name !== undefined && s.names?.size ? secure().named(s.names, name) : undefined;
-      go(c);
+      go(byName(name));
     };
     hooks.hint = s.hints;
     if (h.alpnCallback) hooks.alpn = (name, list, go) => { const r = h.alpnCallback.call(o, o, name, Buffer.from(list)); go(r === false ? false : typeof r === "string" ? new Uint8Array(Buffer.from(r, "latin1")) : null); };
   } else {
     if (h.session) hooks.session = b => say("session", b);
-    hooks.resume = () => s.sess && T.unpack(s.sess);
+    hooks.resume = () => s.sess && T.saved(s.sess);
     if (!s.defer && t.reject) hooks.identity = c => misnamed(s, c);
   }
   if (s.usesPsk) hooks.psk = asks(o, s);
@@ -277,14 +283,16 @@ function wire(o, n, b) {
   } else {
     if (s.twin && n === 0) run(s.twin, "end");
     if (s.state !== OPEN) return;
-    if (!e.open) { if (!e.dead) { e.dead = true; s.inbox.push(["secure", false, LOST]); } } else if (n < 0) s.inbox.push(["lost", n]); else if (!e.gotEnd && !e.dead) { e.gotEnd = true; s.inbox.push(["end"]); }
+    if (!e.open) { if (!e.dead) { e.dead = true; if (s.mute && n === 0) s.inbox.push(["end"]); else s.inbox.push(["secure", false, LOST]); } } else if (n < 0) s.inbox.push(["lost", n]); else if (!e.gotEnd && !e.dead) { e.gotEnd = true; s.inbox.push(["end"]); }
     deliver(o);
   }
 }
+const soon_ = G.setImmediate;
 function deliver(o) {
   const s = o[S];
-  if (s.telling || !s.inbox) return;
+  if (s.telling || s.between || !s.inbox) return;
   s.telling = true;
+  let told = false;
   // the lines of the key log that came with the end of the handshake are told after it
   const at = s.inbox.findIndex(x => x[0] === "secure");
   if (at > 0) s.inbox.unshift(...s.inbox.splice(at, 1));
@@ -292,7 +300,10 @@ function deliver(o) {
     while (s.inbox.length && s.state === OPEN) {
       const [k, a, e] = s.inbox[0];
       if (s.paused && k === "data") break;
+      // what a callback began by way of a promise goes on before the next one is called, as when each came on its own
+      if (told && k !== "session" && k !== "keylog") { s.between = true; soon_(() => { s.between = false; if (s.state === OPEN) deliver(o); }); return; }
       s.inbox.shift();
+      if (k === "secure" || k === "data") told = true;
       if (k === "data") {
         if (s.closing) continue;
         const l = [a];
@@ -300,12 +311,12 @@ function deliver(o) {
         const b = l.length === 1 ? Buffer.from(a.buffer, a.byteOffset, a.length) : Buffer.concat(l), t = s.h.type;
         s.read += b.length;
         run(o, "data", t === "buffer" ? b : t === "uint8array" ? new Uint8Array(b.buffer, b.byteOffset, b.length) : b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
-      } else if (k === "secure") { secured(o, a, e); if (!a && s.state === OPEN) gone(o, undefined, 0); }
+      } else if (k === "secure") { secured(o, a, e); if (!a && s.state === OPEN) soon_(() => { if (s.state === OPEN) gone(o, undefined, 0); }); }     // who hears of it can still ask for the addresses
       else if (k === "session") run(o, "session", Buffer.from(a));
       else if (k === "keylog") { if (run(o, "keylog", a) === null) { s.h = { ...s.h, keylog: undefined }; s.e.o.keylog = undefined; } }
       else if (k === "broke") { s.told = true; run(o, "error", a); if (s.state === OPEN) gone(o, undefined, 0); }
-      else if (k === "fault") { run(o, "error", toError(a)); if (s.state === OPEN) gone(o, undefined, 0); }
-      else if (k === "lost") gone(o, undefined, 0);
+      else if (k === "fault") { run(o, "error", toError(a)); if (s.state === OPEN) soon_(() => { if (s.state === OPEN) gone(o, undefined, 0); }); }
+      else if (k === "lost") gone(o, fault(a, "read"), 0);
       else if (k === "end") { if (s.drains && !s.shut && !left(s)) { s.drains = s.wants = false; run(o, "drain"); } if (s.state === OPEN) ended(o); }
     }
   } finally { s.telling = false; }
@@ -313,7 +324,7 @@ function deliver(o) {
   const rc = early(s);
   if (rc < 0) { if (s.tells) { s.tells = false; run(o, "writeComplete", rc); } if (s.state === OPEN) gone(o, undefined, 0); return; }
   if (left(s) || !s.e.open) return;
-  if (s.ending) { over(o); return; }
+  if (s.ending) { if (!s.mute) over(o); return; }
   if (s.tells) { s.tells = false; run(o, "writeComplete", 0); }
   if (s.drains && s.shut) s.drains = false;
   if (s.state === OPEN && s.drains) { s.drains = s.wants = false; run(o, "drain"); }
@@ -329,7 +340,7 @@ function secured(o, ok, error) {
   if (ok) s.drains = true;
   if (h.handshake) run(o, "handshake", yes, toError(why)); else if (h.open && !s.opened) { s.opened = true; run(o, "open"); }
   e.release(bad || s.state !== OPEN);
-  if (bad && s.state === OPEN) { if (ok && s.id > 0) { e.end(); X.shutdown(s.id); } gone(o, undefined, 0); }
+  if (bad && ok && s.state === OPEN) { if (s.id > 0) { e.end(); X.shutdown(s.id); } gone(o, undefined, 0); }
 }
 const begins = o => { const s = o[S]; if (s.h.handshake && s.h.open) run(o, "open"); };
 class TLSSocket extends TCPSocket {
@@ -345,7 +356,7 @@ class TLSSocket extends TCPSocket {
   isSessionReused() { return !!this[S].e?.reused; }
   getSession() { const e = this[S].e; return e?.open ? Buffer.from(e.latest ?? N.tls.save(e, { v13: e.version === 0x304, secret: e.master12 ?? e.resumption, ticket: new Uint8Array(0), ems: e.ems, until: 0 })) : undefined; }
   setSession(v) { const s = this[S]; if (typeof v === "string") v = Buffer.from(v, "latin1"); s.sess = v ? view(v).slice() : undefined; }
-  getTLSTicket() { const e = this[S].e, t = e?.latest && !s13(e) && N.tls.unpack(e.latest)?.ticket; return t?.length ? Buffer.from(t) : undefined; }
+  getTLSTicket() { const e = this[S].e, t = e?.latest && !s13(e) && N.tls.saved(e.latest)?.ticket; return t?.length ? Buffer.from(t) : undefined; }
   getTLSFinishedMessage() { const e = this[S].e; return e?.ownFinished && !s13(e) ? Buffer.from(e.ownFinished) : undefined; }
   getTLSPeerFinishedMessage() { const e = this[S].e; return e?.theirFinished && !s13(e) ? Buffer.from(e.theirFinished) : undefined; }
   getCertificate() { const c = this[S].e?.sentCert?.chain[0] ?? (this[S].server ? this[S].e?.ctx.ids[0]?.chain[0] : undefined); return c && N.keys.legacy(c); }
@@ -370,7 +381,7 @@ class TLSSocket extends TCPSocket {
   exportKeyingMaterial(n, label, context) { const e = this[S].e; return e?.open ? Buffer.from(e.exported(n, label, context === undefined ? undefined : view(context))) : undefined; }
   setVerifyMode(request, reject) { const s = this[S]; if (s.e) { s.e.o.request = request; s.e.o.reject = s.t.reject = reject; } }
   setMaxSendFragment(n) { const e = this[S].e; if (!e || !(n >= 512 && n <= 16384)) return false; e.maxFrag = n; return true; }
-  setKeyCert(c) { const e = this[S].e, x = c?.[secure().CTX]; if (e && x) e.ctx = O.assign(O.create(O.getPrototypeOf(e.ctx)), e.ctx, { ids: x.ids }); }
+  setKeyCert(c) { const s = this[S], e = s.e, x = c?.[secure().CTX]; if (!e || !x) return; if (!x.ids.length) throw new Error("SetKeyCert"); s.placed = true; e.swap(x, e.o.ctx.store); }
   resumeSNI(c, failed) { const s = this[S], go = s.sni; if (!go) return; s.sni = null; go(failed ? new N.tls.Halt(0, LOST) : c?.[secure().CTX] ?? undefined); deliver(this); }
   get [Symbol.toStringTag]() { return "TLSSocket"; }
 }

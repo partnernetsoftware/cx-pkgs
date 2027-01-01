@@ -422,6 +422,9 @@ const start = (f, ms, a, again) => {
 };
 give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { if (!(h instanceof Immediate)) stop(h); }, clearInterval(h) { if (!(h instanceof Immediate)) stop(h); }, clearImmediate(h) { if (h instanceof Immediate) stop(h); } });
 for (const k of ["setTimeout", "setInterval", "setImmediate"]) N.define(G[k], Symbol.for("nodejs.util.promisify.custom"), { get: () => N.builtin("timers/promises")[k], enumerable: true, configurable: true });
+// whether more of them have their turn before the program looks for events again: what was there at the last look, no interval twice
+let looked = 0;
+N.moreTimers = () => { if (head < till || heap.length && heap[0].seq < looked && heap[0].at <= N.mono()) return true; looked = seq; return false; };
 // how long to wait for the next timer, -1 when there is none; runs it when its time has come
 N.tick = force => {
   let t;

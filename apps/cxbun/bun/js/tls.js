@@ -22,6 +22,7 @@ const SHA1 = K.HASH.sha1;
 for (const [id, kx, k, mac, name, std] of [
   [0xc013, "", 16, SHA1, "ECDHE-RSA-AES128-SHA", "ECDHE_RSA_WITH_AES_128_CBC_SHA"], [0xc014, "", 32, SHA1, "ECDHE-RSA-AES256-SHA", "ECDHE_RSA_WITH_AES_256_CBC_SHA"],
   [0xc009, "ec", 16, SHA1, "ECDHE-ECDSA-AES128-SHA", "ECDHE_ECDSA_WITH_AES_128_CBC_SHA"], [0xc00a, "ec", 32, SHA1, "ECDHE-ECDSA-AES256-SHA", "ECDHE_ECDSA_WITH_AES_256_CBC_SHA"],
+  [0xc023, "ec", 16, 5, "ECDHE-ECDSA-AES128-SHA256", "ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"],
   [0xc027, "", 16, 5, "ECDHE-RSA-AES128-SHA256", "ECDHE_RSA_WITH_AES_128_CBC_SHA256"], [0xccac, "ecpsk", 32, 0, "ECDHE-PSK-CHACHA20-POLY1305", "ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256"],
   [0xc035, "ecpsk", 16, SHA1, "ECDHE-PSK-AES128-CBC-SHA", "ECDHE_PSK_WITH_AES_128_CBC_SHA"], [0xc036, "ecpsk", 32, SHA1, "ECDHE-PSK-AES256-CBC-SHA", "ECDHE_PSK_WITH_AES_256_CBC_SHA"],
   [0x009c, "rsa", 16, 0, "AES128-GCM-SHA256", "RSA_WITH_AES_128_GCM_SHA256"], [0x009d, "rsa", 32, 0, "AES256-GCM-SHA384", "RSA_WITH_AES_256_GCM_SHA384"],
@@ -29,7 +30,7 @@ for (const [id, kx, k, mac, name, std] of [
   [0x008c, "psk", 16, SHA1, "PSK-AES128-CBC-SHA", "PSK_WITH_AES_128_CBC_SHA"], [0x008d, "psk", 32, SHA1, "PSK-AES256-CBC-SHA", "PSK_WITH_AES_256_CBC_SHA"],
 ]) SUITES[id] = { v: V12, h: id === 0x009d ? 6 : 5, k, alg: mac ? 2 : id === 0xccac ? 1 : 0, mac, ec: kx === "ec", psk: /psk/.test(kx), kx: kx === "rsa" || kx === "psk" ? kx : "", old: true, name, full: "TLS_" + std };
 for (const k in SUITES) { const s = SUITES[k]; s.id = +k; s.kx ??= ""; s.std = s.full ?? s.v === V13 ? s.name : "TLS_ECDHE_" + (s.ec ? "ECDSA" : "RSA") + "_WITH_" + (s.alg ? "CHACHA20_POLY1305_SHA256" : s.k === 16 ? "AES_128_GCM_SHA256" : "AES_256_GCM_SHA384"); }
-const OLD12 = [0xccac, 0xc009, 0xc013, 0xc027, 0xc035, 0xc00a, 0xc014, 0xc036, 0x009c, 0x009d, 0x002f, 0x008c, 0x0035, 0x008d], NEW13 = [0x1301, 0x1302, 0x1303];
+const OLD12 = [0xccac, 0xc009, 0xc013, 0xc023, 0xc027, 0xc035, 0xc00a, 0xc014, 0xc036, 0x009c, 0x009d, 0x002f, 0x008c, 0x0035, 0x008d], NEW13 = [0x1301, 0x1302, 0x1303];
 const GROUPS = { 29: "X25519", 23: "prime256v1", 24: "secp384r1", 25: "secp521r1", 4588: "X25519MLKEM768", 514: "MLKEM1024" }, GROUPIDS = { X25519MLKEM768: 4588, MLKEM1024: 514, X25519: 29, x25519: 29, "P-256": 23, prime256v1: 23, "P-384": 24, secp384r1: 24, "P-521": 25, secp521r1: 25 };
 // signatures: [key, digest, PSS, name]
 const SCHEMES = { 0x0403: ["ec", 5, 0, "ECDSA+SHA256", 0], 0x0503: ["ec", 6, 0, "ECDSA+SHA384", 1], 0x0603: ["ec", 7, 0, "ECDSA+SHA512", 2], 0x0804: ["rsa", 5, 1, "RSA-PSS+SHA256"], 0x0805: ["rsa", 6, 1, "RSA-PSS+SHA384"], 0x0806: ["rsa", 7, 1, "RSA-PSS+SHA512"], 0x0401: ["rsa", 5, 0, "RSA+SHA256"], 0x0501: ["rsa", 6, 0, "RSA+SHA384"], 0x0601: ["rsa", 7, 0, "RSA+SHA512"], 0x0807: ["ed25519", null, 0, "Ed25519+UNDEF"] };
@@ -194,7 +195,7 @@ const check = (certs, trust, purpose, { partial = false, crls } = {}) => {
     const c = chain[i];
     for (const [id, e] of c.ext) if (e.critical && !KNOWN.has(id)) err = "UNHANDLED_CRITICAL_EXTENSION";
     if (c.broken) err = "INVALID_EXTENSION";
-    if (i > 0) { if (c.basic ? !c.ca : !(own(c) && sure.has(c) && !c.ext.size)) err = "INVALID_CA"; if (c.depth !== U && chain.slice(1, i).filter(x => !own(x)).length > c.depth) err = "PATH_LENGTH_EXCEEDED"; for (const x of chain.slice(0, i)) err = constrained(c, x) ?? err; }
+    if (i > 0) { if (c.basic ? !c.ca : !(own(c) && !c.ext.size)) err = "INVALID_CA"; if (c.depth !== U && chain.slice(1, i).filter(x => !own(x)).length > c.depth) err = "PATH_LENGTH_EXCEEDED"; for (const x of chain.slice(0, i)) err = constrained(c, x) ?? err; }
     if (c.uses && !c.uses.includes(purpose) && !c.uses.includes("2.5.29.37.0")) err = "INVALID_PURPOSE";
     if (i === 0 && c.usage !== U && !(c.usage & 0xa8)) err = "INVALID_PURPOSE";
     if (!sure.has(c) && i + 1 < chain.length) { below = chain[i + 1]; let ok = false; try { ok = K.signedBy(c, below.key); } catch { } if (!ok) return "CERT_SIGNATURE_FAILURE"; }
@@ -313,7 +314,19 @@ class Engine {
     }
   }
   // for a handshake that waits for an answer of the program
-  *pause(f) { let now = true, got, has = false; f(v => { got = v; has = true; if (!now) { this.waiting = false; this.drive(() => this.gen.next()); if (!this.dead) { this.drive(() => this.messages(K.NONE)); this.pump(); } } }); now = false; if (!has) { this.waiting = true; yield; } return got; }
+  *pause(f) {
+    let now = true, got, has = false;
+    f(v => {
+      got = v; has = true;
+      if (now) return;
+      this.waiting = false; this.busy = true;     // what comes in meanwhile waits for pump()
+      try { this.drive(() => this.gen.next()); if (!this.dead) this.drive(() => this.messages(K.NONE)); } finally { this.busy = false; }
+      if (!this.dead) this.pump();
+    });
+    now = false;
+    if (!has) { this.waiting = true; yield; }
+    return got;
+  }
   *next(...types) { const m = yield; if (!types.includes(m[0])) stop(10, "UNEXPECTED_MESSAGE"); return m; }
   newKeys(rd, wr) { if (rd && this.hs.length) stop(10, "UNEXPECTED_RECORD"); if (rd) this.rd = rd; if (wr) this.wr = wr; }
   finished(secret) { return hmac(this.suite.h, label(this.suite.h, secret, "finished", K.NONE, K.size(this.suite.h)), this.hash()); }
@@ -352,7 +365,7 @@ class Engine {
   again() { this.peer = this.past.peer; this.error = this.past.error ?? (this.peer && this.o.identity?.(this.peer[0])) ?? null; if (this.error && this.o.reject) this.refuse(); }
   refuse() { throw new Halt(0, this.error); }
   // one certificate alone is sent with those above it that the context trusts, as BoringSSL does
-  chain(id) { let l = id.chain; if (l.length > 1 || !this.ctx.store) return l; l = [...l]; for (let c = l[0]; !own(c) && (c = this.ctx.store.above(c)) && !l.includes(c);) l.push(c); return l; }
+  chain(id) { let l = id.chain; if (l.length > 1) return l; const s = ("link" in this.ctx ? this.ctx.link : this.ctx.store) ?? roots(); l = [...l]; for (let c = l[0]; !own(c) && (c = s.above(c)) && !l.includes(c);) l.push(c); return l; }
   certificate(id) { const l = id ? this.chain(id).map(c => this.version === V13 ? join([pre3(c.raw), u16(0)]) : pre3(c.raw)) : []; return message(11, this.version === V13 ? [0] : K.NONE, pre3(...l)); }
 
   // ---- a client
@@ -544,13 +557,20 @@ class Engine {
   *serve() {
     let m = yield* this.next(1), q = this.asked(m);
     this.peerRandom = q.random; this.name = q.name;
-    if (this.o.sni) { const c = yield* this.pause(go => this.o.sni(q.name, go)); if (c instanceof Halt) throw c; if (c) this.ctx = c; }
+
     let c = this.ctx;
     const v = (q.versions ?? [q.legacy >= V12 ? V12 : q.legacy]).filter(x => x === V12 || x === V13).sort((a, b) => b - a).find(x => x >= c.min && x <= c.max);
     if (!v) stop(70, "UNSUPPORTED_PROTOCOL");
     this.version = v; this.tr.push(m); this.offered = q.algs;
     if (q.algs) this.shared = ACCEPTED.filter(a => q.algs.includes(a));
     yield* v === V13 ? this.serve13(m, q) : this.serve12(q);
+  }
+  // the context for the name that the client asked for: after the protocol in TLS 1.3 and before it in TLS 1.2, as OpenSSL does; the last one that is chosen counts
+  *byName(q) { if (!this.o.sni) return; const c = yield* this.pause(go => this.o.sni(q.name, go)); if (c instanceof Halt) throw c; if (c) this.swap(c); }
+  // shows the certificates of c and trusts whom c trusts; versions, ciphers and tickets stay those of the server
+  swap(c, link = c.store) {
+    const was = this.o.ctx;
+    this.ctx = O.assign(new Context(), was, { ids: c.ids, store: c.store, crls: c.crls, partial: c.partial, names: c.names, marked: U, link });
   }
   asked(m) {
     const r = new In(m, 4), q = { legacy: r.n(2), random: r.take(32).slice(), sid: r.list(1).slice(), suites: shorts(r.list(2)) };
@@ -592,6 +612,8 @@ class Engine {
       if (!shares.has(g)) stop(47, "WRONG_CURVE");
     }
     this.group = g;
+    const extra = yield* this.alpn(q);
+    yield* this.byName(q);
     // a ticket of ours?
     let past = null;
     const pe = q.ext.get(41), modes = q.ext.get(45);
@@ -604,7 +626,7 @@ class Engine {
         past = old;
       }
     }
-    const extra = yield* this.alpn(q), [pub, shared] = agree.answer(g, shares.get(g));
+    const [pub, shared] = agree.answer(g, shares.get(g));
     this.reused = !!past;
     this.put(message(2, [3, 3], this.random, pre1(q.sid), u16(suite.id), [0], pre2(...(past ? [ext(41, [0, 0])] : []), ext(51, u16(g), pre2(pub)), ext(43, u16(V13)))));
     compat();
@@ -642,6 +664,7 @@ class Engine {
     this.done();
   }
   *serve12(q) {
+    yield* this.byName(q);
     const extra = yield* this.alpn(q), c = this.ctx, g = (c.ownOrder ? c.groups.find(x => !lattice(x) && (q.groups ?? [23]).includes(x)) : (q.groups ?? [23]).find(x => !lattice(x) && c.groups.includes(x))), ems = q.ext.has(23), algs = q.algs ?? [0x0401];
     if (c.max >= V13) this.random.set(DOWN, 24);
     const usable = n => { const s = SUITES[n]; return c.suites12.includes(n) && (s.kx !== "" || g) && (s.psk ? !!this.o.psk : c.ids.some(i => s.ec ? i.key.t !== "rsa" : i.key.t === "rsa")); };
@@ -710,15 +733,15 @@ class Engine {
     this.done();
   }
   // ---- tickets: what is to be remembered, sealed with a key of the context
-  ticketFor(t) { const k = this.ctx.ticketKeys(), n = random(12), b = pack({ ...t, suite: this.suite.id, version: this.version, name: this.name ?? "", peer: this.peer, error: this.error, sid: this.ctx.idContext ?? "", own: this.ctx.mark, until: Date.now() + this.ctx.life * 1000 }), r = new Uint8Array(28 + b.length + 16); r.set(k.subarray(0, 16)); r.set(n, 16); P.seal(0, digest(5, k.subarray(16)), n, r.subarray(0, 16), b, r, 28); return r; }
-  unticket(t, v13) { const k = this.ctx.ticketKeys(); if (this.ctx.noTickets || t.length < 45 || !same(t.subarray(0, 16), k.subarray(0, 16))) return null; const b = new Uint8Array(t.length - 44); if (P.open(0, digest(5, k.subarray(16)), t.slice(16, 28), t.subarray(0, 16), t.subarray(28), b) !== b.length) return null; const r = unpack(b); return r && r.v13 === v13 && r.until > Date.now() && r.sid === (this.ctx.idContext ?? "") && r.own === this.ctx.mark && !(this.o.request && !r.peer) ? r : null; }
+  ticketFor(t) { const k = this.o.ctx.ticketKeys(), n = random(12), b = pack({ ...t, suite: this.suite.id, version: this.version, name: this.name ?? "", peer: this.peer, error: this.error, sid: this.ctx.idContext ?? "", own: this.ctx.mark, until: Date.now() + this.ctx.life * 1000 }), r = new Uint8Array(28 + b.length + 16); r.set(k.subarray(0, 16)); r.set(n, 16); P.seal(0, digest(5, k.subarray(16)), n, r.subarray(0, 16), b, r, 28); return r; }
+  unticket(t, v13) { const k = this.o.ctx.ticketKeys(); if (this.ctx.noTickets || t.length < 45 || !same(t.subarray(0, 16), k.subarray(0, 16))) return null; const b = new Uint8Array(t.length - 44); if (P.open(0, digest(5, k.subarray(16)), t.slice(16, 28), t.subarray(0, 16), t.subarray(28), b) !== b.length) return null; const r = unpack(b); return r && r.v13 === v13 && r.until > Date.now() && r.sid === (this.ctx.idContext ?? "") && r.own === this.ctx.mark && !(this.o.request && !r.peer) ? r : null; }
 
   // ---- once it is open
   after(m) {
     if (this.version === V12) { if (m[0] === 0 && !this.server) { this.record(21, [1, 100]); return; } stop(this.server ? 100 : 10, this.server ? "NO_RENEGOTIATION" : "UNEXPECTED_MESSAGE"); }
     if (m[0] === 4 && !this.server) {
       const r = new In(m, 4), life = r.n(4), add = r.n(4), non = r.list(1), t = r.list(2).slice(), h = this.suite.h;
-      if (life) { this.latest = save(this, { v13: true, ticket: t, add, secret: label(h, this.resumption, "resumption", non, K.size(h)), until: Date.now() + Math.min(life, 604800) * 1000 }); this.o.session?.(this.latest); }
+      if (life) { this.latest = save(this, { v13: true, ticket: t, add, secret: label(h, this.resumption, "resumption", non, K.size(h)), until: Date.now() + Math.min(life, 604800, this.ctx.cap ?? life) * 1000 }); this.o.session?.(this.latest); }
       return;
     }
     if (m[0] === 24 && m.length === 5 && m[4] <= 1) {
@@ -742,7 +765,9 @@ const choose = (k, offered, v, signs = ACCEPTED) => signs.find(a => offered.incl
 // ---- a session as bytes
 const pack = o => utf(JSON.stringify({ ...o, secret: B.from(o.secret).toString("base64"), ticket: o.ticket && B.from(o.ticket).toString("base64"), peer: o.peer?.map(c => B.from(c.raw).toString("base64")) ?? null }));
 const unpack = b => { try { const o = JSON.parse(B.from(b).toString()), u = s => new Uint8Array(B.from(s, "base64")); o.secret = u(o.secret); if (o.ticket) o.ticket = u(o.ticket); o.peer = o.peer && o.peer.map(s => K.cert(u(s))); return typeof o.suite === "number" && SUITES[o.suite] ? o : null; } catch { return null; } };
-const save = (e, t) => pack({ ...t, suite: e.suite.id, version: e.version, at: Date.now(), peer: e.peer, error: e.error, judged: true });
+// in the form of an SSLSession of OpenSSL: who reads how long it lasts finds it there
+const save = (e, t) => { const now = Date.now(), v = e.version; return K.seq(K.int([1]), K.int([v >> 8, v & 255]), K.put(4, u16(e.suite.id)), K.put(4), K.put(4), K.put(0xa1, K.int(u32(Math.floor(now / 1000)))), K.put(0xa2, K.int(u32(Math.max(0, Math.ceil((t.until - now) / 1000))))), K.put(0xb0, K.put(4, pack({ ...t, suite: e.suite.id, version: e.version, at: Date.now(), peer: e.peer, error: e.error, judged: true })))); };
+const saved = b => { try { b = N.bytesOf(b); return unpack(K.body(b, K.kids(b, K.kids(b, K.root(b)).find(x => x[0] === 0xb0))[0])); } catch { return null; } };
 
 // ---- what the options of a context choose
 const DEF12 = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc009, 0xc013, 0xc00a, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035], ALL12 = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, ...OLD12];
@@ -754,7 +779,7 @@ const ciphers = text => {
     if (!w || w[0] === "@") continue;
     const op = /^[!+-]/.test(w) ? w[0] : "";
     if (op) w = w.slice(1);
-    const parts = w.split("+"), hit = ALL12.filter(i => { const s = SUITES[i]; return s.name === w || s.std === w || (op || i !== 0xc027) && parts.every(p => WORDS[p]?.(s)); });
+    const parts = w.split("+"), hit = ALL12.filter(i => { const s = SUITES[i]; return s.name === w || s.std === w || (op || i !== 0xc027 && i !== 0xc023) && parts.every(p => WORDS[p]?.(s)); });
     if (GONE.test(w) && !op) known = true;
     if (op === "!") { for (const i of hit) dead.add(i); on = on.filter(i => !hit.includes(i)); } else if (op === "-") on = on.filter(i => !hit.includes(i)); else if (op === "+") on = [...on.filter(i => !hit.includes(i)), ...on.filter(i => hit.includes(i))]; else on.push(...hit.filter(i => !on.includes(i) && !dead.has(i)));
   }
@@ -767,10 +792,10 @@ class Context {
   constructor() { this.ids = []; this.min = V12; this.max = V13; this.suites12 = DEF12; this.suites13 = NEW13; this.groups = [4588, 29, 23, 24]; this.accepted = ACCEPTED; this.signs = U; this.partial = false; this.life = TICKETLIFE; this.store = null; this.crls = U; }
   trust() { return this.store ?? roots(); }
   ticketKeys() { return this.ticket ??= random(48); }
-  get mark() { return this.marked ??= B.from(digest(5, ...this.ids.map(i => i.chain[0].raw))).toString("base64"); }    // whose tickets these are
+  get mark() { return this.marked ??= B.from(digest(5, ...this.ids.map(i => i.chain[0].raw), [this.partial ? 1 : 0], ...this.store ? this.store.list.map(c => c.raw) : [])).toString("base64"); }    // whose tickets these are
 }
 let system = null;
 const pemRoots = () => { const fs = N.builtin("fs"); for (const p of ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]) { try { return fs.readFileSync(p, "latin1"); } catch { } } return ""; };
 const good = text => K.pems(text).filter(x => /CERTIFICATE$/.test(x[0])).flatMap(x => { try { return [K.cert(x[1])]; } catch { return []; } });
 const roots = () => { if (!system) { system = new Trust(); for (const x of K.pems(pemRoots())) { try { system.addLater(x[1]); } catch { } } const p = G.process.env.NODE_EXTRA_CA_CERTS; if (p) { try { for (const c of good(N.builtin("fs").readFileSync(p, "latin1"))) system.add(c); } catch { } } } return system; };
-return N.tls = { NOCERT, save, Engine, Context, Trust, Halt, SUITES, GROUPS, GROUPIDS, SCHEMES, ACCEPTED, V12, V13, ciphers, sigalgs, readCrl, check, roots, pemRoots, good, unpack, sslText, REASONS, protocols, stop, TEXTS, own, join, setRoots: t => { system = t; } };
+return N.tls = { NOCERT, save, saved, Engine, Context, Trust, Halt, SUITES, GROUPS, GROUPIDS, SCHEMES, ACCEPTED, V12, V13, ciphers, sigalgs, readCrl, check, roots, pemRoots, good, unpack, sslText, REASONS, protocols, stop, TEXTS, own, join, setRoots: t => { system = t; } };
