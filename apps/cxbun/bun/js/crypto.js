@@ -166,8 +166,10 @@ class Crypto {
 for (const [C, n] of [[Crypto, "Crypto"], [SubtleCrypto, "SubtleCrypto"], [CryptoKey, "CryptoKey"]]) { N.define(C.prototype, Symbol.toStringTag, { value: n, configurable: true }); N.shown.add(C); for (const k of Reflect.ownKeys(C.prototype)) if (typeof k === "string" && k !== "constructor") N.define(C.prototype, k, { ...O.getOwnPropertyDescriptor(C.prototype, k), enumerable: true }); }
 const missing = name => N.named(name, function () { throw new Error("cxbun: crypto." + name + " is not there yet"); });
 const binding = { getCurves: () => ["secp224r1", "prime256v1", "secp384r1", "secp521r1", "secp256k1"], getHashes: () => HASHES.slice(), oneShotDigest, getCiphers: () => [], getCipherInfo: () => U, Hmac, Hash, hkdf, hkdfSync, KeyObject, createSecretKey, generateKey: (t, o, cb) => { cbIs(cb); const k = genSecret(t, o); setImmediate(() => cb(null, k)); }, generateKeySync: genSecret };
-for (const k of "certVerifySpkac certExportPublicKey certExportChallenge Sign sign Verify verify ECDH DiffieHellman DiffieHellmanGroup diffieHellman checkPrime checkPrimeSync generatePrime generatePrimeSync Cipher publicEncrypt publicDecrypt privateEncrypt privateDecrypt createPublicKey createPrivateKey generateKeyPair generateKeyPairSync X509Certificate".split(" ")) binding[k] = missing(k);
-binding.ECDH.prototype.setPublicKey = missing("ECDH");
+for (const k of "certVerifySpkac certExportPublicKey certExportChallenge Cipher".split(" ")) binding[k] = missing(k);
+N.cryptoParts = { KeyObject, SecretKeyObject, CryptoKey, RAW, ME, find, NAMES, call, cbIs, secretOf };
+let pairs;
+for (const k of "Sign sign Verify verify ECDH DiffieHellman DiffieHellmanGroup diffieHellman checkPrime checkPrimeSync generatePrime generatePrimeSync publicEncrypt publicDecrypt privateEncrypt privateDecrypt createPublicKey createPrivateKey generateKeyPair generateKeyPairSync X509Certificate".split(" ")) N.define(binding, k, { enumerable: true, configurable: true, get: () => (pairs ??= N.load("asym")(N, G)).binding[k] });
 N.cryptoBinding = binding;
 N.cryptoRest = { pbkdf2, pbkdf2Sync, randomInt, randomUUID, randomUUIDv7: uuid7, randomBytes, randomFillSync, randomFill, secureHeapUsed: () => ({ total: 0, used: 0, utilization: 0, min: 0 }), getFips: () => 0, setFips() {}, setEngine() {}, scrypt, scryptSync, argon2: missing("argon2"), argon2Sync: missing("argon2Sync") };
 N.timingSafeEqual = timingSafeEqual;

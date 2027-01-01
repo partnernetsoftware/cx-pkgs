@@ -1,0 +1,108 @@
+// The options of TLS, as Bun's SSLConfig.rs and SecureContext.rs read them, and the natives of node:tls.
+N.library();
+const T = N.tls ?? N.load("tls")(N, G), K = N.keys, O = Object, U = undefined, B = G.Buffer, TE = TypeError, E = N.codeError;
+const coded = K.coded, arg = m => coded(TE, "ERR_INVALID_ARG_TYPE", m);
+const ossl = (code, lib, reason, text) => coded(Error, code, text, { library: lib, function: "OPENSSL_internal", reason });
+const boring = m => coded(Error, "ERR_BORINGSSL", m), crypto = m => coded(Error, "ERR_CRYPTO_OPERATION_FAILED", m);
+const isBytes = v => ArrayBuffer.isView(v) || v instanceof ArrayBuffer || v instanceof SharedArrayBuffer;
+const read = (p, name) => { let b; try { b = N.builtin("fs").readFileSync(p, "latin1"); } catch { throw arg("Unable to access " + name + " path"); } return b; };
+// key, cert, ca, crl: what each of them says, as text
+const files = (v, name) => {
+  if (v === U || v === null || v === false || v === "") return U;
+  const one = (x, last) => {
+    if (typeof x === "string") return x;
+    if (isBytes(x)) return B.from(N.bytesOf(x)).toString("latin1");
+    if (x instanceof Blob) { if (typeof x.name === "string" && !(x instanceof File)) return read(x.name, name); throw arg("TLSOptions." + name + " must be a file"); }
+    throw arg("TLSOptions." + name + " must be of type string, ArrayBuffer, Blob, array of <string, ArrayBuffer, or Blob>, or null");
+  };
+  return (Array.isArray(v) ? v.map(one) : [one(v)]).filter(x => x !== "");
+};
+const version = (v, bound) => { if (v === U || v === null || v === 0) return U; if (typeof v === "string") { const n = versionCode(v); if (!n) throw coded(TE, "ERR_TLS_INVALID_PROTOCOL_VERSION", JSON.stringify(v) + " is not a valid " + bound + " TLS protocol version"); return n; } return Number(v); };
+const versionCode = n => ({ "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 })[n] ?? 0;
+const text = (v, name) => { if (v === U || v === null) return U; if (typeof v !== "string") throw arg("TLSOptions." + name + " must be of type string or null"); return v || U; };
+const noStart = () => ossl("ERR_OSSL_PEM_NO_START_LINE", "PEM routines", "NO_START_LINE", "error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE");
+// certificates of one text: the first is the one shown, the others its chain
+const certsOf = s => { const l = K.certs(s); if (!l.length) throw noStart(); return l; };
+function context(o) {
+  const c = new T.Context(), pass = text(o.passphrase, "passphrase");
+  const keys = files(o.key, "key") ?? (o.keyFile ? [read(o.keyFile, "keyFile")] : []), certs = files(o.cert, "cert") ?? (o.certFile ? [read(o.certFile, "certFile")] : []), ca = files(o.ca, "ca") ?? (o.caFile ? [read(o.caFile, "caFile")] : U), crl = files(o.crl, "crl");
+  const lo = version(o.minVersion, "minimum"), hi = version(o.maxVersion, "maximum");
+  if (lo) c.min = Math.max(lo, T.V12);
+  if (hi) c.max = Math.min(hi, T.V13);
+  const ks = keys.map(k => K.privateKey(k, pass)), chains = certs.map(certsOf);
+  for (const chain of chains) {
+    const k = ks.find(k => K.same(K.spki(k), chain[0].spki) || k.n && chain[0].key.n && K.same(k.n, chain[0].key.n));
+    if (k) c.ids.push({ key: k, chain }); else if (ks.length) throw ossl("ERR_OSSL_X509_KEY_VALUES_MISMATCH", "X.509 certificate routines", "KEY_VALUES_MISMATCH", "error:0b000074:X.509 certificate routines:OPENSSL_internal:KEY_VALUES_MISMATCH");
+  }
+  const store = N.defaultCA;
+  if (ca) { c.store = new T.Trust(); for (const t of ca) addCA(c, t); } else if (store) c.store = store;
+  if (crl) c.crls = crl.map(t => { const p = K.pems(t).find(x => x[0] === "X509 CRL"); try { return T.readCrl(p[1]); } catch { throw crypto("Failed to parse CRL"); } });
+  const ciphers = text(o.ciphers, "ciphers");
+  if (ciphers) { const s = T.ciphers(ciphers); if (!s.length && !/TLS_(AES|CHACHA)/.test(ciphers)) throw boring("Invalid ciphers"); c.suites12 = s; }
+  const curves = text(o.ecdhCurve, "ecdhCurve");
+  if (curves && curves !== "auto") { const l = curves.split(":"), g = l.map(x => T.GROUPIDS[x]); if (l.some((x, i) => !g[i] && !/MLKEM|Kyber/i.test(x))) throw crypto("Failed to set ECDH curve"); c.groups = [...new Set(g.filter(Boolean))]; }
+  const algs = text(o.sigalgs, "sigalgs");
+  if (algs) { const l = T.sigalgs(algs); if (l.some(x => !x)) throw ossl("ERR_SSL_INVALID_SIGNATURE_ALGORITHM", "SSL routines", "INVALID_SIGNATURE_ALGORITHM", "error:10000127:SSL routines:OPENSSL_internal:INVALID_SIGNATURE_ALGORITHM"); c.signs = c.accepted = l; }
+  const so = Number(o.secureOptions ?? 0);
+  c.ownOrder = !!(so & 0x400000); c.noTickets = !!(so & 0x4000);
+  if (so & 0x20000000) c.max = Math.min(c.max, T.V12);
+  if (so & 0x08000000) c.min = Math.max(c.min, T.V13);
+  c.partial = !!o.allowPartialTrustChain;
+  if (o.sessionTimeout > 0) c.life = Number(o.sessionTimeout);
+  c.request = !!o.requestCert; c.reject = o.rejectUnauthorized;
+  return c;
+}
+const addCA = (c, t) => { const l = K.pems(t).filter(x => /CERTIFICATE$/.test(x[0])); if (!l.length) throw boring("Invalid CA"); for (const x of l) { try { c.store.add(K.cert(x[1])); } catch { throw boring("Invalid CA"); } } };
+const CTX = Symbol("context");
+const made = new Map();
+class SecureContext {
+  constructor(o) { N.define(this, CTX, { value: o instanceof T.Context ? o : context(o ?? {}) }); }
+  get _external() { return U; }
+  addCACert(v) {
+    const t = files(v, "ca"), c = this[CTX];
+    if (!t) throw arg("addCACert requires a certificate");
+    if (!c.owned) { c.owned = true; c.store = new T.Trust((c.store ?? T.roots()).list); }
+    try { for (const x of t) addCA(c, x); } catch { throw new Error("Invalid CA certificate"); }
+  }
+  getTicketKeys() { return B.from(this[CTX].ticketKeys()); }
+  setSessionIdContext(n) { if (B.byteLength(String(n)) > 32) throw new TE("Session ID context must be at most 32 bytes"); this[CTX].idContext = String(n); }
+  setTicketKeys(k) { const b = N.bytesOf(k); if (b.length !== 48) throw new Error("Session ticket keys must be a 48-byte buffer"); this[CTX].ticket = b.slice(); }
+  static createPrivate(o) { return new SecureContext(o); }
+  // contexts of the same options are one
+  static intern(o) {
+    const id = JSON.stringify(["passphrase", "key", "cert", "ca", "crl", "ciphers", "minVersion", "maxVersion", "ecdhCurve", "sigalgs", "secureOptions", "allowPartialTrustChain", "sessionTimeout", "keyFile", "certFile", "caFile", "requestCert", "rejectUnauthorized"].map(k => { const v = o[k], s = x => isBytes(x) ? B.from(N.bytesOf(x)).toString("latin1") : x instanceof Blob ? N.never ??= {} : x; return Array.isArray(v) ? v.map(s) : s(v) ?? null; })) + (N.caTurn ?? 0);
+    let c = made.get(id)?.deref();
+    if (!c) { c = new SecureContext(o); if (made.size > 100) made.clear(); made.set(id, new WeakRef(c)); }
+    return c;
+  }
+  static parsePkcs12() { throw new Error("PFX files are not in cxbun yet"); }
+}
+N.define(SecureContext.prototype, Symbol.toStringTag, { value: "SecureContext", configurable: true });
+const wire = v => { const b = rawWire(v); return b && T.protocols(b)?.length ? b : U; };
+const rawWire = v => { if (v === U || v === null) return U; if (typeof v === "string") return v ? K.join([B.from(v)]) : U; if (isBytes(v)) { const b = N.bytesOf(v).slice(); return b.length ? b : U; } throw arg("TLSOptions.ALPNProtocols must be of type string, ArrayBuffer, or null"); };
+const lax = () => N.env?.NODE_TLS_REJECT_UNAUTHORIZED === "0" || G.process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0";
+// what a socket or a listener needs to know; given: a context beside the options
+const settings = (t, server, given) => {
+  if (given === U && t !== null && typeof t === "object") given = t.secureContext;
+  if (given !== U && given !== null && !(given instanceof SecureContext)) throw E("ERR_INVALID_ARG_TYPE", "secureContext", "SecureContext", given);
+  if (t === true || t === U || t === null) t = {};
+  if (typeof t !== "object") throw arg("TLSOptions must be an object");
+  const c = given ? given[CTX] : SecureContext.intern(t)[CTX], name = text(t.serverName ?? t.servername, "serverName");
+  return { ctx: c, name, protocols: wire(t.ALPNProtocols), request: t.requestCert === U ? c.request : !!t.requestCert, reject: t.rejectUnauthorized === U || t.rejectUnauthorized === null ? c.reject ?? (server ? false : !lax()) : !!t.rejectUnauthorized };
+};
+// whether a certificate is for this host: null, or the error that node:tls makes of it
+const identity = (c, host) => N.builtin("tls").checkServerIdentity(host, K.legacy(c)) ?? null;
+const named = (map, name) => { name = name.toLowerCase(); let v = map.get(name); for (let at = name.indexOf("."); v === U && at >= 0; at = name.indexOf(".", at + 1)) v = map.get("*" + name.slice(at)); return v ?? map.get("*"); };
+const asPem = c => K.pem("CERTIFICATE", c.raw).trimEnd();
+const extra = () => { const p = G.process.env.NODE_EXTRA_CA_CERTS; if (!p) return []; try { return T.good(N.builtin("fs").readFileSync(p, "latin1")); } catch { return []; } };
+let warned = false, base;
+const bundled = () => base ??= T.good(T.pemRoots()).map(asPem);
+let given = null;
+const natives = {
+  getBundledRootCertificates: () => [...bundled()], getSystemCACertificates: () => [...bundled()], getExtraCACertificates: () => extra().map(asPem), getOpenSSLDefaultCertificates: () => [...bundled()],
+  loadExtraCACertificates() { const p = G.process.env.NODE_EXTRA_CA_CERTS; if (!p || warned) return; warned = true; try { N.builtin("fs").readFileSync(p); } catch (e) { G.process.emitWarning("Ignoring extra certs from `" + p + "`, load failed: error:10000002:SSL routines:OPENSSL_internal:system library"); } },
+  parseCACertificates(list) { const r = []; for (const x of list) { const t = typeof x === "string" ? x : B.from(N.bytesOf(x)).toString("latin1"), p = K.pems(t).filter(y => /CERTIFICATE$/.test(y[0])); if (!p.length) throw noStart(); for (const y of p) r.push(asPem(K.cert(y[1]))); } return r; },
+  selectServerName: (map, name) => { if (!(map instanceof Map) || typeof name !== "string") return U; return named(new Map([...map].filter(x => typeof x[0] === "string").map(([k, v]) => [k.toLowerCase(), v])), name); },
+};
+const defaults = { getDefaultCA: () => given, setDefaultCA(l) { given = [...l]; N.caTurn = (N.caTurn ?? 0) + 1; N.defaultCA = new T.Trust(l.flatMap(T.good)); }, getDefaultCACertificateTypes: () => ["bundled", ...G.process.env.NODE_EXTRA_CA_CERTS ? ["extra"] : []] };
+return N.secure = { SecureContext, CTX, settings, identity, named, natives, defaults, versionCode };
