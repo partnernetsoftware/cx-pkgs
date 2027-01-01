@@ -32,8 +32,8 @@ class Line {
   hooks(t, done) {
     const l = this, h = {
       open(s) { l.sock = s; }, data(s, d) { l.job ? l.job.read(d) : s.terminate(); },
-      drain() { l.flush(); }, end(s) { l.ended = true; if (l.job) l.job.cut(); else s.terminate(); },
-      close() { l.gone = true; l.drop(); l.job?.cut(); }, error(s, e) { l.fail = e; }, connectError() {},
+      drain() { l.flush(); l.job?.drained?.(); }, end(s) { l.ended = true; if (l.job) l.job.cut(); else s.terminate(); },
+      close(s, e) { l.gone = true; l.fail ??= e; l.drop(); l.job?.cut(); }, error(s, e) { l.fail = e; }, connectError() {},
     };
     if (t) h.handshake = (s, ok, e) => { l.sock = s; if (ok && !(e && t.reject)) done.resolve(l); else { done.reject(new Refused(e)); s.terminate(); } };
     return h;
@@ -213,6 +213,12 @@ const safety = () => N.secure ?? N.load("secure")(N, G);
 const numbers = new WeakMap();
 let count = 0;
 const number = o => { let n = numbers.get(o); if (!n) numbers.set(o, n = ++count); return n; };
+const proxyText = (to, p) => {
+  let s = "CONNECT " + to + " HTTP/1.1\r\nHost: " + to + "\r\nProxy-Connection: Keep-Alive\r\n";
+  if ((p.username || p.password) && !p.more.some(x => x[0] === "proxy-authorization")) s += "Proxy-Authorization: " + basic(p) + "\r\n";
+  for (const [k, v, as] of p.more) s += (as ?? k) + ": " + v + "\r\n";
+  return s + "\r\n";
+};
 // a proxy is asked for a tunnel to this place
 const tunnel = (l, to, p, url) => {
   const { promise, resolve, reject } = Promise.withResolvers(), told = e => { N.define(e, "told", { value: true }); reject(e); };
@@ -226,10 +232,7 @@ const tunnel = (l, to, p, url) => {
     },
     cut() { told(cut(url)); },
   };
-  let s = "CONNECT " + to + " HTTP/1.1\r\nHost: " + to + "\r\nProxy-Connection: Keep-Alive\r\n";
-  if ((p.username || p.password) && !p.more.some(x => x[0] === "proxy-authorization")) s += "Proxy-Authorization: " + basic(p) + "\r\n";
-  for (const [k, v, as] of p.more) s += (as ?? k) + ": " + v + "\r\n";
-  l.send(s + "\r\n");
+  l.send(proxyText(to, p));
   return promise;
 };
 // one exchange; a line that was kept and turns out to be closed is replaced once
@@ -266,13 +269,13 @@ const exchange = async r => {
     try { return await job.p.promise; } catch (e) { if (!job.again || fresh || r.stream) throw e; }
   }
 };
+const noProxy = (host, port) => { const E = process.env, no = (E.no_proxy ?? E.NO_PROXY ?? "").split(",").map(x => x.trim()).filter(Boolean); return no.some(x => x === "*" || host === x.replace(/^\./, "") || host.endsWith(x[0] === "." ? x : "." + x) || host + ":" + port === x); };
 const proxyFor = (o, u) => {
   const E = process.env, q = o.proxy, given = typeof q === "string" ? q || U : q !== null && typeof q === "object" ? q instanceof URL ? q.href : q.url === U || q.url === null ? U : q.url instanceof URL ? q.url.href : q.url : U;
   const wrong = () => coded("ERR_INVALID_ARG_VALUE", "fetch() proxy URL is invalid"), p = given === U ? u.protocol === "https:" ? E.https_proxy || E.HTTPS_PROXY : E.http_proxy || E.HTTP_PROXY : given;
   if (given === U) {
     if (!p) return null;
-    const no = (E.no_proxy ?? E.NO_PROXY ?? "").split(",").map(x => x.trim()).filter(Boolean), h = u.hostname;
-    if (no.some(x => x === "*" || h === x.replace(/^\./, "") || h.endsWith(x[0] === "." ? x : "." + x) || u.host === x)) return null;
+    if (noProxy(u.hostname, u.port || (u.protocol === "https:" ? 443 : 80))) return null;
   }
   let r;
   try { if (typeof p !== "string" || !p) throw 0; r = new URL(p); if (!r.hostname && !p.includes("://")) r = new URL("http://" + p); } catch { throw wrong(); }    // `localhost:80` is a URL too, of a scheme nobody knows
@@ -345,4 +348,4 @@ made.preconnect = warm;
 const second = { fetch(input, init) { return run(input, init); } }.fetch;
 N.define(second, "length", { value: 1, configurable: true });
 second.preconnect = warm;
-return { fetch: made, bun: second, Incoming, spelled };
+return { fetch: made, bun: second, Incoming, spelled, Line, Refused, unreachable, proxyText, noProxy };

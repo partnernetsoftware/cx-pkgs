@@ -9,7 +9,7 @@ N.builtin = name => {
   const k = bare(name);
   if (made.has(k)) return made.get(k);
   const f = makers[k];
-  if (!f || only.has(name) || name.startsWith("node:") && k.startsWith("bun")) return undefined;
+  if (!f || only.has(name) || name.startsWith("node:") && (k.startsWith("bun") || k === "ws")) return undefined;
   const m = f();
   made.set(k, m);
   return m;
@@ -27,6 +27,10 @@ late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorE
 late(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController", "ReadableByteStreamController", "ReadableStreamBYOBRequest", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream"], () => N.load("streams")(N, G));
 late(["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming", "PerformanceServerTiming", "PerformanceTiming", "PerformanceObserver", "PerformanceObserverEntryList"], () => N.load("perf")(N, G));
 late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G));
+// what Bun answers when one of its classes is called without `new`: [classes of the web], [its own]
+const WEB = new Set("AbortController BroadcastChannel ByteLengthQueuingStrategy CloseEvent CompressionStream CountQueuingStrategy CustomEvent DOMException DecompressionStream ErrorEvent Event EventTarget FormData Headers MessageEvent ReadableStream ReadableStreamBYOBReader ReadableStreamDefaultReader TextDecoderStream TextEncoder TextEncoderStream TransformStream URL URLSearchParams WebSocket WritableStream WritableStreamDefaultWriter Worker".split(" "));
+const OURS = new Set("Blob BlockList Crypto CryptoHasher FileSystemRouter Glob HTMLRewriter RedisClient Request Response S3Client SocketAddress Terminal TextDecoder Transpiler".split(" ")), SHUT = new Set("AbortSignal CryptoKey Performance PerformanceEntry SubtleCrypto".split(" "));
+N.needsNew = f => { const n = f.name, t = WEB.has(n) ? "Use `new " + n + "(...)` instead of `" + n + "(...)`" : OURS.has(n) ? n + " constructor cannot be invoked without 'new'" : SHUT.has(n) ? "Illegal constructor" : ""; if (t) throw N.coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", t); if (n === "MessageChannel") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_REQUIRED", "Use `new MessageChannel(...)` instead of `MessageChannel(...)`"); if (n === "MessagePort") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"); if (n === "File" || n === "Script") throw new TypeError("Class constructor " + n + " cannot be invoked without 'new'"); };
 let cjs;
 N.unfound = new WeakMap();    // what is printed of an error of a name that is not found
 N.cjs = () => cjs ??= N.load("cjs")(N, G);
@@ -37,7 +41,10 @@ N.client = () => client ??= N.load("client")(N, G);
 late(["fetch"], () => N.client());
 let cryptoAll;
 let zipAll;
-late(["WebSocket", "MessageChannel", "MessagePort", "BroadcastChannel", "Worker"], () => N.load("ports")(N, G));
+let wsAll;
+N.wsPart = () => wsAll ??= N.load("ws")(N, G);
+late(["WebSocket"], () => N.wsPart());
+late(["MessageChannel", "MessagePort", "BroadcastChannel", "Worker"], () => N.load("ports")(N, G));
 N.zipPart = () => zipAll ??= N.load("zip")(N, G);
 late(["CompressionStream", "DecompressionStream"], () => N.zipPart());
 N.cryptoPart = () => cryptoAll ??= N.load("crypto")(N, G);

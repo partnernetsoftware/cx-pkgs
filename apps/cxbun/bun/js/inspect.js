@@ -45,7 +45,7 @@ function inspect(v, opt, old) {
         had.add(k);
         const lib = p !== o && N.shown.has(p.constructor);
         if (lib && typeof k === "string" && k.endsWith("_")) continue;
-        f(k, lib && d.get ? { value: o[k] } : d);
+        f(k, lib && d.get || d.get && d.get === N.trusted ? { value: o[k] } : d);
       }
     }
   };
@@ -83,6 +83,8 @@ function inspect(v, opt, old) {
     if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
     const wait = N.timerText(v);
     if (wait) { say(wait); return; }
+    const short = N.eventText?.(v);
+    if (short) { const r = {}; for (const k of short[1]) r[k] = v[k]; if (seen.has(v)) { say("[Circular]"); return; } seen.add(v); w(short[0] + " "); go(r); seen.delete(v); return; }
     const j = N.jsonShown?.(v);
     if (j) { const was = quoted; quoted = true; go(j); quoted = was; return; }
     const f = v[custom];

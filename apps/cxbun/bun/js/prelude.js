@@ -13,6 +13,7 @@ N.coded = (C, code, m, name = C.prototype.name) => {
   O.setPrototypeOf(e, p);
   return e;
 };
+N.began = N.mono();    // what performance.now() counts from
 const clip = (v, n) => v < 0 ? Math.max(0, n + v) : Math.min(v, n);
 
 give(Error, { isError: v => v !== null && typeof v === "object" && N.cls(v) === 3 });

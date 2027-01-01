@@ -210,6 +210,9 @@ sock("SocketAddress.bind.ts", "SocketAddress");
 sock("socket_body.bind.ts", "upgradeDuplexToTLS", "upgradeTLSDeferred", "checkServerIdentityInHandshake", "releaseHeldFlight", "firstFlightBeforeFin", "usePsk", "isNamedPipeSocket");
 sock("dns_internals.bind.ts", "ChannelWrap", "globalChannel", "preferAsyncStack", "setConnectResultOrder", "getRuntimeDefaultResultOrderOption", "getaddrinfo", "getnameinfo");
 sock("answer_jsc.bind.ts", "canonicalizeIP");
+const sockets = k => (...a) => N.wsPart() && N.wsNatives[k](...a);
+file("WebSocket.bind.ts", Object.fromEntries(["createWebSocket", "createWebSocketOverStream", "detach", "feed", "remoteAddress", "sendFrame", "setRef", "streamClosed"].map(k => [k, sockets(k)])));
+file("node_http_binding.bind.ts", { upgradeSocketToWebSocket() {}, closedWithAllDataSent: () => false, sendWebSocketFrame: () => 0 });    // a WebSocket of `ws` in a server goes over the stream of node:net
 let defaultCiphers = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
 file("rare_data.bind.ts", { getTLSDefaultCiphers: () => defaultCiphers, setTLSDefaultCiphers(s) { defaultCiphers = s; } });
 const secured = (name, of, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => of(N.secure ?? N.load("secure")(N, G))[k], enumerable: true, configurable: true }); };

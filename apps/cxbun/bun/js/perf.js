@@ -1,5 +1,5 @@
 // performance, its entries and its observers; histograms.
-const O = Object, TE = TypeError, KEY = Symbol(), t0 = N.mono(), E = N.codeError;
+const O = Object, TE = TypeError, KEY = Symbol(), t0 = N.began, E = N.codeError;
 class PerformanceEntry { #n; #t; #s; #d; constructor(k, n, t, s, d) { if (k !== KEY) throw new TE("Illegal constructor"); this.#n = n; this.#t = t; this.#s = s; this.#d = d; } get name() { return this.#n; } get entryType() { return this.#t; } get startTime() { return this.#s; } get duration() { return this.#d; } toJSON() { const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; if (this.detail !== undefined) o.detail = this.detail; return o; } }
 const own = d => d == null ? null : structuredClone(d);
 class PerformanceMark extends PerformanceEntry { #d; constructor(n, o) { if (!arguments.length) throw E("ERR_MISSING_ARGS", "name"); n = String(n); const s = o?.startTime; if (s !== undefined && !(+s >= 0)) throw new TE("startTime cannot be negative"); super(KEY, n, "mark", s === undefined ? performance.now() : +s, 0); this.#d = own(o?.detail); } get detail() { return this.#d; } }

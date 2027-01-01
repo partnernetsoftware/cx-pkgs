@@ -162,7 +162,7 @@ class Exchange {
     const host = this.headers.get("host"), abs = /^https?:\/\/[^\/?#]*/i.exec(this.target), path = abs ? this.target.slice(abs[0].length) || "/" : this.target;
     const url = host ? (this.c.srv.tls ? "https://" : "http://") + host + (path[0] === "/" ? path : "/" + path) : path, me = this;
     const q = N.requestOf({ url: (() => { try { return new URL(url).href; } catch { return url; } })(), method: this.method, headers: this.headers, body: this.cell ?? { b: null }, signal: () => (me.ac ??= new AbortController, me.gone && me.ac.abort(), me.ac.signal) });
-    this.c.srv.asked.set(q, this);
+    this.c.srv.asked.set(q, this); N.askedOf.set(q, this);
     return q;
   }
   // the lines of the head; LEN: how long the body is, -1: in chunks, null: it has none to speak of
@@ -286,7 +286,7 @@ class Exchange {
 }
 class Conn {
   constructor(srv, sock) {
-    this.srv = srv; this.sock = sock; this.list = []; this.queue = []; this.gone = false; this.room = null;
+    this.srv = srv; this.sock = sock; this.early = null; this.list = []; this.queue = []; this.gone = false; this.room = null;
     const p = this.parser = new HTTPParser, me = this;
     let more = [], path = "", x = null;    // a head of many lines, or one that came in parts, is given in pieces
     p.initialize(HTTPParser.REQUEST, {}, N.maxHTTPHeader(), 0);
@@ -302,6 +302,7 @@ class Conn {
       const n = H.get("content-length"), body = H.has("transfer-encoding") || n !== null && +n > 0;
       if (+n > srv.limit) { x.keep = false; me.list.push(x); me.only("413 Request Entity Too Large"); return 0; }
       if (body) { x.body = new Incoming(x); x.cell = x.body.cell = { lazy: x.body }; x.expects = /100-continue/i.test(H.get("expect") ?? ""); if (x.expects) x.promise(); } else x.read = true;
+      x.ups = upgrade && srv.hub !== null;
       me.list.push(x);
       if (me.list.length === 1) me.start(x);
       return 0;
@@ -317,11 +318,20 @@ class Conn {
     this.list.shift();
     if (!x.keep || this.srv.stopping) { this.shut(); return; }
     this.sock.timeout(this.srv.idle);
+    if (this.early) { const e = this.early; this.early = null; if (!this.list.length) queueMicrotask(() => this.read(e)); }
     if (this.list.length) { const y = this.list[0]; queueMicrotask(() => { if (!this.gone) this.start(y); }); } else this.srv.calm();
   }
   only(line) { if (this.gone) return; for (const x of this.list) { x.state = 2; x.taken = true; } this.send("HTTP/1.1 " + line + "\r\nDate: " + now() + "\r\nConnection: close\r\n\r\n"); this.shut(); }
   refuse() { this.send("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"); this.shut(); }
-  read(d) { if (this.closing) return; const e = this.parser.execute(d); if (e instanceof Error && !this.closing && !this.gone) this.refuse(); }
+  read(d) {
+    if (this.closing || this.gone) return;
+    if (this.list.at(-1)?.ups) { this.early = this.early ? Buffer.concat([this.early, d]) : Buffer.from(d); return; }    // behind the head of a request that may become a WebSocket
+    const e = this.parser.execute(d);
+    if (this.gone) { const p = this.sock.data; if (p !== this && e < d.length) p.behind(Buffer.from(d.subarray(e))); return; }
+    if (e instanceof Error) { if (!this.closing && !this.gone) this.refuse(); } else if (e < d.length && this.list.length) this.early = Buffer.from(d.subarray(e));
+  }
+  // its socket goes to a WebSocket: what came behind the head is the answer
+  leave(x) { const e = this.early; this.early = null; this.gone = true; this.srv.pending--; this.srv.conns.delete(this); this.list = []; this.queue = []; x.state = 2; x.taken = true; return e; }
   send(d) { if (this.gone || this.closing) return; this.queue.push(typeof d === "string" ? Buffer.from(d, "latin1") : Buffer.from(d.buffer, d.byteOffset, d.byteLength)); this.flush(); }
   flush() {
     while (this.queue.length) {
@@ -355,9 +365,9 @@ const check = (o, old) => {
   return R;
 };
 class Inner {
-  constructor(o) { this.conns = new Set; this.asked = new WeakMap; this.pending = 0; this.take(o); this.waits = null; }
-  take(o, old) { this.routes = check(o, old); this.o = { fetch: o.fetch ?? (old ? this.o.fetch : U), error: o.error ?? U }; }
-  calm() { if (this.stopping && this.waits && !this.conns.size) { const w = this.waits; this.waits = null; w.resolve(); } }
+  constructor(o) { this.conns = new Set; this.asked = new WeakMap; this.pending = 0; this.hub = null; this.take(o); this.waits = null; }
+  take(o, old) { this.routes = check(o, old); this.o = { fetch: o.fetch ?? (old ? this.o.fetch : U), error: o.error ?? U }; if (o.websocket) { const W = N.wsPart(), w = W.settings(o.websocket); if (this.hub) this.hub.ws = w; else this.hub = new W.Hub(w, () => this.calm()); } }
+  calm() { if (this.stopping && this.waits && !this.conns.size && !this.hub?.peers.size) { const w = this.waits; this.waits = null; w.resolve(); } }
 }
 // the certificates of a server: the first is for all names that no other one is for
 const secured = t => {
@@ -369,6 +379,8 @@ const secured = t => {
   return l.length ? l : null;
 };
 const I = Symbol("server");
+N.askedOf = new WeakMap; N.httpDate = now;
+N.spelled = spelled;
 class Server {
   constructor(o) {
     const s = new Inner(o), E = process.env;
@@ -383,12 +395,11 @@ class Server {
     if (port === U || port === null) port = E.BUN_PORT ?? E.PORT ?? E.NODE_PORT ?? 3000;
     port = Math.trunc(Number(port)) || 0;
     if (port < 0 || port > 65535) throw N.codeError("ERR_OUT_OF_RANGE", "options.port", ">= 0 and <= 65535", port);
-    s.ws = o.websocket;
     const certs = secured(o.tls);
     s.tls = !!certs;
     const at = { allowHalfOpen: true, reusePort: o.reusePort, ipv6Only: o.ipv6Only, socket: {
-      open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (!x.list.length) x.shut(); else { x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read) x.kill(); } },
-      close(c) { c.data?.closed(); }, timeout(c) { c.data?.kill(); }, error() {},
+      open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (x.ended) x.ended(); else if (!x.list.length) x.shut(); else { x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read) x.kill(); } },
+      close(c) { c.data?.closed(); }, timeout(c) { const x = c.data; if (x?.timedOut) x.timedOut(); else x?.kill(); }, error() {},
     } };
     if (certs) { at.tls = certs[0]; at.socket.handshake = (c, ok, e) => { if (!ok || e && certs[0].request && certs[0].reject) c.data?.kill(); }; }
     if (o.unix !== U) at.unix = o.unix; else { at.port = port; at.hostname = o.hostname === U ? "::" : String(o.hostname); }
@@ -413,10 +424,10 @@ class Server {
   get hostname() { const s = this[I]; return s.unix === U ? s.host : U; }
   get id() { return ""; }
   get pendingRequests() { return this[I].pending; }
-  get pendingWebSockets() { return 0; }
+  get pendingWebSockets() { return this[I].hub?.count ?? 0; }
   get port() { const s = this[I]; return s.unix === U ? s.port : U; }
   get protocol() { const s = this[I]; return s.tls ? "https" : s.unix === U ? "http" : "unix"; }
-  publish() { return 0; }
+  publish(...a) { return N.wsPart().publish(this[I].hub, a); }
   ref() { this[I].l.ref(); return this; }
   reload(o) { if (o === null || typeof o !== "object") throw bad("Not enough arguments"); this[I].take(o, true); return this; }
   requestIP(q) { const x = this[I].asked.get(q); if (!x || x.c.gone || this[I].unix !== U) return null; const s = x.c.sock; return { address: s.remoteAddress, family: s.remoteFamily, port: s.remotePort }; }
@@ -425,14 +436,24 @@ class Server {
     if (!s.stopping) { s.stopping = true; s.l.stop(false); }
     s.waits ??= Promise.withResolvers();
     const p = s.waits.promise;
+    if (all && s.hub) { s.hub.stopped = true; s.hub.end(); }
     for (const c of [...s.conns]) if (all) c.kill(); else if (!c.list.length) c.shut();
     s.calm();
     return p;
   }
-  subscriberCount() { return 0; }
+  subscriberCount(t) { if (typeof t !== "string") throw bad("subscriberCount requires a topic name as a string"); return this[I].hub?.topics.get(t)?.size ?? 0; }
   timeout(q, secs) { const x = this[I].asked.get(q); if (typeof secs !== "number") throw bad("timeout() expects a number"); if (x && !x.c.gone) x.c.sock.timeout(secs); }
   unref() { this[I].l.unref(); return this; }
-  upgrade() { if (!this[I].ws) throw bad("To enable websocket support, set the \"websocket\" object in Bun.serve({})"); throw new Error("cxbun: WebSocket is not there yet"); }
+  upgrade(q, o) {
+    const s = this[I];
+    if (!s.hub) throw bad("To enable websocket support, set the \"websocket\" object in Bun.serve({})");
+    if (s.hub.stopped) return false;
+    if (!(q instanceof Request)) throw bad("upgrade requires a Request object");
+    const x = s.asked.get(q);
+    if (!x) { if (N.askedOf.get(q)) throw bad("upgrade() must be called on the same server that received the request"); return false; }
+    if (x.c.gone || x.state || x.taken || !x.ups) return false;
+    return N.wsPart().upgrade(s.hub, x, o);
+  }
   get url() { const s = this[I]; return new URL(s.unix !== U ? "unix://" + s.unix : (s.tls ? "https://" : "http://") + (s.host.includes(":") ? "[" + s.host + "]" : s.host === "0.0.0.0" || s.host === "::" ? "localhost" : s.host) + ":" + s.port + "/"); }
   [Symbol.dispose]() { this.stop(true); }
   [Symbol.asyncDispose]() { return this.stop(true); }

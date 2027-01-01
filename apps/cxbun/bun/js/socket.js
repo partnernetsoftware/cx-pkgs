@@ -7,6 +7,13 @@ const fault = (rc, call, m, more) => { const e = new Error(m ?? N.sysError(rc, c
 const bytesOf = s => { const b = typeof s === "string" && /^[0-9a-fA-F:.]+(%.*)?$/.test(s) ? X.parse(s) : 0; return typeof b === "number" ? null : Buffer.from(b); };
 const isIP = s => { const b = bytesOf(s); return !b ? 0 : b.length === 4 ? 4 : 6; };
 const live = new Map();     // what the loop has an event for: id to socket or listener
+// SO_SNDBUF (1) or SO_RCVBUF (2) of the connection behind a socket, a server's WebSocket or a WebSocket
+N.socketOptions = (v, k, n) => {
+  const s = N.behind?.(v) ?? v, i = s?.[S]?.state === OPEN ? s[S].id : 0;
+  if (!i) throw new Error("Expected a connected socket");
+  if (k !== 1 && k !== 2) throw new Error("Expected 1 (send buffer) or 2 (receive buffer)");
+  X.option(i, k === 1 ? "sndbuf" : "rcvbuf", n);
+};
 let held = 0;               // how many of them keep the program running
 const family = n => n === 4 ? "IPv4" : n === 6 ? "IPv6" : undefined;
 
@@ -15,7 +22,7 @@ const calls = { data: "onData", drain: "onWritable", open: "onOpen", close: "onC
 const secure = () => N.secure ?? N.load("secure")(N, G);
 function handlers(s) {
   if (s === undefined || s === null || typeof s !== "object") throw bad("SocketOptions.socket is required");
-  const h = { type: s.binaryType ?? "buffer", live: 0 };
+  const h = { type: s.binaryType ?? "buffer", live: 0, [CTX]: N.context() };
   for (const k in calls) { const f = s[k]; if (f === undefined || f === null) continue; if (typeof f !== "function") throw bad("Expected \"" + calls[k] + "\" callback to be a function"); h[k] = f; }
   if (!h.data && !h.drain) throw bad("Expected at least \"data\" or \"drain\" callback");
   h.writeComplete = s.writeComplete;
@@ -49,7 +56,7 @@ const view = (d, at, n, enc) => {
   if (at !== undefined || n !== undefined) { at = Math.min(Math.max(0, +at || 0), b.length); b = b.subarray(at, n === undefined ? undefined : at + Math.max(0, +n || 0)); }
   return b;
 };
-const S = Symbol("state");
+const S = Symbol("state"), CTX = Symbol("context");
 N.under = Symbol("listener");
 class TCPSocket {
   constructor() { N.define(this, S, { value: { id: 0, state: GONE, h: null, half: false, ref: true, counted: false, paused: false, got: null, eof: false, shut: false, ending: false, later: [], wants: false, sent: 0, read: 0, owner: undefined, timer: null, secs: 0, seen: {}, e: null, inbox: null, early: null, main: null, twin: null, pipe: null } }); N.define(this, "data", { value: undefined, writable: true, enumerable: true, configurable: true }); }
@@ -130,7 +137,17 @@ const touch = o => { const s = o[S]; if (s.timer) { clearTimeout(s.timer); s.tim
 function run(o, k, ...a) {
   const h = o[S].h, f = h?.[k];
   if (!f) return undefined;
-  try { const r = f.call(h, o, ...a); if (r && typeof r.then === "function" && h.error) r.then(undefined, e => h.error.call(h, o, e)); return r; } catch (e) { if (!h.error || k === "error") throw e; return h.error.call(h, o, e); }
+  const was = N.context(), ctx = h[CTX];    // the handlers run where they were given
+  if (was !== ctx) N.context(ctx);
+  try {
+    try { const r = f.call(h, o, ...a); if (r && typeof r.then === "function" && h.error) r.then(undefined, e => h.error.call(h, o, e)); return r; } catch (e) {
+      if (k === "writeComplete") { N.throwOut(e); return undefined; }
+      if (!h.error || k === "error") throw e;
+      const r = h.error.call(h, o, e);
+      if (k === "open" && o[S].state === OPEN) gone(o, undefined, 0);
+      return r;
+    }
+  } finally { if (was !== ctx) N.context(was); }
 }
 const fin = o => { const s = o[S]; X.shutdown(s.id); if (s.eof) gone(o, undefined, 0); };
 const hears = s => s.server && s.e && s.e.gen && !s.e.open && !s.e.dead && !s.eof && !s.pipe;
@@ -153,6 +170,7 @@ function gone(o, err, reset) {
   if (!s.id) return;
   if (s.e && was === OPEN && !s.told) { s.told = true; s.inbox = []; if (!s.e.dead) { s.e.dead = true; secured(o, false, LOST); } if (s.state !== OPEN || !s.id) return; }
   live.delete(s.id);
+  if (s.id > 0 && !s.seen[1]) { const a = X.address(s.id, 1); if (typeof a !== "number" && a[1] !== 1) s.seen[1] = a; }    // can be asked for after the end
   if (s.pipe) { const p = s.pipe; s.pipe = null; if (!p.writableEnded && !p.destroyed) p.end(); } else X.close(s.id, reset);
   s.id = 0; s.state = GONE; s.later = []; s.queued = false; s.got = null;
   count(s);

@@ -140,6 +140,7 @@ const fs = {
     walk(p, "");
     return out;
   },
+  openAsBlob(path, options) { return Promise.resolve(Bun.file(path, options)); },
   opendirSync(p) { const a = fs.readdirSync(p, { withFileTypes: true }); let i = 0; const d = { path: str(p), readSync: () => a[i++] ?? null, read: async () => a[i++] ?? null, closeSync() {}, close: async () => {}, async *[Symbol.asyncIterator]() { while (i < a.length) yield a[i++]; } }; return d; },
   readvSync(fd, bs, pos) { let n = 0; for (const b of bs) { const k = fs.readSync(fd, b, 0, b.byteLength, pos == null ? null : pos + n); n += k; if (k < b.byteLength) break; } return n; },
   writevSync(fd, bs, pos) { let n = 0; for (const b of bs) n += fs.writeSync(fd, b, 0, b.byteLength, pos == null ? null : pos + n); return n; },

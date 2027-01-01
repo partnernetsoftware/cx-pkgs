@@ -5,17 +5,43 @@ const codes = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError:
 class DOMException extends Error { #n; constructor(m = "", n = "Error") { super(m); if (n !== null && typeof n === "object") { if ("cause" in n) this.cause = n.cause; n = n.name ?? "Error"; } this.#n = String(n); } get code() { return codes[this.#n] ?? 0; } get name() { return #n in this ? this.#n : "Error"; } }
 for (const [k, v] of Object.entries(codes)) { const c = k.replace(/Error$/, "").replace(/([a-z])([A-Z])/g, "$1_$2").toUpperCase() + "_ERR"; N.define(DOMException, c, { value: v, enumerable: true }); N.define(DOMException.prototype, c, { value: v, enumerable: false }); }
 N.define(DOMException.prototype, Symbol.toStringTag, { value: "DOMException", configurable: true });
+// every event has an own `isTrusted`, and all of them the same getter for it
+const trusted = Object.getOwnPropertyDescriptor({ get isTrusted() { return !!this.t_?.sure; } }, "isTrusted").get;
+N.trusted = N.named("isTrusted", trusted);
+const init = o => { if (o !== undefined && o !== null && typeof o !== "object" && typeof o !== "function") throw new TE("Type error"); return o ?? {}; };
 class Event {
-  #stop = false; #prevented = false; #o;
-  constructor(type, o) { if (!arguments.length) throw new TE("Not enough arguments"); this.#o = { bubbles: !!o?.bubbles, cancelable: !!o?.cancelable, composed: !!o?.composed }; N.define(this, "type_", { value: String(type) }); N.define(this, "t_", { value: { target: null, now: null, at: N.mono() } }); }
-  get isTrusted() { return false; } get type() { return this.type_; } get target() { return this.t_.target; } get currentTarget() { return this.t_.now; } get eventPhase() { return this.t_.now ? 2 : 0; } get cancelBubble() { return this.#stop; } set cancelBubble(v) { if (v) this.#stop = true; } get bubbles() { return this.#o.bubbles; } get cancelable() { return this.#o.cancelable; } get defaultPrevented() { return this.#prevented; } get composed() { return this.#o.composed; } get timeStamp() { return this.t_.at; } get srcElement() { return this.t_.target; } get returnValue() { return !this.#prevented; }
-  composedPath() { return this.t_.now ? [this.t_.now] : []; } stopPropagation() {} stopImmediatePropagation() { this.#stop = true; } preventDefault() { if (this.#o.cancelable) this.#prevented = true; } initEvent() {}
+  constructor(type, options_ = undefined) {
+    if (!arguments.length) throw N.coded(TE, "ERR_MISSING_ARGS", "Not enough arguments");
+    const o = init(options_);
+    N.define(this, "t_", { value: { type: String(type), bubbles: !!o.bubbles, cancelable: !!o.cancelable, composed: !!o.composed, target: null, now: null, stop: false, prevented: false, sure: false, at: 0, o } });
+    N.define(this, "isTrusted", { get: trusted, set: undefined, enumerable: true, configurable: false });
+  }
+  get type() { return this.t_.type; } get target() { return this.t_.target; } get currentTarget() { return this.t_.now; } get eventPhase() { return this.t_.now ? 2 : 0; }
+  get cancelBubble() { return this.t_.stop; } set cancelBubble(v) { if (v) this.t_.stop = true; }
+  get bubbles() { return this.t_.bubbles; } get cancelable() { return this.t_.cancelable; } get defaultPrevented() { return this.t_.prevented; } get composed() { return this.t_.composed; } get timeStamp() { return this.t_.at; } get srcElement() { return this.t_.target; }
+  get returnValue() { return !this.t_.prevented; } set returnValue(v) { if (!v) this.preventDefault(); }
+  composedPath() { return this.t_.now ? [this.t_.now] : []; } stopPropagation() { this.t_.stop = true; } stopImmediatePropagation() { this.t_.stop = this.t_.halt = true; } preventDefault() { if (this.t_.cancelable) this.t_.prevented = true; }
+  initEvent(type, bubbles = false, cancelable = false) { if (this.t_.now) return; Object.assign(this.t_, { type: String(type), bubbles: !!bubbles, cancelable: !!cancelable, prevented: false, stop: false, halt: false, target: null }); }
 }
 for (const [k, v] of [["NONE", 0], ["CAPTURING_PHASE", 1], ["AT_TARGET", 2], ["BUBBLING_PHASE", 3]]) { N.define(Event, k, { value: v, enumerable: true }); N.define(Event.prototype, k, { value: v, enumerable: true }); }
-const extra = (name, keys) => ({ [name]: class extends Event { #v; constructor(t, o) { super(t, o); this.#v = o ?? {}; } get(k) { return this.#v[k]; } } })[name];
-const withFields = (name, d) => { const C = extra(name); for (const k in d) N.define(C.prototype, k, { get() { return Event_get.call(this, k) ?? d[k]; }, configurable: true }); const Event_get = C.prototype.get; delete C.prototype.get; N.define(C.prototype, Symbol.toStringTag, { value: name, configurable: true }); return C; };
-const CustomEvent = withFields("CustomEvent", { detail: null }), MessageEvent = withFields("MessageEvent", { data: null, origin: "", lastEventId: "", source: null, ports: [] }), ErrorEvent = withFields("ErrorEvent", { message: "", filename: "", lineno: 0, colno: 0, error: undefined }), CloseEvent = withFields("CloseEvent", { wasClean: false, code: 0, reason: "" });
+const ushort = v => { v = Math.trunc(+v); return Number.isFinite(v) ? ((v % 65536) + 65536) % 65536 : 0; }, ulong = v => +v >>> 0, text = v => String(v), any = v => v;
+// the classes with fields: [name, default, conversion]
+const withFields = (name, l, more) => {
+  const C = { [name]: class extends Event { constructor(type, options_ = undefined) { if (!arguments.length) throw N.coded(TE, "ERR_MISSING_ARGS", "Not enough arguments"); super(type, options_); const t = this.t_, o = t.o; for (const [k, d, f] of l) { const v = o[k]; t["f_" + k] = v === undefined ? typeof d === "object" && d ? Object.freeze([]) : d : f(v); } } } }[name];
+  for (const [k] of l) N.define(C.prototype, k, { ...Object.getOwnPropertyDescriptor({ get [k]() { return this.t_["f_" + k]; } }, k), configurable: true });
+  for (const k in more) N.define(C.prototype, k, { value: more[k], writable: true, configurable: true });
+  N.define(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  return C;
+};
+const ports = v => { const l = [...v]; l.forEach((x, i) => { if (!(x instanceof G.MessagePort)) throw new TE("MessageEvent constructor: Expected eventInitDict.ports[" + i + "] (" + (typeof x === "string" ? JSON.stringify(x) : '"' + String(x) + '"') + ") to be an instance of MessagePort."); }); return Object.freeze(l); };
+const again = (e, type, b, c, o) => { if (e.t_.now) return; e.initEvent(type, b, c); for (const k in o) e.t_["f_" + k] = o[k]; };
+const CustomEvent = withFields("CustomEvent", [["detail", null, any]], { initCustomEvent(type, bubbles = false, cancelable = false, detail = null) { again(this, type, bubbles, cancelable, { detail }); } });
+const MessageEvent = withFields("MessageEvent", [["origin", "", text], ["lastEventId", "", text], ["source", null, any], ["data", null, any], ["ports", [], ports]], { initMessageEvent(type, bubbles = false, cancelable = false, data = null, origin = "", lastEventId = "", source = null, l = []) { again(this, type, bubbles, cancelable, { data, origin: String(origin), lastEventId: String(lastEventId), source, ports: ports(l) }); } });
+const ErrorEvent = withFields("ErrorEvent", [["message", "", text], ["filename", "", text], ["lineno", 0, ulong], ["colno", 0, ulong], ["error", null, any]]);
+const CloseEvent = withFields("CloseEvent", [["wasClean", false, v => !!v], ["code", 0, ushort], ["reason", "", text]]);
 N.define(Event.prototype, Symbol.toStringTag, { value: "Event", configurable: true });
+// Bun prints these two in short
+N.eventText = v => v instanceof ErrorEvent ? ["ErrorEvent", ["type", "message", "error"]] : v instanceof MessageEvent ? ["MessageEvent", ["type", "data"]] : undefined;
 class EventTarget {
   #m = new Map();
   static { N.listeners = (t, k) => (#m in t ? t.#m.get(String(k)) ?? [] : []).map(x => x.f); }
@@ -24,7 +50,7 @@ class EventTarget {
   dispatchEvent(e) {
     if (!(e instanceof Event)) throw new TE("Argument 1 ('event') to EventTarget.dispatchEvent must be an instance of Event");
     e.t_.target = e.t_.now = this;
-    for (const x of this.#m.get(e.type) ?? []) { if (!(this.#m.get(e.type) ?? []).includes(x)) continue; if (x.once) this.removeEventListener(e.type, x.f, x.c); try { if (typeof x.f === "function") x.f.call(this, e); else x.f.handleEvent(e); } catch (err) { N.throwOut(err); } if (e.cancelBubble) break; }
+    for (const x of this.#m.get(e.type) ?? []) { if (!(this.#m.get(e.type) ?? []).includes(x)) continue; if (x.once) this.removeEventListener(e.type, x.f, x.c); try { if (typeof x.f === "function") x.f.call(this, e); else x.f.handleEvent(e); } catch (err) { N.throwOut(err); } if (e.t_.halt) break; }
     e.t_.now = null;
     return !e.defaultPrevented;
   }
@@ -123,6 +149,6 @@ N.define(process, Symbol.toStringTag, { value: "process", configurable: true });
 N.define(process, "_events", { value: Object.create(null), writable: true, enumerable: false }); N.define(process, "_eventsCount", { value: 0, writable: true, enumerable: false });
 let input;
 const stdin = () => input ??= Object.assign(new EventEmitter(), { fd: 0, isTTY: Y.isatty(0) || undefined, on(n, f) { EventEmitter.prototype.on.call(this, n, f); if ((n === "data" || n === "end" || n === "readable") && !this.w) { const b = new Uint8Array(65536); let open = true; N.watch(this.w = { ref: true, fds: () => open ? [0] : [], ready: () => { const k = Y.read(0, b, 0, b.length, -1); if (k <= 0) { open = false; this.emit("end"); this.emit("close"); } else { const q = N.builtin("buffer").Buffer.from(b.slice(0, k)); this.emit("data", this.e ? q.toString(this.e) : q); } }, check: () => true, over: () => !open }); } return this; }, setEncoding(e) { this.e = e; return this; }, resume() { return this; }, pause() { return this; }, unref() { return this; }, ref() { return this; }, async *[Symbol.asyncIterator]() { const b = new Uint8Array(65536); for (;;) { const k = Y.read(0, b, 0, b.length, -1); if (k <= 0) return; const q = N.builtin("buffer").Buffer.from(b.slice(0, k)); yield this.e ? q.toString(this.e) : q; } } });
-for (const C of [Event, EventTarget, AbortSignal, AbortController]) for (const k of Object.getOwnPropertyNames(C.prototype)) if (k !== "constructor") N.define(C.prototype, k, { enumerable: true });
-for (const C of [Event, EventTarget, AbortSignal, AbortController]) N.shown.add(C);
+for (const C of [Event, CustomEvent, MessageEvent, ErrorEvent, CloseEvent, EventTarget, AbortSignal, AbortController]) for (const k of Object.getOwnPropertyNames(C.prototype)) if (k !== "constructor") N.define(C.prototype, k, { enumerable: true });
+for (const C of [Event, CustomEvent, CloseEvent, EventTarget, AbortSignal, AbortController]) N.shown.add(C);
 return { process, DOMException, Event, CustomEvent, MessageEvent, ErrorEvent, CloseEvent, EventTarget, AbortSignal, AbortController, structuredClone };
