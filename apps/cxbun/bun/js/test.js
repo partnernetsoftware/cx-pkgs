@@ -383,7 +383,8 @@ const collect = async () => {
     F.collecting = q;
     try {
       const r = q.fn.apply(undefined, q.args ?? []);
-      if (isThenable(r)) await r;
+      if (isThenable(r)) await Promise.race([r, new Promise(ok => { F.giveUp = ok; })]);
+      F.giveUp = null;
     } catch (e) {
       q.scope.failed = true;
       T.unhandled(e, true);
@@ -683,6 +684,25 @@ T.caught = e => {
   N.rejected = e => b(e) || T.caught(e);
 }
 
+// The loop has nothing left to wait for and the run is not over: something waits for what can never come.
+// A test that runs alone fails and the run goes on; a describe, a hook or a concurrent group ends its file.
+// True when the run can go on.
+N.testIdle = () => {
+  const f = F;
+  if (!f || T.halt) return false;
+  const stuck = what => { const x = new Error(what + " never settled in " + JSON.stringify(f.path) + "\nnote: the event loop is empty, so nothing can settle it anymore"); x.stack = "Error: " + x.message; return x; };
+  if (f.phase === "collection" && f.giveUp) { const g = f.giveUp; f.giveUp = null; T.unhandled(stuck("A describe() callback"), true); g(); return true; }
+  if (f.phase !== "execution") return false;
+  const s = T.cur;
+  if (s && s.single && s.fail && s.now === s.entry) { s.fail(stuck("A test or hook with no timeout")); return true; }
+  if (!f.giveUp) return false;
+  const g = f.giveUp;
+  f.giveUp = null;
+  T.unhandled(stuck("A test or hook with no timeout"), false);
+  g();
+  return true;
+};
+
 // a file that has been read: collect, order, run
 T.runFile = async () => {
   const f = F;
@@ -690,14 +710,15 @@ T.runFile = async () => {
   f.phase = "execution";
   f.active = f.root;
   const groups = f.groups = order();
-  await runGroups(groups);
+  await Promise.race([runGroups(groups), new Promise(ok => { f.giveUp = ok; })]);
+  f.giveUp = null;
   f.phase = "done";
   T.cur = null;
   for (const g of T.atFileEnd) await g(f);
 };
 // a file that did not load has no order of its own, and the beforeAll of the preloads still runs before anything else
 T.preloadBeforeAll = async () => { for (const h of preloadOnce("beforeAll")) { const s = newSeqFree(h); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
-T.preloadAfterAll = async () => { for (const h of preload.afterAll) { const s = newSeqFree(h); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
+T.preloadAfterAll = async () => { for (const h of preload.afterAll) { if (h.fn === undefined) continue; const s = newSeqFree(h); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
 const newSeqFree = h => ({ base: [h], chain: [h], at: -1, i: 0, entry: null, scope: null, result: "pending", attempt: 1, expects: 0, assertions: null, deferred: [], extra: [], pending: 0, name: "", file: "", start: N.mono(), run: 0 });
 
 // ---- the module
