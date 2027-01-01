@@ -11,6 +11,10 @@ CLI, `.cx` vs `.c`, modules and `cxroot.tsv`, finding an API, pitfalls and the v
 recipe. The skill [`skills/write-cx/SKILL.md`](skills/write-cx/SKILL.md) is the short procedure;
 its examples run in CI with `cx test skills/write-cx/examples`.
 
+## Minimum compiler version
+
+This tree needs **cx 0.5.164 or newer**. CI uses this version as its compatibility floor. Check with `cx --version`.
+
 ## Layers
 
 - **L0 core packages** (`std/` in this repo): the standard library of `cx.com` (`sys.*`, `text.*`, `mem.*`), pinned by cx's `std.lock.tsv`.

@@ -1,5 +1,7 @@
+#pragma cx module crc32_x86_64
+#pragma cx export cs_crc32_fold
 /* crypto/crc32_x86_64.c -- CRC-32 by carry-less folding (PCLMULQDQ).
-   Instruction unit: read by crypto/crc32.cx only (docs/INSTRUCTION-UNITS.md).  cs_crc32_fold does the work and
+   Instruction unit: used by crypto/crc32.cx only (docs/INSTRUCTION-UNITS.md).  cs_crc32_fold does the work and
    returns 1 when cpu.feat's mask has CF_PCLMUL and CF_SSE41; otherwise, and on every other target, it
    returns 0 and crypto.crc32 runs its table code.  check-hw-twin.cx compares the two.
 
@@ -10,6 +12,9 @@
    flag, room to keep rbx, rdi, rsi and xmm6-xmm15) arrives in rcx, as the first argument on Windows and
    the fourth elsewhere. */
 #if defined(__x86_64__)
+/* cpu.feat feature bits (pkgs/cpu/feat.cx); repeated here so this unit compiles on its own */
+enum { CF_SSE41 = 4, CF_PCLMUL = 16 };
+
 __attribute__((section(".text"))) static const unsigned char cs_crc32_fold_code[] = {
     0x48,0x89,0x59,0x30,                             /* mov QWORD PTR [rcx+0x30],rbx */
     0x48,0x89,0xcb,                                  /* mov rbx,rcx */
@@ -111,7 +116,7 @@ __attribute__((section(".text"))) static const unsigned char cs_crc32_fold_code[
     0xc3,                                            /* ret */
 };
 
-static int cs_crc32_fold(long feat, unsigned crc, const unsigned char *data, long nchunks, unsigned char *out16) {
+int cs_crc32_fold(long feat, unsigned crc, const unsigned char *data, long nchunks, unsigned char *out16) {
     struct { long crc; const unsigned char *data; long nchunks; unsigned char *out16; long a4; long win, rbx, rdi, rsi, pad; unsigned char xmm[160]; } f;
     if ((feat & (CF_PCLMUL | CF_SSE41)) != (CF_PCLMUL | CF_SSE41)) return 0;
     f.crc = crc; f.data = data; f.nchunks = nchunks; f.out16 = out16; f.a4 = 0;
@@ -125,7 +130,7 @@ static int cs_crc32_fold(long feat, unsigned crc, const unsigned char *data, lon
     return 1;
 }
 #else
-static int cs_crc32_fold(long feat, unsigned crc, const unsigned char *data, long nchunks, unsigned char *out16) {
+int cs_crc32_fold(long feat, unsigned crc, const unsigned char *data, long nchunks, unsigned char *out16) {
     (void)feat; (void)crc; (void)data; (void)nchunks; (void)out16;
     return 0;
 }

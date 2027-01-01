@@ -48,6 +48,9 @@ Offline testing: `--jit-response FILE` takes FILE as the 201 body instead of cal
 `--dry-run` (once, pool, jit, remove) prints the plan: API request (token shown only as
 `<token from FILE>`), files it would create, the policy, the kernel command line and the full
 `cxemu` argv; pool: the slots, their targets and the memory plan. No network, no VM, no files.
+The `exec:` line displays the child argv using POSIX-style quoting on all hosts. The runner
+passes that argv directly to the process launcher. Dry-run paths can refer to files that
+would only be created during a real run.
 
 Exit status: 0 done (once: the guest reported `rc=0`); 1 the guest reported a failure or no exit
 marker; 2 usage or host error; 3 GitHub API error; 124 the guest or the VM timed out; 130 `once`
@@ -290,6 +293,8 @@ macOS has no `/etc/ssl/certs/ca-certificates.crt`; `/etc/ssl/cert.pem` exists on
 (sys.roots finds it), otherwise pass `--ca-file`.
 
 ## One job (`once`)
+
+Whoever starts a guest with `once` (a hand-started canary guest included) is responsible for making sure it is shut down when the work is done. The macOS guests (`osx-arm64`, `osx-x64`) are given 4096 MB each.
 
 1. JIT config: `POST generate-jitconfig` with
    `{"name":N,"runner_group_id":1,"labels":[...],"work_folder":"_work"}` and headers

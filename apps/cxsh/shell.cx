@@ -261,7 +261,7 @@ static int um_swap(int mask) {
 static int g_jc;                /* job control is active: -m on, a terminal, not a subshell */
 static int g_ttyfd = -1;        /* the controlling terminal (a high, close-on-exec descriptor) */
 static int g_shpgid;            /* the shell's own process group */
-static int g_discard;           /* a foreground job was suspended: drop the rest of the command */
+static int g_discard;           /* interactive: a foreground job was suspended or interrupted; drop the rest of the command */
 static int g_abort;             /* interactive: a shell error abandons the current command (XCU 2.8.1) */
 static int g_ps1_next;          /* the next line read from the terminal starts a command */
 
@@ -680,6 +680,17 @@ static void var_setnum(const char *name, long n) {
     var_set(name, t, 0);
 }
 
+/* Case-insensitive comparison of NAME=VALUE entries by name (for Windows CreateProcessW env block). */
+static int env_cmp_ci(const char *a, const char *b) {
+    while (*a && *a != '=' && *b && *b != '=') {
+        int ca = (unsigned char)*a++, cb = (unsigned char)*b++;
+        if (ca >= 'a' && ca <= 'z') ca -= 32;
+        if (cb >= 'a' && cb <= 'z') cb -= 32;
+        if (ca != cb) return ca - cb;
+    }
+    return ((*a && *a != '=') ? 1 : 0) - ((*b && *b != '=') ? 1 : 0);
+}
+
 /* NAME=VALUE strings of every exported variable with a value (for execve). */
 static char **env_build(void) {
     sv_t e = {0, 0, 0};
@@ -694,6 +705,14 @@ static char **env_build(void) {
                 sb_adds(&b, v->val);
                 sv_push(&e, sb_take(&b));
             }
+    if (g_winrules && e.n > 1) {
+        long p, q;
+        for (p = 1; p < e.n; p++) {
+            char *x = e.v[p];
+            for (q = p; q > 0 && env_cmp_ci(e.v[q - 1], x) > 0; q--) e.v[q] = e.v[q - 1];
+            e.v[q] = x;
+        }
+    }
     if (!e.v) sv_push(&e, 0), e.n = 0;
     return e.v;
 }
@@ -730,9 +749,12 @@ static void sh_error(const char *fmt, const char *a, const char *b) {
 
 /* ---------------------------------------------------------------- input sources */
 
-static void write_prompt(int ps1);
+static void write_prompt(int ps1, sb_t *out);
+static void write_prompt_text(int ps1, sb_t *out);
 static int le_wanted(void);
-static int le_read(sb_t *out, int ps1);
+static int le_read(sb_t *out, int ps1, const sb_t *prompt);
+static int sig_check(void);
+static void run_traps(void);
 
 typedef struct src {
     struct src *prev;
@@ -793,11 +815,20 @@ static int src_fill(src_t *x) {
     if (x->fd < 0 || x->eof) return 0;
     if (x->prompt) {
         int p1 = g_ps1_next;
-        write_prompt(p1); g_ps1_next = 0;
+        sb_t pr = {0, 0, 0};
+        write_prompt(p1, &pr);
+        g_ps1_next = 0;
         if (x->fd == 0 && le_wanted()) {   /* line editing: the whole line comes from the editor */
             sb_t ln = {0, 0, 0};
             char *nb;
-            if (le_read(&ln, p1) <= 0) { x->eof = 1; sb_free(&ln); return 0; }
+            int lr = le_read(&ln, p1, &pr);
+            if (lr <= 0) {
+                x->eof = 1;
+                if (lr < 0) { g_abort = 1; g_status = 1; }
+                sb_free(&ln); sb_free(&pr);
+                return 0;
+            }
+            sb_free(&pr);
             nb = (char *)mm_grow(x->buf, x->len + ln.n + 1);
             if (!nb) { sy_eprintf("cxsh: out of memory\n"); sy_exit(2); }
             x->buf = nb;
@@ -808,10 +839,20 @@ static int src_fill(src_t *x) {
             sb_free(&ln);
             return 1;
         }
+        sb_free(&pr);
     }
     for (;;) {
         char c;
         long r = sy_read(x->fd, &c, 1);
+        if (r == -EINTR) {
+            if (sig_check()) run_traps();
+            if (g_discard) {
+                g_discard = 0;
+                got = 0;
+                if (x->prompt) { put_fd(2, "\n", 1); write_prompt(1, 0); }
+            }
+            continue;
+        }
         if (r <= 0) { x->eof = 1; break; }
         if (x->len + 2 > 0) {
             char *nb = (char *)mm_grow(x->buf, x->len + 2);
@@ -4261,6 +4302,7 @@ static void on_signal(int sig) {
 static int run_string(const char *text, long n, const char *name);
 
 static int g_sig_forexit[NSIG_MAX];   /* bash: caught only so that the EXIT action runs before the signal ends the shell */
+static int g_in_fg_wait;              /* >0 while waiting on a foreground external job */
 static void die_by_signal(int s) __attribute__((noreturn));
 
 static void run_traps(void) {
@@ -4271,13 +4313,20 @@ static void run_traps(void) {
         if (!g_pending[s]) continue;
         g_pending[s] = 0;
         if (!g_trap[s] && g_sig_forexit[s]) die_by_signal(s);
+        if (!g_trap[s] && g_interactive && s == sig_of("INT")) {
+            if (!g_in_fg_wait) { g_discard = 1; g_status = 128 + s; }
+            continue;
+        }
         if (g_trap[s] && g_trap[s][0]) {
+            int disc = g_discard;
             g_trap_interrupted = s;
             saved = g_status;
             g_trap_status = saved;
+            g_discard = 0;
             g_in_trap = 1;
             run_string(g_trap[s], zlen(g_trap[s]), "trap");
             g_in_trap = 0;
+            g_discard = disc;
             if (!g_exiting) g_status = saved;
         }
     }
@@ -4399,6 +4448,8 @@ static int g_exit_trap_ran;
 
 static void sig_unregister(void);
 
+static void console_restore_exit(void);
+
 static void sh_exit(int code) {
     hist_flush();
     sig_unregister();
@@ -4414,11 +4465,13 @@ static void sh_exit(int code) {
         g_returning = 0;
         g_breaks = 0;
         g_conts = 0;
+        g_discard = 0;
         g_in_trap = 1;
         run_string(act, zlen(act), "trap");
         if (g_exiting) code = g_status;
     }
     if (g_nps) procsub_done(0);
+    console_restore_exit();
     sy_exit(code & 255);
 }
 
@@ -4432,12 +4485,14 @@ static void die_by_signal(int s) {
         g_returning = 0;
         g_breaks = 0;
         g_conts = 0;
+        g_discard = 0;
         g_in_trap = 1;
         run_string(act, zlen(act), "trap");
         if (g_exiting) sh_exit(g_status);
     }
     hist_flush();
     sig_unregister();
+    console_restore_exit();
     sy_sig_default(s);
     sy_signal(sy_pid(), s);
     sh_exit(128 + s);
@@ -4915,6 +4970,7 @@ static int sig_check(void) {
     char f[2600], box[2500];
     sy_stat_t st;
     int q;
+    sy_sig_poll();
     if (!g_posixexec) return g_any_pending;
     sig_name(box, sizeof box, sy_pid(), "d");
     cx_fmt(f, sizeof f, "%s/bell", box);
@@ -4929,6 +4985,7 @@ static int sig_check(void) {
         if (q == 17 || q == 18 || q == 23 || q == 28) continue;
         if (g_fgwait && pw_signal(g_fgwait, q) == 0) { g_fgsig = q; continue; }   /* wait_pid ends this shell */
         sig_unregister();
+        console_restore_exit();
         sy_exit(128 + q);
     }
     return g_any_pending;
@@ -5261,17 +5318,21 @@ static void wait_fg_signals(int pid) {
 
 static int wait_pid(int pid) {
     int exited = 0, code = 0, sig = 0;
+    g_in_fg_wait++;
     if (g_posixexec && g_nofork) wait_fg_signals(pid);
     for (;;) {
         int r = pw_wait_status(pid, 0, &exited, &code, &sig);
         if (r == pid) {
             int st = status_of(exited, code, sig), q = g_fgsig;
+            g_in_fg_wait--;
             g_fgsig = 0;
             /* the child died of the forwarded signal, so this shell does too; a child that trapped it keeps its status */
-            if (q && st == 128 + q) { sig_unregister(); sy_exit(128 + q); }
+            if (q && st == 128 + q) { sig_unregister(); console_restore_exit(); sy_exit(128 + q); }
+            if (g_interactive && !g_trap[2] && !exited && sig == 2) g_discard = 1;
             return st;
         }
         if (r == -EINTR) { run_traps(); continue; }
+        g_in_fg_wait--;
         return 127;
     }
 }
@@ -5299,16 +5360,19 @@ static int wait_fg(const int *pids, int n, int pgid, job_t *resumed) {
     int sts[JOB_PIDS_MAX];
     char state[JOB_PIDS_MAX];
     int vals[JOB_PIDS_MAX];
+    unsigned char fresh[JOB_PIDS_MAX];
     if (n > JOB_PIDS_MAX) n = JOB_PIDS_MAX;
     if (!g_jc && !resumed) {
         for (k = 0; k < n; k++) st = pids[k] > 0 ? wait_pid(pids[k]) : 127;
         return st;
     }
+    g_in_fg_wait++;
     for (k = 0; k < n; k++) {
         int s = 0, v = 0, r;
         state[k] = 'r';
         vals[k] = 0;
         sts[k] = 0;
+        fresh[k] = 0;
         if (resumed && resumed->st[k] != 'r' && resumed->st[k] != 'z') { state[k] = resumed->st[k]; vals[k] = resumed->val[k]; continue; }
         if (pids[k] <= 0) { state[k] = 'e'; vals[k] = 127; continue; }
         for (;;) {
@@ -5320,11 +5384,16 @@ static int wait_fg(const int *pids, int n, int pgid, job_t *resumed) {
         }
         state[k] = (char)s;
         vals[k] = v;
+        fresh[k] = 1;
         if (s == 'z') stopped = 1;
     }
+    g_in_fg_wait--;
     g_fg_fail = 0;
     for (k = 0; k < n; k++) { sts[k] = state[k] == 'e' ? vals[k] : 128 + vals[k]; if (sts[k]) g_fg_fail = sts[k]; }
     st = n ? sts[n - 1] : 0;
+    if (g_interactive && !g_trap[2] && n > 0 && fresh[n - 1] && (state[n - 1] == 's' || state[n - 1] == 'k') && vals[n - 1] == 2) {
+        g_discard = 1;
+    }
     if (stopped) {
         job_t *j = resumed;
         if (!j) {
@@ -5339,7 +5408,7 @@ static int wait_fg(const int *pids, int n, int pgid, job_t *resumed) {
         put_fd(2, "\n", 1);
         job_line(j, 0, 2);
         for (k = 0; k < n; k++) if (state[k] == 'z') { st = 128 + vals[k]; break; }
-        g_discard = 1;
+        if (g_interactive) g_discard = 1;
         return st;
     }
     tty_take_back(0);
@@ -6061,6 +6130,8 @@ static int wait_pid(int pid);
  * standard input without touching its modes (tests). */
 
 static int g_edit_test;   /* --test-edit: the line editor on any standard input */
+static int g_edit_fail;   /* --test-edit-fail=N: inject prompt read error after N-1 reads */
+static int g_fgsize_rows, g_fgsize_cols;   /* --test-fg-size=RxC: the window size to forward, instead of the console's */
 
 static int le_wanted(void) {
     const char *t;
@@ -6069,6 +6140,28 @@ static int le_wanted(void) {
     if (!sy_isatty(0)) return 0;
     t = sy_env("TERM");
     return !(t && eq(t, "dumb"));
+}
+
+static int fg_winsize(int *rows, int *cols);
+
+/* Terminal cell width of Unicode scalar CP: 0 for controls/combining/format, 2 for East Asian wide, 1 otherwise. */
+static int le_cp_width(long cp) {
+    if (cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9F)) return 0;
+    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x0483 && cp <= 0x0489) ||
+        (cp >= 0x0591 && cp <= 0x05BD) || cp == 0x05BF || (cp >= 0x05C1 && cp <= 0x05C2) ||
+        (cp >= 0x05C4 && cp <= 0x05C5) || cp == 0x05C7 || (cp >= 0x0610 && cp <= 0x061A) ||
+        (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670 || (cp >= 0x06D6 && cp <= 0x06DC) ||
+        (cp >= 0x06DF && cp <= 0x06E4) || (cp >= 0x06E7 && cp <= 0x06E8) || (cp >= 0x06EA && cp <= 0x06ED) ||
+        (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) ||
+        (cp >= 0x2060 && cp <= 0x206F) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F) ||
+        cp == 0xFEFF || (cp >= 0xE0100 && cp <= 0xE01EF)) return 0;
+    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) || (cp >= 0x1F900 && cp <= 0x1F9FF) ||
+        (cp >= 0x20000 && cp <= 0x3FFFD)) return 2;
+    return 1;
 }
 
 /* Terminal cells taken by the UTF-8 text P[0..N): two for East Asian wide characters, none for combining marks. */
@@ -6084,37 +6177,169 @@ static long le_chars(const char *p, long n) {
         else { i++; continue; }   /* a stray continuation byte */
         for (k = 1; k < len && i + k < n; k++) cp = (cp << 6) | ((unsigned char)p[i + k] & 0x3F);
         i += len;
-        if (cp >= 0x300 && cp <= 0x36F) continue;   /* combining */
-        if (cp == 0x200B || (cp >= 0xFE00 && cp <= 0xFE0F)) continue;
-        if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
-            (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
-            (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) || (cp >= 0x1F900 && cp <= 0x1F9FF) ||
-            (cp >= 0x20000 && cp <= 0x3FFFD)) c += 2;
-        else c++;
+        c += le_cp_width(cp);
     }
     return c;
 }
 
-static void le_move(long chars, int right) {
+static void le_step_cp(int W, int *r, int *c, long cp) {
+    int w = le_cp_width(cp);
+    if (w == 0) return;
+    if (W >= 1) {
+        if (w == 2 && W > 1 && *c == W - 1) { (*r)++; *c = 0; }
+        *c += w;
+        if (*c >= W) { (*r)++; *c = 0; }
+    } else {
+        *c += w;
+    }
+}
+
+/* Layout the last line of prompt P[0..N) at width W (0 = unknown), skipping ANSI CSI/OSC sequences. */
+static void le_prompt_rc(const char *p, long n, int W, int *row, int *col) {
+    int r = 0, c = 0, st = 0;
+    long i = 0;
+    while (i < n) {
+        unsigned char b = (unsigned char)p[i];
+        if (st == 0) {
+            if (b == 0x1b) { st = 1; i++; }
+            else if (b == '\r' || b == '\n') { r = 0; c = 0; i++; }
+            else if (b == '\t') {
+                int next = ((c / 8) + 1) * 8;
+                if (W >= 1 && next >= W) { r++; c = 0; }
+                else c = next;
+                i++;
+            } else {
+                long cp, len = 1, k;
+                if (b < 0x80) cp = b;
+                else if ((b & 0xE0) == 0xC0) { cp = b & 0x1F; len = 2; }
+                else if ((b & 0xF0) == 0xE0) { cp = b & 0x0F; len = 3; }
+                else if ((b & 0xF8) == 0xF0) { cp = b & 0x07; len = 4; }
+                else { i++; continue; }
+                for (k = 1; k < len && i + k < n; k++) cp = (cp << 6) | ((unsigned char)p[i + k] & 0x3F);
+                i += len;
+                le_step_cp(W, &r, &c, cp);
+            }
+        } else if (st == 1) {
+            if (b == '[') st = 2;
+            else if (b == ']') st = 3;
+            else st = 0;
+            i++;
+        } else if (st == 2) {
+            if (b >= 0x40 && b <= 0x7e) st = 0;
+            else if (b == 0x1b) st = 1;
+            i++;
+        } else if (st == 3) {
+            if (b == 0x07) st = 0;
+            else if (b == 0x1b) st = 4;
+            i++;
+        } else {
+            if (b == '\\') st = 0;
+            else if (b == '[') st = 2;
+            else if (b == ']') st = 3;
+            else st = 0;
+            i++;
+        }
+    }
+    *row = r; *col = c;
+}
+
+static int le_cols(void) {
+    int rows = 0, cols = 0;
+    if (g_fgsize_cols >= 1) return g_fgsize_cols;
+    if (g_edit_test) return 0;
+    if (sy_os_name()[0] == 'w') {
+        if (fg_winsize(&rows, &cols) && cols >= 1) return cols;
+        return 0;
+    }
+    if (sy_pty_size(2, &rows, &cols) == 0 && cols >= 1) return cols;
+    if (sy_pty_size(0, &rows, &cols) == 0 && cols >= 1) return cols;
+    return 0;
+}
+
+static int le_win_cur_y(int *y) {
+    unsigned long long h, f;
+    short info[11];
+    if (sy_os_name()[0] != 'w' || g_edit_test) return 0;
+    f = sy_win_sym("GetConsoleScreenBufferInfo");
+    if (!f) return 0;
+    h = sy_win_fd_handle(2);
+    if (!h || !wk_ok(sy_win_call4(f, h, (unsigned long long)info, 0, 0))) {
+        h = sy_win_fd_handle(1);
+        if (!h || !wk_ok(sy_win_call4(f, h, (unsigned long long)info, 0, 0))) return 0;
+    }
+    *y = (int)info[3];
+    return 1;
+}
+
+static void le_csi_n(long n, char fin) {
     char b[24];
     int k = 0;
-    long v = chars;
     char d[20];
     int dn = 0;
-    if (chars <= 0) return;
+    if (n <= 0) return;
     b[k++] = 0x1b; b[k++] = '[';
-    while (v > 0) { d[dn++] = (char)('0' + v % 10); v /= 10; }
+    while (n > 0) { d[dn++] = (char)('0' + n % 10); n /= 10; }
     while (dn > 0) b[k++] = d[--dn];
-    b[k++] = right ? 'C' : 'D';
+    b[k++] = fin;
     put_fd(2, b, k);
 }
 
-typedef struct { sb_t l; long pos; } le_t;
+static void le_move_rc(int r0, int c0, int r1, int c1) {
+    if (r0 == r1) {
+        if (c1 < c0) le_csi_n(c0 - c1, 'D');
+        else if (c1 > c0) le_csi_n(c1 - c0, 'C');
+        return;
+    }
+    if (r1 < r0) le_csi_n(r0 - r1, 'A');
+    else le_csi_n(r1 - r0, 'B');
+    put_fd(2, "\r", 1);
+    if (c1 > 0) le_csi_n(c1, 'C');
+}
 
-static void le_tail(le_t *e) {   /* rewrite what follows the cursor, clear the rest of the row, put the cursor back */
-    put_fd(2, e->l.p + e->pos, e->l.n - e->pos);
-    put_fd(2, "\x1b[K", 3);
-    le_move(le_chars(e->l.p + e->pos, e->l.n - e->pos), 0);
+typedef struct { sb_t l; long pos; sb_t prompt; int cols; int win_y0; } le_t;
+
+static void le_pos_rc(const le_t *e, long n, int *row, int *col) {
+    int W = e->cols;
+    int r = 0, c = 0;
+    long i = 0;
+    if (e->prompt.n > 0) le_prompt_rc(e->prompt.p, e->prompt.n, W, &r, &c);
+    while (i < n) {
+        unsigned char b = (unsigned char)e->l.p[i];
+        long cp, len = 1, k;
+        if (b < 0x80) cp = b;
+        else if ((b & 0xE0) == 0xC0) { cp = b & 0x1F; len = 2; }
+        else if ((b & 0xF0) == 0xE0) { cp = b & 0x0F; len = 3; }
+        else if ((b & 0xF8) == 0xF0) { cp = b & 0x07; len = 4; }
+        else { i++; continue; }
+        for (k = 1; k < len && i + k < n; k++) cp = (cp << 6) | ((unsigned char)e->l.p[i + k] & 0x3F);
+        i += len;
+        le_step_cp(W, &r, &c, cp);
+    }
+    *row = r; *col = c;
+}
+
+static void le_sync_win_y0(le_t *e) {
+    int cy = 0, cur_r = 0, cur_c = 0;
+    if (!le_win_cur_y(&cy)) return;
+    le_pos_rc(e, e->pos, &cur_r, &cur_c);
+    e->win_y0 = cy - cur_r;
+    if (e->win_y0 < 0) e->win_y0 = 0;
+}
+
+static void le_tail(le_t *e, int wrote_prefix) {   /* rewrite what follows the cursor, clear to end of line/screen, put the cursor back */
+    long tn = e->l.n - e->pos;
+    int end_r, end_c, cur_r, cur_c;
+    int wrote_cells = wrote_prefix;
+    if (tn > 0) {
+        put_fd(2, e->l.p + e->pos, tn);
+        if (le_chars(e->l.p + e->pos, tn) > 0) wrote_cells = 1;
+    }
+    le_pos_rc(e, e->l.n, &end_r, &end_c);
+    le_pos_rc(e, e->pos, &cur_r, &cur_c);
+    if (wrote_cells && e->cols >= 1 && end_c == 0 && end_r > 0) put_fd(2, " \r\x1b[J", 5);
+    else put_fd(2, e->cols >= 1 ? "\x1b[J" : "\x1b[K", 3);
+    le_move_rc(end_r, end_c, cur_r, cur_c);
+    le_sync_win_y0(e);
 }
 
 static void le_insert(le_t *e, const char *s, long n) {
@@ -6126,38 +6351,82 @@ static void le_insert(le_t *e, const char *s, long n) {
     e->l = nb;
     e->pos += n;
     put_fd(2, s, n);
-    le_tail(e);
+    le_tail(e, le_chars(s, n) > 0);
 }
 
 static void le_cut(le_t *e, long from, long to) {   /* remove bytes [from, to); the cursor is at or after FROM */
     sb_t nb = {0, 0, 0};
-    long back = le_chars(e->l.p + from, e->pos > from ? e->pos - from : 0);
+    int r0, c0, r1, c1;
+    le_pos_rc(e, e->pos, &r0, &c0);
+    le_pos_rc(e, from, &r1, &c1);
     if (from > 0) sb_add(&nb, e->l.p, from);
     if (to < e->l.n) sb_add(&nb, e->l.p + to, e->l.n - to);
-    le_move(back, 0);
+    le_move_rc(r0, c0, r1, c1);
     sb_free(&e->l);
     e->l = nb;
     e->pos = from;
-    le_tail(e);
+    le_tail(e, 0);
 }
 
 static long le_prev(le_t *e, long p) { if (p > 0) p--; while (p > 0 && ((unsigned char)e->l.p[p] & 0xC0) == 0x80) p--; return p; }
 static long le_next(le_t *e, long p) { if (p < e->l.n) p++; while (p < e->l.n && ((unsigned char)e->l.p[p] & 0xC0) == 0x80) p++; return p; }
 
 static void le_goto(le_t *e, long p) {
-    if (p < e->pos) le_move(le_chars(e->l.p + p, e->pos - p), 0);
-    else le_move(le_chars(e->l.p + e->pos, p - e->pos), 1);
+    int r0, c0, r1, c1;
+    le_pos_rc(e, e->pos, &r0, &c0);
+    le_pos_rc(e, p, &r1, &c1);
+    le_move_rc(r0, c0, r1, c1);
     e->pos = p;
 }
 
 static void le_set(le_t *e, const char *s, long n) {   /* replace the whole line */
-    le_move(le_chars(e->l.p, e->pos), 0);
-    put_fd(2, "\x1b[K", 3);
+    int r0, c0, r1, c1, end_r, end_c;
+    le_pos_rc(e, e->pos, &r0, &c0);
+    le_pos_rc(e, 0, &r1, &c1);
+    if (e->l.n == 0 && e->cols >= 1 && r0 > 0 && c0 == 0) put_fd(2, " \r\x1b[J", 5);
+    else {
+        le_move_rc(r0, c0, r1, c1);
+        put_fd(2, e->cols >= 1 ? "\x1b[J" : "\x1b[K", 3);
+    }
     sb_free(&e->l);
     e->l.p = 0; e->l.n = e->l.cap = 0;
     if (n) sb_add(&e->l, s, n);
     e->pos = n;
-    put_fd(2, s, n);
+    if (n > 0) put_fd(2, s, n);
+    le_pos_rc(e, e->l.n, &end_r, &end_c);
+    if (n > 0 && le_chars(s, n) > 0 && e->cols >= 1 && end_c == 0 && end_r > 0) put_fd(2, " \r\x1b[J", 5);
+    le_sync_win_y0(e);
+}
+
+static void le_redraw_line(le_t *e, int ps1) {
+    int end_r, end_c, cur_r, cur_c;
+    write_prompt_text(ps1, &e->prompt);
+    { int nc = le_cols(); if (nc >= 1) e->cols = nc; }
+    if (e->l.n > 0) put_fd(2, e->l.p, e->l.n);
+    le_pos_rc(e, e->l.n, &end_r, &end_c);
+    le_pos_rc(e, e->pos, &cur_r, &cur_c);
+    if (e->cols >= 1 && end_c == 0 && end_r > 0 && (e->l.n == 0 || le_chars(e->l.p, e->l.n) > 0)) put_fd(2, " \r\x1b[J", 5);
+    else if (e->cols >= 1) put_fd(2, "\x1b[J", 3);
+    le_move_rc(end_r, end_c, cur_r, cur_c);
+    le_sync_win_y0(e);
+}
+
+static void le_on_resize(le_t *e, int ps1, int new_cols, int win_con) {
+    int old_r = 0, old_c = 0, up = 0;
+    le_pos_rc(e, e->pos, &old_r, &old_c);
+    up = old_r;
+    if (win_con && e->win_y0 >= 0) {
+        int cy = 0;
+        if (le_win_cur_y(&cy)) {
+            if (cy >= e->win_y0) up = cy - e->win_y0;
+            else up = 0;
+        }
+    }
+    if (up > 200) up = 200;
+    if (up > 0) le_csi_n(up, 'A');
+    put_fd(2, "\r\x1b[J", 4);
+    e->cols = new_cols;
+    le_redraw_line(e, ps1);
 }
 
 static int le_word_char(int c) { return !(c == ' ' || c == '\t' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '(' || c == ')' || c == '"' || c == 0x27 || c == '`'); }
@@ -6203,27 +6472,33 @@ static void le_complete(le_t *e, int ps1) {
             sb_free(&add); sb_free(&full);
         } else if (ncand > 1) {
             sort_strings(cand.v, ncand);
+            if (e->pos < e->l.n) le_goto(e, e->l.n);
             put_fd(2, "\r\n", 2);
             for (k = 0; k < ncand; k++) { put_fd(2, cand.v[k], zlen(cand.v[k])); put_fd(2, k + 1 < ncand ? "  " : "\r\n", k + 1 < ncand ? 2 : 2); }
-            write_prompt(ps1);
-            put_fd(2, e->l.p, e->l.n);
-            le_move(le_chars(e->l.p + e->pos, e->l.n - e->pos), 0);
+            le_redraw_line(e, ps1);
         }
     }
     sb_free(&dir);
 }
 
 /* The terminal into raw mode; MODE keeps what to put back. */
-typedef struct { sy_tty_t tty; unsigned int in_mode, out_mode, err_mode; int set, win; } le_mode_t;
+typedef struct { sy_tty_t tty; unsigned int in_mode, out_mode, err_mode; int set, win, has_err; } le_mode_t;
 
 static void le_raw_on(le_mode_t *m) {
     memset(m, 0, sizeof *m);
     if (g_edit_test) return;
     if (sy_os_name()[0] == 'w') {
         unsigned long long g = sy_win_sym("GetConsoleMode"), s = sy_win_sym("SetConsoleMode"), h0 = sy_win_fd_handle(0), h2 = sy_win_fd_handle(2);
-        if (!g || !s || !h0 || !wk_ok(sy_win_call4(g, h0, (unsigned long long)&m->in_mode, 0, 0))) return;
-        if (wk_ok(sy_win_call4(g, h2, (unsigned long long)&m->err_mode, 0, 0))) sy_win_call4(s, h2, (unsigned long long)(m->err_mode | 0x4U), 0, 0);   /* output: VT sequences */
-        sy_win_call4(s, h0, (unsigned long long)((m->in_mode & ~0x7U) | 0x200U), 0, 0);   /* no line input, no echo, no ^C event; keys as VT input */
+        if (!g || !s || !h0 || !sy_win_sym("ReadConsoleInputExW") || !wk_ok(sy_win_call4(g, h0, (unsigned long long)&m->in_mode, 0, 0))) return;
+        if (h2 && wk_ok(sy_win_call4(g, h2, (unsigned long long)&m->err_mode, 0, 0))) {
+            m->has_err = 1;
+            sy_win_call4(s, h2, (unsigned long long)(m->err_mode | 0x7U), 0, 0);   /* output: processed, wrap, VT sequences */
+        }
+        /* no line input, no echo, no ^C event; enable window-resize events and VT key input */
+        if (!wk_ok(sy_win_call4(s, h0, (unsigned long long)((m->in_mode & ~0x7U) | 0x200U | 0x8U), 0, 0))) {
+            if (m->has_err && h2) sy_win_call4(s, h2, (unsigned long long)m->err_mode, 0, 0);
+            return;
+        }
         m->set = 1; m->win = 1;
     } else {
         sy_tty_t r;
@@ -6239,34 +6514,366 @@ static void le_raw_off(le_mode_t *m) {
     if (!m->set) return;
     if (m->win) {
         unsigned long long s = sy_win_sym("SetConsoleMode");
-        sy_win_call4(s, sy_win_fd_handle(0), (unsigned long long)m->in_mode, 0, 0);
-        sy_win_call4(s, sy_win_fd_handle(2), (unsigned long long)m->err_mode, 0, 0);
+        unsigned long long h0 = sy_win_fd_handle(0), h2 = sy_win_fd_handle(2);
+        if (s && h0) sy_win_call4(s, h0, (unsigned long long)m->in_mode, 0, 0);
+        if (s && h2 && m->has_err) sy_win_call4(s, h2, (unsigned long long)m->err_mode, 0, 0);
     } else sy_tty_set(0, &m->tty, 0);
     m->set = 0;
 }
 
-static int le_byte(unsigned char *c, int wait_ms) {
-    if (wait_ms >= 0) {
-        if (sy_readable(0, wait_ms) <= 0) return 0;
+typedef struct {
+    unsigned char buf[16];
+    int pos, len;
+    unsigned short pending_hi;   /* high surrogate waiting for a low surrogate */
+    unsigned short push_wc;      /* non-low UTF-16 unit preserved after an unpaired high surrogate */
+    unsigned short q_wc[8];      /* queued UTF-16 units from an already-dequeued console record */
+    unsigned int q_rep;          /* additional repetitions of q_wc[0..q_len) */
+    unsigned char q_pos, q_len;
+    unsigned char has_push_wc;
+    unsigned char push_b;        /* pushed-back byte (e.g. non-escape byte following ESC) */
+    unsigned char has_push_b;
+} le_in_t;
+
+static void le_push_utf8(le_in_t *in, unsigned int cp) {
+    if ((cp >= 0xD800U && cp <= 0xDFFFU) || cp > 0x10FFFFU) cp = 0xFFFDU;
+    if (in->len + 4 > (int)sizeof in->buf) return;
+    if (cp < 0x80U) {
+        in->buf[in->len++] = (unsigned char)cp;
+    } else if (cp < 0x800U) {
+        in->buf[in->len++] = (unsigned char)(0xC0U | (cp >> 6));
+        in->buf[in->len++] = (unsigned char)(0x80U | (cp & 0x3FU));
+    } else if (cp < 0x10000U) {
+        in->buf[in->len++] = (unsigned char)(0xE0U | (cp >> 12));
+        in->buf[in->len++] = (unsigned char)(0x80U | ((cp >> 6) & 0x3FU));
+        in->buf[in->len++] = (unsigned char)(0x80U | (cp & 0x3FU));
+    } else {
+        in->buf[in->len++] = (unsigned char)(0xF0U | (cp >> 18));
+        in->buf[in->len++] = (unsigned char)(0x80U | ((cp >> 12) & 0x3FU));
+        in->buf[in->len++] = (unsigned char)(0x80U | ((cp >> 6) & 0x3FU));
+        in->buf[in->len++] = (unsigned char)(0x80U | (cp & 0x3FU));
     }
-    return sy_read(0, c, 1) == 1 ? 1 : -1;
 }
 
-/* One command line, with its newline, into OUT. 1; 0 at the end of the input. */
-static int le_read(sb_t *out, int ps1) {
+/* Feed one UTF-16 code unit WC into IN.  Unpaired high surrogates emit U+FFFD and preserve the
+ * following unit in push_wc; lone low surrogates emit U+FFFD. */
+static void le_u16_step(le_in_t *in, unsigned short wc) {
+    if (in->pending_hi) {
+        if (wc >= 0xDC00U && wc <= 0xDFFFU) {
+            unsigned int cp = 0x10000U + (((unsigned int)(in->pending_hi - 0xD800U) << 10) | (unsigned int)(wc - 0xDC00U));
+            in->pending_hi = 0;
+            le_push_utf8(in, cp);
+            return;
+        }
+        in->pending_hi = 0;
+        le_push_utf8(in, 0xFFFDU);
+        in->push_wc = wc;
+        in->has_push_wc = 1;
+        return;
+    }
+    if (wc >= 0xD800U && wc <= 0xDBFFU) {
+        in->pending_hi = wc;
+        return;
+    }
+    if (wc >= 0xDC00U && wc <= 0xDFFFU) {
+        le_push_utf8(in, 0xFFFDU);
+        return;
+    }
+    le_push_utf8(in, (unsigned int)wc);
+}
+
+static int fg_win_key_vt(const unsigned short *rec, char *seq);
+
+static int le_in_pop_wc(le_in_t *in, unsigned short *wc) {
+    if (in->has_push_wc) {
+        *wc = in->push_wc;
+        in->has_push_wc = 0;
+        return 1;
+    }
+    if (in->q_pos < in->q_len) {
+        *wc = in->q_wc[in->q_pos++];
+        if (in->q_pos == in->q_len) {
+            if (in->q_rep > 0U) {
+                in->q_rep--;
+                in->q_pos = 0;
+            } else {
+                in->q_pos = in->q_len = 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Classify one already-dequeued Windows INPUT_RECORD (10 shorts) for the prompt reader.
+ * Returns 1 with *WC set (queuing any remaining repeats or VT bytes in IN),
+ * 2 on a resize record (setting *RESIZED = 1 if non-null), or 0 for ignored events. */
+static int le_win_apply_rec(le_in_t *in, const unsigned short *rec, unsigned short *wc, int *resized) {
+    unsigned int ty = rec[0];
+    unsigned int down, rep, vk, ch, cs, cnt;
+    if (ty == 4U) {
+        if (resized) *resized = 1;
+        return 2;
+    }
+    if (ty != 1U) return 0;
+    down = (unsigned int)rec[2] | ((unsigned int)rec[3] << 16);
+    rep = rec[4];
+    vk = rec[5];
+    ch = rec[7];
+    cs = rec[8];
+    if (down == 0U) return 0;
+    cnt = rep ? rep : 1U;
+    if (ch == 0x03U) {
+        if ((cs & 0x0003U) != 0U) return 0;
+        in->q_wc[0] = 0x0003U;
+        in->q_pos = 0;
+        in->q_len = 1;
+        in->q_rep = cnt - 1U;
+        return le_in_pop_wc(in, wc);
+    }
+    if (ch == 0U && vk == 0x43U && (cs & 0x000CU) != 0U && (cs & 0x0003U) == 0U) {
+        in->q_wc[0] = 0x0003U;
+        in->q_pos = 0;
+        in->q_len = 1;
+        in->q_rep = cnt - 1U;
+        return le_in_pop_wc(in, wc);
+    }
+    if (rep == 0U) return 0;
+    if (ch != 0U) {
+        in->q_wc[0] = (unsigned short)ch;
+        in->q_pos = 0;
+        in->q_len = 1;
+        in->q_rep = rep - 1U;
+        return le_in_pop_wc(in, wc);
+    }
+    {
+        char seq[8];
+        int slen, k;
+        memset(seq, 0, sizeof seq);
+        slen = fg_win_key_vt(rec, seq);
+        if (slen > 0 && slen <= 8) {
+            for (k = 0; k < slen; k++) in->q_wc[k] = (unsigned short)(unsigned char)seq[k];
+            in->q_pos = 0;
+            in->q_len = (unsigned char)slen;
+            in->q_rep = rep - 1U;
+            return le_in_pop_wc(in, wc);
+        }
+    }
+    return 0;
+}
+
+/* Windows console prompt reader: atomically dequeue single INPUT_RECORDs with
+ * ReadConsoleInputExW(CONSOLE_READ_NOWAIT) and classify only the record actually dequeued.
+ * Never peeks then synchronously dequeues, and never calls blocking ReadConsoleW.
+ * Returns 1 with *WC set, 0 on timeout or resize (*RESIZED=1), -2 on console disconnect/error. */
+static int le_win_read_u16(le_in_t *in, unsigned long long h0, unsigned short *wc, int wait_ms, int *resized) {
+    unsigned long long f_readex = sy_win_sym("ReadConsoleInputExW");
+    unsigned long long f_wait = sy_win_sym("WaitForSingleObject");
+    unsigned long long f_gcm = sy_win_sym("GetConsoleMode");
+    long end = wait_ms > 0 ? sy_now_ms() + wait_ms : 0;
+    int drained = 0;
+    if (!h0 || !f_readex) return -2;
+    for (;;) {
+        unsigned short rec[10];
+        unsigned int got = 0, cm = 0;
+        unsigned long long a[12];
+        memset(rec, 0, sizeof rec);
+        memset(a, 0, sizeof a);
+        a[0] = h0; a[1] = (unsigned long long)rec; a[2] = 1ULL; a[3] = (unsigned long long)&got; a[4] = 2ULL;   /* CONSOLE_READ_NOWAIT */
+        if (!wk_ok(sy_win_hostcall12(f_readex, a, 5))) {
+            unsigned int gle = (unsigned int)(sy_win_call4(sy_win_addr3(), 0, 0, 0, 0) & 0xFFFFFFFFULL);
+            if (gle == 995U && f_gcm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&cm, 0, 0))) {
+                if (wait_ms >= 0) return 0;
+                continue;
+            }
+            return -2;
+        }
+        if (got > 0) {
+            int k = le_win_apply_rec(in, rec, wc, resized);
+            if (k == 1) return 1;
+            if (k == 2 && resized) return 0;
+            drained++;
+            if (wait_ms == 0 && drained >= 64) return 0;
+            if (wait_ms > 0 && sy_now_ms() >= end) return 0;
+            continue;
+        }
+        if (wait_ms == 0) return 0;
+        {
+            unsigned int slice = 50U;
+            if (wait_ms > 0) {
+                long left = end - sy_now_ms();
+                if (left <= 0) return 0;
+                slice = left < 50 ? (unsigned int)left : 50U;
+            }
+            if (f_wait) {
+                unsigned long long wr = sy_win_call4(f_wait, h0, (unsigned long long)slice, 0, 0) & 0xFFFFFFFFULL;
+                if (wr == 0xFFFFFFFFULL) return -2;
+            } else {
+                sy_sleep_ms(slice < 10U ? (long)slice : 10L);
+            }
+            drained = 0;
+        }
+    }
+}
+
+/* Read N bytes from fd 0: 1 on full read, -1 on clean 0-byte EOF, -2 on error or short EOF. */
+static int le_read_exact(unsigned char *buf, long n) {
+    long got = 0;
+    while (got < n) {
+        long k = sy_read(0, buf + got, n - got);
+        if (k == -EINTR) continue;
+        if (k < 0) return -2;
+        if (k == 0) return got == 0 ? -1 : -2;
+        got += k;
+    }
+    return 1;
+}
+
+/* Read one UTF-16 code unit from Windows console, --test-edit-u16, or --test-edit-rec stream.
+ * Returns 1 with *WC set, 0 on timeout/resize, -1 on clean EOF, -2 on read/wait error. */
+static int le_u16_read_one(le_in_t *in, unsigned short *wc, int wait_ms, int win_con, int *resized) {
+    if (le_in_pop_wc(in, wc)) return 1;
+    if (g_edit_test == 2) {
+        unsigned char raw[2];
+        int er;
+        if (g_edit_fail == 1) return -2;
+        if (wait_ms >= 0) {
+            int rd = sy_readable(0, wait_ms);
+            if (rd == -EINTR) return 0;
+            if (rd < 0) return -2;
+            if (rd == 0) return 0;
+        }
+        er = le_read_exact(raw, 2);
+        if (er != 1) return er;
+        if (g_edit_fail > 1) g_edit_fail--;
+        *wc = (unsigned short)((unsigned int)raw[0] | ((unsigned int)raw[1] << 8));
+        return 1;
+    }
+    if (g_edit_test == 3) {
+        for (;;) {
+            unsigned char raw[20];
+            unsigned short rec[10];
+            int rk, k, er;
+            if (g_edit_fail == 1) return -2;
+            if (wait_ms >= 0) {
+                int rd = sy_readable(0, wait_ms);
+                if (rd == -EINTR) return 0;
+                if (rd < 0) return -2;
+                if (rd == 0) return 0;
+            }
+            er = le_read_exact(raw, 20);
+            if (er != 1) return er;
+            if (g_edit_fail > 1) g_edit_fail--;
+            for (rk = 0; rk < 10; rk++) rec[rk] = (unsigned short)((unsigned int)raw[2 * rk] | ((unsigned int)raw[2 * rk + 1] << 8));
+            k = le_win_apply_rec(in, rec, wc, resized);
+            if (k == 1) return 1;
+            if (k == 2 && resized) return 0;
+        }
+    }
+    if (win_con) {
+        unsigned long long h0 = sy_win_fd_handle(0);
+        return le_win_read_u16(in, h0, wc, wait_ms, resized);
+    }
+    return -2;
+}
+
+/* Read one input byte into *C. Returns 1 on byte, 0 on timeout/resize, -1 on EOF, -2 on error. */
+static int le_byte_in(le_in_t *in, unsigned char *c, int wait_ms, int win_con, int *resized) {
+    if (in && in->has_push_b) {
+        *c = in->push_b;
+        in->has_push_b = 0;
+        return 1;
+    }
+    if (in && in->pos < in->len) {
+        *c = in->buf[in->pos++];
+        if (in->pos == in->len) in->pos = in->len = 0;
+        return 1;
+    }
+    if (win_con || g_edit_test == 2 || g_edit_test == 3) {
+        for (;;) {
+            unsigned short wc = 0;
+            int w = in->pending_hi ? 40 : wait_ms;
+            int r = le_u16_read_one(in, &wc, w, win_con, in->pending_hi ? 0 : resized);
+            if (r == 1) {
+                le_u16_step(in, wc);
+                if (in->pos < in->len) {
+                    *c = in->buf[in->pos++];
+                    if (in->pos == in->len) in->pos = in->len = 0;
+                    return 1;
+                }
+                continue;
+            }
+            if (r == -2) {
+                in->pending_hi = 0;
+                return -2;
+            }
+            if (in->pending_hi) {
+                in->pending_hi = 0;
+                le_push_utf8(in, 0xFFFDU);
+                *c = in->buf[in->pos++];
+                if (in->pos == in->len) in->pos = in->len = 0;
+                return 1;
+            }
+            return r;
+        }
+    }
+    if (g_edit_fail == 1) return -2;
+    if (wait_ms >= 0) {
+        int rd = sy_readable(0, wait_ms);
+        if (rd == -EINTR) return 0;
+        if (rd < 0) return -2;
+        if (rd == 0) return 0;
+    }
+    for (;;) {
+        long nr = sy_read(0, c, 1);
+        if (nr == 1) { if (g_edit_fail > 1) g_edit_fail--; return 1; }
+        if (nr == 0) return -1;
+        if (nr == -EINTR) {
+            if (wait_ms >= 0) return 0;
+            continue;
+        }
+        return -2;
+    }
+}
+
+/* One command line, with its newline, into OUT. 1; 0 at EOF; -1 on read error (line discarded). */
+static int le_read(sb_t *out, int ps1, const sb_t *prompt) {
     le_t e;
     le_mode_t mode;
+    le_in_t in;
     long hi = g_hn;
     sb_t saved = {0, 0, 0};
     int rc = 1;
     memset(&e, 0, sizeof e);
+    memset(&in, 0, sizeof in);
+    if (prompt && prompt->n > 0) sb_add(&e.prompt, prompt->p, prompt->n);
+    e.cols = le_cols();
+    e.win_y0 = -1;
+    le_sync_win_y0(&e);
     le_raw_on(&mode);
     for (;;) {
         unsigned char c;
-        int r = le_byte(&c, -1);
-        if (r <= 0) { rc = e.l.n ? 1 : 0; if (e.l.n) put_fd(2, "\r\n", 2); break; }
-        if (c == '\r' || c == '\n') { put_fd(2, "\r\n", 2); rc = 1; break; }
-        if (c == 3) { put_fd(2, "^C\r\n", 4); sb_free(&e.l); e.l.p = 0; e.l.n = e.l.cap = 0; rc = 1; break; }
+        int r, resized = 0;
+        if ((!g_edit_test || g_edit_test == 4) && !in.has_push_b && !in.has_push_wc && in.q_pos >= in.q_len && in.pos >= in.len) {
+            for (;;) {
+                int nc = le_cols();
+                if (nc >= 1 && nc != e.cols) le_on_resize(&e, ps1, nc, mode.win);
+                resized = 0;
+                r = le_byte_in(&in, &c, 50, mode.win, &resized);
+                if (resized) {
+                    nc = le_cols();
+                    if (nc >= 1 && nc != e.cols) le_on_resize(&e, ps1, nc, mode.win);
+                    continue;
+                }
+                if (r != 0) break;
+            }
+        } else {
+            r = le_byte_in(&in, &c, -1, mode.win, 0);
+        }
+        { int nc = le_cols(); if (nc >= 1 && nc != e.cols) le_on_resize(&e, ps1, nc, mode.win); }
+        if (r == -2) { sb_free(&e.l); e.l.p = 0; e.l.n = e.l.cap = 0; rc = -1; break; }
+        if (r <= 0) { rc = e.l.n ? 1 : 0; if (e.l.n) { if (e.pos < e.l.n) le_goto(&e, e.l.n); put_fd(2, "\r\n", 2); } break; }
+        if (c == '\r' || c == '\n') { if (e.pos < e.l.n) le_goto(&e, e.l.n); put_fd(2, "\r\n", 2); rc = 1; break; }
+        if (c == 3) { if (e.pos < e.l.n) le_goto(&e, e.l.n); put_fd(2, "^C\r\n", 4); sb_free(&e.l); e.l.p = 0; e.l.n = e.l.cap = 0; rc = 1; break; }
         if (c == 4) {
             if (e.l.n == 0) { rc = 0; break; }
             if (e.pos < e.l.n) le_cut(&e, e.pos, le_next(&e, e.pos));
@@ -6277,22 +6884,34 @@ static int le_read(sb_t *out, int ps1) {
         else if (c == 11) le_cut(&e, e.pos, e.l.n);
         else if (c == 21) { long keep = e.pos; le_goto(&e, 0); le_cut(&e, 0, keep); }
         else if (c == 23) { long p = e.pos; while (p > 0 && !le_word_char((unsigned char)e.l.p[p - 1])) p--; while (p > 0 && le_word_char((unsigned char)e.l.p[p - 1])) p--; le_cut(&e, p, e.pos); }
-        else if (c == 12) { put_fd(2, "\x1b[H\x1b[2J", 7); write_prompt(ps1); put_fd(2, e.l.p, e.l.n); le_move(le_chars(e.l.p + e.pos, e.l.n - e.pos), 0); }
+        else if (c == 12) { put_fd(2, "\x1b[H\x1b[2J", 7); le_redraw_line(&e, ps1); }
         else if (c == 127 || c == 8) { if (e.pos > 0) { long p = le_prev(&e, e.pos); le_goto(&e, p); le_cut(&e, p, le_next(&e, p)); } }
         else if (c == 9) le_complete(&e, ps1);
         else if (c == 0x1b) {
             unsigned char k1, k2;
             char par[16];
-            int pn = 0, fin = 0;
-            if (le_byte(&k1, 40) <= 0) continue;
+            int pn = 0, fin = 0, er;
+            er = le_byte_in(&in, &k1, 40, mode.win, 0);
+            if (er == -2) { sb_free(&e.l); e.l.p = 0; e.l.n = e.l.cap = 0; rc = -1; break; }
+            if (er <= 0) continue;
             if (k1 == '[') {
                 for (;;) {
-                    if (le_byte(&k2, 200) <= 0) break;
+                    er = le_byte_in(&in, &k2, 200, mode.win, 0);
+                    if (er <= 0) break;
                     if (k2 >= 0x40 && k2 <= 0x7e) { fin = k2; break; }
                     if (pn < 15) par[pn++] = (char)k2;
                 }
+                if (er == -2) { sb_free(&e.l); e.l.p = 0; e.l.n = e.l.cap = 0; rc = -1; break; }
                 par[pn] = 0;
-            } else if (k1 == 'O') { if (le_byte(&k2, 200) > 0) fin = k2; }
+            } else if (k1 == 'O') {
+                er = le_byte_in(&in, &k2, 200, mode.win, 0);
+                if (er == -2) { sb_free(&e.l); e.l.p = 0; e.l.n = e.l.cap = 0; rc = -1; break; }
+                if (er > 0) fin = k2;
+            } else {
+                in.push_b = k1;
+                in.has_push_b = 1;
+                continue;
+            }
             if (fin == '~') {
                 if (par[0] == '3') { if (e.pos < e.l.n) le_cut(&e, e.pos, le_next(&e, e.pos)); }
                 else if (par[0] == '1' || par[0] == '7') le_goto(&e, 0);
@@ -6313,14 +6932,17 @@ static int le_read(sb_t *out, int ps1) {
             }
         } else if (c >= 32) {
             char ch[4];
-            int cl = 1, q;
+            int cl = 1, q, er = 1;
             ch[0] = (char)c;
             if (c >= 0xC0) cl = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;   /* a whole UTF-8 character goes in at once */
             for (q = 1; q < cl; q++) {
                 unsigned char nb;
-                if (le_byte(&nb, 200) <= 0) break;
+                er = le_byte_in(&in, &nb, 200, mode.win, 0);
+                if (er <= 0) break;
+                if ((nb & 0xC0) != 0x80) { in.push_b = nb; in.has_push_b = 1; break; }
                 ch[q] = (char)nb;
             }
+            if (er == -2) { sb_free(&e.l); e.l.p = 0; e.l.n = e.l.cap = 0; rc = -1; break; }
             le_insert(&e, ch, q);
         }
     }
@@ -6330,6 +6952,7 @@ static int le_read(sb_t *out, int ps1) {
         sb_addc(out, '\n');
     }
     sb_free(&e.l);
+    sb_free(&e.prompt);
     sb_free(&saved);
     return rc;
 }
@@ -6342,7 +6965,7 @@ static int le_read(sb_t *out, int ps1) {
  * (0x1A) in the input suspends the utility (the kill -STOP path) and turns it into a Stopped job. */
 
 static int g_fgpty_test;   /* --test-fg-pty: use the pump with any standard input */
-static int g_fgsize_rows, g_fgsize_cols;   /* --test-fg-size=RxC: the window size to forward, instead of the console's */
+static int g_fgfail_test;  /* --test-fg-con-fail=setup|read|unreaped|suspend|write: simulate fg failure */
 
 static int fg_size_opt(const char *a) {
     const char *p = "--test-fg-size=";
@@ -6354,7 +6977,228 @@ static int fg_pty_wanted(void) {
     return g_nofork && g_posixexec && g_jc && g_suspendable && (g_fgpty_test || sy_isatty(0));
 }
 
-/* 1 when standard input has bytes (or is at its end), 0 when not, using the kernel32 bridge. */
+/* Classify one Windows INPUT_RECORD (10 shorts: type, pad, bKeyDown[2], repeat, vk, scan, wchar, ctrlState[2]).
+ * Returns: 0x1a for Ctrl-Z without Alt/AltGr (UnicodeChar 0x1A, or Ctrl+Z when UnicodeChar is 0),
+ *          0x03 for Ctrl-C without Alt/AltGr (UnicodeChar 0x03, or Ctrl+C when UnicodeChar is 0),
+ *          > 0 (UnicodeChar) for a regular key-down character (including printable AltGr),
+ *          0 for non-character / key-up / focus / resize / mouse / Alt-vetoed control events. */
+static unsigned int fg_win_key_char(const unsigned short *rec) {
+    unsigned int ty = rec[0];
+    unsigned int down = (unsigned int)rec[2] | ((unsigned int)rec[3] << 16);
+    unsigned int rep = rec[4];
+    unsigned int vk = rec[5];
+    unsigned int ch = rec[7];
+    unsigned int cs = rec[8];
+    int has_alt = (cs & 0x0003U) != 0U;
+    int ctrl_only = (cs & 0x000CU) != 0U && !has_alt;
+    if (ty != 1U || down == 0U) return 0U;
+    if (ch == 0x1AU) return has_alt ? 0U : 0x1AU;
+    if (ch == 0x03U) return has_alt ? 0U : 0x03U;
+    if (ch == 0U && vk == 0x5AU && ctrl_only) return 0x1AU;
+    if (ch == 0U && vk == 0x43U && ctrl_only) return 0x03U;
+    if (rep == 0U || ch == 0U) return 0U;
+    return ch;
+}
+
+/* Translate a zero-character Windows KEY_EVENT (arrows, navigation, F1-F12, Shift+Tab) into an
+ * xterm/VT sequence in SEQ[0..7], preserving Shift/Alt/Ctrl modifiers.  Returns length (0..7). */
+static int fg_win_key_vt(const unsigned short *rec, char *seq) {
+    unsigned int ty = rec[0];
+    unsigned int down = (unsigned int)rec[2] | ((unsigned int)rec[3] << 16);
+    unsigned int rep = rec[4];
+    unsigned int vk = rec[5];
+    unsigned int ch = rec[7];
+    unsigned int cs = rec[8];
+    int mod, n = 0, ss3 = 0, tilde = 0;
+    char let = 0;
+    if (ty != 1U || down == 0U || rep == 0U || ch != 0U) return 0;
+    mod = 1 + ((cs & 0x0010U) ? 1 : 0) + ((cs & 0x0003U) ? 2 : 0) + ((cs & 0x000CU) ? 4 : 0);
+    if (vk == 0x26U) let = 'A';
+    else if (vk == 0x28U) let = 'B';
+    else if (vk == 0x27U) let = 'C';
+    else if (vk == 0x25U) let = 'D';
+    else if (vk == 0x24U) let = 'H';
+    else if (vk == 0x23U) let = 'F';
+    else if (vk == 0x70U) { let = 'P'; ss3 = 1; }
+    else if (vk == 0x71U) { let = 'Q'; ss3 = 1; }
+    else if (vk == 0x72U) { let = 'R'; ss3 = 1; }
+    else if (vk == 0x73U) { let = 'S'; ss3 = 1; }
+    else if (vk == 0x2DU) tilde = 2;
+    else if (vk == 0x2EU) tilde = 3;
+    else if (vk == 0x21U) tilde = 5;
+    else if (vk == 0x22U) tilde = 6;
+    else if (vk == 0x74U) tilde = 15;
+    else if (vk == 0x75U) tilde = 17;
+    else if (vk == 0x76U) tilde = 18;
+    else if (vk == 0x77U) tilde = 19;
+    else if (vk == 0x78U) tilde = 20;
+    else if (vk == 0x79U) tilde = 21;
+    else if (vk == 0x7AU) tilde = 23;
+    else if (vk == 0x7BU) tilde = 24;
+    else if (vk == 0x09U && mod == 2) { seq[0] = 0x1b; seq[1] = '['; seq[2] = 'Z'; return 3; }
+    else return 0;
+    if (let) {
+        seq[n++] = 0x1b;
+        if (mod == 1) {
+            seq[n++] = ss3 ? 'O' : '[';
+            seq[n++] = let;
+        } else {
+            seq[n++] = '[';
+            seq[n++] = '1';
+            seq[n++] = ';';
+            seq[n++] = (char)('0' + mod);
+            seq[n++] = let;
+        }
+        return n;
+    }
+    seq[n++] = 0x1b;
+    seq[n++] = '[';
+    if (tilde >= 10) seq[n++] = (char)('0' + tilde / 10);
+    seq[n++] = (char)('0' + tilde % 10);
+    if (mod > 1) {
+        seq[n++] = ';';
+        seq[n++] = (char)('0' + mod);
+    }
+    seq[n++] = '~';
+    return n;
+}
+
+static void fg_u16_flush(le_in_t *in, char *buf, long cap, long *out) {
+    while (in->pos < in->len && *out < cap) buf[(*out)++] = (char)in->buf[in->pos++];
+    if (in->pos == in->len) in->pos = in->len = 0;
+    if (in->has_push_wc) {
+        unsigned short pw = in->push_wc;
+        in->has_push_wc = 0;
+        le_u16_step(in, pw);
+        while (in->pos < in->len && *out < cap) buf[(*out)++] = (char)in->buf[in->pos++];
+        if (in->pos == in->len) in->pos = in->len = 0;
+    }
+}
+
+enum { FG_CON_MAX_RECS = 64 };
+
+typedef struct {
+    le_in_t in;
+    unsigned int rep_left;   /* unconsumed repeats from the last removed key record */
+    unsigned short rep_wc;   /* UTF-16 code unit when rep_len == 0 */
+    unsigned char rep_len;   /* > 0 when repeating rep_seq[0..rep_len) */
+    char rep_seq[8];
+} fg_con_t;
+
+static void fg_con_drain(fg_con_t *con, char *buf, long cap, long *out) {
+    fg_u16_flush(&con->in, buf, cap, out);
+    while (con->rep_left > 0U) {
+        if (con->rep_len > 0U) {
+            if (*out + (long)con->rep_len > cap) break;
+            memcpy(buf + *out, con->rep_seq, (unsigned long)con->rep_len);
+            *out += (long)con->rep_len;
+            con->rep_left--;
+        } else {
+            if (*out + 8 > cap) break;
+            le_u16_step(&con->in, con->rep_wc);
+            fg_u16_flush(&con->in, buf, cap, out);
+            con->rep_left--;
+        }
+    }
+}
+
+/* Apply one already-removed Windows INPUT_RECORD to CON, appending UTF-8 / control / VT bytes
+ * to BUF[0..CAP).  Returns 1 if 0x1A (^Z) was emitted so the caller stops reading immediately. */
+static int fg_con_apply_rec(fg_con_t *con, const unsigned short *rec, char *buf, long cap, long *out) {
+    unsigned int kc = fg_win_key_char(rec);
+    if (kc == 0x1AU) {
+        if (con->in.pending_hi) {
+            con->in.pending_hi = 0;
+            le_push_utf8(&con->in, 0xFFFDU);
+            fg_u16_flush(&con->in, buf, cap, out);
+        }
+        if (*out < cap) buf[(*out)++] = 0x1a;
+        return 1;
+    }
+    if (kc != 0U) {
+        unsigned int rep = rec[4] ? rec[4] : 1U;
+        if (rec[7] == 0U) {
+            if (con->in.pending_hi) {
+                con->in.pending_hi = 0;
+                le_push_utf8(&con->in, 0xFFFDU);
+                fg_u16_flush(&con->in, buf, cap, out);
+            }
+            con->rep_seq[0] = (char)kc;
+            con->rep_len = 1U;
+            con->rep_left = rep;
+        } else {
+            con->rep_wc = (unsigned short)kc;
+            con->rep_len = 0U;
+            con->rep_left = rep;
+        }
+        fg_con_drain(con, buf, cap, out);
+        return 0;
+    }
+    {
+        char seq[8];
+        int slen;
+        memset(seq, 0, sizeof seq);
+        slen = fg_win_key_vt(rec, seq);
+        if (slen > 0) {
+            if (con->in.pending_hi) {
+                con->in.pending_hi = 0;
+                le_push_utf8(&con->in, 0xFFFDU);
+                fg_u16_flush(&con->in, buf, cap, out);
+            }
+            memcpy(con->rep_seq, seq, (unsigned long)slen);
+            con->rep_len = (unsigned char)slen;
+            con->rep_left = rec[4];
+            fg_con_drain(con, buf, cap, out);
+        }
+    }
+    return 0;
+}
+
+/* Non-blocking read from Windows console H0 into UTF-8 BUF[0..CAP) using atomic
+ * ReadConsoleInputExW(CONSOLE_READ_NOWAIT). Never falls back to blocking ReadConsoleInputW or ReadConsoleW.
+ * Bounds each pass to FG_CON_MAX_RECS records so discarded events cannot starve child checks,
+ * preserves unconsumed repeat counts in CON across calls, and stops immediately after emitting
+ * 0x1A so type-ahead after ^Z stays in the console buffer for the shell prompt.
+ * Returns >= 0 byte count, -1 on console disconnect, or -2 if the nonblocking console API is unavailable/fails. */
+static long fg_console_read(unsigned long long h0, fg_con_t *con, char *buf, long cap) {
+    unsigned long long f_readex = sy_win_sym("ReadConsoleInputExW");
+    unsigned long long f_gcm = sy_win_sym("GetConsoleMode");
+    long out = 0;
+    int recs = 0;
+    if (!h0 || !f_readex) return -2;
+    fg_con_drain(con, buf, cap, &out);
+    while (con->rep_left == 0U && con->in.pos == con->in.len && !con->in.has_push_wc && recs < FG_CON_MAX_RECS && out + 8 <= cap) {
+        unsigned short rec[10];
+        unsigned int got = 0, cm = 0;
+        unsigned long long a[12];
+        memset(rec, 0, sizeof rec);
+        memset(a, 0, sizeof a);
+        a[0] = h0; a[1] = (unsigned long long)rec; a[2] = 1ULL; a[3] = (unsigned long long)&got; a[4] = 2ULL;   /* CONSOLE_READ_NOWAIT */
+        if (!wk_ok(sy_win_hostcall12(f_readex, a, 5))) {
+            if (!f_gcm || !wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&cm, 0, 0))) return out > 0 ? out : -1;
+            return out > 0 ? out : -2;
+        }
+        if (!got) break;
+        recs++;
+        if (fg_con_apply_rec(con, rec, buf, cap, &out)) break;
+    }
+    return out;
+}
+
+/* Classify up to FG_CON_MAX_RECS peeked Windows INPUT_RECORDs (10 shorts each) without removing any record.
+ * Returns 1 if any inspected record is a character or supported VT key event, 0 otherwise. */
+static int fg_con_batch_ready(const unsigned short *recs, unsigned int n) {
+    unsigned int k;
+    for (k = 0; k < n && k < (unsigned int)FG_CON_MAX_RECS; k++) {
+        char vt[8];
+        memset(vt, 0, sizeof vt);
+        if (fg_win_key_char(recs + k * 10U) != 0U || fg_win_key_vt(recs + k * 10U, vt) > 0) return 1;
+    }
+    return 0;
+}
+
+/* 1 when standard input has bytes (or is at its end), 0 when not, using the kernel32 bridge.
+ * Never dequeues or discards console input records. */
 static int fg_stdin_ready(unsigned long long *oldmode, int *console) {
     unsigned long long h = sy_win_fd_handle(0), f_type = sy_win_sym("GetFileType"), f_peek = sy_win_sym("PeekNamedPipe");
     unsigned long long f_cmode = sy_win_sym("GetConsoleMode"), f_nev = sy_win_sym("GetNumberOfConsoleInputEvents");
@@ -6362,28 +7206,21 @@ static int fg_stdin_ready(unsigned long long *oldmode, int *console) {
     (void)oldmode;
     if (!h || !f_type) return 1;
     ty = (unsigned int)(sy_win_call4(f_type, h, 0, 0, 0) & 0xFFFFFFFFULL);
-    if (ty == 2 && f_nev) {   /* a console */
+    if (ty == 2) {   /* a character device: console or NUL */
         unsigned int n = 0, m = 0, got = 0;
-        unsigned long long f_peekc = sy_win_sym("PeekConsoleInputW"), f_readc = sy_win_sym("ReadConsoleInputW");
-        unsigned short rec[10];   /* INPUT_RECORD: type, pad, key down (2 words), repeat, key, scan, character, state */
-        if (console) *console = 1;
+        unsigned long long f_peekc = sy_win_sym("PeekConsoleInputW");
+        unsigned short recs[FG_CON_MAX_RECS * 10];
         if (f_cmode && !wk_ok(sy_win_call4(f_cmode, h, (unsigned long long)&m, 0, 0))) return 1;
-        if (!f_peekc || !f_readc || !wk_ok(sy_win_call4(f_peekc, h, (unsigned long long)rec, 1, (unsigned long long)&got))) {
-            sy_win_call4(f_nev, h, (unsigned long long)&n, 0, 0);   /* no way to look at the events: count them */
-            return n > 0;
-        }
-        /* A read returns only for a character: key releases, focus and size events would leave it waiting, with the
-         * utility's output not moved and its end not seen.  Such events are taken out here. */
-        for (;;) {
-            got = 0;
-            if (!wk_ok(sy_win_call4(f_peekc, h, (unsigned long long)rec, 1, (unsigned long long)&got)) || !got) return 0;
-            if (rec[0] == 1 && rec[2] && rec[7]) return 1;
-            if (!wk_ok(sy_win_call4(f_readc, h, (unsigned long long)rec, 1, (unsigned long long)&got))) return 0;
-        }
+        if (console) *console = 1;
+        if (f_peekc && wk_ok(sy_win_call4(f_peekc, h, (unsigned long long)recs, (unsigned long long)FG_CON_MAX_RECS, (unsigned long long)&got)))
+            return fg_con_batch_ready(recs, got);
+        if (f_nev && wk_ok(sy_win_call4(f_nev, h, (unsigned long long)&n, 0, 0))) return n > 0;
+        return 0;
     }
     if (ty == 3 && f_peek) {   /* a pipe */
-        unsigned long long a[6];
+        unsigned long long a[12];
         unsigned int avail = 0;
+        memset(a, 0, sizeof a);
         a[0] = h; a[1] = 0; a[2] = 0; a[3] = 0; a[4] = (unsigned long long)&avail; a[5] = 0;
         if (!wk_ok(sy_win_hostcall12(f_peek, a, 6))) return 1;   /* the writer closed: read the end of file */
         return avail > 0;
@@ -6420,30 +7257,175 @@ static void job_drain(job_t *j, int wait_ms) {
     }
 }
 
-/* The size of the console on standard output as ROWS x COLS (0 when it is not a console), or the test size. */
+/* The size of the console on standard output/error as ROWS x COLS (0 when it is not a console), or the test size. */
 static int fg_winsize(int *rows, int *cols) {
     unsigned long long h, f = sy_win_sym("GetConsoleScreenBufferInfo");
     short info[11];   /* CONSOLE_SCREEN_BUFFER_INFO: size, cursor, attributes, window (left top right bottom), maximum */
     if (g_fgsize_rows > 0) { *rows = g_fgsize_rows; *cols = g_fgsize_cols; return 1; }
+    if (!f) return 0;
     h = sy_win_fd_handle(1);
-    if (!h || !f || !wk_ok(sy_win_call4(f, h, (unsigned long long)info, 0, 0))) return 0;
+    if (!h || !wk_ok(sy_win_call4(f, h, (unsigned long long)info, 0, 0))) {
+        h = sy_win_fd_handle(2);
+        if (!h || !wk_ok(sy_win_call4(f, h, (unsigned long long)info, 0, 0))) return 0;
+    }
     *cols = info[7] - info[5] + 1;
     *rows = info[8] - info[6] + 1;
     return *rows > 0 && *cols > 0;
 }
 
+typedef struct {
+    unsigned long long h0;
+    unsigned long long f_scm;
+    unsigned int oldmode;
+    int console;
+    int modeset;
+} fg_in_mode_t;
+
+static void fg_console_restore(fg_in_mode_t *m) {
+    if (m && m->modeset && m->f_scm && m->h0) {
+        sy_win_call4(m->f_scm, m->h0, (unsigned long long)m->oldmode, 0, 0);
+        m->modeset = 0;
+    }
+}
+
+/* Validate the foreground console reader and switch stdin into raw mode BEFORE spawning or resuming a PTY child.
+ * Returns 0 on success (console configured, or non-console stdin), or < 0 with *REASON set on failure. */
+static int fg_console_setup(fg_in_mode_t *m, const char **reason) {
+    unsigned long long h0 = sy_win_fd_handle(0), f_gcm = sy_win_sym("GetConsoleMode");
+    unsigned long long f_scm = sy_win_sym("SetConsoleMode"), f_type = sy_win_sym("GetFileType");
+    unsigned int oldmode = 0;
+    memset(m, 0, sizeof *m);
+    if (reason) *reason = 0;
+    if (g_fgfail_test == 1) {
+        if (reason) *reason = "cannot set console raw mode";
+        return -EIO;
+    }
+    if (h0 && f_gcm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&oldmode, 0, 0))) {
+        m->console = 1;
+        m->h0 = h0;
+        m->f_scm = f_scm;
+        m->oldmode = oldmode;
+        if (!sy_win_sym("ReadConsoleInputExW")) {
+            if (reason) *reason = "nonblocking console input unavailable";
+            return -ENOSYS;
+        }
+        if (!f_scm ||
+            (!wk_ok(sy_win_call4(f_scm, h0, (unsigned long long)((oldmode & ~0x7U) | 0x200U), 0, 0)) &&
+             !wk_ok(sy_win_call4(f_scm, h0, (unsigned long long)(oldmode & ~0x7U), 0, 0)))) {
+            if (reason) *reason = "cannot set console raw mode";
+            return -EIO;
+        }
+        m->modeset = 1;
+        return 0;
+    }
+    if (h0 && !f_gcm && f_type && (sy_win_call4(f_type, h0, 0, 0, 0) & 0xFFFFFFFFULL) == 2ULL) {
+        if (reason) *reason = "console mode API unavailable";
+        return -ENOSYS;
+    }
+    return 0;
+}
+
+static int fg_wait_reap(int pid, int *s, int *v, int tries, int suppress) {
+    int k, r = 0;
+    for (k = 0; k < tries; k++) {
+        if (suppress) r = 0;
+        else {
+            for (;;) {
+                r = pw_wait_job(pid, 1, s, v);
+                if (r == -EINTR) continue;
+                break;
+            }
+        }
+        if (r == pid || r == -ECHILD) return r;
+        if (k + 1 < tries) sy_sleep_ms(10);
+    }
+    return r;
+}
+
+static int fg_pump_reaped(int master, job_t *j, fg_in_mode_t *im, int s, int v, int *status) {
+    char buf[4096];
+    int k;
+    for (k = 0; k < 20; k++) {   /* what the utility wrote last */
+        sy_pollfd_t pg;
+        long n;
+        pg.fd = master; pg.events = SY_POLLIN; pg.revents = 0;
+        if (sy_poll(&pg, 1, 30) <= 0 || !(pg.revents & SY_POLLIN)) break;
+        n = sy_read(master, buf, sizeof buf);
+        if (n <= 0) break;
+        n = fg_strip(buf, n);
+        put_fd(1, buf, n);
+    }
+    fg_console_restore(im);
+    if (j) { j->pty = -1; j->st[0] = (char)s; j->val[0] = v; j->changed = 0; }
+    sy_close(master);
+    *status = s == 'e' ? v : 128 + v;
+    if (g_interactive && !g_trap[2] && (s == 's' || s == 'k') && v == 2) g_discard = 1;
+    g_in_fg_wait--;
+    return 0;
+}
+
+static int fg_pump_fail(int master, int pid, job_t *j, const char *text, fg_in_mode_t *im, const char *reason, int *status) {
+    int s = 0, v = 0, r, sig15 = 0, sig9 = 0;
+    int sim_unreaped = g_fgfail_test == 3;
+    fg_console_restore(im);
+    /* Signal and reap before diagnostics or PTY close so a slow stderr or ClosePseudoConsole
+     * (SIGHUP / CTRL_CLOSE_EVENT) cannot delay signals, replace the signal status, or stall on a live child. */
+    r = fg_wait_reap(pid, &s, &v, 1, sim_unreaped);
+    if (r != pid && r != -ECHILD) {
+        sig15 = sim_unreaped ? -EPERM : pw_signal(pid, 15);
+        r = fg_wait_reap(pid, &s, &v, sig15 == 0 ? 20 : 1, sim_unreaped);
+    }
+    if (r != pid && r != -ECHILD) {
+        sig9 = sim_unreaped ? -EPERM : pw_signal(pid, 9);
+        r = fg_wait_reap(pid, &s, &v, sig9 == 0 ? 50 : 1, sim_unreaped);
+    }
+    if (r == pid) {
+        if (j) { j->pty = -1; j->st[0] = (char)s; j->val[0] = v; j->changed = 0; }
+        sy_close(master);
+        sh_error("foreground input failed: %s", reason ? reason : "console read error", 0);
+        *status = s == 'e' ? v : 128 + v;
+        g_in_fg_wait--;
+        return 0;
+    }
+    if (r == -ECHILD) {
+        if (j) { j->pty = -1; j->st[0] = 'e'; j->val[0] = 127; j->changed = 0; }
+        sy_close(master);
+        sh_error("foreground input failed: %s", reason ? reason : "console read error", 0);
+        sh_error("foreground child cleanup failed: %s", sy_strerror(-r), 0);
+        *status = 127;
+        g_in_fg_wait--;
+        return 0;
+    }
+    /* Termination was not confirmed: secure job ownership of PID and MASTER first and defer
+     * closing the PTY to job_free after the child is reaped, so ClosePseudoConsole cannot stall here. */
+    if (!j) {
+        j = job_new(text);
+        job_add_pid(j, pid);
+    }
+    j->pty = master;
+    j->st[0] = 'r';
+    j->val[0] = 0;
+    j->changed = 0;
+    sh_error("foreground input failed: %s", reason ? reason : "console read error", 0);
+    {
+        int err = sig9 < 0 ? -sig9 : (r < 0 ? -r : (sig15 < 0 ? -sig15 : EBUSY));
+        sh_error("foreground child cleanup failed: termination not confirmed (%s)", sy_strerror(err), 0);
+    }
+    *status = 1;
+    g_in_fg_wait--;
+    return 0;
+}
+
 /* Move the bytes between the console and the pseudo console MASTER until the process PID ends or ^Z suspends it.
  * J is the job it already belongs to (a resumed one), else 0. STATUS gets the shell status of the command. */
-static int fg_pump(int master, int pid, job_t *j, const char *text, int *status) {
+static int fg_pump(int master, int pid, job_t *j, const char *text, fg_in_mode_t *im, int *status) {
     char buf[4096];
-    int r, i, k, eof = 0, console = 0, idle, rows = 0, cols = 0, lr = -1, lc = -1;
-    unsigned long long f_gcm = sy_win_sym("GetConsoleMode"), f_scm = sy_win_sym("SetConsoleMode"), h0 = sy_win_fd_handle(0);
-    unsigned int oldmode = 0;
-    int modeset = 0;
-    if (h0 && f_gcm && f_scm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&oldmode, 0, 0))) {
-        sy_win_call4(f_scm, h0, (unsigned long long)(oldmode & ~0x7U), 0, 0);   /* no line input, no echo, no ^C event for this shell: every key goes to the utility */
-        modeset = 1;
-    }
+    fg_con_t cin;
+    int r, i, eof = 0, console = im->console, idle, rows = 0, cols = 0, lr = -1, lc = -1;
+    memset(&cin, 0, sizeof cin);
+    g_in_fg_wait++;
+    if (console && !im->modeset)
+        return fg_pump_fail(master, pid, j, text, im, "cannot set console raw mode", status);
     for (idle = 0;; ) {
         sy_pollfd_t pf;
         int s = 0, v = 0, got = 0;
@@ -6452,75 +7434,133 @@ static int fg_pump(int master, int pid, job_t *j, const char *text, int *status)
             lr = rows; lc = cols;
         }
         pf.fd = master; pf.events = SY_POLLIN; pf.revents = 0;
-        if (sy_poll(&pf, 1, 15) > 0 && (pf.revents & SY_POLLIN)) {
+        if (sy_poll(&pf, 1, cin.rep_left ? 0 : 15) > 0 && (pf.revents & SY_POLLIN)) {
             long n = sy_read(master, buf, sizeof buf);
             if (n > 0) { n = fg_strip(buf, n); put_fd(1, buf, n); got = 1; }
         }
-        if (!eof && fg_stdin_ready(0, &console)) {
-            long n = sy_read(0, buf, sizeof buf);
-            if (n <= 0) eof = 1;
-            else {
+        if (!eof) {
+            long n = 0;
+            if (g_fgfail_test == 2 || g_fgfail_test == 3)
+                return fg_pump_fail(master, pid, j, text, im, "console input read failed", status);
+            if (console) {
+                n = fg_console_read(im->h0, &cin, buf, (long)sizeof buf);
+                if (n < 0)
+                    return fg_pump_fail(master, pid, j, text, im,
+                        n == -1 ? "console disconnected" : "nonblocking console input unavailable", status);
+            } else {
+                int rdy = fg_stdin_ready(0, &console);
+                if (console)
+                    return fg_pump_fail(master, pid, j, text, im, "console raw mode not configured", status);
+                if (rdy) {
+                    n = sy_read(0, buf, sizeof buf);
+                    if (n <= 0) eof = 1;
+                }
+            }
+            if (n > 0) {
                 for (i = 0; i < n; i++) if (buf[i] == 0x1a) break;
                 if (i < n) {   /* ^Z: what came before goes in, then the utility is suspended */
-                    if (i > 0) sy_write_all(master, buf, i);
-                    sh_signal(pid, 20);
-                    if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0);
-                    if (!j) {
-                        j = job_new(text);
-                        job_add_pid(j, pid);
+                    int sr;
+                    if (i > 0) {
+                        int wr = g_fgfail_test == 5 ? -EIO : sy_write_all(master, buf, i);
+                        if (wr < 0) {
+                            int rs = 0, rv = 0, rr;
+                            for (;;) {
+                                rr = pw_wait_job(pid, 1, &rs, &rv);
+                                if (rr == -EINTR) continue;
+                                break;
+                            }
+                            if (rr == pid) return fg_pump_reaped(master, j, im, rs, rv, status);
+                            return fg_pump_fail(master, pid, j, text, im, "foreground PTY write failed", status);
+                        }
                     }
-                    j->pty = master;   /* kept: the job's output is read again when it runs */
-                    j->st[0] = 'z';
-                    j->val[0] = 20;
-                    j->seq = ++g_jobseq;
-                    j->changed = 0;
-                    put_fd(2, "\n", 1);
-                    job_line(j, 0, 2);
-                    g_discard = 1;
-                    *status = 128 + 20;
-                    return 0;
+                    sr = g_fgfail_test == 4 ? -EACCES : sh_signal(pid, 20);
+                    if (sr == 0) {
+                        fg_console_restore(im);
+                        if (!j) {
+                            j = job_new(text);
+                            job_add_pid(j, pid);
+                        }
+                        j->pty = master;   /* kept: the job's output is read again when it runs */
+                        j->st[0] = 'z';
+                        j->val[0] = 20;
+                        j->seq = ++g_jobseq;
+                        j->changed = 0;
+                        put_fd(2, "\n", 1);
+                        job_line(j, 0, 2);
+                        if (g_interactive) g_discard = 1;
+                        *status = 128 + 20;
+                        g_in_fg_wait--;
+                        return 0;
+                    }
+                    {
+                        int rs = 0, rv = 0, rr;
+                        for (;;) {
+                            rr = pw_wait_job(pid, 1, &rs, &rv);
+                            if (rr == -EINTR) continue;
+                            break;
+                        }
+                        if (rr == pid) return fg_pump_reaped(master, j, im, rs, rv, status);
+                        if (rr == -ECHILD) {
+                            fg_console_restore(im);
+                            if (j) { j->pty = -1; j->st[0] = 'e'; j->val[0] = 127; j->changed = 0; }
+                            sy_close(master);
+                            *status = 127;
+                            g_in_fg_wait--;
+                            return 0;
+                        }
+                        sh_error("cannot suspend foreground child: %s", sy_strerror(-sr), 0);
+                        got = 1;
+                    }
+                } else {
+                    int wr = g_fgfail_test == 5 ? -EIO : sy_write_all(master, buf, n);
+                    if (wr < 0) {
+                        int rs = 0, rv = 0, rr;
+                        for (;;) {
+                            rr = pw_wait_job(pid, 1, &rs, &rv);
+                            if (rr == -EINTR) continue;
+                            break;
+                        }
+                        if (rr == pid) return fg_pump_reaped(master, j, im, rs, rv, status);
+                        return fg_pump_fail(master, pid, j, text, im, "foreground PTY write failed", status);
+                    }
+                    got = 1;
                 }
-                sy_write_all(master, buf, n);
-                got = 1;
             }
         }
         r = pw_wait_job(pid, 1, &s, &v);
-        if (r == pid) {
-            for (k = 0; k < 20; k++) {   /* what the utility wrote last */
-                sy_pollfd_t pg;
-                long n;
-                pg.fd = master; pg.events = SY_POLLIN; pg.revents = 0;
-                if (sy_poll(&pg, 1, 30) <= 0 || !(pg.revents & SY_POLLIN)) break;
-                n = sy_read(master, buf, sizeof buf);
-                if (n <= 0) break;
-                n = fg_strip(buf, n);
-                put_fd(1, buf, n);
+        if (r == pid) return fg_pump_reaped(master, j, im, s, v, status);
+        if (r < 0) {
+            if (r == -EINTR) continue;
+            fg_console_restore(im);
+            if (r == -ECHILD) {
+                if (j) { j->pty = -1; j->st[0] = 'e'; j->val[0] = 127; j->changed = 0; }
+                sy_close(master);
+            } else {
+                if (!j) { j = job_new(text); job_add_pid(j, pid); }
+                j->pty = master; j->st[0] = 'r'; j->val[0] = 0; j->changed = 0;
+                sh_error("foreground child wait failed: %s", sy_strerror(-r), 0);
             }
-            if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0);
-            if (j) j->pty = -1;
-            sy_close(master);
-            *status = s == 'e' ? v : 128 + v;
-            return 0;
-        }
-        if (r < 0 && r != 0) {
-            if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0);
-            if (j) j->pty = -1;
-            sy_close(master);
             *status = 127;
+            g_in_fg_wait--;
             return 0;
         }
         if (!got) idle++; else idle = 0;
     }
 }
 
+static void job_continue(job_t *j);
+
 static int fg_pty_run(char **argv, int *status) {
     sy_spawn_t o;
     sy_child_t c;
+    fg_in_mode_t im;
     char **env, nm[32];
     int master = -1, r;
     if (g_nkids == KID_MAX) return -EAGAIN;
-    r = sy_win_pty_open(&master, nm, sizeof nm);
+    r = fg_console_setup(&im, 0);
     if (r < 0) return r;
+    r = sy_win_pty_open(&master, nm, sizeof nm);
+    if (r < 0) { fg_console_restore(&im); return r; }
     {
         /* the size goes in before the utility starts: one that asks for it at once must not
            see the size the pseudo console was made with (fg_pump follows later changes) */
@@ -6535,18 +7575,25 @@ static int fg_pty_run(char **argv, int *status) {
     o.pty_fd = master;
     r = sy_proc_spawn(&o, &c);
     env_free(env);
-    if (r < 0) { sy_close(master); return r; }
+    if (r < 0) { sy_close(master); fg_console_restore(&im); return r; }
     g_kids[g_nkids].pid = c.pid;
     g_kids[g_nkids].c = c;
     g_nkids++;
-    return fg_pump(master, c.pid, 0, g_jobtext ? g_jobtext : argv[0], status);
+    return fg_pump(master, c.pid, 0, g_jobtext ? g_jobtext : argv[0], &im, status);
 }
 
 /* fg of a job that runs on a pseudo console: the pump takes over its input and output again. */
 static int fg_pty_resume(job_t *j) {
+    fg_in_mode_t im;
+    const char *reason = 0;
     int st = 0;
-    fg_pump(j->pty, j->pids[0], j, j->cmd, &st);
-    if (j->pty >= 0) return st;   /* stopped again: the job stays */
+    if (fg_console_setup(&im, &reason) < 0) {
+        bi_error("fg", reason ? reason : "console setup failed", 0);
+        return 1;
+    }
+    job_continue(j);
+    fg_pump(j->pty, j->pids[0], j, j->cmd, &im, &st);
+    if (j->pty >= 0 || job_state(j) == 'r' || job_state(j) == 'z') return st;   /* stopped again or still unreaped: keep owner */
     job_free(j);
     return st;
 }
@@ -6641,7 +7688,10 @@ static const char *const g_state_transient[] = {
     "g_killed_sig", "Windows: kills this shell made; per shell",
     "g_nkilled", "Windows: kills this shell made; per shell",
     "g_fgpty_test", "test-only option of this process",
+    "g_fgfail_test", "test-only option of this process",
     "g_edit_test", "test-only option of this process",
+    "g_edit_fail", "test-only option of this process",
+    "g_con_restore_test", "test-only option of this process",
     "g_pxns", "set at start from the environment, same in a re-executed subshell",
     "g_fgsize_rows", "test-only option of this process",
     "g_fgsize_cols", "test-only option of this process",
@@ -6666,6 +7716,7 @@ static const char *const g_state_transient[] = {
     "g_osx", "platform, computed at start",
     "g_pending", "signal delivery; cleared in a subshell",
     "g_sig_forexit", "follows the handlers, which a fork keeps",
+    "g_in_fg_wait", "set while waiting on a foreground job",
     "g_any_pending", "signal delivery; cleared in a subshell",
     "g_in_trap", "cleared in a subshell",
     "g_trap_status", "inside a trap action only",
@@ -6686,6 +7737,8 @@ static const char *const g_state_transient[] = {
     "g_size_cols", "the window as the prompt last saw it",
     "g_con_mode", "console modes of the interactive shell",
     "g_con_saved", "console modes of the interactive shell",
+    "g_con_cp", "original console code pages of the interactive shell",
+    "g_con_cp_saved", "original console code pages of the interactive shell",
     "g_nhdw", "here-document writers belong to the parent",
     "g_self", "computed at start",
     "g_boxpath", "looked for again in the subshell",
@@ -8065,14 +9118,14 @@ static int exec_compound(node_t *n) {
             g_errexit_off++;
             c = exec_node(n->a);
             g_errexit_off--;
+            if (g_returning || g_exiting || g_discard || g_abort) break;
             if (g_breaks) { g_breaks--; break; }
             if (g_conts) { if (--g_conts) break; continue; }
-            if (g_returning || g_exiting) break;
             if ((n->t == N_WHILE) != (c == 0)) break;
             body = exec_node(n->b);
+            if (g_returning || g_exiting || g_discard || g_abort) break;
             if (g_breaks) { g_breaks--; break; }
             if (g_conts) { if (--g_conts) break; continue; }
-            if (g_returning || g_exiting) break;
         }
         g_loops--;
         return body;
@@ -8086,11 +9139,11 @@ static int exec_compound(node_t *n) {
             for_arith(n->words.v[0], 0, &bad);
             if (bad) return 1;
             g_loops++;
-            while (!g_abort && for_arith(n->words.v[1], 1, &bad)) {
+            while (!g_abort && !g_discard && for_arith(n->words.v[1], 1, &bad)) {
                 st = exec_node(n->b);
+                if (g_returning || g_exiting || g_discard || g_abort) break;
                 if (g_breaks) { g_breaks--; break; }
                 if (g_conts) { if (--g_conts) break; }
-                else if (g_returning || g_exiting) break;
                 for_arith(n->words.v[2], 0, &bad);
                 if (bad) break;
             }
@@ -8107,9 +9160,9 @@ static int exec_compound(node_t *n) {
             }
             if (var_set(n->name, items.v[i], 0)) { st = 1; break; }
             st = exec_node(n->b);
+            if (g_returning || g_exiting || g_discard || g_abort) break;
             if (g_breaks) { g_breaks--; break; }
             if (g_conts) { if (--g_conts) break; continue; }
-            if (g_returning || g_exiting) break;
         }
         g_loops--;
         sv_free(&items, 1);
@@ -8272,6 +9325,7 @@ static int exec_node_in(node_t *n) {
     if (g_opt[O_NOEXEC] && !g_interactive) return 0;
     if (n->jtext) g_jobtext = n->jtext;
     if (sig_check()) run_traps();
+    if (g_abort || g_discard) return g_status;
     switch (n->t) {
     case N_CMD:
         st = exec_simple(n);
@@ -8423,6 +9477,7 @@ static int run_source(void) {
         }
         if (g_exiting || g_returning || g_breaks || g_conts) break;
         if (sig_check()) run_traps();
+        if (g_abort || g_discard) break;
     }
     while (g_src && g_src != base) src_pop();
     P = saved;
@@ -8448,29 +9503,74 @@ static void size_vars(void) {
     if (!l || (g_size_rows && atoi(l) == g_size_rows)) { tx_fmt(t, sizeof t, "%d", rows); var_set("LINES", t, 0); g_size_rows = rows; }
 }
 
-/* Windows: a utility shares the console; one that is killed (^C) leaves the modes as it had set them.  The modes
- * found at the first prompt are put back before every prompt. */
-static unsigned int g_con_mode[2];
+/* Windows: a utility shares the console; one that is killed (^C) or exits (cmd.exe, powershell) may leave
+ * console modes or code pages changed.  Save the original console modes and code pages once, keep UTF-8
+ * code pages (65001) and saved modes before every prompt, and restore the originals on shell exit. */
+static unsigned int g_con_mode[3];
 static int g_con_saved;
+static unsigned int g_con_cp[2];
+static int g_con_cp_saved;
+static int g_con_restore_test;   /* --test-con-restore: note console_restore_exit on stderr */
 static void console_modes(void) {
-    unsigned long long g, s, h0, h2;
+    unsigned long long g, s, h0, h1, h2, fcp, focp;
     if (!g_interactive || sy_os_name()[0] != 'w') return;
-    g = sy_win_sym("GetConsoleMode"); s = sy_win_sym("SetConsoleMode"); h0 = sy_win_fd_handle(0); h2 = sy_win_fd_handle(2);
+    if (!g_con_cp_saved) {
+        unsigned long long gcp = sy_win_sym("GetConsoleCP"), gocp = sy_win_sym("GetConsoleOutputCP");
+        if (gcp && gocp) {
+            g_con_cp[0] = (unsigned int)(sy_win_call4(gcp, 0, 0, 0, 0) & 0xFFFFFFFFULL);
+            g_con_cp[1] = (unsigned int)(sy_win_call4(gocp, 0, 0, 0, 0) & 0xFFFFFFFFULL);
+            if (g_con_cp[0] || g_con_cp[1]) g_con_cp_saved = 1;
+        }
+    }
+    fcp = sy_win_sym("SetConsoleCP"); focp = sy_win_sym("SetConsoleOutputCP");
+    if (fcp) sy_win_call4(fcp, 65001ULL, 0, 0, 0);
+    if (focp) sy_win_call4(focp, 65001ULL, 0, 0, 0);
+    g = sy_win_sym("GetConsoleMode"); s = sy_win_sym("SetConsoleMode");
+    h0 = sy_win_fd_handle(0); h1 = sy_win_fd_handle(1); h2 = sy_win_fd_handle(2);
     if (!g || !s || !h0 || !h2) return;
     if (g_con_saved) {
         sy_win_call4(s, h0, (unsigned long long)g_con_mode[0], 0, 0);
+        if (h1) sy_win_call4(s, h1, (unsigned long long)g_con_mode[2], 0, 0);
         sy_win_call4(s, h2, (unsigned long long)g_con_mode[1], 0, 0);
-    } else if (wk_ok(sy_win_call4(g, h0, (unsigned long long)&g_con_mode[0], 0, 0)) && wk_ok(sy_win_call4(g, h2, (unsigned long long)&g_con_mode[1], 0, 0)))
+    } else if (wk_ok(sy_win_call4(g, h0, (unsigned long long)&g_con_mode[0], 0, 0)) && wk_ok(sy_win_call4(g, h2, (unsigned long long)&g_con_mode[1], 0, 0))) {
+        if (!h1 || !wk_ok(sy_win_call4(g, h1, (unsigned long long)&g_con_mode[2], 0, 0))) g_con_mode[2] = g_con_mode[1];
         g_con_saved = 1;
+    }
 }
 
-static void write_prompt(int ps1) {
+static int con_call_setter(unsigned long long fn, unsigned long long a0, unsigned long long a1) {
+    if (!fn || g_con_restore_test == 2) return 0;
+    return wk_ok(sy_win_call4(fn, a0, a1, 0, 0));
+}
+
+static void console_restore_exit(void) {
+    int restored = 0;
+    if (sy_os_name()[0] != 'w') return;
+    if (g_con_cp_saved) {
+        unsigned long long fcp = sy_win_sym("SetConsoleCP"), focp = sy_win_sym("SetConsoleOutputCP");
+        if (g_con_cp[0] && con_call_setter(fcp, (unsigned long long)g_con_cp[0], 0)) restored = 1;
+        if (g_con_cp[1] && con_call_setter(focp, (unsigned long long)g_con_cp[1], 0)) restored = 1;
+        g_con_cp_saved = 0;
+    }
+    if (g_con_saved) {
+        unsigned long long s = sy_win_sym("SetConsoleMode");
+        unsigned long long h0 = sy_win_fd_handle(0), h1 = sy_win_fd_handle(1), h2 = sy_win_fd_handle(2);
+        if (s) {
+            if (h0 && con_call_setter(s, h0, (unsigned long long)g_con_mode[0])) restored = 1;
+            if (h1 && con_call_setter(s, h1, (unsigned long long)g_con_mode[2])) restored = 1;
+            if (h2 && con_call_setter(s, h2, (unsigned long long)g_con_mode[1])) restored = 1;
+        }
+        g_con_saved = 0;
+    }
+    if (g_con_restore_test && restored) put_fd(2, "CON_RESTORED\n", 13);
+}
+
+static void write_prompt_text(int ps1, sb_t *out) {
     const char *v = var_get(ps1 ? "PS1" : "PS2");
     char *e;
     sb_t b = {0, 0, 0};
     long k;
     if (!v) v = ps1 ? (sy_euid() == 0 ? "# " : "$ ") : "> ";
-    if (ps1) { jobs_notify(); size_vars(); console_modes(); }
     e = expand_nosplit(v, zlen(v), 0);
     for (k = 0; e[k]; k++) {
         if (ps1 && e[k] == '!') {
@@ -8479,8 +9579,18 @@ static void write_prompt(int ps1) {
         } else sb_addc(&b, e[k]);
     }
     put_fd(2, b.p, b.n);
+    if (out) {
+        sb_free(out);
+        out->p = 0; out->n = out->cap = 0;
+        if (b.n > 0) sb_add(out, b.p, b.n);
+    }
     sb_free(&b);
     mm_free(e);
+}
+
+static void write_prompt(int ps1, sb_t *out) {
+    if (ps1) { jobs_notify(); size_vars(); console_modes(); }
+    write_prompt_text(ps1, out);
 }
 
 static pstate_t g_ia_ps;
@@ -8520,6 +9630,7 @@ static int run_interactive(void) {
         more = parse_complete(&t);
         if (g_abort) {
             ia_recover(base, g_last_c == '\n');
+            if (base->eof) break;
             hist_enter(base->buf + start, base->pos - start);   /* a syntax error is entered as typed */
             hist_flush();
             continue;
@@ -8534,6 +9645,7 @@ static int run_interactive(void) {
         g_discard = 0;
         if (g_exiting) break;
         if (sig_check()) run_traps();
+        g_discard = 0;
     }
     return g_status;
 }
@@ -9542,7 +10654,11 @@ static int bi_trap(int argc, char **argv) {
         if (g_trap[s]) mm_free(g_trap[s]);
         if (eq(act, "-")) {
             g_trap[s] = 0;
-            if (s > 0) { g_sig_forexit[s] = 0; sy_sig_default(s); }
+            if (s > 0) {
+                g_sig_forexit[s] = 0;
+                if (g_interactive && s == sig_of("INT")) sy_sig_handle(s, on_signal);
+                else sy_sig_default(s);
+            }
         } else {
             g_trap[s] = xstrdup(act);
             if (s == 0 && act[0]) exit_on_signals();
@@ -10552,8 +11668,8 @@ static int bi_fg(int argc, char **argv) {
     put_fd(1, "\n", 1);
     if (j->pgid) sy_tcsetpgrp(g_ttyfd, j->pgid);
     if (j->has_modes) sy_tty_set(g_ttyfd, &j->modes, 0);
-    job_continue(j);
     if (j->pty >= 0 && g_posixexec) return fg_pty_resume(j);
+    job_continue(j);
     return wait_fg(j->pids, j->n, j->pgid, j);
 }
 
@@ -11339,13 +12455,14 @@ static void env_step(void *unused) {
 
 /* Interactive start-up: signals the interactive shell ignores, job control, ENV. */
 static void interactive_start(int monitor_set) {
-    static const char *const ign[] = { "INT", "QUIT", "TERM", 0 };
+    static const char *const ign[] = { "QUIT", "TERM", 0 };
     static const char *const jcign[] = { "TSTP", "TTIN", "TTOU", 0 };
-    int k;
+    int k, sigint = sig_of("INT");
     if (!var_get("PS1")) var_set("PS1", sy_euid() == 0 ? "# " : "$ ", 0);
     if (!var_get("PS2")) var_set("PS2", "> ", 0);
     if (!monitor_set) g_opt[O_MONITOR] = 1;
     if (g_opt[O_MONITOR]) jc_start();
+    if (sigint > 0) sy_sig_handle(sigint, on_signal);
     for (k = 0; ign[k]; k++) sy_sig_ignore(sig_of(ign[k]));
     if (g_jc) for (k = 0; jcign[k]; k++) sy_sig_ignore(sig_of(jcign[k]));
     if ((long)sy_uid() == sy_euid() && sy_gid() == sy_egid()) {
@@ -11730,7 +12847,93 @@ int cxsh_run(int argc, char **argv) {
         if (eq(a, "--test-win-rules")) { g_winrules = 1; continue; }   /* test only, see README */
         if (eq(a, "--test-posix-layer")) { g_winrules = 1; g_posixexec = 1; continue; }   /* test only */
         if (eq(a, "--test-fg-pty")) { g_fgpty_test = 1; continue; }   /* test only */
+        if (eq(a, "--test-fg-con-fail=setup")) { g_fgfail_test = 1; continue; }   /* test only */
+        if (eq(a, "--test-fg-con-fail=read")) { g_fgfail_test = 2; continue; }   /* test only */
+        if (eq(a, "--test-fg-con-fail=unreaped")) { g_fgfail_test = 3; continue; }   /* test only */
+        if (eq(a, "--test-fg-con-fail=suspend")) { g_fgfail_test = 4; continue; }   /* test only */
+        if (eq(a, "--test-fg-con-fail=write")) { g_fgfail_test = 5; continue; }   /* test only */
         if (eq(a, "--test-edit")) { g_edit_test = 1; continue; }   /* test only */
+        if (eq(a, "--test-edit-u16")) { g_edit_test = 2; continue; }   /* test only: UTF-16LE input through surrogate decoder */
+        if (eq(a, "--test-edit-rec")) { g_edit_test = 3; continue; }   /* test only: 20-byte Windows INPUT_RECORDs through prompt decoder */
+        if (eq(a, "--test-edit-timed")) { g_edit_test = 4; continue; }   /* test only: timed readiness loop on generic stdin */
+        if (zlen(a) > 16 && memcmp(a, "--test-edit-fail=", 17) == 0) {   /* test only: inject prompt read error after N reads */
+            const char *q = a + 17;
+            int n = 0;
+            while (*q >= '0' && *q <= '9') n = n * 10 + (*q++ - '0');
+            g_edit_fail = n + 1;
+            continue;
+        }
+        if (eq(a, "--test-con-restore")) { g_con_restore_test = 1; continue; }   /* test only */
+        if (eq(a, "--test-con-restore-fail")) { g_con_restore_test = 2; continue; }   /* test only */
+        if (eq(a, "--test-fg-probe")) {   /* test only: read-only probe over 20-byte Windows INPUT_RECORDs on stdin -> 0 or 1 */
+            unsigned short recs[128 * 10];
+            unsigned char raw[20];
+            unsigned int n = 0;
+            while (n < 128U && sy_read_full(0, raw, 20) == 0) {
+                int rk;
+                for (rk = 0; rk < 10; rk++) recs[n * 10U + (unsigned int)rk] = (unsigned short)((unsigned int)raw[2 * rk] | ((unsigned int)raw[2 * rk + 1] << 8));
+                n++;
+            }
+            put_fd(1, fg_con_batch_ready(recs, n) ? "1\n" : "0\n", 2);
+            return 0;
+        }
+        if (eq(a, "--test-fg-key")) {   /* test only: classify 20-byte Windows INPUT_RECORDs on stdin -> hex lines */
+            unsigned char raw[20];
+            while (sy_read_full(0, raw, 20) == 0) {
+                unsigned short rec[10];
+                int rk;
+                char ln[16];
+                for (rk = 0; rk < 10; rk++) rec[rk] = (unsigned short)((unsigned int)raw[2 * rk] | ((unsigned int)raw[2 * rk + 1] << 8));
+                tx_fmt(ln, sizeof ln, "%04x\n", fg_win_key_char(rec));
+                put_fd(1, ln, zlen(ln));
+            }
+            return 0;
+        }
+        if (eq(a, "--test-fg-con") || (zlen(a) > 14 && memcmp(a, "--test-fg-con=", 14) == 0)) {   /* test only: run fg console passes over 20-byte INPUT_RECORDs */
+            fg_con_t con;
+            char buf[256];
+            long cap = 32;
+            int eof_in = 0;
+            if (a[13] == '=') {
+                const char *q = a + 14;
+                cap = 0;
+                while (*q >= '0' && *q <= '9') cap = cap * 10 + (*q++ - '0');
+                if (cap < 16) cap = 16;
+                if (cap > (long)sizeof buf) cap = (long)sizeof buf;
+            }
+            memset(&con, 0, sizeof con);
+            for (;;) {
+                long out = 0, j;
+                int recs = 0, stopped = 0;
+                fg_con_drain(&con, buf, cap, &out);
+                while (!eof_in && con.rep_left == 0U && con.in.pos == con.in.len && !con.in.has_push_wc && recs < FG_CON_MAX_RECS && out + 8 <= cap) {
+                    unsigned char raw[20];
+                    unsigned short rec[10];
+                    int rk;
+                    if (sy_read_full(0, raw, 20) != 0) { eof_in = 1; break; }
+                    for (rk = 0; rk < 10; rk++) rec[rk] = (unsigned short)((unsigned int)raw[2 * rk] | ((unsigned int)raw[2 * rk + 1] << 8));
+                    recs++;
+                    if (fg_con_apply_rec(&con, rec, buf, cap, &out)) { stopped = 1; break; }
+                }
+                if (out == 0 && recs == 0 && eof_in) break;
+                {
+                    char ln[600];
+                    long lp = 0;
+                    tx_fmt(ln, sizeof ln, "%ld:", out);
+                    lp = zlen(ln);
+                    for (j = 0; j < out && lp + 3 < (long)sizeof ln; j++) {
+                        static const char hx[] = "0123456789abcdef";
+                        unsigned char b = (unsigned char)buf[j];
+                        ln[lp++] = hx[b >> 4];
+                        ln[lp++] = hx[b & 15];
+                    }
+                    ln[lp++] = '\n';
+                    put_fd(1, ln, lp);
+                }
+                if (stopped) break;
+            }
+            return 0;
+        }
         if (eq(a, "--typed")) { g_typed = 1; cmd = 1; continue; }   /* -c for a string a person typed */
         if (fg_size_opt(a)) {   /* test only: ROWSxCOLS */
             const char *q = a + 15;

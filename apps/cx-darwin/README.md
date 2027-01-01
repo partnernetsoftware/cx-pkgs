@@ -10,6 +10,9 @@ Clean room: written from public ABI facts only (xnu `syscalls.master` numbers, t
 layouts, the Linux uapi). No Darling, xnulinux or Apple code, and no Apple binaries. Code:
 `pkgs/vm/xnu.cx` (module `vm.xnu`); checks: `pkgs/vm/check-xnu.cx`.
 
+Where cx-darwin sits in the macOS test flow, when a batch of tests may move to it and what stays
+on a real Mac: [section 5c of the cxemu PRD](../cxemu/prd/305-5c-test-layers-and-macos-flow.md).
+
 ## Why it is small
 
 cx-built Mach-O programs carry `LC_MAIN` and an `LC_LOAD_DYLIB` of libSystem only to satisfy

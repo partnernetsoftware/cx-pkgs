@@ -17,6 +17,7 @@
  *   - Strict handshake timeout (timeout_ms) and idle timeout (idle_ms) enforced on every tick.
  */
 #pragma cx module server
+#pragma cx owns px_srv_new
 #pragma cx use mem.bytes
 #pragma cx use mem.heap
 #pragma cx use text.text
@@ -283,6 +284,8 @@ typedef struct {
     long unix_ino;
     int has_tls_cred;
     px_tls_cred tls_cred;
+    long tls_seen_ms;            /* last look at the certificate files (pxs_tls_refresh) */
+    int64_t tls_cert_ns, tls_key_ns;
     px_ss_cfg_t *ss_cfg;        /* SS/SSU listener cipher config */
     px_ss_replay_t *ss_replay;  /* SS/SSU bounded salt replay filter (4096 entries) */
     px_ss_cfg_t *up_ss_cfg;     /* UDP forwarder upstream SSU cipher config (-F ssu://) */
@@ -1175,6 +1178,41 @@ static int pxs_client_picks_target(int h) {
            h == PX_H_VLESS || h == PX_H_VMESS;
 }
 
+/* Modification times of a TLS listener's certificate and key files; 0 when one cannot be read. */
+static void pxs_tls_mtimes(const px_url_t *u, int64_t *cert_ns, int64_t *key_ns) {
+    sy_stat_t st;
+    *cert_ns = sy_stat(u->cert_path, &st) == 0 ? st.mtime_ns : 0;
+    *key_ns = sy_stat(u->key_path, &st) == 0 ? st.mtime_ns : 0;
+}
+
+/* A renewed certificate is taken up without a restart: at most once a second, before a new
+ * handshake, look at the two files and load them again when either changed.  A pair that does not
+ * load (half written, key not matching) leaves the old one in use and is tried again.  Open
+ * connections are not touched: the credential is read only while the server's first flight is
+ * built, inside one call. */
+static void pxs_tls_refresh(px_srv_t *s, px_svc_rt_t *rt) {
+    const px_url_t *u = &rt->cfg.listener;
+    px_tls_cred fresh;
+    int64_t cert_ns, key_ns;
+    long now = sy_now_ms();
+    int rc;
+    if (!rt->has_tls_cred || (now >= rt->tls_seen_ms && now - rt->tls_seen_ms < 1000)) return;
+    rt->tls_seen_ms = now;
+    pxs_tls_mtimes(u, &cert_ns, &key_ns);
+    if (!cert_ns || !key_ns || (cert_ns == rt->tls_cert_ns && key_ns == rt->tls_key_ns)) return;
+    rc = px_tls_cred_load_files(&fresh, u->cert_path, u->key_path);
+    if (rc != 0) {
+        pxs_log_svc(s, LOG_WARN, "tls_cred_reload_failed", rt->cfg.name, 0, rc);
+        return;
+    }
+    px_tls_cred_free(&rt->tls_cred);
+    rt->tls_cred = fresh;          /* the certificate buffers move with the struct */
+    cs_ct_wipe(&fresh, (long)sizeof fresh);
+    rt->tls_cert_ns = cert_ns;
+    rt->tls_key_ns = key_ns;
+    pxs_log_svc(s, LOG_INFO, "tls_cred_reloaded", rt->cfg.name, 0, 0);
+}
+
 static int pxs_bind_addr(const char *host, int port, sy_addr_t *out) {
     sy_addr_t addrs[4];
     int n;
@@ -1488,6 +1526,7 @@ static int pxs_start(px_srv_t *s) {
                 return rc;
             }
             rt->has_tls_cred = 1;
+            pxs_tls_mtimes(u, &rt->tls_cert_ns, &rt->tls_key_ns);
         }
 
         if (u->handler == PX_H_SS || u->handler == PX_H_SSU) {
@@ -2253,6 +2292,7 @@ static int pxs_drain_cli_app(px_conn_t *c) {
        the stream still holds is then the front part of a record that will never be whole (the
        transport was cut inside it): the end has come all the same.  Nothing is lost by saying so,
        a whole record would have been taken in that pass. */
+    if (st->peer_eof && c->c2u.len == 0 && px_stream_cut_inside(st)) return -ECONNRESET;
     if (st->peer_eof && (!px_stream_has_buffered_rx(st) || c->c2u.len == 0)) c->cli_eof = 1;
     return 0;
 }
@@ -2307,7 +2347,13 @@ static int pxs_drain_stream_app(px_conn_t *c) {
             return c->u2c.len > 0 ? 0 : -ECONNRESET;
         }
     }
-    if (st->peer_eof && !px_stream_has_buffered_rx(st)) c->up_eof = 1;
+    if (st->peer_eof && !px_stream_has_buffered_rx(st)) {
+        if (px_stream_cut_inside(st)) {
+            c->up_cut = 1;
+            return c->u2c.len > 0 ? 0 : -ECONNRESET;
+        }
+        c->up_eof = 1;
+    }
     return 0;
 }
 
@@ -3309,6 +3355,10 @@ static int pxs_h2_check_auth(const px_url_t *u, const char *auth_hdr) {
     /* Trojan/VLESS/VMess credentials authenticate the inner header, not the HTTP/2 request. */
     if (!u || !u->has_auth || u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS ||
         u->handler == PX_H_VMESS) return 1;
+    /* A socks5 tunnel over gRPC runs the SOCKS5 greeting, with its own user/password, on every
+     * stream; gost sends the credentials there and no header.  A header that is sent is checked. */
+    if (u->handler == PX_H_SOCKS5 && (u->listener == PX_L_GRPC || u->listener == PX_L_GRPCC) &&
+        (!auth_hdr || !auth_hdr[0])) return 1;
     if (!auth_hdr || !auth_hdr[0]) return 0;
     ulen = (long)tx_fmt(up, (unsigned long)sizeof up, "%s:%s", u->user, u->pass);
     if (ulen <= 0 || ulen >= (long)sizeof up) return 0;
@@ -3754,7 +3804,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                                 unsigned char *gdst = pxs_carried_in(ch, &gsp2);
                                 int gr;
                                 if (ch->grpc_rx_len <= 0 || gsp2 <= 0) break;
-                                gr = px_grpc_decode_chunk(ch->grpc_rx, ch->grpc_rx_len, gdst, gsp2, &gout, &gcons);
+                                gr = px_grpc_decode_part(ch->grpc_rx, ch->grpc_rx_len, gdst, gsp2, &gout, &gcons);
                                 if (gr == 0) break;
                                 if (gr < 0) { ch->cut = 1; pxs_close_conn(s, j); ch = 0; break; }
                                 pxs_carried_in_add(ch, gout);
@@ -3802,7 +3852,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                         unsigned char *gdst = pxs_carried_in(ch, &gsp2);
                         int gr;
                         if (ch->grpc_rx_len <= 0 || gsp2 <= 0) break;
-                        gr = px_grpc_decode_chunk(ch->grpc_rx, ch->grpc_rx_len, gdst, gsp2, &gout, &gcons);
+                        gr = px_grpc_decode_part(ch->grpc_rx, ch->grpc_rx_len, gdst, gsp2, &gout, &gcons);
                         if (gr == 0) break;
                         if (gr < 0) { ch->cut = 1; pxs_close_conn(s, j); ch = 0; break; }
                         pxs_carried_in_add(ch, gout);
@@ -3832,9 +3882,17 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                 if (ch->state == PX_ST_RELAY) {
                     long b_c2u = ch->c2u.len;
                     long b_u2c = ch->u2c.len;
+                    long b_room = 0, a_room = 0;
+                    if (ch->grpc_rx_len > 0) (void)pxs_carried_in(ch, &b_room);
                     if (pxs_pump_cli_to_up(ch) < 0) { pxs_close_conn(s, j); ch = 0; break; }
                     if (pxs_pump_up_to_cli(ch) < 0) { pxs_close_conn(s, j); ch = 0; break; }
                     if (ch->c2u.len < b_c2u || ch->u2c.len < b_u2c) { ch_prog = 1; progress = 1; }
+                    /* a layer of the child's own stream may have emptied its buffer without c2u
+                       changing: a gRPC message waiting for that room is decoded in the next pass */
+                    if (ch->grpc_rx_len > 0) {
+                        (void)pxs_carried_in(ch, &a_room);
+                        if (a_room > b_room) { ch_prog = 1; progress = 1; }
+                    }
                     pxs_check_relay_done(s, j);
                     if (ch->state == PX_ST_FREE) break;
                     /* Draining u2c can re-open the upstream read gate (a VMess read needs a whole
@@ -4390,6 +4448,7 @@ static void pxs_enter_post_pp(px_srv_t *s, int cid) {
             pxs_close_conn(s, cid);
             return;
         }
+        pxs_tls_refresh(s, svc);
         px_tlss_init(c->tls_srv, &svc->tls_cred);
         if (u->listener == PX_L_H2 || u->listener == PX_L_GRPC) {
             px_tlss_set_alpn(c->tls_srv, "h2");

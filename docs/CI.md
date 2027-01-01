@@ -205,6 +205,14 @@ variable back is the way to fall back if the pool is down (no automatic fallback
 pool's state). An older pool of the same label ran fresh KVM machines and is not registered now; if it ever
 returns it needs a label of its own, because a job cannot tell the two apart by `cxq-lnx-x64`.
 
+## Where a macOS test runs
+
+The flow is: every change under cx-darwin on Linux, batches on the real M4 Mac (at once for what
+only a real Mac can test), GitHub CI at releases and as the fallback. The flow, the two conditions
+a batch of tests must meet before it stops running on a real Mac for each change, and the list of
+what stays on a real Mac are in `apps/cxemu/prd/305-5c-test-layers-and-macos-flow.md`. The rules
+above and below describe what CI does today; they change only together with `ci.yml`.
+
 ## Changed checks run on the Macs
 
 A pull request whose plan skips the macOS cells still runs every check it adds or changes
@@ -248,3 +256,15 @@ it through. For an old or missing verdict, run ci.yml on main. ci-ok only sees m
 so whoever merges looks at main at that moment and waits if a cell is red.
 
 A release or a change of the compiler floor needs a full green run of main at that commit.
+
+## Downstream viewer tests for `pkgs/rfb`
+
+`pkgs/rfb` serves the browser viewer page that a downstream product shows inside its own page (in a
+frame). A change to what the web port sends or accepts (frame and origin headers, Host rules, the
+page, the WebSocket upgrade) can break that product while every check in this repository stays green.
+Before such a pull request merges, run the downstream browser viewer tests against the pull request's
+commit: the product pins this repository by commit, so point its pin at the pull request head and run
+its end-to-end browser tests (the viewer connects, input reaches the page). This is done by hand on
+request and adds no workflow and no wait to other pull requests. A change to the web port's behaviour that an existing embedder could notice keeps the old
+behaviour by default and adds an option that is off by default, so that the embedder keeps working until
+it opts in; this alone does not replace the downstream run.

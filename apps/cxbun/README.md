@@ -52,7 +52,7 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun dotenv load --clean --set NODE_ENV=production --env-file .env.shared,.env.prod
 ./cxbun dotenv parse .env                    # util.parseEnv: KEY="value" lines, nothing expanded
 ./cxbun json parse tsconfig.json             # one line of JSON; comments and trailing commas are read
-./cxbun json parse package.json --strict     # plain JSON; an error says its line:column
+./cxbun json parse package.json --strict     # one complete JSON value; errors give line:column
 ./cxbun json5 parse config.json5             # one line; NaN, Infinity and -0 stay those words
 ./cxbun toml parse bunfig.toml               # one line; a date is Instant(1979-05-27T07:32:00Z)
 ./cxbun yaml parse config.yaml               # one line, as JavaScript sees it; a shared value is *N the second time

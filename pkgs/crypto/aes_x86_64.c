@@ -1,5 +1,10 @@
+#pragma cx module aes_x86_64
+#pragma cx export cs_aes_ni_have
+#pragma cx export cs_aes_ni_ecb
+#pragma cx export cs_aes_ni_dec
+#pragma cx export cs_aes_ni_ctr
 /* crypto/aes_x86_64.c -- AES with the x86 AES instructions (AES-NI).
-   Instruction unit: read by crypto/aes.cx only (docs/INSTRUCTION-UNITS.md).  Each cs_aes_ni_* does the work
+   Instruction unit: used by crypto/aes.cx only (docs/INSTRUCTION-UNITS.md).  Each cs_aes_ni_* does the work
    and returns 1 when cpu.feat's mask has CF_AESNI and CF_SSE41; otherwise, and on every other target, it
    returns 0 and crypto.aes runs its own byte-oriented code.  check-hw-twin.cx compares the two on random
    keys and lengths and at the edge of inaccessible memory.
@@ -14,8 +19,11 @@
    so it arrives in rcx.  The routines keep rbx, rdi, rsi and, where they use them on Windows, xmm6-xmm15
    in the frame and put them back.  The listing beside the bytes is the source. */
 #if defined(__x86_64__)
+/* cpu.feat feature bits (pkgs/cpu/feat.cx); repeated here so this unit compiles on its own */
+enum { CF_SSE41 = 4, CF_AESNI = 32 };
+
 /* 1 when FEAT (cpu.feat's mask) has what the routines below need */
-static int cs_aes_ni_have(long feat) {
+int cs_aes_ni_have(long feat) {
     return (feat & (CF_AESNI | CF_SSE41)) == (CF_AESNI | CF_SSE41);
 }
 
@@ -90,11 +98,11 @@ __attribute__((section(".text"))) static const unsigned char cs_aes_ni_ecb_code[
     0xc3,                                            /* ret */
 };
 
-static int cs_aes_ni_ecb(long feat, const cs_aes_key *k, const unsigned char *in, unsigned char *out, long nblocks) {
+int cs_aes_ni_ecb(long feat, const void *key, int nr, const unsigned char *in, unsigned char *out, long nblocks) {
     struct { const void *k; const unsigned char *in; unsigned char *out; long nblocks; long a4; long win, rbx, rdi, rsi, pad; unsigned char xmm[160]; } f;
     if (!cs_aes_ni_have(feat)) return 0;
-    if (k->nr < 10 || k->nr > 14) return 0;      /* not an expanded key: the routine would trust it */
-    f.k = k; f.in = in; f.out = out; f.nblocks = nblocks; f.a4 = 0;
+    if (nr < 10 || nr > 14) return 0;            /* not an expanded key: the routine would trust it */
+    f.k = key; f.in = in; f.out = out; f.nblocks = nblocks; f.a4 = 0;
 #if defined(_WIN32)
     f.win = 1;
     ((void (*)(void *))(void *)cs_aes_ni_ecb_code)(&f);
@@ -145,11 +153,11 @@ __attribute__((section(".text"))) static const unsigned char cs_aes_ni_dec_code[
     0xc3,                                            /* ret */
 };
 
-static int cs_aes_ni_dec(long feat, const cs_aes_key *k, const unsigned char *in, unsigned char *out, long nblocks) {
+int cs_aes_ni_dec(long feat, const void *key, int nr, const unsigned char *in, unsigned char *out, long nblocks) {
     struct { const void *k; const unsigned char *in; unsigned char *out; long nblocks; long a4; long win, rbx, rdi, rsi, pad; unsigned char xmm[160]; } f;
     if (!cs_aes_ni_have(feat)) return 0;
-    if (k->nr < 10 || k->nr > 14) return 0;      /* not an expanded key: the routine would trust it */
-    f.k = k; f.in = in; f.out = out; f.nblocks = nblocks; f.a4 = 0;
+    if (nr < 10 || nr > 14) return 0;            /* not an expanded key: the routine would trust it */
+    f.k = key; f.in = in; f.out = out; f.nblocks = nblocks; f.a4 = 0;
 #if defined(_WIN32)
     f.win = 1;
     ((void (*)(void *))(void *)cs_aes_ni_dec_code)(&f);
@@ -289,11 +297,11 @@ __attribute__((section(".text"))) static const unsigned char cs_aes_ni_ctr_code[
     0xc3,                                            /* ret */
 };
 
-static int cs_aes_ni_ctr(long feat, const cs_aes_key *k, unsigned char *ctr, const unsigned char *in, unsigned char *out, long nblocks) {
+int cs_aes_ni_ctr(long feat, const void *key, int nr, unsigned char *ctr, const unsigned char *in, unsigned char *out, long nblocks) {
     struct { const void *k; unsigned char *ctr; const unsigned char *in; unsigned char *out; long nblocks; long win, rbx, rdi, rsi, pad; unsigned char xmm[160]; } f;
     if (!cs_aes_ni_have(feat)) return 0;
-    if (k->nr < 10 || k->nr > 14) return 0;      /* not an expanded key: the routine would trust it */
-    f.k = k; f.ctr = ctr; f.in = in; f.out = out; f.nblocks = nblocks;
+    if (nr < 10 || nr > 14) return 0;            /* not an expanded key: the routine would trust it */
+    f.k = key; f.ctr = ctr; f.in = in; f.out = out; f.nblocks = nblocks;
 #if defined(_WIN32)
     f.win = 1;
     ((void (*)(void *))(void *)cs_aes_ni_ctr_code)(&f);
@@ -304,20 +312,20 @@ static int cs_aes_ni_ctr(long feat, const cs_aes_key *k, unsigned char *ctr, con
     return 1;
 }
 #else
-static int cs_aes_ni_have(long feat) {
+int cs_aes_ni_have(long feat) {
     (void)feat;
     return 0;
 }
-static int cs_aes_ni_ecb(long feat, const cs_aes_key *k, const unsigned char *in, unsigned char *out, long nblocks) {
-    (void)feat; (void)k; (void)in; (void)out; (void)nblocks;
+int cs_aes_ni_ecb(long feat, const void *key, int nr, const unsigned char *in, unsigned char *out, long nblocks) {
+    (void)feat; (void)key; (void)nr; (void)in; (void)out; (void)nblocks;
     return 0;
 }
-static int cs_aes_ni_dec(long feat, const cs_aes_key *k, const unsigned char *in, unsigned char *out, long nblocks) {
-    (void)feat; (void)k; (void)in; (void)out; (void)nblocks;
+int cs_aes_ni_dec(long feat, const void *key, int nr, const unsigned char *in, unsigned char *out, long nblocks) {
+    (void)feat; (void)key; (void)nr; (void)in; (void)out; (void)nblocks;
     return 0;
 }
-static int cs_aes_ni_ctr(long feat, const cs_aes_key *k, unsigned char *ctr, const unsigned char *in, unsigned char *out, long nblocks) {
-    (void)feat; (void)k; (void)ctr; (void)in; (void)out; (void)nblocks;
+int cs_aes_ni_ctr(long feat, const void *key, int nr, unsigned char *ctr, const unsigned char *in, unsigned char *out, long nblocks) {
+    (void)feat; (void)key; (void)nr; (void)ctr; (void)in; (void)out; (void)nblocks;
     return 0;
 }
 #endif
