@@ -7,8 +7,9 @@ const quote = s => JSON.stringify(s);
 
 // ---- options
 const flags = { "--only": "only", "--todo": "todo", "--isolate": "isolate", "--concurrent": "concurrent", "--randomize": "randomize", "--update-snapshots": "update", "-u": "update", "--pass-with-no-tests": "passWithNoTests", "--coverage": "coverage", "--dots": "dots", "--only-failures": "onlyFailures", "--watch": "watch", "--hot": "hot", "--aot": "aot", "--smol": "smol", "--no-clear-screen": "noClear", "--update-timings": "updateTimings", "--react-compiler": "reactCompiler", "--no-install": "noInstall", "--no-macros": "noMacros", "--no-env-file": "noEnvFile", "--preserve-symlinks": "preserveSymlinks", "--bun": "bun", "-b": "bun", "--silent": "silent", "--no-deprecation": "x", "--no-warnings": "x", "--expose-gc": "x" };
-const values = { "-t": "filter", "--test-name-pattern": "filter", "--timeout": "timeout", "--rerun-each": "rerun", "--retry": "retry", "--reporter": "reporter", "--reporter-outfile": "reporterOutfile", "--max-concurrency": "maxConcurrency", "--seed": "seed", "--preload": "preload", "-r": "preload", "--require": "preload", "--import": "preload", "--coverage-reporter": "coverageReporter", "--coverage-dir": "coverageDir", "--shard": "shard", "--path-ignore-patterns": "ignore", "--files-from": "filesFrom", "--environment": "environment", "--globals": "globals", "--cwd": "cwd", "--env-file": "envFile", "--define": "define", "-d": "define", "--conditions": "conditions", "--tsconfig-override": "tsconfig", "--loader": "loader", "-l": "loader", "--parallel-delay": "parallelDelay", "--timings": "timings", "--config": "config", "-c": "config", "--dns-result-order": "x", "--user-agent": "x", "--title": "x", "--unhandled-rejections": "x", "--max-http-header-size": "x", "--port": "x", "--jsx-runtime": "x", "--jsx-import-source": "x", "--jsx-factory": "x", "--jsx-fragment": "x", "--target": "x", "--sourcemap": "x", "--outdir": "x", "--inspect": "x", "--inspect-wait": "x", "--inspect-brk": "x", "--extension-order": "x", "--main-fields": "x", "--install": "x", "--elide-lines": "x" };
-const optional = { "--bail": "bail", "--parallel": "parallel", "--changed": "changed", "--coverage": "coverage", "--isolate": "isolate", "--react-compiler": "reactCompiler" };
+const values = { "-t": "filter", "--test-name-pattern": "filter", "--timeout": "timeout", "--rerun-each": "rerun", "--retry": "retry", "--reporter": "reporter", "--reporter-outfile": "reporterOutfile", "--max-concurrency": "maxConcurrency", "--seed": "seed", "--preload": "preload", "-r": "preload", "--require": "preload", "--import": "preload", "--coverage-reporter": "coverageReporter", "--coverage-dir": "coverageDir", "--shard": "shard", "--path-ignore-patterns": "ignore", "--files-from": "filesFrom", "--environment": "environment","--cwd": "cwd", "--env-file": "envFile", "--define": "define", "-d": "define", "--conditions": "conditions", "--tsconfig-override": "tsconfig", "--loader": "loader", "-l": "loader", "--parallel-delay": "parallelDelay", "--timings": "timings", "--config": "config", "-c": "config", "--dns-result-order": "x", "--user-agent": "x", "--title": "x", "--unhandled-rejections": "x", "--max-http-header-size": "x", "--port": "x", "--jsx-runtime": "x", "--jsx-import-source": "x", "--jsx-factory": "x", "--jsx-fragment": "x", "--target": "x", "--sourcemap": "x", "--outdir": "x", "--inspect": "x", "--inspect-wait": "x", "--inspect-brk": "x", "--extension-order": "x", "--main-fields": "x", "--install": "x", "--elide-lines": "x" };
+const optional = { "--bail": "bail", "--parallel": "parallel", "--changed": "changed", "--coverage": "coverage", "--isolate": "isolate", "--react-compiler": "reactCompiler", "--globals": "globals" };
+const envNames = ["node", "jsdom", "happy-dom"];
 const many = new Set(["preload", "ignore", "coverageReporter", "define", "conditions", "envFile", "timings", "filesFrom"]);
 const number = (name, v, least) => { const n = Number(v); if (v === "" || !Number.isInteger(n) || n < least) fail("Invalid " + name + ": \"" + v + "\""); return n; };
 const parse = args => {
@@ -85,44 +86,14 @@ const bunfig = (o, cwd) => {
   if (t.rerunEach !== undefined) { want("rerunEach", t.rerunEach, "number"); if (o.rerun === undefined) { o.rerun = String(Math.trunc(Number(t.rerunEach))); o.rerunFromConfig = true; } }
   if (t.retry !== undefined) { want("retry", t.retry, "number"); if (t.rerunEach) bad("retry", "\"retry\" cannot be used with \"rerunEach\""); if (o.retry === undefined) o.retry = String(Math.trunc(Number(t.retry))); }
   if (t.concurrentTestGlob !== undefined) o.concurrentGlob = list("concurrentTestGlob", t.concurrentTestGlob, true);
+  // what the command line says wins
+  if (t.environment !== undefined) { const v = want("environment", t.environment, "string"); if (!envNames.includes(v)) bad("environment", "expected \"environment\" to be \"node\", \"jsdom\" or \"happy-dom\" but received \"" + v + "\""); o.environment ??= v; }
+  if (t.globals !== undefined && typeof t.globals !== "boolean") { const v = want("globals", t.globals, "string"); if (v !== "bun" && v !== "vitest") bad("globals", "expected \"globals\" to be \"bun\" or \"vitest\" but received \"" + v + "\""); o.globals ??= v; }
   if (t.pathIgnorePatterns !== undefined && !o.ignore) { const l = list("pathIgnorePatterns", t.pathIgnorePatterns, false); if (l.length) o.ignore = l; }
 };
 
 // ---- the search
-const ends = [".test", "_test", ".spec", "_spec"];
-const scripts = new Set([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]);
-const isScript = name => scripts.has(P.extname(name));
-const isTestName = name => { const e = P.extname(name); if (!scripts.has(e)) return false; const b = name.slice(0, name.length - e.length); return ends.some(s => b.endsWith(s)); };
-const scan = (root, filters, ignore, cwd) => {
-  const found = [], dirs = [root];
-  let searched = 0;
-  const ignored = abs => { if (!ignore.length) return false; const rel = P.relative(cwd, abs); return ignore.some(g => g.match(rel) || g.text.includes("**") && g.match(rel + "/")); };
-  try { if (!fs.statSync(root).isDirectory()) return null; } catch { return null; }
-  while (dirs.length) {
-    const dir = dirs.shift();
-    let list;
-    try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
-    list.sort((a, b) => { const x = a.name.toLowerCase(), y = b.name.toLowerCase(); return x < y ? -1 : x > y ? 1 : 0; });
-    for (const e of list) {
-      const abs = dir + (dir.endsWith("/") ? "" : "/") + e.name;
-      let isDir = e.isDirectory(), isFile = e.isFile();
-      if (e.isSymbolicLink()) { try { const s = fs.statSync(abs); isDir = s.isDirectory(); isFile = s.isFile(); } catch { continue; } }
-      if (isDir) {
-        if (e.name[0] === "." || e.name === "node_modules") continue;
-        if (ignored(abs)) continue;
-        searched++;
-        dirs.push(abs);
-      } else if (isFile) {
-        if (!isTestName(e.name)) continue;
-        searched++;
-        if (filters.length && !filters.some(f => abs.includes(f))) continue;
-        if (ignored(abs)) continue;
-        found.push(abs);
-      }
-    }
-  }
-  return { found, searched };
-};
+// The scanner is the part testscan.
 const looksLikePath = a => a.startsWith("./") || a.startsWith("../") || a.startsWith("/") || a.startsWith(".\\") || a.startsWith("..\\") || /^[A-Za-z]:[\\/]/.test(a);
 
 // ---- the summary
@@ -225,6 +196,10 @@ N.testMain = async (args, pre) => {
   const e = G.process.env;
   T.ran = () => ran(t0);
   const o = parse(args), opt = T.opt;
+  if (o.environment !== undefined && !envNames.includes(o.environment)) fail("--environment expects 'node', 'jsdom' or 'happy-dom', received " + quote(o.environment));
+  // --globals of Vitest is a boolean, and the globals are always defined here
+  if (o.globals === true || o.globals === "" || o.globals === "true" || o.globals === "false") o.globals = undefined;
+  else if (o.globals !== undefined && o.globals !== "bun" && o.globals !== "vitest") fail("--globals expects 'bun' or 'vitest', received " + quote(o.globals));
   if (o.cwd) { try { G.process.chdir(o.cwd); } catch { fail("Could not change directory to \"" + o.cwd + "\""); } }
   const cwd = G.process.cwd();
   o.preload.unshift(...pre);
@@ -232,17 +207,17 @@ N.testMain = async (args, pre) => {
   opt.agent = e.AGENT !== undefined ? e.AGENT === "1" : e.CLAUDECODE === "1" || e.CLAUDECODE === "true" || e.REPL_ID === "1" || e.REPL_ID === "true";
   T.colors = e.FORCE_COLOR !== undefined ? e.FORCE_COLOR !== "0" && e.FORCE_COLOR !== "false" : e.NO_COLOR === undefined || e.NO_COLOR === "" ? !!G.process.stderr.isTTY : false;
   opt.ci = T.inCI();
-  if (o.timeout !== undefined) opt.timeout = number("timeout", o.timeout, 0);
+  if (o.timeout !== undefined) { if (!/^\+?\d+$/.test(o.timeout)) fail("Invalid --timeout: \"" + o.timeout + "\". Must be a non-negative integer (milliseconds)"); opt.timeout = Number(o.timeout); }
   if (o.filter !== undefined) { try { opt.filter = new RegExp(o.filter); } catch { fail("--test-name-pattern is not a valid regular expression"); } }
-  if (o.bail !== undefined) { opt.bail = o.bail === true ? 1 : Number(o.bail); if (!Number.isInteger(opt.bail) || opt.bail < 1) fail("--bail expects a number: '" + o.bail + "'"); }
+  if (o.bail !== undefined) { opt.bail = o.bail === true ? 1 : Number(o.bail); if (opt.bail === 0) fail("--bail expects a number greater than 0"); if (!Number.isInteger(opt.bail) || opt.bail < 1) fail("--bail expects a number: '" + o.bail + "'"); }
   if (o.rerun !== undefined) { opt.rerun = Number(o.rerun); if (!Number.isInteger(opt.rerun) || opt.rerun < 0) fail("--rerun-each expects a number: '" + o.rerun + "'"); if (opt.rerun === 0) opt.rerun = 1; }
   if (o.retry !== undefined) { opt.retry = Number(o.retry); if (!Number.isInteger(opt.retry) || opt.retry < 0) fail("--retry expects a number: '" + o.retry + "'"); }
-  if (o.maxConcurrency !== undefined) { opt.maxConcurrency = Number(o.maxConcurrency); if (!Number.isInteger(opt.maxConcurrency) || opt.maxConcurrency < 0) fail("--max-concurrency expects a number: '" + o.maxConcurrency + "'"); }
+  if (o.maxConcurrency !== undefined) { opt.maxConcurrency = Number(o.maxConcurrency); if (!Number.isInteger(opt.maxConcurrency) || opt.maxConcurrency < 0) fail("Invalid --max-concurrency: \"" + o.maxConcurrency + "\". Must be a non-negative integer"); }
   if (o.retry && o.rerun && opt.rerun > 1) fail("--retry cannot be used with --rerun-each");
   opt.only = !!o.only; opt.todo = !!o.todo; opt.concurrent = !!o.concurrent; opt.update = !!o.update; opt.passWithNoTests = !!o.passWithNoTests; opt.isolate = !!o.isolate;
   opt.dots = !!o.dots || o.reporter === "dots"; opt.onlyFailures = !!o.onlyFailures;
   if (opt.update && opt.ci && false) opt.update = false;
-  if (o.seed !== undefined) { opt.seed = Number(o.seed); if (!Number.isInteger(opt.seed) || opt.seed < 0 || opt.seed > 4294967295) fail("Invalid seed value: " + o.seed); opt.randomize = true; }
+  if (o.seed !== undefined) { opt.seed = Number(o.seed); if (!Number.isInteger(opt.seed) || opt.seed < 0 || opt.seed > 4294967295) fail("Invalid --seed: " + o.seed + ". Must be a non-negative integer"); opt.randomize = true; }
   if (o.randomize) { opt.randomize = true; if (o.seed === undefined) opt.seed = Math.floor(Math.random() * 4294967296); }
   if (o.reporter !== undefined && o.reporter !== "junit" && o.reporter !== "dots") fail("unsupported reporter format '" + o.reporter + "'. Available options: 'junit' (for XML test results), 'dots'");
   if (o.reporter === "junit") { if (!o.reporterOutfile) fail("--reporter=junit requires --reporter-outfile [file] to specify where to save the XML report"); T.junit = junit(P.resolve(cwd, o.reporterOutfile), cwd); }
@@ -268,29 +243,21 @@ N.testMain = async (args, pre) => {
     const filter = pos.slice(0, typed).find(a => !looksLikePath(a));
     if (filter !== undefined) { err("<r><red>error<r>: <b>" + filter + "<r> is a filter, and --files-from can't be combined with filters. To pass the file or folder of that name, write <b>./" + filter + "<r>\n"); N.exit(1); }
   }
+  const scans = T.part("testscan"), scanner = scans.make(cwd, ignore);
   if (pos.some(looksLikePath)) {
-    for (const a of pos) {
-      let abs = P.resolve(cwd, a);
-      let st = null;
-      try { st = fs.statSync(abs); } catch {}
-      // a path that was written on Windows
-      if (!st && a.includes("\\")) { const other = P.resolve(cwd, a.replaceAll("\\", "/")); try { st = fs.statSync(other); abs = other; } catch {} }
-      if (st && st.isFile()) { if (isScript(abs) && !ignore.some(g => g.match(P.relative(cwd, abs)))) files.push(fs.realpathSync(abs)); searched++; }
-      else if (st && st.isDirectory()) { const r = scan(abs, [], ignore, cwd); files.push(...r.found); searched += r.searched; }
-      else {
-        // without its ending: ./a for ./a.test.ts
-        let hit = false;
-        if (!st) for (const x of scripts) { try { if (fs.statSync(abs + x).isFile()) { files.push(abs + x); hit = true; break; } } catch {} }
-        if (!hit && pos.length === 1) { err("Test filter <b>" + quote(a) + "<r> had no matches" + (opt.agent ? " in --cwd=" + quote(cwd) : "") + "\n"); N.exit(1); }
-      }
-    }
+    // one of the arguments is a path, so all of them are paths and none is a filter; one of several that is not found is no error
+    for (const a of pos) if (!scanner.scan(a) && pos.length === 1) { err("Test filter <b>" + quote(a) + "<r> had no matches" + (opt.agent ? " in --cwd=" + quote(cwd) : "") + "\n"); N.exit(1); }
   } else {
-    const root = o.root ? P.resolve(cwd, o.root) : cwd;
-    const r = scan(root, pos, ignore, cwd);
-    if (!r) { err("<red>error<r><d>:<r> the test root directory " + quote(o.root ? root : cwd) + " does not exist" + (opt.agent ? " in --cwd=" + quote(cwd) : "") + "\n"); N.exit(1); }
-    files = r.found; searched = r.searched;
+    // the arguments are filters, and the root is searched
+    scanner.filters = pos;
+    if (!scanner.scan(o.root ? o.root : cwd)) {
+      let dir = cwd;
+      if (o.root) { dir = P.resolve(cwd, o.root); if (o.root.endsWith(P.sep) && !dir.endsWith(P.sep)) dir += P.sep; if (G.Buffer.byteLength(dir) >= scans.MAX) dir = o.root; }
+      err("<red>error<r><d>:<r> the test root directory " + quote(dir) + " does not exist" + (opt.agent ? " in --cwd=" + quote(cwd) : "") + "\n"); N.exit(1);
+    }
   }
-  files = [...new Set(files)];
+  // a file that was named twice is twice in the list: it is loaded once and counted twice
+  files = scanner.take(); searched = scanner.searched;
   let quiet = false;
   if (o.shard !== undefined) {
     const m = /^(\d+)\/(\d+)$/.exec(String(o.shard));
@@ -326,29 +293,60 @@ N.testMain = async (args, pre) => {
     if (!opt.agent) err("\nLearn more about bun test: <magenta>https://bun.com/docs/cli/test<r>");
     raw("\n");
   } else {
-    // preloads
-    T.preloading = true;
-    for (const p of o.preload) {
-      let path;
-      try { path = N.resolve(cwd, p); } catch { err("<r><red>error<r><d>:<r> preload not found " + quote(p) + "\n"); N.exit(1); }
-      try { N.mods.import(path); } catch (x) { raw(T.showError(x)); N.exit(1); }
-    }
-    T.preloading = false;
-    for (const file of files) {
+    // preloads; `inFile`: they run in the environment of a file, which they fail when they throw
+    const preloads = inFile => {
+      T.preloading = true;
+      for (const p of o.preload) {
+        let path;
+        try { path = N.resolve(cwd, p); } catch { err("<r><red>error<r><d>:<r> preload not found " + quote(p) + "\n"); N.exit(1); }
+        try { N.mods.import(path); } catch (x) { if (inFile) { T.preloading = false; throw x; } raw(T.showError(x)); N.exit(1); }
+      }
+      T.preloading = false;
+    };
+    // The environment of a file (js/testenv.js), when the command or bunfig.toml asks for one or the file's text may.
+    // Once a file had one, every later file is asked, so that the names of the last window leave globalThis.
+    const envFlags = { isolate: !!o.isolate, sharesGlobal: o.isolate === "modules" };
+    const envOf = file => {
+      if (!T.env && (o.environment ?? "node") === "node" && !(N.mods.text(file) ?? "").includes("-environment")) return null;
+      return (T.env ??= T.part("testenv")).ofFile(file, o.environment, envFlags);
+    };
+    let pending = o.preload.length > 0;    // the preloads have not run yet
+    for (const found of files) {
+      // a file is loaded by its real path: one that was found twice, or through two links, is counted and loaded once
+      let file = found;
+      if (!o.preserveSymlinks) try { file = fs.realpathSync(found); } catch {}
       T.sum.files++;
+      const ev = envOf(file);
+      if (pending && !ev) { pending = false; preloads(false); }
       for (let k = 0; k < opt.rerun; k++) {
         const rel = P.relative(cwd, file).split(P.sep).join("/");
         T.flushOut();
         // with dots, --only-failures or an agent that reads, the heading waits until the file has something to say
-        T.heading = T.pretty("<r>\n" + rel + ":" + (opt.rerun > 1 ? " <d>(run #" + (k + 1) + ")<r>\n" : "\n"));
+        T.heading = T.pretty("<r>\n" + (T.gha() ? "::group::" : "") + rel + ":" + (opt.rerun > 1 ? " <d>(run #" + (k + 1) + ")<r>\n" : "\n"));
         if (!opt.dots && !opt.onlyFailures && !opt.agent) T.beforePrint();
+        let noEnv = null;    // why the file has no environment
+        if (ev) { N.main = file; try { ev.load(k > 0, pending ? () => { pending = false; preloads(true); } : undefined); } catch (x) { noEnv = { x }; } }
         const f = T.begin(file);
         f.concurrentFile = !!opt.concurrentGlob && opt.concurrentGlob.some(g => g.match(rel) || g.match(file));
         N.main = file;
         if (k > 0 || opt.isolate) N.mods.drop(file);
         let loaded = true;
-        try { N.mods.import(file); } catch (x) { loaded = false; T.unhandled(x, false); T.sum.fail++; f.phase = "done"; if (opt.bail && T.sum.fail >= opt.bail) T.bailed(); }
+        try { if (noEnv) throw noEnv.x; N.mods.import(file); } catch (x) {
+          loaded = false;
+          T.unhandled(x, false);
+          T.sum.fail++;
+          f.phase = "done";
+          // it has no test to list under "N tests failed:", so the file itself is listed
+          if (!opt.dots && !opt.onlyFailures && !opt.agent) T.repeat.fail.push(T.pretty(T.colors ? "<r><red>\u2717<r>" : "(fail)") + " " + rel + "\n");
+          await T.preloadBeforeAll();
+          if (opt.bail && T.sum.fail >= opt.bail) T.bailed();
+        }
         if (loaded) await T.runFile();
+        // a task that was queued when the last step ended still belongs to this file: an error of it is told here
+        await new Promise(ok => T.real.setImmediate(ok));
+        await new Promise(ok => T.real.setImmediate(ok));
+        if (T.gha()) { T.flushOut(); T.err("<r>\n::endgroup::\n"); }
+        if (ev && k + 1 === opt.rerun) ev.teardown();
         if (opt.isolate) T.part("testmore").isolate?.();
       }
     }

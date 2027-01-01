@@ -25,6 +25,8 @@ const T = N.T = {
 };
 const parts = new Map();
 T.part = n => { let p = parts.get(n); if (!p) { p = N.load(n)(N, G); parts.set(n, p); } return p; };
+let X = null;    // js/testctx.js, once the flavour of Vitest, a test context, fixtures or an around hook is used
+T.ctx = () => X ??= T.part("testctx");
 const env = () => G.process.env;
 
 // ---- what is printed
@@ -33,10 +35,48 @@ const pretty = T.pretty = s => s.replace(/<(\/?)(r|d|b|red|green|yellow|magenta|
 const err = T.err = s => { N.write(2, pretty(s)); };
 const raw = T.raw = s => { N.write(2, s); };
 T.flushOut = () => { const c = G.console; if (c && c.flush_) c.flush_(); };
-T.showError = e => { let s; try { s = N.inspect(e, { raw: true, colors: T.colors }); } catch (x) { try { s = "error: " + String(x); } catch { s = "error: an error that throws when it is printed"; } } return (N.cls(e) === 3 || /^\s*(\d+ \| |error: |\w*Error: )/.test(s) || s.startsWith("\x1b") ? "" : "error: ") + s + "\n"; };
+T.showError = e => {
+  let s;
+  try { s = N.inspect(e, { raw: true, colors: T.colors }); } catch (x) { try { s = "error: " + String(x); } catch { s = "error: an error that throws when it is printed"; } }
+  s = (N.cls(e) === 3 || /^\s*(\d+ \| |error: |\w*Error: )/.test(s) || s.startsWith("\x1b") ? "" : "error: ") + s;
+  // a value without a stack of its own is shown at the `throw` that threw it
+  const at = N.thrownAt(e);
+  if (typeof at === "string" && at.includes("\n    at ") && !s.includes("\n      at ")) s = N.frame({ stack: "Error" + at }) + s + "\n" + at.split("\n").filter(l => l.trim() !== "").map(l => "      " + l.trim()).join("\n");
+  return s + "\n";
+};
 // before a line about a test: the row of dots ends, and the heading of the file comes if it waited for something to say
 T.beforePrint = () => { T.flushOut(); if (T.lastDot) { raw("\n"); T.lastDot = false; } if (T.heading) { const h = T.heading; T.heading = null; raw(h); } };
-const printError = T.printError = e => { T.beforePrint(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e)); };
+// In GitHub Actions every error is also told in a workflow command (VirtualMachine.rs, print_github_annotation).
+T.gha = () => { const v = env().GITHUB_ACTIONS; return (v === "true" || v === "1") && !T.opt.agent; };
+const ghData = s => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+const ghProp = s => ghData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
+const stackOf = e => { let st = ""; try { if (e !== null && (typeof e === "object" || typeof e === "function") && typeof e.stack === "string") st = e.stack; } catch {} return st !== "" && st.includes("\n    at ") ? st : N.thrownAt(e) ?? st; };
+T.annotate = e => {
+  if (!T.gha()) return;
+  let name = "", msg = "";
+  try { if (e !== null && (typeof e === "object" || typeof e === "function")) { name = String(e.name ?? ""); msg = String(e.message ?? ""); } else msg = String(e); } catch {}
+  const frames = [];
+  for (const l of stackOf(e).split("\n")) {
+    const m = /^\s+at (.*)$/.exec(l);
+    if (!m) continue;
+    const q = /^(?:(.*) \()?(.*?):(\d+):(\d+)\)?$/.exec(m[1]);
+    frames.push(q ? { fn: q[1] ?? "", file: q[2], line: q[3], col: q[4], loc: q[2] + ":" + q[3] + ":" + q[4] } : { fn: "", file: "", line: "", col: "", loc: m[1] });
+  }
+  const top = frames[0], P = N.builtin("path"), ws = env().GITHUB_WORKSPACE, dir = ws && P.isAbsolute(ws) ? ws : G.process.cwd();
+  let o = top && top.line !== "" ? "\n::error file=" + ghProp(P.isAbsolute(top.file) ? P.relative(dir, top.file) : top.file) + ",line=" + top.line + ",col=" + top.col + ",title=" : "\n::error title=";
+  o += name === "" || name === "Error" ? "error" : ghProp(name);
+  if (msg !== "") {
+    const i = msg.indexOf("\n");
+    let at = 0;
+    if (i >= 0) { at = i + 1; o += ": " + ghProp(msg.slice(0, i)) + "::"; } else o += ": " + ghProp(msg) + "::";
+    const j = msg.indexOf("\n", at);
+    if (j >= 0) at = j + 1;
+    if (at > 0) o += ghData(msg.slice(at));
+  } else o += "::";
+  for (const f of frames) { if (f.loc === "" && f.fn === "") continue; o += f.fn !== "" ? "%0A      at " + ghData(f.fn) + " (" + ghData(f.loc) + ")" : "%0A      at " + ghData(f.loc); }
+  raw(o + "\n");
+};
+const printError = T.printError = e => { T.beforePrint(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e)); T.annotate(e); };
 const elapsed = ms => ms > 0.01 ? (T.colors ? " \x1b[0m\x1b[2m[" + (ms > 1000 ? "\x1b[0m\x1b[33m" : "") + ms.toFixed(2) + "ms" + "\x1b[0m\x1b[2m]\x1b[0m" : " [" + ms.toFixed(2) + "ms]") : "";
 T.elapsed = elapsed;
 
@@ -114,6 +154,10 @@ const addTest = (cfg, sig, name, fn, opt) => {
     if (mode !== "todo") throw new Error(sig + " expects a function as the second argument");
     fn = undefined;
   }
+  putTest(cfg, n, fn, o, mode);
+};
+// the test of a scope, once its arguments are told apart; js/testctx.js comes here too
+const putTest = (cfg, n, fn, o, mode) => {
   const bad = phaseError("test");
   if (bad) throw bad;
   const only = cfg.only || !!o.only;
@@ -131,6 +175,7 @@ const addTest = (cfg, sig, name, fn, opt) => {
   if (e.fn) markHas(scope);
   if (only) markOnly(scope);
   scope.entries.push(e);
+  return e;
 };
 
 // `%s` and `$name` in the name of a row
@@ -197,7 +242,8 @@ const show = c => c.kind + (c.only ? ".only" : "") + (c.mode !== "normal" ? "." 
 const make = cfg => {
   const sig = show(cfg);
   const f = function (name, a, b) {
-    if (cfg.kind === "describe") addDescribe(cfg, sig, name, a, b); else addTest(cfg, sig, name, a, b);
+    if (cfg.vitest) X.add(cfg, sig, name, a, b, arguments.length);    // the flavour of Vitest: js/testctx.js
+    else if (cfg.kind === "describe") addDescribe(cfg, sig, name, a, b); else addTest(cfg, sig, name, a, b);
   };
   N.define(f, CFG, { value: cfg });
   N.define(f, "name", { value: cfg.kind, configurable: true });
@@ -205,13 +251,13 @@ const make = cfg => {
   return f;
 };
 const made = new Map();    // test.skip is the same function each time it is asked for
-const keyOf = c => c.kind + "|" + c.mode + "|" + (c.only ? 1 : 0) + "|" + c.concurrent;
+const keyOf = c => c.kind + "|" + c.mode + "|" + (c.only ? 1 : 0) + "|" + c.concurrent + (c.vitest ? "|v" + (c.fx ? c.fx.id : 0) + (c.shuffle ? "s" : "") : "");
 const derive = (name, how) => Object.defineProperty(SP, name, { get() { const c = how(this[CFG]); if (c.args) return make(c); const k = keyOf(c); let v = made.get(k); if (!v) { v = make(c); made.set(k, v); } return v; }, configurable: true, enumerable: false });
 derive("skip", c => ({ ...c, mode: "skip" }));
 derive("todo", c => ({ ...c, mode: c.mode === "skip" ? "skip" : "todo" }));
 derive("only", c => ({ ...c, only: true }));
 derive("failing", c => ({ ...c, mode: c.mode === "skip" || c.mode === "todo" ? c.mode : "failing" }));
-derive("fails", c => ({ ...c, mode: c.mode === "skip" || c.mode === "todo" ? c.mode : "failing" }));
+derive("fails", c => ({ ...c, mode: c.mode === "skip" || c.mode === "todo" ? c.mode : "fails" }));    // Vitest's: passes when anything of the attempt failed
 derive("concurrent", c => ({ ...c, concurrent: true }));
 derive("serial", c => ({ ...c, concurrent: false }));
 derive("sequential", c => ({ ...c, concurrent: false }));
@@ -235,6 +281,7 @@ const rowsOf = (table, rest, sig) => {
 };
 const eachOf = spread => function (table, ...rest) {
   const c = this[CFG], sig = show(c) + (spread ? ".each" : ".for");
+  if (c.vitest || !spread) return T.ctx().rows(c, show(c), spread, table, rest);    // .for() is Vitest's in every flavour
   const rows = rowsOf(table, rest, sig);
   return (name, fn, opt) => {
     if (typeof fn !== "function" && typeof opt === "function") [fn, opt] = [opt, fn];
@@ -248,6 +295,9 @@ const eachOf = spread => function (table, ...rest) {
 };
 N.define(SP, "each", { value: eachOf(true), writable: true, configurable: true });
 N.define(SP, "for", { value: eachOf(false), writable: true, configurable: true });
+// fixtures, and the hooks and describe as members of test: js/testctx.js has them
+for (const k of ["extend", "override", "scoped"]) N.define(SP, k, { value: N.named(k, function (a, b, c) { return T.ctx().define(this, this[CFG], k, a, b, c); }), writable: true, configurable: true });
+for (const k of ["beforeAll", "beforeEach", "afterEach", "afterAll", "aroundEach", "aroundAll", "describe", "suite", "shuffle"]) Object.defineProperty(SP, k, { get() { return T.ctx().member(this, this[CFG], k); }, configurable: true, enumerable: false });
 const first = c => { const f = make(c); made.set(keyOf(c), f); return f; };
 const test = first({ kind: "test", mode: "normal", only: false, concurrent: undefined });
 const describe = first({ kind: "describe", mode: "normal", only: false, concurrent: undefined });
@@ -269,7 +319,9 @@ const hookOf = (tag) => N.named(tag, function (fn, opt) {
   }
   const m = modeOf("normal", F.active);
   if (m === "skip" || m === "todo" && !T.opt.todo) return;    // as the tests of such a describe, it has no callback
-  F.active.hooks[tag].push(e);
+  const h = F.active.hooks;
+  if (tag === "afterAll" && h.slots) h.afterAll.splice(h.afterAll.length - h.slots, 0, e);    // before the teardowns of Vitest's beforeAll
+  else h[tag].push(e);
 });
 const deferOf = (tag, key) => N.named(tag, function (fn, opt) {
   if (T.preloading && !F) throw new Error("Cannot call " + tag + "() in preload. It can only be called inside a test.");
@@ -311,17 +363,21 @@ const order = () => {
   const groups = [];
   let wasConcurrent = false;
   const always = F.root.only === 0 && !T.opt.filter;    // without an only and without a filter, the hooks of a describe run even when none of its tests does
-  const all = (hooks, scope) => { const a = groups.length; for (const h of hooks) { groups.push({ seqs: [newSeq([h], -1, null, scope)], skipTo: groups.length + 1 }); wasConcurrent = false; } return [a, groups.length]; };
+  // `runs`: a hook of Vitest's flavour is left out where no test runs
+  const all = (hooks, scope, runs) => { const a = groups.length; for (const h of hooks) { if (h.vitest && !runs && !h.pre) continue; groups.push({ seqs: [newSeq([h], -1, null, scope)], skipTo: groups.length + 1 }); wasConcurrent = false; } return [a, groups.length]; };
   const skipTo = r => { if (r[0] === r[1]) return; for (let i = r[0]; i < r[1]; i++) groups[i].skipTo = groups.length; };
   // the hooks around each test of a scope: those of the scopes above it come first before, last after
   const enter = (scope, up) => {
     if (scope.failed) return null;
     const use = always || scope.has;
-    const before = use ? all([...(scope.parent ? [] : preloadOnce("beforeAll")), ...scope.hooks.beforeAll], scope) : [0, 0];
+    const around = use && scope.hooks.aroundAll.length ? all(scope.hooks.aroundAll, scope, scope.has) : [0, 0];    // aroundAll goes around beforeAll
+    const before = use ? all([...(scope.parent ? [] : preloadOnce("beforeAll")), ...scope.hooks.beforeAll], scope, scope.has) : [0, 0];
     let kids = scope.entries;
-    if (T.opt.randomize) { kids = kids.slice(); T.shuffle(kids); }
-    const bs = scope.hooks.beforeEach, as = scope.hooks.afterEach;
-    return { scope, kids, next: 0, use, before, pre: up ? (bs.length ? up.pre.concat(bs) : up.pre) : preload.beforeEach.concat(bs), post: up ? (as.length ? as.concat(up.post) : up.post) : as.concat(preload.afterEach) };
+    const mix = X === null ? undefined : inherited(scope, "shuffle");    // describe.shuffle, or { shuffle: false }
+    if (mix === true) kids = X.shuffled(kids, scope);
+    else if (T.opt.randomize && mix !== false) { kids = kids.slice(); T.shuffle(kids); }
+    const bs = scope.hooks.beforeEach, as = scope.hooks.afterEach, rs = scope.hooks.aroundEach;
+    return { scope, kids, next: 0, use, before, around, ar: up ? (rs.length ? up.ar.concat(rs) : up.ar) : preload.aroundEach.concat(rs), pre: up ? (bs.length ? up.pre.concat(bs) : up.pre) : preload.beforeEach.concat(bs), post: up ? (as.length ? as.concat(up.post) : up.post) : as.concat(preload.afterEach) };
   };
   const open = [];
   const first = enter(F.root, null);
@@ -331,20 +387,23 @@ const order = () => {
     if (f.next >= f.kids.length) {
       open.pop();
       skipTo(f.before);
-      if (f.use) { const after = all(scope.hooks.afterAll, scope); skipTo(after); }
+      if (f.use) { const after = all(scope.hooks.afterAll, scope, scope.has); skipTo(after); }
+      skipTo(f.around);    // an aroundAll that fails before runSuite() goes on at the teardowns of those around it
+      if (f.use && scope.hooks.aroundAllDown) all(scope.hooks.aroundAllDown, scope, scope.has);
       continue;
     }
     const k = f.kids[f.next++];
     if (scope.only === 2 && k.only === 0) continue;
     if (k.scope) { const g = enter(k, f); if (g) open.push(g); continue; }
     let chain, at = 0;
-    if (k.fn) { chain = f.pre.concat([k], f.post); at = f.pre.length; } else chain = [k];
+    if (k.fn) { chain = f.ar.length ? f.ar.concat(f.pre, [k], f.post) : f.pre.concat([k], f.post); at = f.ar.length + f.pre.length; } else chain = [k];    // aroundEach goes around every beforeEach
     const s = newSeq(chain, at, k, scope);
     const last = groups[groups.length - 1];
     if (k.concurrent && wasConcurrent && last) last.seqs.push(s);
     else groups.push({ seqs: [s], skipTo: groups.length + 1 });
     wasConcurrent = !!k.concurrent;
   }
+  if (F.fileEnd) groups.push({ seqs: [newSeq(F.fileEnd, -1, null, F.root)], skipTo: groups.length + 1 });    // the teardowns of the fixtures of the file
   return groups;
 };
 let preloadRan = false;
@@ -367,7 +426,7 @@ const report = (s, ms) => {
   if (basic !== "fail" && (o.onlyFailures || o.agent)) return;
   if (r === "fail-assertions") printRaw("AssertionError: expected " + pretty("<green>") + s.assertions + " assertion" + (s.assertions === 1 ? "" : "s") + pretty("<r>") + ", but test ended with " + pretty("<red>") + s.expects + " assertion" + (s.expects === 1 ? "" : "s") + pretty("<r>") + "\n");
   else if (r === "fail-has-assertions") printRaw("AssertionError: received " + pretty("<red>0 assertions<r>") + ", but expected " + pretty("<green>at least one assertion<r>") + " to be called\n");
-  else if (r.startsWith("fail-timeout") && (env().GITHUB_ACTIONS === "true" || env().GITHUB_ACTIONS === "1") && !o.agent) printRaw("::error title=error: Test \"" + (e?.name ?? "(unnamed)") + "\" timed out after " + (e?.timeout) + "ms::\n");
+  else if (r.startsWith("fail-timeout") && T.gha()) printRaw("::error title=error: Test \"" + (e?.name ?? "(unnamed)") + "\" timed out after " + (e?.timeout) + "ms::\n");
   line = pretty(status[basic][T.colors ? 1 : 0]) + label(s);
   if (s.attempt > 1 && basic !== "skip" && basic !== "todo") line += pretty(" <d>(attempt " + s.attempt + ")<r>");
   if (s.run > 1) line += pretty(" <d>(run " + s.run + ")<r>");
@@ -412,15 +471,19 @@ const runEntry = (s, e, single) => new Promise(resolve => {
     if (timer !== undefined) T.real.clearTimeout(timer);
     if (single) N.within();
     s.fail = null;
+    if (X !== null && s.ctx !== undefined) {
+      if (how === "timeout") X.timedOut(s);
+      else if (how === "fail" && X.caught(s, x)) { resolve(how); return; }    // the context has it; after skip() nothing is told
+    }
     if (how === "fail" && e.kind === "test" && s.entry === e && (e.mode === "failing" || e.mode === "todo")) { s.threw = true; if (e.mode === "todo") printError(x); resolve("threw"); return; }
-    if (how === "fail") printError(x);
+    if (how === "fail" && !(s.entry && s.entry.mode === "fails")) printError(x);    // a test that is to fail does not tell how
     resolve(how);
   };
   s.fail = x => end("fail", x);
   s.now = e;
   const ms = e.timeout;
   s.deadline = ms > 0 && ms < 2 ** 31 ? N.mono() + ms : 0;
-  if (s.deadline) timer = T.real.setTimeout(() => { if (single) killDangling(s); end("timeout"); }, ms);
+  if (s.deadline) timer = T.real.setTimeout(() => { if (single) killDangling(s); if (e.around !== undefined) { if (s.ctx !== undefined) X.timedOut(s); end("fail", X.aroundTimeout(e)); } else end("timeout"); }, ms);
   // what process.nextTick() holds runs before the callback counts as over
   // and so does the rest of the function that called done()
   const finish2 = () => { if (N.ticks.length && !over) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
@@ -433,12 +496,14 @@ const runEntry = (s, e, single) => new Promise(resolve => {
     if (arguments.length > 0 && x !== undefined && x !== null) doneError = { e: x };
     if (returned && settled) finish();
   });
-  else if (e.vitest) args.push(context(s));
-  const was = T.cur, ctx = N.context(e.ctx);
+  else if (e.vitest && s.vargs !== undefined) { for (const a of s.vargs) args.push(a); s.vargs = undefined; }    // the context, or what a hook of a suite gets: X.enter() left it
+  const was = T.cur, ctx = N.context(s.vact !== undefined ? s.vact.v : e.ctx);    // s.vact: inside runTest() or runSuite() of an around hook
+  s.vact = undefined;
+  const fn = e.around !== undefined && e.down !== true ? X.aroundSetUp(s, e, args) : e.fn;
   T.cur = s;
   let r;
   try {
-    r = single && ms > 0 ? N.within(e.fn, ms + 50, ...args) : e.fn.apply(undefined, args);
+    r = single && ms > 0 ? N.within(fn, ms + 50, ...args) : fn.apply(undefined, args);
   } catch (x) {
     N.context(ctx);
     if (!single) T.cur = was;
@@ -449,14 +514,13 @@ const runEntry = (s, e, single) => new Promise(resolve => {
   if (!single) T.cur = was;
   returned = true;
   if (isThenable(r)) {
-    r.then(v => { settled = true; if (e.kind === "beforeEach" && typeof v === "function") s.deferred.push({ when: 0, e: { kind: "afterEach", fn: v, parent: e.parent, timeout: e.timeout, done: false, vitest: true } }); if (!e.done || doneCalled) finish(); }, x => end("fail", x));
+    r.then(v => { settled = true; if (e.vitest && typeof v === "function" && !over) X.adopt(s, e, v); if (!e.done || doneCalled) finish(); }, x => end("fail", x));
   } else {
     settled = true;
-    if ((e.kind === "beforeEach" || e.kind === "beforeAll") && typeof r === "function" && e.vitestHook) s.deferred.push({ when: 0, e: { kind: "afterEach", fn: r, parent: e.parent, timeout: e.timeout, done: false, vitest: true } });
+    if (e.vitest && typeof r === "function") X.adopt(s, e, r);    // a function that Vitest's beforeEach or beforeAll returns is a teardown
     if (!e.done || doneCalled) finish();
   }
 });
-const context = s => s.ctx ??= T.part("mocks").context?.(s);
 const checkAssertions = s => {
   if (s.assertions === null) return;
   const bad = s.assertions < 0 ? s.expects === 0 : s.expects !== s.assertions;
@@ -543,6 +607,7 @@ T.unhandled = (e, inDescribe) => {
   T.beforePrint();
   err("\n<r><d>#<r> <red><b>Unhandled error<r><d> between tests<r>\n<d>-------------------------------<r>\n");
   raw(T.showError(e));
+  T.annotate(e);
   err("<r><d>-------------------------------<r>\n\n");
   T.sum.errors++;
   if (T.junit) T.junit.unhandled(F?.path, e);
@@ -574,6 +639,8 @@ T.runFile = async () => {
   T.cur = null;
   for (const g of T.atFileEnd) await g(f);
 };
+// a file that did not load has no order of its own, and the beforeAll of the preloads still runs before anything else
+T.preloadBeforeAll = async () => { for (const h of preloadOnce("beforeAll")) { const s = newSeqFree(h); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
 T.preloadAfterAll = async () => { for (const h of preload.afterAll) { const s = newSeqFree(h); const how = await runEntry(s, h, true); if (how !== "ok") { s.result = how === "timeout" ? "fail-timeout" : "fail"; report(s, 0); } } };
 const newSeqFree = h => ({ base: [h], chain: [h], at: -1, i: 0, entry: null, scope: null, result: "pending", attempt: 1, expects: 0, assertions: null, deferred: [], extra: [], pending: 0, name: "", file: "", start: N.mono(), run: 0 });
 
