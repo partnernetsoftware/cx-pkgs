@@ -10,7 +10,7 @@ missing something. Those findings are the result of this app and are kept in
 
 ## Version
 
-`cxbun --version` prints four numbers, as `1.5.0.6`: the Bun release whose behaviour and tests cxbun
+`cxbun --version` prints four numbers, as `1.5.0.7`: the Bun release whose behaviour and tests cxbun
 follows, then the number of our own release on it. The first three change only when the answers have
 been compared with that Bun release. Where semver is asked for, write `1.5.0+cx.2`.
 
