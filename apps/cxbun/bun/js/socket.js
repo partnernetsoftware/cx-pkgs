@@ -281,7 +281,6 @@ function wire(o, n, b) {
     deliver(o);
     if (s.state === OPEN && !still(s) && !s.eof) want(s);
   } else {
-    if (s.twin && n === 0) run(s.twin, "end");
     if (s.state !== OPEN) return;
     if (!e.open) { if (!e.dead) { e.dead = true; if (s.mute && n === 0) s.inbox.push(["end"]); else s.inbox.push(["secure", false, LOST]); } } else if (n < 0) s.inbox.push(["lost", n]); else if (!e.gotEnd && !e.dead) { e.gotEnd = true; s.inbox.push(["end"]); }
     deliver(o);
