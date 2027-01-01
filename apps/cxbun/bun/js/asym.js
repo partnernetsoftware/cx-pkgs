@@ -170,7 +170,8 @@ const encode = (k, o) => {
   if (k.dsa && RAWS.includes(format)) throw unfit();
   if (RAWS.includes(format)) return toRaw(k, o);
   let b = type === "pkcs1" ? K.pkcs1(k) : type === "sec1" ? K.sec1(k) : k.priv ? K.pkcs8(k) : K.spki(k), label = type === "pkcs1" ? k.priv ? "RSA PRIVATE KEY" : "RSA PUBLIC KEY" : type === "sec1" ? "EC PRIVATE KEY" : k.priv ? "PRIVATE KEY" : "PUBLIC KEY";
-  if (k.priv && cipher) { if (type !== "pkcs8") throw new Error("cxbun: an encrypted " + type + " key is not written; use pkcs8"); b = seal8(b, cipher, K.passOf(passphrase)); label = "ENCRYPTED PRIVATE KEY"; }
+  if (k.priv && cipher && type !== "pkcs8") { const c = N.cipherPart().find(cipher), name = /^des-cbc$/i.test(cipher) ? "des-cbc" : c?.name; if (!name) throw coded(Error, "ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher"); return K.dekPem(label, b, name, K.passOf(passphrase)); }
+  if (k.priv && cipher) { b = seal8(b, cipher, K.passOf(passphrase)); label = "ENCRYPTED PRIVATE KEY"; }
   return format === "pem" ? K.pem(label, b) : buf(b);
 };
 

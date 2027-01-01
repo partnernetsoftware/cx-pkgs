@@ -184,7 +184,7 @@ const pfx = (b, pass) => {
     const l = kids(b, root(b)), [o, c] = kids(b, l[1]);
     if (count(b, l[0]) !== 3 || oid(b, o) !== "1.2.840.113549.1.7.1") bad();
     safe = body(b, want(node(b, c[2], c[3]), 4)); mac = l[2];
-  } catch { throw "parse"; }
+  } catch { throw "mac"; }
   try {
     if (!mac) bad();
     const [info, salt, it] = kids(b, mac), [alg, sum] = kids(b, info), a = { ...SIGHASH }[oid(b, kids(b, alg)[0])];
@@ -214,12 +214,39 @@ const pfx = (b, pass) => {
   if (r.mine < 0) throw "cert";
   return r;
 };
+/* @deprecated PEM with Proc-Type and DEK-Info (RFC 1421, OpenSSL's traditional form): its key comes from one turn of MD5 over the
+ * passphrase, which anybody can guess at great speed. Here because programs have such files; PKCS#8 is the form to write. */
+const DEK = { __proto__: null, "AES-128-CBC": 16, "AES-192-CBC": 24, "AES-256-CBC": 32, "DES-EDE3-CBC": 24, "DES-CBC": 8 };
+const noDecrypt = () => { throw coded(Error, "ERR_OSSL_BAD_DECRYPT", "error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT", { library: "Cipher functions", function: "OPENSSL_internal", reason: "BAD_DECRYPT" }); };
+const dek = (name, iv, b, pass, on) => {
+  const n = DEK[name], MD5 = 1;
+  let k = NONE, t = NONE;
+  while (k.length < n) { t = digest(MD5, t, pass, iv.subarray(0, 8)); k = join([k, t]); }
+  k = k.slice(0, n);
+  if (name[0] === "A") return num(P.aes(1, k, iv.slice(), b, on));
+  return old8(24, n === 8 ? join([k, k, k]) : k, iv, b, on);
+};
+const dekOpen = (head, b, pass) => {
+  const m = /DEK-Info:\s*([\w-]+)\s*,\s*([0-9a-f]+)/i.exec(head), name = m?.[1].toUpperCase(), iv = m && new Uint8Array(B.from(m[2], "hex"));
+  if (!m || !DEK[name]) throw coded(Error, "ERR_OSSL_PEM_UNSUPPORTED_ENCRYPTION", "error:09000072:PEM routines:OPENSSL_internal:UNSUPPORTED_ENCRYPTION");
+  const q = name[0] === "A" ? 16 : 8;
+  if (iv.length !== q) throw coded(Error, "ERR_OSSL_PEM_BAD_IV_CHARS", "error:09000067:PEM routines:OPENSSL_internal:BAD_IV_CHARS");
+  const d = b.length && b.length % q === 0 ? dek(name, iv, b, pass, 0) : null, z = d ? d[d.length - 1] : 0;
+  if (!z || z > q || !d.subarray(d.length - z).every(x => x === z)) noDecrypt();
+  return d.slice(0, d.length - z);
+};
+const dekPem = (label, b, cipher, pass) => {
+  const name = cipher.toUpperCase(), q = name[0] === "A" ? 16 : 8, iv = random(q), z = q - b.length % q;
+  if (!DEK[name]) throw coded(Error, "ERR_OSSL_PEM_UNSUPPORTED_CIPHER", "error:09000071:PEM routines:OPENSSL_internal:UNSUPPORTED_CIPHER");
+  const e = dek(name, iv, join([b, new Uint8Array(z).fill(z)]), pass, 1);
+  return pem(label, e).replace("\n", "\nProc-Type: 4,ENCRYPTED\nDEK-Info: " + name + "," + hex(iv).toUpperCase() + "\n\n");
+};
 const noPass = () => { throw coded(TypeError, "ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key"); };
 const passOf = p => p === U || p === null ? null : typeof p === "string" ? new Uint8Array(B.from(p)) : N.bytesOf(p).slice();
 // a private key from one PEM block; null for a block of another kind
 const fromBlock = ([label, b, head], pass) => {
   if (label === "ENCRYPTED PRIVATE KEY") return pass === null ? noPass() : fromPkcs8(open8(b, pass));
-  if (/ENCRYPTED/.test(head)) { if (pass === null) noPass(); if (pass.length > 1024) throw coded(Error, "ERR_OSSL_PEM_BAD_PASSWORD_READ", "error:09000068:PEM routines:OPENSSL_internal:BAD_PASSWORD_READ"); throw coded(Error, "ERR_OSSL_UNSUPPORTED", "cxbun: keys in the old encrypted PEM form (DEK-Info) are not read; convert them to PKCS#8"); }
+  if (/ENCRYPTED/.test(head)) { if (pass === null) noPass(); if (pass.length > 1024) throw coded(Error, "ERR_OSSL_PEM_BAD_PASSWORD_READ", "error:09000068:PEM routines:OPENSSL_internal:BAD_PASSWORD_READ"); b = dekOpen(head, b, pass); }
   return label === "PRIVATE KEY" ? fromPkcs8(b) : label === "RSA PRIVATE KEY" ? rsaPrivate(b) : label === "EC PRIVATE KEY" ? ecPrivate(b) : label === "DSA PRIVATE KEY" ? dsaPrivate(b) : null;
 };
 const noStart = () => { throw coded(Error, "ERR_OSSL_PEM_NO_START_LINE", "error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE", { library: "PEM routines", function: "OPENSSL_internal", reason: "NO_START_LINE" }); };
@@ -314,8 +341,16 @@ const general = (b, n) => {     // [kind, text]
   return [k, null, body(b, n)];
 };
 class Cert {}
+// certificates come again and again (the roots above all): the last ones read are kept, each with bytes of its own
+const met = new Map();
 function cert(der) {
-  const b = der, top = root(b), [t, a, s, more] = kids(b, top);
+  const id = B.from(der.buffer, der.byteOffset, der.length).toString("latin1");
+  let c = met.get(id);
+  if (!c) { c = parsed(der.slice()); if (met.size >= 512) met.clear(); met.set(id, c); }
+  return c;
+}
+function parsed(b) {
+  const top = root(b), [t, a, s, more] = kids(b, top);
   if (more || top[3] !== b.length) bad();
   const l = kids(b, want(t, 0x30)); let i = l[0][0] === 0xa0 ? 1 : 0;
   const c = O.assign(new Cert(), { raw: b, tbs: whole(b, t), serial: body(b, want(l[i], 2)), sigOid: oid(b, kids(b, want(a, 0x30))[0]), sigArg: kids(b, a)[1], sig: bits(b, s), ext: new Map() });
@@ -369,4 +404,4 @@ const legacy = c => {
   else if (k.t === "ec") { r.bits = [256, 384, 521, 256, 224][k.c]; r.pubkey = B.from(k.pub); r.asn1Curve = CURVES[k.c][0]; if (k.c !== 3) r.nistCurve = CURVES[k.c][1] ?? "P-224"; }
   return O.assign(r, { valid_from: stamp(c.from), valid_to: stamp(c.to), fingerprint: print(3, c), fingerprint256: print(5, c), fingerprint512: print(7, c), ext_key_usage: c.uses, serialNumber: serialOf(c), raw: B.from(c.raw), ca: c.ca });
 };
-return N.keys = { pfx, old8, P, Q, PQ, rawKey, Cert, node, root, kids, body, whole, uint, bits, oid, put, seq, int, putOid, join, cut, wide, pems, pem, digest, hmac, random, size, same, HASH, CURVES, fromSpki, fromPkcs8, rsaPublic, rsaPrivate, ecPrivate, open8, passOf, privateKey, publicKey, open, pkcs1, sec1, spki, pkcs8, sign, verify, rsSeq, rsRaw, mgf, rsaRaw, rsaOpen, pad1, modBits, cert, certs, signedBy, legacy, stamp, hex, print, sanText, accessOf, serialOf, SIGS, num, coded, NONE, point };
+return N.keys = { pfx, dekPem, old8, P, Q, PQ, rawKey, Cert, node, root, kids, body, whole, uint, bits, oid, put, seq, int, putOid, join, cut, wide, pems, pem, digest, hmac, random, size, same, HASH, CURVES, fromSpki, fromPkcs8, rsaPublic, rsaPrivate, ecPrivate, open8, passOf, privateKey, publicKey, open, pkcs1, sec1, spki, pkcs8, sign, verify, rsSeq, rsRaw, mgf, rsaRaw, rsaOpen, pad1, modBits, cert, certs, signedBy, legacy, stamp, hex, print, sanText, accessOf, serialOf, SIGS, num, coded, NONE, point };

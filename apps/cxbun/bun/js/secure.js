@@ -32,7 +32,10 @@ function context(o) {
   const ks = keys.map(k => K.privateKey(k, pass)), chains = certs.map(certsOf);
   for (const chain of chains) {
     const k = ks.find(k => K.same(K.spki(k), chain[0].spki) || k.n && chain[0].key.n && K.same(k.n, chain[0].key.n));
-    if (k) c.ids.push({ key: k, chain }); else if (ks.length) throw ossl("ERR_OSSL_X509_KEY_VALUES_MISMATCH", "X.509 certificate routines", "KEY_VALUES_MISMATCH", "error:0b000074:X.509 certificate routines:OPENSSL_internal:KEY_VALUES_MISMATCH");
+    if (k) c.ids.push({ key: k, chain }); else if (ks.length) {
+      const [what, n] = ks.some(k => k.t === chain[0].key.t) ? ["KEY_VALUES_MISMATCH", 74] : ["KEY_TYPE_MISMATCH", 73];
+      throw ossl("ERR_OSSL_X509_" + what, "X.509 certificate routines", what, "error:0b0000" + n + ":X.509 certificate routines:OPENSSL_internal:" + what);
+    }
   }
   const store = N.defaultCA;
   if (ca) { c.store = new T.Trust(); for (const t of ca) addCA(c, t); } else if (store) c.store = store;

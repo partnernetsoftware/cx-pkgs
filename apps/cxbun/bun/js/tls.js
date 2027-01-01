@@ -468,7 +468,7 @@ class Engine {
       const f = yield* this.next(20);
       this.verify12(f, "server finished"); this.tr.push(f);
       this.end12(k[0], "client finished");
-      if (!ticketed) this.latest = this.o.raw?.();
+      if (!ticketed) this.latest = save(this, { v13: false, ticket: this.past.ticket, secret: this.master12, ems, until: this.past.until });    // the same ticket goes on
       return this.done();
     }
     let m;

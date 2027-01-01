@@ -203,7 +203,12 @@ const toError = e => {
   return r;
 };
 const send = (s, b) => {       // what the engine wrote
-  if (s.pipe) { if (!s.pipe.destroyed && !s.pipe.writableEnded) s.pipe.write(Buffer.from(b.buffer, b.byteOffset, b.length)); return; }
+  if (s.pipe) {
+    const p = s.pipe;
+    if (p.destroyed || p.writableEnded) return;
+    try { p.write(Buffer.from(b.buffer, b.byteOffset, b.length)); } catch (e) { s.pipe = null; p.destroy(); s.e.dead = true; s.inbox.push(["broke", e]); }    // a stream that cannot be written to
+    return;
+  }
   const k = plain(s, b);
   if (k < 0) s.fail = k; else if (k < b.length) { s.later.push(b.subarray(k)); push(s); }
 };
@@ -298,6 +303,7 @@ function deliver(o) {
       } else if (k === "secure") { secured(o, a, e); if (!a && s.state === OPEN) gone(o, undefined, 0); }
       else if (k === "session") run(o, "session", Buffer.from(a));
       else if (k === "keylog") { if (run(o, "keylog", a) === null) { s.h = { ...s.h, keylog: undefined }; s.e.o.keylog = undefined; } }
+      else if (k === "broke") { s.told = true; run(o, "error", a); if (s.state === OPEN) gone(o, undefined, 0); }
       else if (k === "fault") { run(o, "error", toError(a)); if (s.state === OPEN) gone(o, undefined, 0); }
       else if (k === "lost") gone(o, undefined, 0);
       else if (k === "end") { if (s.drains && !s.shut && !left(s)) { s.drains = s.wants = false; run(o, "drain"); } if (s.state === OPEN) ended(o); }
