@@ -102,7 +102,11 @@ N.define(inspect, "custom", { value: Symbol.for("nodejs.util.inspect.custom") })
 const native = N.bun;
 const Glob = class Glob { #p; constructor(p) { if (typeof p !== "string") throw new TE("Glob: first argument is not a string"); this.#p = p; } match(s) { if (typeof s !== "string") throw new TE("Glob.matchString: first argument is not a string"); return native.glob(this.#p, s); } scan() { throw new Error("Glob.scan is not in cxbun yet"); } *scanSync(o) { const cwd = typeof o === "string" ? o : o?.cwd ?? process.cwd(), dot = o?.dot; const walk = function* (rel) { for (const e of fs().readdirSync(path.join(cwd, rel), { withFileTypes: true })) { if (!dot && e.name[0] === ".") continue; const r = rel ? rel + "/" + e.name : e.name; if (e.isDirectory()) { if (o?.onlyFiles === false && native.glob(pattern, r)) yield r; yield* walk(r); } else if (native.glob(pattern, r)) yield o?.absolute ? path.resolve(cwd, r) : r; } }; const pattern = this.#p; yield* walk(""); } };
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#x27;" };
-const sleep = v => new Promise(ok => setTimeout(ok, v instanceof Date ? v.getTime() - Date.now() : v));
+const sleep = v => {
+  if (typeof v !== "number" && !(v instanceof Date)) throw new TE("Bun.sleep() expects a number of milliseconds or a Date");
+  const ms = v instanceof Date ? v.getTime() - Date.now() : v;
+  return new Promise(ok => setTimeout(ok, ms > 0 ? Math.min(ms, 2147483647) : 0));    // no warning, and no end of a wait that is too long
+};
 const whole = s => typeof s?.bytes === "function" ? s.bytes() : (async () => { const a = []; for await (const b of s) a.push(typeof b === "string" ? utf8(b) : N.bytesOf(b)); return join(a); })();
 const Bun = {
   version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 8) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
