@@ -1,0 +1,30 @@
+// node:zlib, Bun.gzipSync and the compression streams
+const zlib = require("zlib");
+const t = (n, f) => { try { console.log(n, f()); } catch (e) { console.log(n, e.name, e.code, e.message); } };
+const text = "the quick brown fox ".repeat(40), d = Buffer.from(text);
+for (const [a, b] of [["deflateSync", "inflateSync"], ["deflateRawSync", "inflateRawSync"], ["gzipSync", "gunzipSync"], ["deflateSync", "unzipSync"], ["gzipSync", "unzipSync"]])
+  for (const o of [{}, { level: 0 }, { level: 1, strategy: 3 }, { level: 9, windowBits: 9, memLevel: 1, chunkSize: 64 }, { strategy: 2 }, { strategy: 4 }]) t(a + " " + b, () => zlib[b](zlib[a](d, o), o).toString() === text);
+const dictionary = Buffer.from("quick brown");
+t("dictionary", () => zlib.inflateSync(zlib.deflateSync(d, { dictionary }), { dictionary }).toString() === text);
+t("no dictionary", () => zlib.inflateSync(zlib.deflateSync(d, { dictionary })));
+t("bad dictionary", () => zlib.inflateSync(zlib.deflateSync(d, { dictionary }), { dictionary: Buffer.from("other") }));
+t("not gzip", () => zlib.gunzipSync(Buffer.from("hello there")));
+t("cut", () => zlib.gunzipSync(zlib.gzipSync(d).subarray(0, 20)));
+t("damaged", () => { const z = zlib.gzipSync(d); z[z.length - 6] ^= 1; return zlib.gunzipSync(z); });
+t("too long", () => zlib.gunzipSync(zlib.gzipSync(d), { maxOutputLength: 10 }));
+t("two members", () => zlib.gunzipSync(Buffer.concat([zlib.gzipSync("one,"), zlib.gzipSync("two")])).toString());
+t("level", () => zlib.gzipSync(d, { level: 12 }));
+t("crc32", () => [zlib.crc32("hello"), zlib.crc32(Buffer.from("lo"), zlib.crc32("hel"))]);
+t("Bun", () => [Buffer.from(Bun.gunzipSync(Bun.gzipSync(text))).toString() === text, Buffer.from(Bun.inflateSync(Bun.deflateSync(text))).toString() === text]);
+const z = zlib.createDeflate();
+const parts = [];
+z.on("data", p => parts.push(p));
+z.write("first");
+await new Promise(ok => z.flush(ok));
+console.log("after flush", zlib.inflateSync(Buffer.concat(parts), { finishFlush: zlib.constants.Z_SYNC_FLUSH }).toString());
+z.params(0, 0, () => { z.end(" second"); });
+await new Promise(ok => z.on("end", ok));
+console.log("at the end", zlib.inflateSync(Buffer.concat(parts)).toString(), z.bytesWritten);
+await new Promise(ok => zlib.gzip(d, (e, r) => zlib.gunzip(r, (e2, s) => { console.log("callbacks", e, e2, s.toString() === text); ok(); })));
+const g = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip")).pipeThrough(new DecompressionStream("gzip"));
+console.log("web", (await new Response(g).text()) === text);

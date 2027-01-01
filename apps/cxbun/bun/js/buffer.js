@@ -58,7 +58,13 @@ const S = {
     return r;
   },
   compare(a, b) { if (!isU8(a)) throw argType("buf1", "an instance of Buffer or Uint8Array", a); if (!isU8(b)) throw argType("buf2", "an instance of Buffer or Uint8Array", b); return N.compare(a, b); },
-  copyBytesFrom(v, a = 0, n) { return S.from(v.subarray(a, n === undefined ? undefined : a + n).slice().buffer); },
+  copyBytesFrom(v, a, n) {
+    N.library();
+    if (!ArrayBuffer.isView(v) || v instanceof DataView) throw N.codeError("ERR_INVALID_ARG_TYPE", "view", "TypedArray", v);
+    for (const [k, x] of [["offset", a], ["length", n]]) if (x !== undefined) N.natives["node_validators.bind.ts:validateInteger"](x, k, 0);
+    const part = v.subarray(a ?? 0, n === undefined ? undefined : (a ?? 0) + n);
+    return S.from(new Uint8Array(part.buffer, part.byteOffset, part.byteLength));
+  },
 };
 const argTypeFirst = v => coded(TE, "ERR_INVALID_ARG_TYPE", "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received " + show(v));
 const isU8 = v => { const k = N.viewInfo(v, 0); return k === 1 || k === 2; };

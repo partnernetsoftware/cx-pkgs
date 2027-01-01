@@ -272,7 +272,7 @@ I.notImplementedIssueFn = (n, what) => () => { throw I.notImplementedIssue(n, wh
 
 // ---- functions that are native in Bun, by "file:name"; one that is missing says so when it is called
 const natives = N.natives = N.load("bind")(N, G);
-const native = (file, name) => { const f = natives[file + ":" + name]; if (f) return f; const g = () => { throw new Error("cxbun: " + name + " (" + file + ") is not there yet"); }; N.define(g, "name", { value: name, configurable: true }); return g; };
+const native = (file, name) => { const f = natives[file + ":" + name]; if (f) return f; const g = function () { throw new Error("cxbun: " + name + " (" + file + ") is not there yet"); }; N.define(g, "name", { value: name, configurable: true }); return g; };
 I.$newCppFunction = I.$newRustFunction = I.$bindgen = (file, name) => native(file, name);
 I.$cpp = I.$rust = (file, name) => native(file, name)();
 

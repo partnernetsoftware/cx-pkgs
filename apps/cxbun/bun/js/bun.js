@@ -118,6 +118,8 @@ const Bun = {
 const t0 = N.mono();
 let formats;
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
+if (!Bun.dns) N.define(Bun, "dns", { value: { ADDRCONFIG: 32, ALL: 16, V4MAPPED: 8 }, enumerable: true, configurable: true });
+for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
 N.define(Bun, Symbol.toStringTag, { value: "Bun", configurable: true });
 return { Bun, Blob, File };
