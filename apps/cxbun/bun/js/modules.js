@@ -6,6 +6,8 @@ N.version = "1.5.0";
 N.revision = "9749a871ac9f4fec0bc51eea60116890314e5e37";
 const bare = name => name.startsWith("node:") ? name.slice(5) : name;
 N.builtin = name => {
+  // under `bun test` the names of the packages of Vitest and Jest give the runner; they are no built-in modules to node:module
+  if (N.testing && (name === "vitest" || name === "@jest/globals" || name === "bun:test/vitest")) { N.builtin("bun:test"); return name === "@jest/globals" ? N.T.exports : N.T.ctx().module; }
   const k = bare(name);
   if (made.has(k)) return made.get(k);
   const f = makers[k];
@@ -20,7 +22,9 @@ N.builtinNames = () => Object.keys(makers);
 let printer;
 N.inspect = (v, o, old) => (printer ??= N.load("inspect")(N, G))(v, o, old);
 // a part that is asked for one of its names while it loads shows what it has by then (N.early); it never loads twice
-const late = (names, part) => { let all, busy = false; for (const k of names) Object.defineProperty(G, k, { get() { if (!all) { if (busy) return N.early?.[k]; busy = true; try { all = part(); } finally { busy = false; } } const v = all[k]; N.define(G, k, { value: v, writable: true, configurable: true, enumerable: false }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: false, configurable: true }); };
+// N.lazies: their getters by name; who asks for the descriptor of one gets it made, a plain property (N.lazy, jslib.cx)
+N.lazy(N.lazies = Object.create(null));
+const late = (names, part) => { let all, busy = false; for (const k of names) Object.defineProperty(G, k, { get: N.lazies[k] = function () { if (!all) { if (busy) return N.early?.[k]; busy = true; try { all = part(); } finally { busy = false; } } const v = all[k]; N.define(G, k, { value: v, writable: true, configurable: true, enumerable: false }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: false, configurable: true }); };
 late(["ArrayBuffer", "SharedArrayBuffer", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView", "Atomics", "TextEncoder", "TextDecoder", "atob", "btoa"], () => N.load("bytes")(N, G));
 late(["Buffer"], () => N.builtin("buffer"));
 late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorEvent", "CloseEvent", "EventTarget", "AbortSignal", "AbortController", "structuredClone"], () => N.load("web")(N, G));
@@ -93,16 +97,18 @@ N.tick = () => {
   for (const w of watchers) w.check();
   return 0;
 };
+// the property `process` as it is now: asking this way does not make it, so a program that never used it ends without it
+const processNow = () => { N.lazy(); try { return Object.getOwnPropertyDescriptor(G, "process"); } finally { N.lazy(N.lazies); } };
 // an error nobody caught: true when the program takes it
-N.uncaught = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
+N.uncaught = e => { const p = processNow(); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
 G.reportError = function reportError(e) { N.throwOut(e); };
 N.ticks = [];
 N.drain = () => { while (N.ticks.length) { const t = N.ticks.shift(); N.context(t.ctx); try { t.f(...t.a); } catch (e) { if (!N.uncaught(e)) throw e; } } N.context(undefined); };
 N.shown = new Set();    // classes of the library whose methods are printed, as Bun does with those of the web
-N.rejected = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
+N.rejected = e => { const p = processNow(); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
 // the program has come to its end: the exit code
-N.finish = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
-N.ending = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode ??= code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
+N.finish = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
+N.ending = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode ??= code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
 
 // ---- "paths" and "baseUrl" of the tsconfig.json above a file: where a name could be
 const configs = new Map();

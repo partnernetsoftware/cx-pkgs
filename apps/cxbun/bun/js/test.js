@@ -551,16 +551,22 @@ const killDangling = s => {
 };
 const resolved = Promise.resolve();
 // one callback of a sequence: "ok", "fail" or "timeout"
-const runEntry = (s, e, single) => new Promise(resolve => {
+// Bun calls every callback from a task of the loop, not from a job of a promise: what the callback gives to
+// process.nextTick() then runs before its microtasks. Here the call is made from a tick, which has the same order.
+const runEntry = (s, e, single) => new Promise(resolve => { N.ticks.push({ f: () => { runEntryNow(s, e, single).then(resolve); }, a: [], ctx: undefined }); });
+const runEntryNow = (s, e, single) => new Promise(resolve => {
   let over = false, timer, returned = false, doneCalled = false, doneError, settled = false;
   const end = (how, x) => {
     if (over) return;
     over = true;
     // a callback that held the thread past its time has run out of time all the same
     if (how === "ok" && s.deadline && N.mono() > s.deadline) { how = "timeout"; if (single) killDangling(s); }
+    // the engine stopped a callback that never gave the thread back: that is the timeout of the test, not an error of it
+    if (how === "fail" && single && s.deadline && N.cls(x) === 3 && x.message === "timed out after " + (e.timeout + 50) + "ms" && N.mono() > s.deadline) { how = "timeout"; killDangling(s); }
     if (timer !== undefined) T.real.clearTimeout(timer);
     if (single) N.within();
     s.fail = null;
+    if (how !== "ok" && s.pending > 0 && T.matchersEnd) T.matchersEnd(s);    // matchers that still wait reject: js/expect.js
     if (X !== null && s.ctx !== undefined) {
       if (how === "timeout") X.timedOut(s);
       else if (how === "fail" && X.caught(s, x)) { resolve(how); return; }    // the context has it; after skip() nothing is told
@@ -577,7 +583,8 @@ const runEntry = (s, e, single) => new Promise(resolve => {
   if (s.deadline) timer = T.real.setTimeout(() => { if (single) killDangling(s); if (e.around !== undefined) { if (s.ctx !== undefined) X.timedOut(s); end("fail", X.aroundTimeout(e)); } else end("timeout"); }, ms);
   // what process.nextTick() holds runs before the callback counts as over
   // and so does the rest of the function that called done()
-  const finish2 = () => { if (N.ticks.length && !over) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (!over) { s.doneCalled = true; N.unheard(); } if (over) return; if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
+  // and so do the matchers that wait for a promise and were not awaited: T.matcherDone() wakes
+  const finish2 = () => { if (!over && single && s.pending > 0) { s.wake = finish2; return; } if (N.ticks.length && !over) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (!over) { s.doneCalled = true; N.unheard(); } if (over) return; if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
   const finish = () => { if (!over) resolved.then(finish2); };
   const args = e.args ? e.args.slice() : [];
   if (e.kind === "test" && e.whole) args.length = 0, args.push(e.args[0]);

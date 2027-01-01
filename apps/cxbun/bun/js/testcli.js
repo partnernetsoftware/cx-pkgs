@@ -356,6 +356,8 @@ N.testMain = async (args, pre) => {
           // it has no test to list under "N tests failed:", so the file itself is listed
           if (!opt.dots && !opt.onlyFailures && !opt.agent) T.repeat.fail.push(T.pretty(T.colors ? "<r><red>\u2717<r>" : "(fail)") + " " + rel + "\n");
           await T.preloadBeforeAll();
+          // what the file changed before it failed (fake timers, mocks) is undone as at the end of any file
+          for (const g of T.atFileEnd) { try { await g(f); } catch {} }
           if (opt.bail && T.sum.fail >= opt.bail) await T.bailed();
         }
         if (loaded) await T.runFile();
