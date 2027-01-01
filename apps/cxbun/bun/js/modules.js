@@ -112,14 +112,24 @@ const config = (file, deep) => {
   if (t === undefined || deep > 8) return undefined;
   let j;
   try { j = JSON.parse(plain(t)); } catch { return undefined; }
-  const dir = N.sys.path(0, 1, file), r = { dir, base: null, paths: null };
-  for (const up of [].concat(j.extends ?? [])) if (typeof up === "string" && up[0] === ".") { const f = N.sys.path(0, 4, dir, up), u = config(f.endsWith(".json") ? f : f + ".json", deep + 1); if (u?.paths) { r.paths = u.paths; r.dir = u.dir; } if (u?.base) r.base = u.base; }
+  const dir = N.sys.path(0, 1, file), r = { dir, base: null, paths: null, lang: {} };
+  for (const up of [].concat(j.extends ?? [])) if (typeof up === "string" && up[0] === ".") { const f = N.sys.path(0, 4, dir, up), u = config(f.endsWith(".json") ? f : f + ".json", deep + 1); if (u?.paths) { r.paths = u.paths; r.dir = u.dir; } if (u?.base) r.base = u.base; if (u) Object.assign(r.lang, u.lang); }
   const c = j.compilerOptions ?? {};
+  // what the engine reads of the language: JSX and decorators
+  if (typeof c.jsx === "string" && ["classic", "automatic", "react", "react-jsx", "react-jsxdev"].includes(c.jsx.toLowerCase())) r.lang.jsx = c.jsx.toLowerCase();
+  if (typeof c.jsxFactory === "string" && /^[\w$]+(\.[\w$]+)*$/.test(c.jsxFactory)) r.lang.factory = c.jsxFactory;
+  if (typeof c.jsxFragmentFactory === "string" && /^[\w$]+(\.[\w$]+)*$/.test(c.jsxFragmentFactory)) r.lang.fragment = c.jsxFragmentFactory;
+  if (typeof c.jsxImportSource === "string" && !/[\n"\\]/.test(c.jsxImportSource)) r.lang.source = c.jsxImportSource;
+  if (typeof c.experimentalDecorators === "boolean") r.lang.decorators = +c.experimentalDecorators;
+  if (typeof c.emitDecoratorMetadata === "boolean") r.lang.metadata = +c.emitDecoratorMetadata;
+  if (typeof c.useDefineForClassFields === "boolean") r.lang.define = +c.useDefineForClassFields;
   if (typeof c.baseUrl === "string") r.base = N.sys.path(0, 4, dir, c.baseUrl);
   if (c.paths && typeof c.paths === "object") { r.paths = c.paths; r.dir = dir; }
   return r;
 };
 const above = dir => { if (configs.has(dir)) return configs.get(dir); let r = config(dir + (dir === "/" ? "" : "/") + "tsconfig.json", 0); if (!r) { const up = N.sys.path(0, 1, dir); r = up === dir ? null : above(up); } configs.set(dir, r); return r; };
+// the lines bje_configure reads (bun/jsparse.cx) for a file of the folder DIR
+N.lang = dir => { const l = above(dir)?.lang ?? {}; let s = "dev=" + (G.process.env.NODE_ENV === "production" ? 0 : 1) + "\n"; for (const k in l) s += k + "=" + l[k] + "\n"; return s; };
 N.paths = (from, name) => {
   const c = above(from), out = [];
   if (!c) return out;
