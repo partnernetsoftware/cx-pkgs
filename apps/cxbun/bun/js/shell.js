@@ -310,7 +310,7 @@ async function cmd(it, env, n, io) {
   if (it.failed) return 1;
   const first = args[0] ?? "";
   if (first === "") return code ?? 0;
-  const run = Object.hasOwn(builtins, first) ? builtins[first] : undefined;
+  const run = here(first) ? builtins[first] : undefined;
   let exe;
   if (!run) {
     exe = N.which(first, { PATH: env.local.get("PATH") ?? env.exp.get("PATH") ?? process.env.PATH ?? "", cwd: env.cwd });
@@ -339,8 +339,14 @@ async function cmd(it, env, n, io) {
         const w = v instanceof Blob ? v.where_?.() : undefined;
         if ((f.stdout || f.stderr || f.duplicate_out) && w === undefined) throw new Error("Cannot redirect stdout/stderr to an immutable blob. Expected a file");
         if (f.stdin) {
-          if (typeof w === "number") cin = { fd: w };
-          else { try { cin = { bytes: v instanceof Blob ? v[N.stored]() : new Uint8Array(await v.arrayBuffer()) }; } catch (e) { if (e?.code === undefined || e.path === undefined) throw e; return await failing(io, "bun: " + words(e) + ": " + e.path); } }
+          const inner = v instanceof Blob ? v : N.bodyBlob?.(v), at = inner?.where_?.();
+          if (v instanceof Blob && typeof w === "number") cin = { fd: w };
+          else if (inner) {
+            // a file is opened when the command starts; one that is not there is the command's error
+            try { cin = { bytes: v instanceof Blob ? v[N.stored]() : new Uint8Array(await v.arrayBuffer()) }; } catch (e) { if (e?.syscall === undefined && typeof e?.errno !== "number") throw e; return await failing(io, "bun: " + words(e) + ": " + (typeof at === "string" ? at : e.path)); }
+          } else if (v.bodyUsed) throw N.coded(TE, "ERR_BODY_ALREADY_USED", "Body already used");
+          else if (v.body === null) cin = { bytes: new Uint8Array(0) };
+          else { const rd = v.body.getReader(), stop = () => { rd.cancel().catch(() => {}); }; cin = { rd, stop }; it.stops.add(stop); shuts.push(stop); }
         } else { const to = typeof w === "number" ? new FdOut(w, null, false, it) : new Discard(); if (f.stdout) out = to; else if (f.stderr) err = to; }
       } else throw new Error("Unknown JS value used in shell: " + String(v));
     } else if (f.duplicate_out) { if (f.stdout) err = out; else if (f.stderr) out = err; }
@@ -349,7 +355,7 @@ async function cmd(it, env, n, io) {
       return rc;
     }
     return await spawn(it, env, [exe, ...args.slice(1)], cin, out, err);
-  } finally { for (const fd of shuts) shut(fd); }
+  } finally { for (const x of shuts) if (typeof x === "function") { it.stops.delete(x); x(); } else shut(x); }
 }
 const wire = s => s instanceof FdOut && !s.cap ? s.fd : s instanceof Discard ? C.NUL : C.PIPE;
 async function spawn(it, env, argv, cin, out, err) {
@@ -357,23 +363,28 @@ async function spawn(it, env, argv, cin, out, err) {
   for (const [k, v] of env.exp) if (!env.local.has(k)) e[k] = v;
   for (const [k, v] of env.local) e[k] = v;
   let i = C.INHERIT, feed, o = wire(out), r = wire(err), both;
-  if (cin) { if (cin.fd !== undefined) i = cin.fd; else if (!cin.bytes.length) i = C.NUL; else { i = C.PIPE; feed = cin.bytes; } }
+  if (cin) { if (cin.fd !== undefined) i = cin.fd; else if (cin.rd) i = C.PIPE; else if (!cin.bytes.length) i = C.NUL; else { i = C.PIPE; feed = cin.bytes; } }
   if (o === C.PIPE && err === out) { both = Y.pipe(); if (typeof both === "number") return failing({ err }, "bun: " + words(N.sysError(-both, "pipe")) + "\n"); o = r = both[1]; }
   let c;
   try { c = C.launch({ argv, env: e, cwd: env.cwd, io: [i, o, r] }); } catch (x) { if (both) { shut(both[0]); shut(both[1]); } if (x?.errno === undefined) throw x; return failing({ err }, "bun: " + words(x) + ": " + argv[0] + "\n"); }
   if (both) { shut(both[1]); c.out = both[0]; }
   it.live.add(c.pid);
+  let code = 0, gone = false;
   if (c.in >= 0) (async () => {
-    let at = 0;
+    // what it reads is written as the pipe has room; a body that fails is the failure of the script
     Y.nonblock(c.in, 1);
-    while (at < feed.length && !it.failed) { const k = Y.write(c.in, feed, at, Math.min(feed.length - at, 65536), -1); if (k === -EAGAIN) { await pause(1); continue; } if (k < 0) break; at += k; }
+    const give = async b => { let at = 0; while (at < b.length && !it.failed && !gone) { const k = Y.write(c.in, b, at, Math.min(b.length - at, 65536), -1); if (k === -EAGAIN) { await pause(1); continue; } if (k < 0) return false; at += k; } return !it.failed && !gone; };
+    try {
+      if (feed) await give(feed);
+      else for (;;) { const x = await cin.rd.read(); if (x.done || !await give(typeof x.value === "string" ? enc(x.value) : N.bytesOf(x.value))) break; }
+    } catch (e) { it.fail(e); }
     shut(c.in);
+    cin.stop?.();
   })();
-  let code = 0;
   await new Promise(ok => {
     let left = 1 + (c.out >= 0) + (c.err >= 0);
     const one = () => { if (--left === 0) ok(); };
-    C.follow(c, (k, b) => { if (b === null) one(); else (k === 1 ? out : err).push(b); }, (cd, sig) => { code = cd ?? 128 + N.sigNo(sig); it.live.delete(c.pid); one(); });
+    C.follow(c, (k, b) => { if (b === null) one(); else (k === 1 ? out : err).push(b); }, (cd, sig) => { code = cd ?? 128 + N.sigNo(sig); gone = true; it.live.delete(c.pid); one(); });
   });
   return code;
 }
@@ -493,6 +504,41 @@ const builtins = {
     }
   },
 };
+// ---- what a command that runs here reads: next() gives the bytes that came, null at the end, or throws
+const block = new Uint8Array(65536);
+const reading = cin => {
+  if (cin?.bytes) { let b = cin.bytes; return { next: async () => { const r = b; b = null; return r && r.length ? r : null; } }; }
+  if (cin?.rd) return { next: async () => { const x = await cin.rd.read(); return x.done ? null : typeof x.value === "string" ? enc(x.value) : N.bytesOf(x.value); } };
+  const fd = cin ? cin.fd : 0, s = Y.stat(fd, true), plain = typeof s !== "number" && (s[2] & 61440) === 32768;
+  const once = () => { const n = Y.read(fd, block, 0, block.length, -1); if (n === -EAGAIN) return undefined; if (n < 0) throw N.sysError(n, "read"); return n === 0 ? null : Buffer.from(block.subarray(0, n)); };
+  if (plain) return { next: async () => once() };
+  return { next: () => new Promise((ok, bad) => { let got = false; N.watch({ ref: true, fds: () => got ? [] : [fd], ready() { try { const b = once(); if (b !== undefined) { got = true; ok(b); } } catch (e) { got = true; bad(e); } }, check: () => got, over: () => got }); }) };
+};
+const flagged = /^(1|true)$/i.test(process.env.BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS ?? "");
+const here = name => Object.hasOwn(builtins, name) && (win || flagged || name !== "cat" && name !== "cp");
+builtins.cat = async (c, a) => {
+  const [flags] = splitFlags(a);
+  if (flags.length) { const f = flags[0]; return f.length <= 1 ? badFlag(c, f) : "benstuv".includes(f[1]) ? badFlag(c, f.slice(0, 2), true) : badFlag(c, f.slice(2)); }
+  const copy = async cin => {
+    const r = reading(cin);
+    for (;;) {
+      let b;
+      try { b = await r.next(); } catch (e) { if (typeof e?.errno !== "number") throw e; return Math.abs(e.errno); }
+      if (b === null) return 0;
+      const rc = await c.out.write(b);
+      if (rc) return c.out instanceof FdOut ? rc : 0;
+      if (c.it.failed) return 1;
+    }
+  };
+  if (!a.length) return copy(c.in);
+  for (const p of a) {
+    let fd;
+    try { fd = fs.openSync(c.env.abs(p), "r"); } catch (e) { return finish(c, c.err, taskError(c, e, p), 1); }
+    try { const rc = await copy({ fd }); if (rc) return rc; } finally { shut(fd); }
+  }
+  return 0;
+};
+
 // ---- the commands about files. Bun gives each operand to a thread; here they go one after the other.
 const splitFlags = a => { let n = 0; while (n < a.length && a[n].startsWith("-")) n++; return [a.slice(0, n), a.slice(n)]; };
 const taskError = (c, e, p) => c.name + ": " + (p === undefined || p === "" ? "" : p + ": ") + (WORDS[e.code] ?? "unknown error " + Math.abs(e.errno ?? 0)) + "\n";
@@ -667,7 +713,7 @@ const f32 = x => { if (Number.isInteger(x) && Math.abs(x) < 1e16) return String(
 // ---- a script from start to end
 function start(parsed, resolve, reject, argv) {
   const root = new Env();
-  const it = { failed: false, live: new Set(), objs: parsed.objs, argv, io: null, fail(e) { if (it.failed) return; it.failed = true; for (const pid of it.live) Y.kill(pid, 9); reject(e); } };
+  const it = { failed: false, live: new Set(), stops: new Set(), objs: parsed.objs, argv, io: null, fail(e) { if (it.failed) return; it.failed = true; for (const pid of it.live) Y.kill(pid, 9); for (const f of it.stops) f(); reject(e); } };
   if (parsed.env) root.exp = new Map(parsed.env); else for (const k of Object.keys(process.env)) root.exp.set(k, String(process.env[k]));
   root.cwd = root.prev = process.cwd();
   if (parsed.cwd !== undefined) root.chdir(parsed.cwd, true);
@@ -804,7 +850,7 @@ const text1 = (v, name) => { if (typeof v !== "string" && !(v instanceof String)
 Object.defineProperties(BunShell, {
   Shell: { value: Shell, enumerable: true }, ShellPromise: { value: ShellPromise, enumerable: true }, ShellError: { value: ShellError, enumerable: true },
   braces: { value: N.named("braces", function (s, o) { s = text1(s, "braces"); return native.braces(s, o?.tokenize ? 1 : o?.parse ? 2 : 0); }), enumerable: true, writable: true, configurable: true },
-  escape: { value: N.named("escape", function (s) { return native.escape(text1(s, "escape")); }), enumerable: true, writable: true, configurable: true },
+  escape: { value: N.named("escape", function (s) { return native.escape(`${s}`); }), enumerable: true, writable: true, configurable: true },
 });
 // `bun run FILE.sh`: the text of a file as a script; the exit code
 const runFile = (text, argv) => new Promise((ok, bad) => { const p = parseText(text, [], []); start(p, code => ok(code), bad, argv); });
@@ -814,4 +860,4 @@ const lexOrParse = (raw, args, tokens) => {
   if (r[0]) throw new Error(r[1]);
   return r[1];
 };
-return { $: BunShell, runFile, internals: { lex: (a, ...b) => lexOrParse(a.raw, b, 1), parse: (a, ...b) => lexOrParse(a.raw, b, 0), builtinDisabled: name => !win && (name === "cat" || name === "cp") } };
+return { $: BunShell, runFile, internals: { lex: (a, ...b) => lexOrParse(a.raw, b, 1), parse: (a, ...b) => lexOrParse(a.raw, b, 0), builtinDisabled: name => !win && !flagged && (name === "cat" || name === "cp") } };
