@@ -92,7 +92,26 @@ const fs = {
     if (typeof s === "number") { if (o?.force) return; fail(s, "lstat", p); }
     if ((s[2] & 61440) !== 16384) { const rc = Y.unlink(p); if (!(o?.force && rc === -Y.errno("ENOENT"))) ok(rc, "rm", p); return; }
     if (!o?.recursive) { const e = coded(Error, "ERR_FS_EISDIR", "Path is a directory: rm returned EISDIR (is a directory) " + p); e.name = "SystemError"; e.errno = Y.errno("EISDIR"); e.syscall = "rm"; e.path = p; throw e; }
-    for (const k of ok(Y.readdir(p), "rm", p)) fs.rmSync(path.join(p, k), { recursive: true, force: true });
+    // by the names in open directories, so that a tree whose paths are too long for the system leaves too
+    const below = (fd, at) => {
+      const l = ok(Y.readdir(fd, true), "rm", at);
+      for (let i = 0; i < l.length; i += 2) {
+        const k = l[i], q = path.join(at, k);
+        if (l[i + 1] !== 1) {
+          const rc = Y.unlinkat(fd, k, false);
+          if (rc === 0 || rc === -Y.errno("ENOENT")) continue;
+          if (l[i + 1] !== 0 || rc !== -Y.errno("EISDIR") && rc !== -Y.errno("EPERM")) fail(rc, "rm", q);
+        }
+        const sub = Y.opendirat(fd, k, true);
+        if (sub === -Y.errno("ENOENT")) continue;
+        ok(sub, "rm", q);
+        try { below(sub, q); } finally { Y.close(sub); }
+        const rc = Y.unlinkat(fd, k, true);
+        if (rc !== -Y.errno("ENOENT")) ok(rc, "rm", q);
+      }
+    };
+    const fd = ok(Y.opendirat(-1, p, true), "rm", p);
+    try { below(fd, p); } finally { Y.close(fd); }
     ok(Y.rmdir(p), "rm", p);
   },
   renameSync(a, b) { a = str(a); b = str(b); ok(Y.rename(a, b), "rename", a, b); },
