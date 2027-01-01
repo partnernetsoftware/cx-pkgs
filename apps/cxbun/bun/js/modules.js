@@ -32,6 +32,10 @@ N.unfound = new WeakMap();    // what is printed of an error of a name that is n
 N.cjs = () => cjs ??= N.load("cjs")(N, G);
 for (const k of ["missing", "moduleFor", "requireFor", "metaResolve", "requireCache", "requireExtensions"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
 late(["ResolveMessage"], () => N.cjs());
+let pile;
+N.pilePart = () => pile ??= N.load("transpile")(N, G);
+late(["BuildMessage"], () => N.pilePart());
+for (const k of ["buildMessage", "buildErrors"]) N[k] = (...a) => { N.pilePart(); return N[k](...a); };
 let client;
 N.client = () => client ??= N.load("client")(N, G);
 late(["fetch"], () => N.client());
@@ -107,6 +111,19 @@ N.ending = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if
 // ---- "paths" and "baseUrl" of the tsconfig.json above a file: where a name could be
 const configs = new Map();
 const plain = s => { let o = "", q = false; for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { o += c; if (c === "\\") o += s[++i]; else if (c === "\"") q = false; } else if (c === "\"") { q = true; o += c; } else if (c === "/" && s[i + 1] === "/") { while (i < s.length && s[i] !== "\n") i++; o += "\n"; } else if (c === "/" && s[i + 1] === "*") { i = s.indexOf("*/", i + 2) + 1; if (!i) break; } else if (c === ",") { let j = i + 1; for (;;) { while (/\s/.test(s[j] ?? "")) j++; if (s[j] === "/" && s[j + 1] === "/") { while (j < s.length && s[j] !== "\n") j++; continue; } if (s[j] === "/" && s[j + 1] === "*") { j = s.indexOf("*/", j) + 2; continue; } break; } if (s[j] !== "}" && s[j] !== "]") o += c; } else o += c; } return o; };
+N.plainJson = plain;
+// what the engine reads of the language in the compilerOptions C: JSX and decorators
+N.langOf = c => {
+  const l = {};
+  if (typeof c.jsx === "string" && ["classic", "automatic", "react", "react-jsx", "react-jsxdev"].includes(c.jsx.toLowerCase())) l.jsx = c.jsx.toLowerCase();
+  if (typeof c.jsxFactory === "string" && /^[\w$]+(\.[\w$]+)*$/.test(c.jsxFactory)) l.factory = c.jsxFactory;
+  if (typeof c.jsxFragmentFactory === "string" && /^[\w$]+(\.[\w$]+)*$/.test(c.jsxFragmentFactory)) l.fragment = c.jsxFragmentFactory;
+  if (typeof c.jsxImportSource === "string" && !/[\n"\\]/.test(c.jsxImportSource)) l.source = c.jsxImportSource;
+  if (typeof c.experimentalDecorators === "boolean") l.decorators = +c.experimentalDecorators;
+  if (typeof c.emitDecoratorMetadata === "boolean") l.metadata = +c.emitDecoratorMetadata;
+  if (typeof c.useDefineForClassFields === "boolean") l.define = +c.useDefineForClassFields;
+  return l;
+};
 const config = (file, deep) => {
   const t = N.readText(file);
   if (t === undefined || deep > 8) return undefined;
@@ -115,14 +132,7 @@ const config = (file, deep) => {
   const dir = N.sys.path(0, 1, file), r = { dir, base: null, paths: null, lang: {} };
   for (const up of [].concat(j.extends ?? [])) if (typeof up === "string" && up[0] === ".") { const f = N.sys.path(0, 4, dir, up), u = config(f.endsWith(".json") ? f : f + ".json", deep + 1); if (u?.paths) { r.paths = u.paths; r.dir = u.dir; } if (u?.base) r.base = u.base; if (u) Object.assign(r.lang, u.lang); }
   const c = j.compilerOptions ?? {};
-  // what the engine reads of the language: JSX and decorators
-  if (typeof c.jsx === "string" && ["classic", "automatic", "react", "react-jsx", "react-jsxdev"].includes(c.jsx.toLowerCase())) r.lang.jsx = c.jsx.toLowerCase();
-  if (typeof c.jsxFactory === "string" && /^[\w$]+(\.[\w$]+)*$/.test(c.jsxFactory)) r.lang.factory = c.jsxFactory;
-  if (typeof c.jsxFragmentFactory === "string" && /^[\w$]+(\.[\w$]+)*$/.test(c.jsxFragmentFactory)) r.lang.fragment = c.jsxFragmentFactory;
-  if (typeof c.jsxImportSource === "string" && !/[\n"\\]/.test(c.jsxImportSource)) r.lang.source = c.jsxImportSource;
-  if (typeof c.experimentalDecorators === "boolean") r.lang.decorators = +c.experimentalDecorators;
-  if (typeof c.emitDecoratorMetadata === "boolean") r.lang.metadata = +c.emitDecoratorMetadata;
-  if (typeof c.useDefineForClassFields === "boolean") r.lang.define = +c.useDefineForClassFields;
+  Object.assign(r.lang, N.langOf(c));
   if (typeof c.baseUrl === "string") r.base = N.sys.path(0, 4, dir, c.baseUrl);
   if (c.paths && typeof c.paths === "object") { r.paths = c.paths; r.dir = dir; }
   return r;
