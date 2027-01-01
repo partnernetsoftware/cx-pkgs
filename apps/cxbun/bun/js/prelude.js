@@ -294,7 +294,7 @@ const civil = t => { const d = Math.floor(t / DAY), ms = t - d * DAY, z = d + 71
 const make = (y, m, d = 1, h = 0, i = 0, s = 0, ms = 0) => { [y, m, d, h, i, s, ms] = [y, m, d, h, i, s, ms].map(x => Math.trunc(+x)); return (days(y, m) + d - 1) * DAY + h * 36e5 + i * 6e4 + s * 1e3 + ms; };
 const local = t => t + N.offset(t) * 1e3, utc = t => { const g = t - N.offset(t) * 1e3; return t - N.offset(g) * 1e3; };
 const clipT = t => Math.abs(t) <= 864e13 ? Math.trunc(t) + 0 : NaN;
-const parse = s => {
+const parse = s => clipT(parse0(s)), parse0 = s => {    // a time out of Date's range is no time
   let m = /^([+-]\d{6}|\d{4})(?:-(\d\d)(?:-(\d\d))?)?(?:[T ](\d\d):(\d\d)(?::(\d\d)(?:[.,](\d+))?)?)?\s*(Z|[+-]\d\d:?\d\d)?$/i.exec(s);
   if (m) {
     const mo = +(m[2] ?? 1), d = +(m[3] ?? 1), h = +(m[4] ?? 0);

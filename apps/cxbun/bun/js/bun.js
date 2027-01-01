@@ -147,7 +147,8 @@ const Bun = {
   get stdout() { return file(1); }, get stderr() { return file(2); }, get stdin() { return file(0); }, jest: () => N.builtin("bun:test"), embeddedFiles: [],
 };
 const t0 = N.mono();
-let formats;
+let formats, cron;
+N.define(Bun, "cron", { get: () => cron ??= N.load("cron")(N, G), enumerable: true, configurable: true });    // js/cron.js
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
 if (!Bun.dns) {
   const dns = { async lookup(h, o) { return N.socketPart().bunLookup(h, o); } };
