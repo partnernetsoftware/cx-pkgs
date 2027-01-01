@@ -10,7 +10,7 @@ missing something. Those findings are the result of this app and are kept in
 
 ## Version
 
-`cxbun --version` prints four numbers, as `1.5.0.5`: the Bun release whose behaviour and tests cxbun
+`cxbun --version` prints four numbers, as `1.5.0.6`: the Bun release whose behaviour and tests cxbun
 follows, then the number of our own release on it. The first three change only when the answers have
 been compared with that Bun release. Where semver is asked for, write `1.5.0+cx.2`.
 
@@ -2067,7 +2067,12 @@ and Bun's tests use most. `crypto` has digests, HMAC, PBKDF2, scrypt, HKDF, rand
 
 A program may take 2 GB (`CXBUN_HEAP_MB` changes it), then it ends with "out of memory"; a test that never ends is stopped at its time limit, also inside an endless loop.
 
-Not there yet: freeing memory (it only grows while a program runs); ciphers, signatures and
+Memory that nothing points to is used again: `bun/jsheap.cx` marks and sweeps and moves nothing. It runs when what
+was taken since the last time exceeds what was alive then, and at least 32 MB. `CXBUN_GC_STRESS=N` runs it at every
+Nth allocation and fills what it frees, which shows a root that was forgotten. `WeakMap`, `WeakRef` and
+`FinalizationRegistry` still hold what they know.
+
+Not there yet: ciphers, signatures and
 key pairs; Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `net`, `dgram`, `dns`,
 `tls`, `http`, `https`, `http2` and `cluster` load, and say so when a connection is asked for, as `fetch` does;
 `declare enum`, BigInt as a property key. All code runs as strict code; a script of `vm` may make global names. Its

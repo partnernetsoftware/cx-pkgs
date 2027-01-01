@@ -1,0 +1,244 @@
+/* The memory of the JavaScript engine: a collector that marks and sweeps and moves nothing (our own work, not a port).
+ * It is conservative. Every word of the C stack, of the registered roots and of a block that may hold pointers is taken
+ * for a pointer when it looks like one, tagged as a value or plain, to the start of a block or into it. So the engine
+ * needs no lists of its local variables; the price is that now and then something dead stays.
+ * What only malloc'ed memory points to is NOT seen: such memory must be a root (hp_root, hp_root_call).
+ * CXBUN_GC_STRESS=N collects at every Nth allocation and fills what it frees with 0xDB, to find a root that is missing. */
+#pragma cx module jsheap
+
+#define HP_PAGE 65536L
+#define HP_CHUNK 16         /* pages asked for together */
+#define HP_BIG 32768L       /* from here on a block has pages of its own */
+#define HP_CLASSES 35
+typedef struct hp_page hp_page;
+struct hp_page {
+    char *at;
+    long size, n, pages;    /* of a block; how many; 64 KB units of a big block */
+    hp_page *next;
+    unsigned char *st;      /* of each block: 0 free, 1 taken, 2 reached */
+    void *mem;              /* of a big block: what malloc gave */
+    int raw, clean, nfree, chunk;
+    unsigned char one[8];
+};
+typedef struct { char *mem; int live; } hp_chunk;
+static const int hp_size[HP_CLASSES] = { 16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048,
+    2560, 3072, 3584, 4096, 5120, 6144, 8192, 10912, 13104, 16384, 21840 };
+static unsigned char hp_class[1366];    /* by size / 16 */
+static hp_page *hp_list[2][HP_CLASSES], *hp_now[2][HP_CLASSES], *hp_big, *hp_spare;
+static long hp_cur[2][HP_CLASSES];
+static hp_page **hp_map[65536];         /* by bits 32 to 47 of an address, then by bits 16 to 31 */
+static uintptr_t hp_lo = ~(uintptr_t)0, hp_hi;
+static hp_chunk *hp_chunks;
+static int hp_nchunk, hp_cchunk;
+static long hp_used, hp_next, hp_limit, hp_count, hp_stress, hp_tick, hp_min = 32L << 20;
+static char *hp_base;
+static int hp_busy;
+static struct { void *p; long n; } hp_roots[128];
+static int hp_nroot;
+static void (*hp_calls[16])(void);
+static int hp_ncall;
+static void (*hp_weak)(void);
+typedef struct { uint64_t *p; long n; } hp_span;
+static hp_span *hp_stack;
+static long hp_sp, hp_cap;
+
+static void hp_dead(void) { fflush(stdout); fputs("cxbun: out of memory\n", stderr); exit(134); }
+void hp_root(void *p, long n) { if (hp_nroot == 128) hp_dead(); hp_roots[hp_nroot].p = p; hp_roots[hp_nroot++].n = n; }
+void hp_root_call(void (*f)(void)) { if (hp_ncall == 16) hp_dead(); hp_calls[hp_ncall++] = f; }
+void hp_weak_call(void (*f)(void)) { hp_weak = f; }    /* runs when all is marked: forget what hp_reached() denies */
+void hp_base_is(void *p) { hp_base = (char *)p; }
+long hp_bytes(void) { return hp_used; }
+long hp_runs(void) { return hp_count; }
+
+static void hp_enter(char *at, long pages, hp_page *g) {
+    long i;
+    for (i = 0; i < pages; i++) {
+        uintptr_t a = (uintptr_t)(at + i * HP_PAGE);
+        hp_page ***t = &hp_map[a >> 32 & 65535];
+        if (!*t) { if (!g) continue; *t = (hp_page **)calloc(65536, sizeof **t); if (!*t) hp_dead(); }
+        (*t)[a >> 16 & 65535] = g;
+    }
+    if (g) { if ((uintptr_t)at < hp_lo) hp_lo = (uintptr_t)at; if ((uintptr_t)at + (uintptr_t)(pages * HP_PAGE) > hp_hi) hp_hi = (uintptr_t)at + (uintptr_t)(pages * HP_PAGE); }
+}
+static char *hp_even(void *m) { return (char *)(((uintptr_t)m + HP_PAGE - 1) & ~(uintptr_t)(HP_PAGE - 1)); }
+static hp_page *hp_new_page(int cls, int raw) {
+    hp_page *g;
+    if (!hp_spare) {
+        char *m = (char *)calloc(HP_CHUNK + 1, (unsigned long)HP_PAGE), *at;
+        int i, c;
+        if (!m) return 0;
+        for (c = 0; c < hp_nchunk && hp_chunks[c].mem; c++) {}
+        if (c == hp_nchunk) {
+            if (hp_nchunk == hp_cchunk) { hp_cchunk = hp_cchunk * 2 + 64; hp_chunks = (hp_chunk *)realloc(hp_chunks, (unsigned long)hp_cchunk * sizeof *hp_chunks); if (!hp_chunks) hp_dead(); }
+            hp_nchunk++;
+        }
+        hp_chunks[c].mem = m;
+        hp_chunks[c].live = 0;
+        at = hp_even(m);
+        for (i = HP_CHUNK - 1; i >= 0; i--) { g = (hp_page *)calloc(1, sizeof *g); if (!g) hp_dead(); g->at = at + i * HP_PAGE; g->chunk = c; g->clean = 1; g->next = hp_spare; hp_spare = g; }
+    }
+    g = hp_spare;
+    hp_spare = g->next;
+    hp_chunks[g->chunk].live++;
+    g->size = hp_size[cls];
+    g->n = HP_PAGE / g->size;
+    g->nfree = (int)g->n;
+    g->raw = raw;
+    g->st = (unsigned char *)calloc((unsigned long)g->n, 1);
+    if (!g->st) hp_dead();
+    g->next = hp_list[raw][cls];
+    hp_list[raw][cls] = g;
+    hp_enter(g->at, 1, g);
+    return g;
+}
+
+/* ---- marking ---- */
+static hp_page *hp_find(uintptr_t a) { hp_page **t; if (a < hp_lo || a >= hp_hi) return 0; t = hp_map[a >> 32 & 65535]; return t ? t[a >> 16 & 65535] : 0; }
+static void hp_look(uint64_t w) {
+    int tag = (int)(w >> 48);
+    uintptr_t a = (uintptr_t)(w & 0xFFFFFFFFFFFFULL);
+    hp_page *g;
+    long i;
+    if ((tag && tag < 0xFFF8) || !(g = hp_find(a))) return;
+    i = g->n == 1 ? 0 : (long)((unsigned)(a - (uintptr_t)g->at) / (unsigned)g->size);
+    if (i >= g->n || g->st[i] != 1) return;
+    g->st[i] = 2;
+    if (g->raw) return;
+    if (hp_sp == hp_cap) { hp_cap = hp_cap * 2 + 4096; hp_stack = (hp_span *)realloc(hp_stack, (unsigned long)hp_cap * sizeof *hp_stack); if (!hp_stack) hp_dead(); }
+    hp_stack[hp_sp].p = (uint64_t *)(g->at + i * g->size);
+    hp_stack[hp_sp++].n = g->size / 8;
+}
+static void hp_drain(void) {
+    while (hp_sp) {
+        uint64_t *p = hp_stack[--hp_sp].p;
+        long i, n = hp_stack[hp_sp].n;
+        for (i = 0; i < n; i++) if (p[i]) hp_look(p[i]);
+    }
+}
+void hp_mark(void *p, long bytes) { uint64_t *q = (uint64_t *)p; long i; for (i = 0; i < bytes / 8; i++) if (q[i]) hp_look(q[i]); hp_drain(); }
+int hp_reached(void *p) { hp_page *g = hp_find((uintptr_t)p); return g && g->st[g->n == 1 ? 0 : ((char *)p - g->at) / g->size] == 2; }
+
+/* ---- sweeping ---- */
+static void hp_sweep(void) {
+    int raw, c;
+    long i;
+    hp_page *g, **at;
+    hp_used = 0;
+    for (raw = 0; raw < 2; raw++) for (c = 0; c < HP_CLASSES; c++) {
+        for (at = &hp_list[raw][c]; (g = *at);) {
+            int nfree = 0, gone = 0;
+            for (i = 0; i < g->n; i++) {
+                if (g->st[i] == 2) { g->st[i] = 1; continue; }
+                if (g->st[i]) { g->st[i] = 0; gone = 1; if (hp_stress) memset(g->at + i * g->size, 0xDB, (unsigned long)g->size); }
+                nfree++;
+            }
+            if (gone) g->clean = 0;
+            g->nfree = nfree;
+            if (nfree < g->n) { hp_used += (g->n - nfree) * g->size; at = &g->next; continue; }
+            *at = g->next;
+            hp_enter(g->at, 1, 0);
+            free(g->st);
+            g->st = 0;
+            g->next = hp_spare;
+            hp_spare = g;
+            hp_chunks[g->chunk].live--;
+        }
+        hp_now[raw][c] = hp_list[raw][c];
+        hp_cur[raw][c] = 0;
+    }
+    for (at = &hp_spare; (g = *at);) {    /* chunks with nothing in them go back to the system */
+        if (hp_chunks[g->chunk].live) { at = &g->next; continue; }
+        *at = g->next;
+        free(g);
+    }
+    for (c = 0; c < hp_nchunk; c++) if (hp_chunks[c].mem && !hp_chunks[c].live) { free(hp_chunks[c].mem); hp_chunks[c].mem = 0; }
+    for (at = &hp_big; (g = *at);) {
+        if (g->one[0] == 2) { g->one[0] = 1; hp_used += g->size; at = &g->next; continue; }
+        *at = g->next;
+        hp_enter(g->at, g->pages, 0);
+        free(g->mem);
+        free(g);
+    }
+}
+static void hp_from_here(void) {    /* the C stack from this frame up */
+    char here, *a = &here, *b = hp_base;
+    if (a > b) { char *t = a; a = b; b = t; }
+    hp_mark((void *)(((uintptr_t)a + 7) & ~(uintptr_t)7), (long)(b - a) + 8);
+}
+void hp_collect(void) {
+    jmp_buf regs;
+    int i;
+    if (hp_busy || !hp_base) return;
+    hp_busy = 1;
+    if (!setjmp(regs)) {
+        hp_mark(&regs, (long)sizeof regs);
+        hp_from_here();
+        for (i = 0; i < hp_nroot; i++) hp_mark(hp_roots[i].p, hp_roots[i].n);
+        for (i = 0; i < hp_ncall; i++) hp_calls[i]();
+        if (hp_weak) hp_weak();
+        hp_sweep();
+    }
+    hp_count++;
+    hp_next = hp_used * 2 < hp_min ? hp_min : hp_used * 2;
+    if (hp_limit && hp_next > hp_limit - hp_limit / 16) hp_next = hp_used + (hp_limit - hp_used) / 2;
+    hp_busy = 0;
+}
+
+/* 1 when N more bytes stay below LIMIT, if need be after a collection */
+int hp_room(long n, long limit) {
+    hp_limit = limit;
+    if (n < 0) return 0;
+    if (n <= limit - hp_used) return 1;
+    hp_collect();
+    return n <= limit - hp_used;
+}
+/* N bytes of zeros; RAW: nothing in them is a pointer. 0 when the system has no more */
+void *hp_alloc(long n, int raw) {
+    hp_page *g;
+    char *p;
+    long i, size;
+    int c;
+    if (!hp_next) {
+        const char *e = getenv("CXBUN_GC_STRESS");
+        hp_stress = e ? atol(e) : 0;
+        hp_next = hp_min;
+        for (i = 0, c = 0; i < 1366; i++) { while (c < HP_CLASSES - 1 && hp_size[c] < i * 16) c++; hp_class[i] = (unsigned char)c; }
+    }
+    if (hp_used + n > hp_next || (hp_stress && ++hp_tick % hp_stress == 0)) hp_collect();
+    if (n > 21840) {
+        long pages = (n + HP_PAGE - 1) / HP_PAGE;
+        g = (hp_page *)calloc(1, sizeof *g);
+        if (!g) return 0;
+        g->mem = calloc((unsigned long)(pages + 1), (unsigned long)HP_PAGE);
+        if (!g->mem) { free(g); return 0; }
+        g->at = hp_even(g->mem);
+        g->size = (n + 15) & ~15L;
+        g->n = 1;
+        g->pages = pages;
+        g->raw = raw;
+        g->st = g->one;
+        g->one[0] = 1;
+        g->next = hp_big;
+        hp_big = g;
+        hp_used += g->size;
+        hp_enter(g->at, pages, g);
+        return g->at;
+    }
+    c = hp_class[(n + 15) >> 4];
+    size = hp_size[c];
+    for (g = hp_now[raw][c]; g; g = g->next, hp_cur[raw][c] = 0) {
+        if (!g->nfree) continue;
+        for (i = hp_cur[raw][c]; i < g->n && g->st[i]; i++) {}
+        if (i < g->n) break;
+        g->nfree = 0;
+    }
+    if (!g) { g = hp_new_page(c, raw); if (!g) return 0; i = 0; }
+    hp_now[raw][c] = g;
+    hp_cur[raw][c] = i + 1;
+    g->st[i] = 1;
+    g->nfree--;
+    hp_used += size;
+    p = g->at + i * size;
+    if (!g->clean) memset(p, 0, (unsigned long)size);
+    return p;
+}
