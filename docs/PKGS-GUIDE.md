@@ -183,11 +183,20 @@ programs that own their socket loop. `pkgs/net/check-ws.cx` has a complete clien
 
 ## sqlite.amalg
 
-SQLite compiled into the program. The engine is a C file named on the command line:
+SQLite compiled into the program. `sqlite.amalg` imports the C engine module `sqlite.amalg.sqlite_c`
+(`pkgs/sqlite/amalg/sqlite_c.c`), so `cx` builds need no separate C input on the command line.
+`pkgs/sqlite/amalg/sqlite-cx.c` stays as an empty stub so old `cx` command lines keep building with
+one copy of SQLite (nobody can get two copies). Plain C programs calling `sqlite3_*` directly list
+`pkgs/sqlite/amalg/sqlite_c.c` instead (listing only `sqlite-cx.c` fails at link time with missing
+`sqlite3_*` names). Needs cx v0.5.164 or later (cx v0.5.160 cannot resolve `sqlite.amalg.sqlite_c`):
 
 ```sh
-cx run app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c
-cx build app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c -o app
+# cx program using sqlite.amalg (new; old lines listing sqlite-cx.c still build with one SQLite):
+cx run app.cx
+cx build app.cx -o app
+
+# plain C program calling sqlite3_* directly, without sqlite.amalg (must list sqlite_c.c):
+cx build prog.c $CX_PKGS/pkgs/sqlite/amalg/sqlite_c.c -o prog
 ```
 
 ```c

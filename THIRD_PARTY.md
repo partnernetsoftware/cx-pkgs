@@ -20,9 +20,10 @@ RFC 8448 section 3 (IETF Trust).
 
 `pkgs/sqlite/amalg/sqlite3.c` is the SQLite 3.54.1 amalgamation, unmodified. SQLite
 is in the public domain (https://sqlite.org/copyright.html). Its SHA-256 and origin
-are in `pkgs/sqlite/amalg/MANIFEST.tsv`. `pkgs/sqlite/amalg/sqlite-cx.c` (its cx
-configuration), `cx-unix.h` and `windows.h` (what SQLite's own POSIX and Windows file layers
-need from cx) are ours.
+are in `pkgs/sqlite/amalg/MANIFEST.tsv`. `pkgs/sqlite/amalg/sqlite_c.c` (the cx module and its
+cx configuration), `pkgs/sqlite/amalg/sqlite-cx.c` (empty stub kept for the released tool and
+old cx command lines), `cx-unix.h` and `windows.h` (what SQLite's own POSIX and Windows file
+layers need from cx) are ours.
 
 ## Bun and node-semver (`apps/cxbun`)
 
