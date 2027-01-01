@@ -33,3 +33,35 @@
 #ifdef CX_SQLITE_APPLE
 #define __APPLE__ 1
 #endif
+/* Function pointers for modules that use this C unit: cx v0.5.166 refuses hand-written
+   function prototypes, so sqlite.amalg and its checks call through these. */
+void *cx_sqlite_extended_errcode = (void *)sqlite3_extended_errcode;
+void *cx_sqlite_libversion = (void *)sqlite3_libversion;
+void *cx_sqlite_open_v2 = (void *)sqlite3_open_v2;
+void *cx_sqlite_close_v2 = (void *)sqlite3_close_v2;
+void *cx_sqlite_busy_timeout = (void *)sqlite3_busy_timeout;
+void *cx_sqlite_errmsg = (void *)sqlite3_errmsg;
+void *cx_sqlite_errstr = (void *)sqlite3_errstr;
+void *cx_sqlite_prepare_v2 = (void *)sqlite3_prepare_v2;
+void *cx_sqlite_finalize = (void *)sqlite3_finalize;
+void *cx_sqlite_bind_parameter_count = (void *)sqlite3_bind_parameter_count;
+void *cx_sqlite_bind_parameter_name = (void *)sqlite3_bind_parameter_name;
+void *cx_sqlite_bind_text = (void *)sqlite3_bind_text;
+void *cx_sqlite_bind_null = (void *)sqlite3_bind_null;
+void *cx_sqlite_bind_int64 = (void *)sqlite3_bind_int64;
+void *cx_sqlite_bind_double = (void *)sqlite3_bind_double;
+void *cx_sqlite_step = (void *)sqlite3_step;
+void *cx_sqlite_reset = (void *)sqlite3_reset;
+void *cx_sqlite_clear_bindings = (void *)sqlite3_clear_bindings;
+void *cx_sqlite_changes = (void *)sqlite3_changes;
+void *cx_sqlite_last_insert_rowid = (void *)sqlite3_last_insert_rowid;
+void *cx_sqlite_column_count = (void *)sqlite3_column_count;
+void *cx_sqlite_column_type = (void *)sqlite3_column_type;
+void *cx_sqlite_column_int64 = (void *)sqlite3_column_int64;
+void *cx_sqlite_column_double = (void *)sqlite3_column_double;
+void *cx_sqlite_column_decltype = (void *)sqlite3_column_decltype;
+void *cx_sqlite_column_text = (void *)sqlite3_column_text;
+void *cx_sqlite_column_bytes = (void *)sqlite3_column_bytes;
+void *cx_sqlite_column_name = (void *)sqlite3_column_name;
+void *cx_sqlite_sleep = (void *)sqlite3_sleep;
+void *cx_sqlite_vfs_find = (void *)sqlite3_vfs_find;
