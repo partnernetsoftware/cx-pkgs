@@ -6,6 +6,7 @@
 #pragma cx use jsval
 #pragma cx use jsvm
 #pragma cx use jsbytes
+#pragma cx use jslz
 
 #define A(i) ((i) < argc ? argv[i] : JX_UNDEF)
 #define OBJ(o) JX_MK(JT_OBJ, o)
@@ -72,7 +73,7 @@ static uint64_t zs_xxh_end(const zs_xxh *x) {
     h += x->total;
     for (; n >= 8; n -= 8, p += 8) h = XROT(h ^ XRND((uint64_t)0, R8(p)), 27) * XP1 + XP4;
     if (n >= 4) { h = XROT(h ^ (uint64_t)R4(p) * XP1, 23) * XP2 + XP3; p += 4; n -= 4; }
-    for (; n; n--) h = XROT(h ^ *p++ * XP5, 11) * XP1;
+    for (; n; n--, p++) { h ^= *p * XP5; h = XROT(h, 11) * XP1; }
     h ^= h >> 33; h *= XP2; h ^= h >> 29; h *= XP3;
     return h ^ h >> 32;
 }
@@ -631,42 +632,547 @@ long zs_unpack(const unsigned char *src, long n, unsigned char *dst, long cap) {
     return rc == 1 ? total : -1;
 }
 
+/* ---- encoder: tables ---- */
+
+typedef struct { unsigned ll, ml, off; } zs_seq;    /* off: the repeat 1 to 3, or the distance plus 3 */
+typedef struct { unsigned short state[512]; int dnb[64], dfs[64], log; } zs_ct;
+typedef struct {
+    int tag, level, wlog, lazy, nice, checksum, content, dictflag, started, frame, bad, step, wparam;
+    long bsize, npend, cpend, pendat, nseq, cseq, nlit, ctmp;
+    unsigned char *pend, *lit, *tmp, *dbuf;
+    long ndbuf;
+    zs_seq *seq;
+    unsigned rep[3], dictid, drep[3];
+    double pledged, taken, known;
+    lz_win w;
+    zs_xxh sum;
+    zs_ct ll, of, ml;
+} zs_enc;
+/* window, hash bits, depth of the search, lazy steps, a length that is good enough */
+static const short zs_levels[23][5] = { { 19, 14, 1, 0, 8 }, { 19, 15, 1, 0, 12 }, { 20, 16, 1, 0, 16 }, { 21, 17, 2, 0, 24 }, { 21, 17, 4, 0, 32 }, { 21, 17, 4, 1, 32 }, { 21, 18, 8, 1, 48 },
+    { 21, 18, 16, 1, 64 }, { 22, 18, 16, 2, 64 }, { 22, 19, 32, 2, 96 }, { 22, 19, 48, 2, 128 }, { 22, 19, 64, 2, 128 }, { 22, 19, 96, 2, 160 }, { 22, 20, 128, 2, 192 }, { 22, 20, 160, 2, 256 },
+    { 22, 20, 192, 2, 256 }, { 23, 20, 256, 2, 384 }, { 23, 20, 320, 2, 512 }, { 23, 20, 384, 2, 512 }, { 23, 20, 512, 2, 1024 }, { 23, 20, 640, 2, 1024 }, { 23, 20, 768, 2, 2048 }, { 23, 20, 1024, 2, 4096 } };
+static unsigned char zs_llc[64], zs_mlc[128];
+static zs_ct zs_pre_ll, zs_pre_of, zs_pre_ml;
+static int zs_enc_ready;
+
+static void zs_ctable(zs_ct *c, const short *norm, int n, int log) {
+    int size = 1 << log, high = size - 1, step = (size >> 1) + (size >> 3) + 3, pos = 0, s, i, total = 0;
+    int cumul[66];
+    unsigned char tsym[512];
+    cumul[0] = 0;
+    for (s = 0; s < n; s++) { if (norm[s] == -1) { cumul[s + 1] = cumul[s] + 1; tsym[high--] = (unsigned char)s; } else cumul[s + 1] = cumul[s] + norm[s]; }
+    for (s = 0; s < n; s++) for (i = 0; i < norm[s]; i++) { tsym[pos] = (unsigned char)s; do pos = (pos + step) & (size - 1); while (pos > high); }
+    for (i = 0; i < size; i++) c->state[cumul[tsym[i]]++] = (unsigned short)(size + i);
+    for (s = 0; s < n; s++) {
+        if (!norm[s]) c->dnb[s] = ((log + 1) << 16) - size;
+        else if (norm[s] == -1 || norm[s] == 1) { c->dnb[s] = (log << 16) - size; c->dfs[s] = total - 1; total++; }
+        else { int mb = log - zs_hb((unsigned long)(norm[s] - 1)); c->dnb[s] = (mb << 16) - (norm[s] << mb); c->dfs[s] = total - norm[s]; total += norm[s]; }
+    }
+    c->log = log;
+}
+static void zs_enc_init(void) {
+    int i, c;
+    if (zs_enc_ready) return;
+    for (i = 0, c = 0; i < 64; i++) { while (c < 35 && zs_ll_base[c + 1] <= (unsigned)i) c++; zs_llc[i] = (unsigned char)c; }
+    for (i = 0, c = 0; i < 128; i++) { while (c < 52 && zs_ml_base[c + 1] <= (unsigned)i + 3) c++; zs_mlc[i] = (unsigned char)c; }
+    zs_ctable(&zs_pre_ll, zs_ll_norm, 36, 6); zs_ctable(&zs_pre_of, zs_of_norm, 29, 5); zs_ctable(&zs_pre_ml, zs_ml_norm, 53, 6);
+    zs_enc_ready = 1;
+}
+/* counts as parts of 1 << LOG, each symbol in use with one part at least */
+static void zs_norm(short *norm, const unsigned *count, int n, long total, int log) {
+    long size = 1L << log, sum = 0;
+    int s, big = 0;
+    for (s = 0; s < n; s++) {
+        long v = count[s] ? ((long)count[s] * size + total / 2) / total : 0;
+        if (count[s] && !v) v = 1;
+        norm[s] = (short)v;
+        sum += v;
+        if (norm[s] > norm[big]) big = s;
+    }
+    if (sum < size) norm[big] = (short)(norm[big] + size - sum);
+    while (sum > size) { for (s = 0, big = 0; s < n; s++) if (norm[s] > norm[big]) big = s; norm[big]--; sum--; }
+}
+/* the distribution as a decoder reads it: the bytes written */
+static long zs_ncount(unsigned char *to, const short *norm, int n, int log) {
+    uint64_t acc = (uint64_t)(log - 5);
+    int have = 4, remaining = (1 << log) + 1, threshold = 1 << log, nb = log + 1, s = 0, prev0 = 0;
+    long at = 0;
+#define PUT(v, k) { acc |= (uint64_t)(v) << have; have += (k); while (have >= 8) { to[at++] = (unsigned char)acc; acc >>= 8; have -= 8; } }
+    while (remaining > 1 && s < n) {
+        int count, max;
+        if (prev0) {
+            int start = s;
+            while (s < n && !norm[s]) s++;
+            while (s >= start + 3) { start += 3; PUT(3, 2) }
+            PUT(s - start, 2)
+        }
+        count = norm[s++];
+        max = 2 * threshold - 1 - remaining;
+        remaining -= count < 0 ? -count : count;
+        count++;
+        if (count >= threshold) count += max;
+        PUT(count, nb - (count < max))
+        prev0 = count == 1;
+        while (remaining < threshold) { nb--; threshold >>= 1; }
+    }
+    if (have) to[at++] = (unsigned char)acc;
+#undef PUT
+    return at;
+}
+/* bits written forwards, for a stream that is read backwards */
+#define ZB_ADD(v, k) { acc |= ((uint64_t)(v) & (((uint64_t)1 << (k)) - 1)) << cnt; cnt += (k); if (cnt >= 32) { *(unsigned *)op = (unsigned)acc; op += 4; acc >>= 32; cnt -= 32; } }
+#define ZB_END() { ZB_ADD(1, 1) while (cnt > 0) { *op++ = (unsigned char)acc; acc >>= 8; cnt -= 8; } }
+#define ZF_INIT(ct, sym, st) { int nb_ = ((ct)->dnb[sym] + (1 << 15)) >> 16; st = (ct)->state[((((nb_) << 16) - (ct)->dnb[sym]) >> nb_) + (ct)->dfs[sym]]; }
+#define ZF_ENC(ct, sym, st) { int nb_ = (int)(((st) + (ct)->dnb[sym]) >> 16); ZB_ADD(st, nb_) st = (ct)->state[((st) >> nb_) + (ct)->dfs[sym]]; }
+
+/* the Huffman code of the literals with its description at TO: the bytes of the description, or 0 when it cannot be written */
+static long zs_huf_write(unsigned char *to, const unsigned char *len, unsigned short *code, int *maxbits) {
+    unsigned char wt[256];
+    int last = 255, max = 0, i, s, count[13], start[14], n;
+    long direct, at;
+    while (last > 0 && !len[last]) last--;
+    for (i = 0; i <= last; i++) if (len[i] > max) max = len[i];
+    for (i = 0; i < 13; i++) count[i] = 0;
+    for (i = 0; i <= last; i++) { wt[i] = (unsigned char)(len[i] ? max + 1 - len[i] : 0); count[wt[i]]++; }
+    start[1] = 0;
+    for (i = 1; i < 13; i++) start[i + 1] = start[i] + (count[i] << (i - 1));
+    for (i = 0; i <= last; i++) if (wt[i]) { code[i] = (unsigned short)(start[wt[i]] >> (wt[i] - 1)); start[wt[i]] += 1 << (wt[i] - 1); }
+    *maxbits = max;
+    n = last;    /* the weight of the last symbol follows from the others */
+    direct = n <= 128 ? 1 + (n + 1) / 2 : 0;
+    s = 0;
+    for (i = 1; i < 13; i++) if (count[i] - (i == wt[last])) s++;
+    if (n > 1 && s + (count[0] > 0) > 1) {    /* the weights as an FSE stream of two states */
+        unsigned cnt_[13];
+        short norm[13];
+        zs_ct ct;
+        int log = n < 48 ? 5 : 6, nsym = 0, cnt = 0, s1, s2;
+        uint64_t acc = 0;
+        unsigned char *op;
+        for (i = 0; i < 13; i++) cnt_[i] = 0;
+        for (i = 0; i < n; i++) cnt_[wt[i]]++;
+        for (i = 0; i < 13; i++) if (cnt_[i]) nsym = i + 1;
+        zs_norm(norm, cnt_, nsym, n, log);
+        at = 1 + zs_ncount(to + 1, norm, nsym, log);
+        zs_ctable(&ct, norm, nsym, log);
+        op = to + at;
+        i = n;
+        if (n & 1) { ZF_INIT(&ct, wt[i - 1], s1) ZF_INIT(&ct, wt[i - 2], s2) ZF_ENC(&ct, wt[i - 3], s1) i -= 3; }
+        else { ZF_INIT(&ct, wt[i - 1], s2) ZF_INIT(&ct, wt[i - 2], s1) i -= 2; }
+        while (i > 0) { ZF_ENC(&ct, wt[i - 1], s2) ZF_ENC(&ct, wt[i - 2], s1) i -= 2; if (op - to > 140) break; }
+        ZB_ADD(s2, log) ZB_ADD(s1, log)
+        ZB_END()
+        at = op - to;
+        if (at - 1 < 128 && (!direct || at < direct)) { to[0] = (unsigned char)(at - 1); return at; }
+    }
+    if (!direct) return 0;
+    to[0] = (unsigned char)(127 + n);
+    for (i = 0; i < n; i += 2) to[1 + i / 2] = (unsigned char)(wt[i] << 4 | (i + 1 < n ? wt[i + 1] : 0));
+    return direct;
+}
+static unsigned char *zs_huf_pack(unsigned char *op, const unsigned char *p, long n, const unsigned short *code, const unsigned char *len) {
+    uint64_t acc = 0;
+    int cnt = 0;
+    long i;
+    for (i = n - 1; i >= 0; i--) ZB_ADD(code[p[i]], len[p[i]])
+    ZB_END()
+    return op;
+}
+/* the literals as a section at OP; raw when the code does not help */
+static unsigned char *zs_literals(zs_enc *s, unsigned char *op) {
+    const unsigned char *p = s->lit;
+    long n = s->nlit, i, bits = 0, total, hs;
+    unsigned freq[256];
+    unsigned char len[256], desc[300], *q, *streams;
+    unsigned short code[256];
+    int used, maxbits = 0, four, fmt, lh;
+    for (i = 0; i < 256; i++) freq[i] = 0;
+    for (i = 0; i < n; i++) freq[p[i]]++;
+    used = n >= 64 ? lz_huff(freq, 256, 11, len) : 0;
+    if (n > 1 && freq[p[0]] == (unsigned long)n) {
+        if (n < 32) *op++ = (unsigned char)(n << 3 | 1);
+        else if (n < 4096) { *op++ = (unsigned char)((n & 15) << 4 | 4 | 1); *op++ = (unsigned char)(n >> 4); }
+        else { *op++ = (unsigned char)((n & 15) << 4 | 12 | 1); *op++ = (unsigned char)(n >> 4); *op++ = (unsigned char)(n >> 12); }
+        *op++ = p[0];
+        return op;
+    }
+    hs = used > 1 ? zs_huf_write(desc, len, code, &maxbits) : 0;
+    for (i = 0; i < 256; i++) bits += (long)freq[i] * len[i];
+    four = n >= 256;
+    total = hs + (bits + 7) / 8 + (four ? 6 + 4 : 1);
+    if (!hs || total + 4 >= n) {
+        if (n < 32) *op++ = (unsigned char)(n << 3);
+        else if (n < 4096) { *op++ = (unsigned char)((n & 15) << 4 | 4); *op++ = (unsigned char)(n >> 4); }
+        else { *op++ = (unsigned char)((n & 15) << 4 | 12); *op++ = (unsigned char)(n >> 4); *op++ = (unsigned char)(n >> 12); }
+        memcpy(op, p, (unsigned long)n);
+        return op + n;
+    }
+    fmt = !four ? 0 : n < 1024 ? 1 : n < 16384 ? 2 : 3;
+    lh = fmt < 2 ? 3 : fmt + 2;
+    q = op + lh;
+    memcpy(q, desc, (unsigned long)hs);
+    streams = q + hs;
+    if (!four) q = zs_huf_pack(streams, p, n, code, len);
+    else {
+        long seg = (n + 3) / 4;
+        unsigned char *a = streams + 6, *b, *c, *d;
+        b = zs_huf_pack(a, p, seg, code, len);
+        c = zs_huf_pack(b, p + seg, seg, code, len);
+        d = zs_huf_pack(c, p + 2 * seg, seg, code, len);
+        q = zs_huf_pack(d, p + 3 * seg, n - 3 * seg, code, len);
+        streams[0] = (unsigned char)(b - a); streams[1] = (unsigned char)((b - a) >> 8);
+        streams[2] = (unsigned char)(c - b); streams[3] = (unsigned char)((c - b) >> 8);
+        streams[4] = (unsigned char)(d - c); streams[5] = (unsigned char)((d - c) >> 8);
+    }
+    total = q - op - lh;
+    if (fmt < 2) { unsigned long v = 2 | (unsigned long)fmt << 2 | (unsigned long)n << 4 | (unsigned long)total << 14; op[0] = (unsigned char)v; op[1] = (unsigned char)(v >> 8); op[2] = (unsigned char)(v >> 16); }
+    else if (fmt == 2) { unsigned long v = 2 | 2 << 2 | (unsigned long)n << 4 | (unsigned long)total << 18; op[0] = (unsigned char)v; op[1] = (unsigned char)(v >> 8); op[2] = (unsigned char)(v >> 16); op[3] = (unsigned char)(v >> 24); }
+    else { uint64_t v = 2 | 3 << 2 | (uint64_t)n << 4 | (uint64_t)total << 22; for (i = 0; i < 5; i++) op[i] = (unsigned char)(v >> (8 * i)); }
+    return q;
+}
+/* the table of one kind of code for this block: the mode, with its description written at *OP */
+static int zs_seq_mode(const unsigned *count, int n, long nseq, int maxlog, int defmax, const zs_ct *pre, zs_ct *own, const zs_ct **use, unsigned char **op) {
+    short norm[64];
+    int used = 0, top = 0, s, log, min;
+    for (s = 0; s < n; s++) if (count[s]) { used++; top = s; }
+    if (used == 1) {
+        own->log = 0; own->state[0] = 0; own->state[1] = 0; own->dnb[top] = 0; own->dfs[top] = 0;
+        *(*op)++ = (unsigned char)top;
+        *use = own;
+        return 1;
+    }
+    if (nseq < 48 && top <= defmax) { *use = pre; return 0; }
+    min = zs_hb((unsigned long)(used - 1)) + 2;
+    log = zs_hb((unsigned long)nseq) - 1;
+    if (log < min) log = min;
+    if (log < 5) log = 5;
+    if (log > maxlog) log = maxlog;
+    zs_norm(norm, count, top + 1, nseq, log);
+    *op += zs_ncount(*op, norm, top + 1, log);
+    zs_ctable(own, norm, top + 1, log);
+    *use = own;
+    return 2;
+}
+/* literals and sequences of the block as a compressed block at OP; 0 when it grows beyond LIMIT */
+static unsigned char *zs_pack(zs_enc *s, unsigned char *op, unsigned char *limit) {
+    unsigned cl[36], co[32], cm[53];
+    const zs_ct *llt, *oft, *mlt;
+    unsigned char *modes;
+    long n = s->nseq, i;
+    uint64_t acc = 0;
+    int cnt = 0, sl, so, sm, lc, oc, mc;
+    const zs_seq *q = s->seq;
+    op = zs_literals(s, op);
+    if (n < 128) *op++ = (unsigned char)n;
+    else if (n < 0x7F00) { *op++ = (unsigned char)((n >> 8) + 128); *op++ = (unsigned char)n; }
+    else { *op++ = 255; *op++ = (unsigned char)(n - 0x7F00); *op++ = (unsigned char)((n - 0x7F00) >> 8); }
+    if (!n) return op;
+    for (i = 0; i < 36; i++) cl[i] = 0;
+    for (i = 0; i < 32; i++) co[i] = 0;
+    for (i = 0; i < 53; i++) cm[i] = 0;
+#define LLC(v) ((v) < 64 ? zs_llc[v] : zs_hb(v) + 19)
+#define MLC(v) ((v) - 3 < 128 ? zs_mlc[(v) - 3] : zs_hb((v) - 3) + 36)
+    for (i = 0; i < n; i++) { cl[LLC(q[i].ll)]++; cm[MLC(q[i].ml)]++; co[zs_hb(q[i].off)]++; }
+    modes = op++;
+    lc = zs_seq_mode(cl, 36, n, 9, 35, &zs_pre_ll, &s->ll, &llt, &op);
+    oc = zs_seq_mode(co, 32, n, 8, 28, &zs_pre_of, &s->of, &oft, &op);
+    mc = zs_seq_mode(cm, 53, n, 9, 52, &zs_pre_ml, &s->ml, &mlt, &op);
+    *modes = (unsigned char)(lc << 6 | oc << 4 | mc << 2);
+    i = n - 1;
+    lc = LLC(q[i].ll); mc = MLC(q[i].ml); oc = zs_hb(q[i].off);
+    ZF_INIT(mlt, mc, sm) ZF_INIT(oft, oc, so) ZF_INIT(llt, lc, sl)
+    ZB_ADD(q[i].ll - zs_ll_base[lc], zs_ll_bits[lc]) ZB_ADD(q[i].ml - zs_ml_base[mc], zs_ml_bits[mc]) ZB_ADD(q[i].off, oc)
+    for (i = n - 2; i >= 0; i--) {
+        if (op > limit) return 0;
+        lc = LLC(q[i].ll); mc = MLC(q[i].ml); oc = zs_hb(q[i].off);
+        ZF_ENC(oft, oc, so) ZF_ENC(mlt, mc, sm) ZF_ENC(llt, lc, sl)
+        ZB_ADD(q[i].ll - zs_ll_base[lc], zs_ll_bits[lc]) ZB_ADD(q[i].ml - zs_ml_base[mc], zs_ml_bits[mc]) ZB_ADD(q[i].off, oc)
+    }
+    ZB_ADD(sm, mlt->log) ZB_ADD(so, oft->log) ZB_ADD(sl, llt->log)
+    ZB_END()
+#undef LLC
+#undef MLC
+    return op;
+}
+
+/* ---- encoder: the search and the frame ---- */
+
+static void zs_out(zs_enc *s, const unsigned char *p, long n) {
+    if (s->npend + n > s->cpend) {
+        long c = (s->npend + n) * 2 + 4096;
+        unsigned char *q = (unsigned char *)zs_mem(c);
+        if (!q) { s->bad = 1; return; }
+        if (s->npend) memcpy(q, s->pend, (unsigned long)s->npend);
+        s->pend = q; s->cpend = c;
+    }
+    memcpy(s->pend + s->npend, p, (unsigned long)n);
+    s->npend += n;
+}
+static void zs_header(zs_enc *s) {
+    unsigned char h[20];
+    int n = 4, known = s->known >= 0 && s->content, single, fl = 0, ds = 0;
+    uint64_t size = known ? (uint64_t)s->known : 0;
+    h[0] = 0x28; h[1] = 0xB5; h[2] = 0x2F; h[3] = 0xFD;
+    single = known && size <= (uint64_t)1 << s->wlog;
+    if (known) fl = size < 256 ? (single ? 0 : 1) : size < 65536 + 256 ? 1 : size < 0xFFFFFFFFULL ? 2 : 3;
+    if (s->dictid && s->dictflag) ds = s->dictid < 256 ? 1 : s->dictid < 65536 ? 2 : 3;
+    h[n++] = (unsigned char)(fl << 6 | single << 5 | s->checksum << 2 | ds);
+    if (!single) h[n++] = (unsigned char)((s->wlog - 10) << 3);
+    if (ds) { h[n++] = (unsigned char)s->dictid; if (ds > 1) h[n++] = (unsigned char)(s->dictid >> 8); if (ds > 2) { h[n++] = (unsigned char)(s->dictid >> 16); h[n++] = (unsigned char)(s->dictid >> 24); } }
+    if (known) {
+        if (fl == 0 && single) h[n++] = (unsigned char)size;
+        else if (fl == 1) { h[n++] = (unsigned char)(size - 256); h[n++] = (unsigned char)((size - 256) >> 8); }
+        else { int k, bytes = fl == 2 ? 4 : 8; for (k = 0; k < bytes; k++) h[n++] = (unsigned char)(size >> (8 * k)); }
+    }
+    zs_out(s, h, n);
+    s->started = 1;
+}
+#define ZS_REPS(o, ll) { \
+    if (ll) { if (o == r0) code = 1; else if (o == r1) { code = 2; r1 = r0; r0 = o; } else if (o == r2) { code = 3; r2 = r1; r1 = r0; r0 = o; } else { code = o + 3; r2 = r1; r1 = r0; r0 = o; } } \
+    else { if (o == r1) { code = 1; r1 = r0; r0 = o; } else if (o == r2) { code = 2; r2 = r1; r1 = r0; r0 = o; } else { code = o == r0 - 1 ? 3 : o + 3; r2 = r1; r1 = r0; r0 = o; } } }
+/* the next LEN bytes of the window as one block */
+static void zs_enc_block(zs_enc *s, long len, int last) {
+    lz_win *w = &s->w;
+    const unsigned char *b = w->b;
+    long pos = w->at, end = pos + len, anchor = pos, maxdist = w->keep, nseq = 0, nlit = 0, i;
+    unsigned r0 = s->rep[0], r1 = s->rep[1], r2 = s->rep[2], code;
+    unsigned char head[3], *op;
+    unsigned v;
+    int lazy = s->lazy, fast = w->depth == 1;
+    if (!s->started) zs_header(s);
+    if (len && s->cseq < len / 3 + 2) {
+        s->cseq = s->bsize / 3 + 2;
+        s->seq = (zs_seq *)zs_mem(s->cseq * (long)sizeof(zs_seq));
+        s->lit = (unsigned char *)zs_mem(s->bsize + 32);
+        s->tmp = (unsigned char *)zs_mem(s->bsize + 2048);
+        if (!s->seq || !s->lit || !s->tmp) { s->cseq = 0; s->bad = 1; return; }
+    }
+    for (i = 1; i < len && b[pos + i] == b[pos]; i++) {}
+    if (len > 1 && i == len) {    /* one byte, many times */
+        v = (unsigned)last | 1 << 1 | (unsigned)len << 3;
+        head[0] = (unsigned char)v; head[1] = (unsigned char)(v >> 8); head[2] = (unsigned char)(v >> 16);
+        zs_out(s, head, 3);
+        zs_out(s, b + pos, 1);
+        w->at = end;
+        return;
+    }
+    while (pos + 4 <= end) {
+        const unsigned char *p = b + pos;
+        long max = end - pos, ml = 0, d = 0, m2, d2 = 0;
+        unsigned long rp = pos > anchor ? r0 : r1;
+        if ((long)rp <= pos && LZ_R4(p) == LZ_R4(p - rp)) { ml = 4 + lz_same(p + 4, p - rp + 4, max - 4); d = (long)rp; }
+        if (fast && w->hashed < pos) w->hashed = pos;
+        if (ml < s->nice) { m2 = lz_find(w, pos, max, maxdist, ml ? ml + 1 : 3, &d2); if (m2 > ml + (ml ? 1 : 0) && d2) { ml = m2; d = d2; } }
+        if (ml < 4) { pos += 1 + (fast ? (pos - anchor) >> s->step : (pos - anchor) >> 9); continue; }
+        while (lazy && ml < s->nice && pos + 1 + 4 <= end) {    /* a longer copy one byte on wins */
+            long m3 = 0, d3 = 0, k;
+            const unsigned char *p1 = b + pos + 1;
+            if ((long)r0 <= pos + 1 && LZ_R4(p1) == LZ_R4(p1 - r0)) { m3 = 4 + lz_same(p1 + 4, p1 - r0 + 4, max - 5); d3 = (long)r0; }
+            k = lz_find(w, pos + 1, max - 1, maxdist, m3 > ml ? m3 : ml, &d2);
+            if (k > (m3 > ml ? m3 : ml)) { m3 = k; d3 = d2; }
+            if (m3 <= ml + (d3 != (long)r0 && d == (long)rp)) break;
+            pos++; max--; ml = m3; d = d3;
+            if (lazy < 2) break;
+        }
+        while (pos > anchor && pos - d > 0 && b[pos - 1] == b[pos - d - 1]) { pos--; ml++; }    /* and it may start earlier */
+        s->seq[nseq].ll = (unsigned)(pos - anchor);
+        s->seq[nseq].ml = (unsigned)ml;
+        memcpy(s->lit + nlit, b + anchor, (unsigned long)(pos - anchor));
+        nlit += pos - anchor;
+        { unsigned o = (unsigned)d; if (pos > anchor) ZS_REPS(o, 1) else ZS_REPS(o, 0) }
+        s->seq[nseq++].off = code;
+        pos += ml;
+        anchor = pos;
+        if (fast) { if (w->hashed < pos - 2) w->hashed = pos - 2; } else if (ml > 64 && w->hashed < pos - 32) w->hashed = pos - 32;
+    }
+    memcpy(s->lit + nlit, b + anchor, (unsigned long)(end - anchor));
+    s->nlit = nlit + (end - anchor);
+    s->nseq = nseq;
+    op = len ? zs_pack(s, s->tmp, s->tmp + len) : 0;
+    if (op && op - s->tmp < len) {
+        long n = op - s->tmp;
+        v = (unsigned)last | 2 << 1 | (unsigned)n << 3;
+        head[0] = (unsigned char)v; head[1] = (unsigned char)(v >> 8); head[2] = (unsigned char)(v >> 16);
+        zs_out(s, head, 3);
+        zs_out(s, s->tmp, n);
+        s->rep[0] = r0; s->rep[1] = r1; s->rep[2] = r2;
+    } else {
+        v = (unsigned)last | (unsigned)len << 3;
+        head[0] = (unsigned char)v; head[1] = (unsigned char)(v >> 8); head[2] = (unsigned char)(v >> 16);
+        zs_out(s, head, 3);
+        if (len) zs_out(s, b + w->at, len);
+    }
+    w->at = end;
+}
+static void zs_enc_setup(zs_enc *s) {
+    int l = s->level < 0 ? 0 : s->level > 22 ? 22 : s->level, wl = s->wparam ? s->wparam : zs_levels[l][0];
+    if (wl > 24) wl = 24;
+    s->wlog = wl;
+    s->lazy = zs_levels[l][3];
+    s->nice = zs_levels[l][4];
+    s->step = s->level < 0 ? (s->level < -5 ? 2 : 4) : 6;
+    s->bsize = (1L << wl) < ZS_BLOCK ? 1L << wl : ZS_BLOCK;
+    lz_open(&s->w, 1L << wl, s->bsize, zs_levels[l][1], zs_levels[l][2]);
+    if (s->ndbuf && !lz_prefix(&s->w, s->dbuf, s->ndbuf)) s->bad = 1;
+}
+static void zs_enc_begin(zs_enc *s) {
+    s->started = 0; s->frame = 0; s->taken = 0; s->known = s->pledged;
+    s->rep[0] = s->drep[0]; s->rep[1] = s->drep[1]; s->rep[2] = s->drep[2];
+    zs_xxh_init(&s->sum);
+}
+/* the window as at the start of a frame */
+static void zs_rewind(zs_enc *s) { if (s->ndbuf) s->w.keep = 0; else if (s->w.keep) lz_reset(&s->w); }
+static zs_enc *zs_enc_new(void) {
+    zs_enc *s = (zs_enc *)jx_alloc(sizeof *s);
+    zs_enc_init();
+    s->tag = ZS_TAG_E;
+    s->level = 3; s->content = 1; s->dictflag = 1; s->pledged = -1;
+    s->drep[0] = 1; s->drep[1] = 4; s->drep[2] = 8;
+    zs_enc_begin(s);
+    return s;
+}
+static void zs_drain(zs_enc *s, unsigned char *out, long cap, long *made) {
+    long k = s->npend - s->pendat;
+    if (k > cap - *made) k = cap - *made;
+    if (k > 0) { memcpy(out + *made, s->pend + s->pendat, (unsigned long)k); *made += k; s->pendat += k; }
+    if (s->pendat == s->npend) s->pendat = s->npend = 0;
+}
+/* DIR: 0 more comes, 1 all so far goes out, 2 the frame ends. 1 when that is done and handed out, 0 when not yet, else minus the error */
+static int zs_encode(zs_enc *s, const unsigned char *in, long n, long *used, unsigned char *out, long cap, long *made, int dir) {
+    lz_win *w = &s->w;
+    long at = 0, k, wait;
+    *made = 0;
+    *used = 0;
+    if (s->bad) return -ZE_MEM;
+    zs_drain(s, out, cap, made);
+    if (s->npend) return 0;
+    if (s->frame == 2) { if (!n) return 1; zs_enc_begin(s); zs_rewind(s); }
+    if (!w->keep) zs_enc_setup(s);
+    if (!s->started && dir == 2 && s->known < 0) s->known = s->taken + (double)n;
+    if (s->pledged >= 0 && s->taken + (double)n > s->pledged) return -ZE_SRCSIZE;
+    for (;;) {
+        k = n - at ? lz_put(w, in + at, n - at) : 0;
+        if (k) { if (s->checksum) zs_xxh_add(&s->sum, in + at, k); at += k; s->taken += (double)k; }
+        wait = w->end - w->at;
+        while (wait >= s->bsize && (wait > s->bsize || at < n || dir != 2)) { zs_enc_block(s, s->bsize, 0); wait -= s->bsize; }
+        if (s->bad || w->bad) { s->bad = 1; return -ZE_MEM; }
+        if (at == n) break;
+        if (s->npend > cap + (1L << 20)) break;    /* enough waits to be handed out */
+        if (!k && wait < s->bsize) { s->bad = 1; return -ZE_MEM; }
+    }
+    *used = at;
+    if (at == n && dir) {
+        wait = w->end - w->at;
+        if (dir == 2) {
+            if (s->pledged >= 0 && s->taken != s->pledged) return -ZE_SRCSIZE;
+            zs_enc_block(s, wait, 1);
+            if (s->checksum) { unsigned c = (unsigned)zs_xxh_end(&s->sum); unsigned char t[4]; t[0] = (unsigned char)c; t[1] = (unsigned char)(c >> 8); t[2] = (unsigned char)(c >> 16); t[3] = (unsigned char)(c >> 24); zs_out(s, t, 4); }
+            s->frame = 2;
+        } else if (wait) zs_enc_block(s, wait, 0);
+        else if (!s->started) zs_header(s);
+        if (s->bad) return -ZE_MEM;
+    }
+    if (s->started && s->frame != 2) s->frame = 1;
+    zs_drain(s, out, cap, made);
+    return at == n && dir && !s->npend;
+}
+static int zs_enc_dict(zs_enc *s, const unsigned char *d, long n) {
+    s->dictid = 0;
+    if (!n) return 0;
+    if (n >= 8 && R4(d) == ZS_DICT_MAGIC) {    /* of the format, the tables only say where the content starts */
+        zs_dec *t = zs_dec_new();
+        int e = zs_dec_dict(t, d, n), i;
+        if (e) return e;
+        for (i = 0; i < 3; i++) s->drep[i] = s->rep[i] = t->dent.rep[i];
+        s->dictid = R4(d + 4);
+        d += t->formatted; n -= t->formatted;
+    }
+    s->dbuf = (unsigned char *)zs_mem(n + 8);
+    if (!s->dbuf) return ZE_MEM;
+    memcpy(s->dbuf, d, (unsigned long)n);
+    s->ndbuf = n;
+    s->w.keep = 0;
+    return 0;
+}
+
 /* ---- for JavaScript ---- */
 
 static void *zs_of(jv v, int tag) { int *p = JX_ISOBJ(v) ? (int *)JX_O(v)->aux : 0; return p && *p == tag ? p : 0; }
 static jv zn_handle(void *s) { jx_obj *o = jx_new(JC_OBJECT, jx_p_object); o->aux = s; return OBJ(o); }
 /* (encoder): a handle */
-static jv zn_open(jv self, int argc, jv *argv, jv newt) { return zn_handle(zs_dec_new()); }
-static jv zn_reset(jv self, int argc, jv *argv, jv newt) { zs_dec *d = (zs_dec *)zs_of(A(0), ZS_TAG_D); if (d) zs_dec_reset(d); return JX_UNDEF; }
+static jv zn_open(jv self, int argc, jv *argv, jv newt) { return zn_handle(A(0) == JX_TRUE ? (void *)zs_enc_new() : (void *)zs_dec_new()); }
+/* (handle): 0, or 60 when a frame is half written */
+static jv zn_reset(jv self, int argc, jv *argv, jv newt) {
+    zs_dec *d = (zs_dec *)zs_of(A(0), ZS_TAG_D);
+    zs_enc *e = (zs_enc *)zs_of(A(0), ZS_TAG_E);
+    if (d) zs_dec_reset(d);
+    if (e) {
+        if (e->frame == 1 || e->npend) return jx_num(ZE_STAGE);
+        e->npend = e->pendat = 0;
+        zs_enc_begin(e);
+        zs_rewind(e);
+    }
+    return jx_num(0);
+}
 /* (handle, bytes): 0 or the error */
 static jv zn_dict(jv self, int argc, jv *argv, jv newt) {
     zs_dec *d = (zs_dec *)zs_of(A(0), ZS_TAG_D);
+    zs_enc *e = (zs_enc *)zs_of(A(0), ZS_TAG_E);
     long n;
     unsigned char *p = jb_bytes(A(1), &n);
-    return jx_num(d ? zs_dec_dict(d, p, n) : ZE_GENERIC);
+    return jx_num(d ? zs_dec_dict(d, p, n) : e ? zs_enc_dict(e, p, n) : ZE_GENERIC);
+}
+/* (handle, bytes or -1): the length that the frame will have */
+static jv zn_pledge(jv self, int argc, jv *argv, jv newt) {
+    zs_enc *e = (zs_enc *)zs_of(A(0), ZS_TAG_E);
+    if (!e || e->started) return jx_num(ZE_STAGE);
+    e->pledged = e->known = jx_dbl(A(1));
+    return jx_num(0);
 }
 /* (handle, key, value): 0 or the error */
 static jv zn_param(jv self, int argc, jv *argv, jv newt) {
+    static const int bound[12][3] = { { 101, 10, 31 }, { 102, 6, 30 }, { 103, 6, 30 }, { 104, 1, 30 }, { 105, 3, 7 }, { 106, 0, 131072 }, { 107, 1, 9 }, { 160, 0, 2 }, { 161, 6, 30 }, { 162, 4, 4096 }, { 163, 1, 8 }, { 164, 0, 25 } };
     zs_dec *d = (zs_dec *)zs_of(A(0), ZS_TAG_D);
+    zs_enc *e = (zs_enc *)zs_of(A(0), ZS_TAG_E);
     long key = LONG(1), v = (long)(int)(unsigned)jx_dbl(A(2));
+    int i;
     if (d) {
         if (key != 100) return jx_num(ZE_PARAM);
-        if (v == 0) v = 27;
-        if (v < 10 || v > 31) return jx_num(ZE_BOUND);
-        d->wlogmax = (int)v;
+        if (v && (v < 10 || v > 31)) return jx_num(ZE_BOUND);
+        d->wlogmax = v ? (int)v : 27;
         return jx_num(0);
     }
-    return jx_num(ZE_GENERIC);
+    if (!e) return jx_num(ZE_GENERIC);
+    if (e->started || e->taken > 0) return jx_num(ZE_STAGE);
+    e->w.keep = 0;    /* set up again with the new values */
+    if (key == 100) { e->level = !v ? 3 : v > 22 ? 22 : v < -131072 ? -131072 : (int)v; return jx_num(0); }
+    if (key == 200) { e->content = v != 0; return jx_num(0); }
+    if (key == 201) { e->checksum = v != 0; return jx_num(0); }
+    if (key == 202) { e->dictflag = v != 0; return jx_num(0); }
+    if (key >= 400 && key <= 402) return jx_num(0);
+    for (i = 0; i < 12; i++) if (bound[i][0] == key) {
+        if (v && (v < bound[i][1] || v > bound[i][2])) return jx_num(ZE_BOUND);
+        if (key == 101) e->wparam = (int)v;
+        return jx_num(0);
+    }
+    return jx_num(ZE_PARAM);
 }
 /* (handle, flush, in, from, length, out, from, length, Float64Array): 0 or the error; room left and input left go to the array */
 static jv zn_step(jv self, int argc, jv *argv, jv newt) {
     zs_dec *d = (zs_dec *)zs_of(A(0), ZS_TAG_D);
+    zs_enc *e = (zs_enc *)zs_of(A(0), ZS_TAG_E);
     long ni = 0, no = 0, nr = 0, in = LONG(3), len = LONG(4), at = LONG(6), cap = LONG(7), used, made;
     unsigned char *pi = jb_bytes(A(2), &ni), *po = jb_bytes(A(5), &no);
     double *r = (double *)jb_bytes(A(8), &nr);
     int rc = 0, flush = (int)LONG(1);
     if (!r || nr < 16 || in < 0 || len < 0 || in + len > ni || at < 0 || cap < 0 || at + cap > no) return jx_num(ZE_GENERIC);
     r[0] = (double)cap; r[1] = (double)len;
+    if (e) {
+        rc = zs_encode(e, pi + in, len, &used, po + at, cap, &made, flush);
+        r[0] = (double)(cap - made); r[1] = (double)(len - used);
+        return jx_num(rc < 0 ? -rc : 0);
+    }
     if (d) {
         for (;;) {
             rc = zs_decode(d, pi + in, len, &used, po + at, cap, &made);
@@ -687,5 +1193,5 @@ static void zn_add(jx_obj *n, const char *name, jx_native f) { jx_def(n, jx_name
 void zs_natives(jx_obj *n) {
     jx_obj *s = jx_new(JC_OBJECT, jx_p_object);
     jx_def(n, jx_name("zstd"), OBJ(s), JP_ALL);
-    zn_add(s, "open", zn_open); zn_add(s, "reset", zn_reset); zn_add(s, "dict", zn_dict); zn_add(s, "param", zn_param); zn_add(s, "step", zn_step);
+    zn_add(s, "open", zn_open); zn_add(s, "reset", zn_reset); zn_add(s, "dict", zn_dict); zn_add(s, "param", zn_param); zn_add(s, "step", zn_step); zn_add(s, "pledge", zn_pledge);
 }
