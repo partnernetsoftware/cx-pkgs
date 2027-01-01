@@ -1,6 +1,7 @@
 // The built-in modules, the globals that are made when they are first used, and the part of the loop that waits for more
 // than timers. N.builtin(name): the exports, or undefined.
 const made = new Map(), makers = {};
+N.named = (n, f) => { N.define(f, "name", { value: n, configurable: true }); return f; };
 N.version = "1.5.0";
 N.revision = "9749a871ac9f4fec0bc51eea60116890314e5e37";
 const bare = name => name.startsWith("node:") ? name.slice(5) : name;
@@ -8,12 +9,13 @@ N.builtin = name => {
   const k = bare(name);
   if (made.has(k)) return made.get(k);
   const f = makers[k];
-  if (!f || name.startsWith("node:") && k.startsWith("bun")) return undefined;
+  if (!f || only.has(name) || name.startsWith("node:") && k.startsWith("bun")) return undefined;
   const m = f();
   made.set(k, m);
   return m;
 };
-N.isBuiltin = name => Object.hasOwn(makers, bare(name));
+const only = new Set(["test"]);    // found with `node:` alone
+N.isBuiltin = name => Object.hasOwn(makers, bare(name)) && !only.has(name);
 N.builtinNames = () => Object.keys(makers);
 let printer;
 N.inspect = (v, o, old) => (printer ??= N.load("inspect")(N, G))(v, o, old);
@@ -21,12 +23,26 @@ const late = (names, part) => { let all; for (const k of names) Object.definePro
 late(["ArrayBuffer", "SharedArrayBuffer", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView", "Atomics", "TextEncoder", "TextDecoder", "atob", "btoa"], () => N.load("bytes")(N, G));
 late(["Buffer"], () => N.builtin("buffer"));
 late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorEvent", "CloseEvent", "EventTarget", "AbortSignal", "AbortController", "structuredClone"], () => N.load("web")(N, G));
+late(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController", "ReadableByteStreamController", "ReadableStreamBYOBRequest", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream"], () => N.load("streams")(N, G));
+late(["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming", "PerformanceServerTiming", "PerformanceTiming", "PerformanceObserver", "PerformanceObserverEntryList"], () => N.load("perf")(N, G));
+late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G));
+let cryptoAll;
+N.cryptoPart = () => cryptoAll ??= N.load("crypto")(N, G);
+late(["crypto", "Crypto", "SubtleCrypto", "CryptoKey"], () => N.cryptoPart());
 late(["URL", "URLSearchParams"], () => N.builtin("url"));
 const bun = () => N.load("bun")(N, G);
 let bunAll;
 late(["Bun", "Blob", "File"], () => bunAll ??= bun());
 for (const [k, f] of Object.entries(N.load("node")(N, G))) makers[k] = f;
 makers["bun:test"] = () => N.load("test")(N, G);
+const library = () => N.load("intr")(N, G);
+let numbers;
+N.consts = () => numbers ??= N.load("consts")(N, G);
+N.library = library;
+N.up = name => { library(); return N.up(name); };
+N.codeError = (...a) => { library(); return N.codeError(...a); };
+let nodePrinter;
+N.nodeInspect = (v, o) => (nodePrinter ??= N.up("internal/util/inspect").inspect)(v, o);
 const equality = () => N.load("equal")(N, G);
 N.equals = (...a) => { equality(); return N.equals(...a); };
 N.matchObject = (...a) => { equality(); return N.matchObject(...a); };
@@ -37,7 +53,8 @@ N.watch = w => { watchers.add(w); };
 N.tick = () => {
   let live = false;
   for (const w of watchers) if (w.over()) watchers.delete(w); else if (w.ref) live = true;
-  const wait = timer(live);
+  let wait = timer(live);
+  if (N.signals) { N.signals(); if (!live && wait > 10) wait = 10; }
   if (!live) return wait;
   const fds = [];
   for (const w of watchers) fds.push(...w.fds());
@@ -49,7 +66,7 @@ N.tick = () => {
 // an error nobody caught: true when the program takes it
 N.uncaught = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
 N.ticks = [];
-N.drain = () => { while (N.ticks.length) N.ticks.shift()(); };
+N.drain = () => { while (N.ticks.length) { const t = N.ticks.shift(); N.context(t.ctx); try { t.f(...t.a); } catch (e) { if (!N.uncaught(e)) throw e; } } N.context(undefined); };
 N.shown = new Set();    // classes of the library whose methods are printed, as Bun does with those of the web
 N.rejected = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
 // the program has come to its end: the exit code

@@ -6,6 +6,16 @@ const nameOf = o => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const d
 const className = o => { const t = o[Symbol.toStringTag], n = nameOf(o); return n === "Object" && typeof t === "string" && t ? t : n; };
 const objectName = o => { const n = className(o); return n !== "Object" ? n : Object.getPrototypeOf(o) === null ? "[Object: null prototype]" : ""; };
 const errorHead = e => { const n = String(e.name ?? "Error"), m = String(e.message ?? ""); return n === "Error" ? "error: " + m : n + ": " + m; };
+// the lines of the program around the place an error is from, with the place marked
+const frame = N.frame = e => {
+  const m = typeof e.stack === "string" ? /\n    at (?:[^\n]*\()?(\/[^\n]*?|[A-Za-z]:[^\n]*?):(\d+):(\d+)\)?(?:\n|$)/.exec(e.stack) : null, t = m ? N.readText(m[1]) : undefined;
+  if (t === undefined) return "";
+  const l = t.split("\n"), n = +m[2], c = +m[3], from = Math.max(1, n - 5), width = String(n).length;
+  if (n > l.length) return "";
+  let o = "";
+  for (let i = from; i <= n; i++) o += String(i).padStart(width) + " | " + l[i - 1] + "\n";
+  return o + " ".repeat(width + 3 + c - 1) + "^\n";
+};
 const builtinProtos = new Set([Object.prototype, Array.prototype, Function.prototype, Error.prototype]);
 function inspect(v, opt, old) {
   if (typeof opt === "boolean") opt = { depth: old };
@@ -145,10 +155,10 @@ function inspect(v, opt, old) {
     if (c === 1) props(v, n);
     ind--;
     depth--;
-    if (!single && (nice || good())) { est = ind * 2; w("\n"); tab(); w("]"); est = ind * 2 + 1; } else say(" ]");
+    if (!single && (nice)) { est = ind * 2; w("\n"); tab(); w("]"); est = ind * 2 + 1; } else say(" ]");
   };
   const error = e => {
-    w(errorHead(e));
+    w(frame(e) + errorHead(e));
     const pad = "  ".repeat(ind);
     const ks = Object.keys(e).filter(k => k !== "stack" && k !== "message" && k !== "name");
     ks.forEach((k, i) => { w("\n" + pad + " " + k + ": "); go(e[k]); w(i === ks.length - 1 ? "\n" : ","); });
