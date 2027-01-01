@@ -34,7 +34,9 @@ const err = T.err = s => { N.write(2, pretty(s)); };
 const raw = T.raw = s => { N.write(2, s); };
 T.flushOut = () => { const c = G.console; if (c && c.flush_) c.flush_(); };
 T.showError = e => { let s; try { s = N.inspect(e, { raw: true, colors: T.colors }); } catch (x) { try { s = "error: " + String(x); } catch { s = "error: an error that throws when it is printed"; } } return (N.cls(e) === 3 || /^\s*(\d+ \| |error: |\w*Error: )/.test(s) || s.startsWith("\x1b") ? "" : "error: ") + s + "\n"; };
-const printError = T.printError = e => { T.flushOut(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e)); };
+// before a line about a test: the row of dots ends, and the heading of the file comes if it waited for something to say
+T.beforePrint = () => { T.flushOut(); if (T.lastDot) { raw("\n"); T.lastDot = false; } if (T.heading) { const h = T.heading; T.heading = null; raw(h); } };
+const printError = T.printError = e => { T.beforePrint(); if (T.junit && T.cur) (T.cur.failures ??= []).push(e); raw(T.showError(e)); };
 const elapsed = ms => ms > 0.01 ? (T.colors ? " \x1b[0m\x1b[2m[" + (ms > 1000 ? "\x1b[0m\x1b[33m" : "") + ms.toFixed(2) + "ms" + "\x1b[0m\x1b[2m]\x1b[0m" : " [" + ms.toFixed(2) + "ms]") : "";
 T.elapsed = elapsed;
 
@@ -378,15 +380,26 @@ const report = (s, ms) => {
   else if (r === "fail-hook-timeout") line += pretty("  <d>^<r> <red>a beforeEach/afterEach hook timed out for this test.<r>\n");
   else if (r === "fail-timeout-done") line += pretty("  <d>^<r> <red>this test timed out after " + t + "ms, before its done callback was called.<r> <d>If a done callback was not intended, remove the last parameter from the test callback function<r>\n");
   else if (r === "fail-hook-timeout-done") line += pretty("  <d>^<r> <red>a beforeEach/afterEach hook timed out before its done callback was called.<r> <d>If a done callback was not intended, remove the last parameter from the hook callback function<r>\n");
-  T.flushOut();
-  if (T.lastDot) { raw("\n"); T.lastDot = false; }
+  T.beforePrint();
   raw(line);
   if (basic !== "pass") T.repeat[basic].push(line);
   if (basic === "fail" && o.bail && sum.fail >= o.bail) { T.bailed(); }
 };
-const printRaw = s => { T.flushOut(); if (T.lastDot) { raw("\n"); T.lastDot = false; } raw(s); };
+const printRaw = s => { T.beforePrint(); raw(s); };
 T.bailed = () => { T.flushOut(); if (T.lastDot) { raw("\n"); T.lastDot = false; } T.ran?.(); err("\nBailed out after " + T.opt.bail + " failure" + (T.opt.bail === 1 ? "" : "s") + "<r>\n"); if (T.junit) T.junit.write(); for (const f of T.atRunEnd) try { f(); } catch {} N.exit(1); };
 
+// The processes a test has started and not seen end are ended when the test runs out of time. Not in a
+// concurrent group: there nobody knows whose they are.
+const dangling = new Set();
+N.spawned = p => { const s = T.cur; if (!s || !s.single || !F || F.phase !== "execution") return; dangling.add(p); p.exited.then(() => dangling.delete(p), () => dangling.delete(p)); };
+N.spawnLimit = t => { const s = T.cur; if (!s || !s.single || !s.deadline || !F || F.phase !== "execution") return t; const left = Math.max(1, Math.ceil(s.deadline - N.mono())); if (t > 0 && t <= left) return t; s.cut = true; return left; };
+const killDangling = s => {
+  let n = s.cut ? 1 : 0;
+  s.cut = false;
+  for (const p of dangling) { try { if (p.exitCode === null && p.signalCode === null) { p.kill(9); n++; } } catch {} }
+  dangling.clear();
+  if (n > 0) { T.beforePrint(); err("<d>killed " + n + " dangling process" + (n !== 1 ? "es" : "") + "<r>\n"); }
+};
 const resolved = Promise.resolve();
 // one callback of a sequence: "ok", "fail" or "timeout"
 const runEntry = (s, e, single) => new Promise(resolve => {
@@ -394,6 +407,8 @@ const runEntry = (s, e, single) => new Promise(resolve => {
   const end = (how, x) => {
     if (over) return;
     over = true;
+    // a callback that held the thread past its time has run out of time all the same
+    if (how === "ok" && s.deadline && N.mono() > s.deadline) { how = "timeout"; if (single) killDangling(s); }
     if (timer !== undefined) T.real.clearTimeout(timer);
     if (single) N.within();
     s.fail = null;
@@ -404,7 +419,8 @@ const runEntry = (s, e, single) => new Promise(resolve => {
   s.fail = x => end("fail", x);
   s.now = e;
   const ms = e.timeout;
-  if (ms > 0 && ms < 2 ** 31) timer = T.real.setTimeout(() => end("timeout"), ms);
+  s.deadline = ms > 0 && ms < 2 ** 31 ? N.mono() + ms : 0;
+  if (s.deadline) timer = T.real.setTimeout(() => { if (single) killDangling(s); end("timeout"); }, ms);
   // what process.nextTick() holds runs before the callback counts as over
   // and so does the rest of the function that called done()
   const finish2 = () => { if (N.ticks.length && !over) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
@@ -459,6 +475,7 @@ const runSeq = async (g, s, single) => {
     s.attempt++;
     s.result = "pending"; s.expects = 0; s.assertions = null; s.deferred = []; s.extra = []; s.pending = 0; s.ctx = undefined; s.failures = undefined; s.threw = false;
     s.start = N.mono();
+    if (single) dangling.clear();
     if (e) for (const f of T.atTestStart) f(s);
     const chain = s.chain = s.base.slice();    // hooks that a test adds belong to this attempt
     let i = 0;
@@ -523,8 +540,7 @@ const runGroups = async groups => {
 
 // an error that nobody caught: it fails the test that runs, else it is told between the tests
 T.unhandled = (e, inDescribe) => {
-  T.flushOut();
-  if (T.lastDot) { raw("\n"); T.lastDot = false; }
+  T.beforePrint();
   err("\n<r><d>#<r> <red><b>Unhandled error<r><d> between tests<r>\n<d>-------------------------------<r>\n");
   raw(T.showError(e));
   err("<r><d>-------------------------------<r>\n\n");
@@ -572,7 +588,7 @@ T.mock = mock;
 for (const k of mockNames) Object.defineProperty(mock, k, { get() { return T.part("mocks").mock[k]; }, configurable: true, enumerable: false });
 const spyOn = function spyOn(o, k, a) { return T.part("mocks").spyOn.apply(this, arguments); };
 const viNames = ["fn", "spyOn", "mock", "unmock", "doMock", "doUnmock", "module", "restoreAllMocks", "clearAllMocks", "resetAllMocks", "resetModules", "isMockFunction", "mocked", "requireActual", "importActual", "importMock", "hoisted", "stubEnv", "unstubAllEnvs", "stubGlobal", "unstubAllGlobals", "waitFor", "waitUntil", "setConfig", "resetConfig", "dynamicImportSettled", "mockObject", "dontMock", "requireMock",
-  "useFakeTimers", "useRealTimers", "isFakeTimers", "setSystemTime", "getRealSystemTime", "getMockedSystemTime", "advanceTimersByTime", "advanceTimersByTimeAsync", "advanceTimersToNextTimer", "advanceTimersToNextTimerAsync", "advanceTimersToNextFrame", "runAllTimers", "runAllTimersAsync", "runOnlyPendingTimers", "runOnlyPendingTimersAsync", "runAllTicks", "clearAllTimers", "getTimerCount", "now", "setTimerTickMode"];
+  "useFakeTimers", "useRealTimers", "isFakeTimers", "setSystemTime", "getRealSystemTime", "getMockedSystemTime", "advanceTimersByTime", "advanceTimersByTimeAsync", "advanceTimersToNextTimer", "advanceTimersToNextTimerAsync", "advanceTimersToNextFrame", "runAllTimers", "runAllTimersAsync", "runOnlyPendingTimers", "runOnlyPendingTimersAsync", "runAllTicks", "runAllImmediates", "clearAllTimers", "getTimerCount", "now", "setTimerTickMode"];
 const jest = lazy({}, [...viNames, "setTimeout", "retryTimes", "getSeed", "isEnvironmentTornDown", "setMock", "createMockFromModule", "replaceProperty", "restoreMocks"], "mocks", "jest");
 const vi = lazy({}, [...viNames, "setConfig"], "mocks", "vi");
 const exports = {
@@ -580,6 +596,7 @@ const exports = {
   beforeAll: hookOf("beforeAll"), afterAll: hookOf("afterAll"), beforeEach: hookOf("beforeEach"), afterEach: hookOf("afterEach"),
   onTestFinished: deferOf("onTestFinished", 2), onTestFailed: deferOf("onTestFailed", 3),
   setDefaultTimeout(ms) { T.opt.timeout = ms; },
+  setSystemTime: function setSystemTime(v) { return T.part("faketimers").setSystemTime(v); },
   xit: test.skip, xtest: test.skip, xdescribe: describe.skip,
   expectTypeOf: function expectTypeOf(v) { return T.part("expect").expectTypeOf.apply(this, arguments); },
   assertType: function assertType() {},

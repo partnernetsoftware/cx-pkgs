@@ -17,7 +17,8 @@ class Blob {
 }
 N.hide(Blob.prototype);
 N.define(Blob.prototype, Symbol.toStringTag, { value: "Blob", configurable: true });
-class File extends Blob { #n; #m; constructor(parts, name, o) { if (arguments.length < 2) throw new TE("Not enough arguments"); super(parts, o); this.#n = String(name); this.#m = o?.lastModified ?? Date.now(); } get name() { return this.#n; } get lastModified() { return this.#m; } get webkitRelativePath() { return ""; } }
+class File extends Blob { #n; #m; constructor(parts, name, o) { if (arguments.length < 2) throw new TE("Not enough arguments"); super(parts, o); this.#n = String(name); this.#m = o?.lastModified ?? Date.now(); } get name() { return this.#n; } get lastModified() { return this.#m; } get webkitRelativePath() { return ""; }
+  [Symbol.for("nodejs.util.inspect.custom")]() { const n = this.size; return "File (" + (n < 1000 ? n + " bytes" : (n / 1000).toFixed(2) + " KB") + ") {\n  name: " + JSON.stringify(this.#n) + "," + (this.type ? "\n  type: " + JSON.stringify(this.type) + "," : "") + "\n  lastModified: " + this.#m + "\n}"; } }
 N.hide(File.prototype);
 N.define(File.prototype, Symbol.toStringTag, { value: "File", configurable: true });
 const MIME = { txt: "text/plain;charset=utf-8", html: "text/html;charset=utf-8", css: "text/css;charset=utf-8", js: "text/javascript;charset=utf-8", mjs: "text/javascript;charset=utf-8", ts: "text/javascript;charset=utf-8", tsx: "text/javascript;charset=utf-8", jsx: "text/javascript;charset=utf-8", json: "application/json;charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml", webp: "image/webp", ico: "image/x-icon", wasm: "application/wasm", pdf: "application/pdf", zip: "application/zip", gz: "application/gzip", xml: "text/xml", md: "text/markdown", csv: "text/csv", mp4: "video/mp4", mp3: "audio/mpeg", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", toml: "application/toml", yaml: "text/yaml", yml: "text/yaml" };
@@ -61,7 +62,7 @@ const prepare = (a, o, sync) => {
 };
 const spawnSync = (a, o) => {
   const { c, input, close, o: q } = prepare(a, o, true);
-  try { const r = child().runSync({ ...c, input, timeout: q.timeout, killSignal: N.sigNo(q.killSignal), maxBuffer: q.maxBuffer }); const v = { exitCode: r.code, signalCode: r.signal ?? undefined, stdout: r.out ?? undefined, stderr: r.err ?? undefined, pid: r.pid, success: r.code === 0, resourceUsage: undefined }; if (r.timedOut) v.exitedDueToTimeout = true; if (r.over) v.exitedDueToMaxBuffer = true; return v; } finally { for (const f of close) fs().closeSync(f); }
+  try { const r = child().runSync({ ...c, input, timeout: N.spawnLimit ? N.spawnLimit(q.timeout) : q.timeout, killSignal: N.sigNo(q.killSignal), maxBuffer: q.maxBuffer }); const v = { exitCode: r.code, signalCode: r.signal ?? undefined, stdout: r.out ?? undefined, stderr: r.err ?? undefined, pid: r.pid, success: r.code === 0, resourceUsage: undefined }; if (r.timedOut) v.exitedDueToTimeout = true; if (r.over) v.exitedDueToMaxBuffer = true; return v; } finally { for (const f of close) fs().closeSync(f); }
 };
 // what a child writes: the methods programs call on a stream that is read whole, and `for await`
 class Piped {
@@ -94,6 +95,7 @@ const spawn = (a, o) => {
   N.define(p, "w_", { value: C.follow(r, (k, b) => (k === 1 ? p.stdout : p.stderr).push_(b), (code, sig) => { clearTimeout(t); p.exitCode = code; p.signalCode = sig; q.onExit?.(p, code, sig, undefined); end.resolve(code ?? 128 + N.sigNo(sig)); }) });
   const t = q.timeout > 0 ? setTimeout(() => p.kill(q.killSignal), q.timeout) : undefined;
   if (q.signal) { if (q.signal.aborted) p.kill(q.killSignal); else q.signal.addEventListener("abort", () => p.kill(q.killSignal), { once: true }); }
+  if (N.spawned) N.spawned(p);    // bun test ends what a test that ran out of time has left running
   return p;
 };
 

@@ -43,14 +43,49 @@ const bunfig = (o, cwd) => {
   const t = j.test;
   if (t === null || typeof t !== "object") return;
   const dir = P.dirname(file);
-  if (t.preload !== undefined) o.preload.unshift(...[].concat(t.preload).map(p => typeof p === "string" && p[0] === "." ? P.resolve(dir, p) : p));
-  if (typeof t.root === "string") o.root = t.root;
-  for (const [k, to] of [["timeout", "timeout"], ["rerunEach", "rerun"], ["retry", "retry"], ["bail", "bail"], ["maxConcurrency", "maxConcurrency"], ["seed", "seed"]]) if (t[k] !== undefined && o[to] === undefined) o[to] = String(t[k] === true ? 1 : t[k]);
-  for (const [k, to] of [["onlyFailures", "onlyFailures"], ["concurrent", "concurrent"], ["randomize", "randomize"], ["passWithNoTests", "passWithNoTests"], ["isolate", "isolate"], ["todo", "todo"], ["only", "only"], ["updateSnapshots", "update"], ["dots", "dots"]]) if (t[k] !== undefined && o[to] === undefined) o[to] = !!t[k];
-  if (t.concurrentTestGlob !== undefined) o.concurrentGlob = [].concat(t.concurrentTestGlob);
-  if (t.pathIgnorePatterns !== undefined && !o.ignore) o.ignore = [].concat(t.pathIgnorePatterns);
-  if (t.reporter && typeof t.reporter === "object") { if (t.reporter.junit && !o.reporter) { o.reporter = "junit"; o.reporterOutfile ??= P.resolve(dir, t.reporter.junit); } if (t.reporter.dots) o.dots = true; }
-  if (t.coverage !== undefined && o.coverage === undefined) o.coverage = !!t.coverage;
+  // The parser of TOML gives values without their places, so the place of a bad value is looked up
+  // in the text: the first line that sets the key.
+  const bad = (key, m) => {
+    const lines = text.split("\n");
+    let at = -1, col = 0;
+    for (let i = 0; i < lines.length && at < 0; i++) { const q = new RegExp("^\\s*\"?" + key + "\"?\\s*=\\s*").exec(lines[i]); if (q) { at = i; col = q[0].length; } }
+    if (at >= 0) { const no = String(at + 1); err("<r><b>" + no + " | <r>"); raw(lines[at].replace(/\r$/, "") + "\n" + " ".repeat(no.length + 3 + col)); err("<red><b>^<r>\n"); }
+    err("<r><red>error<r><d>:<r> <b>" + m + "<r>\n" + (at >= 0 ? "<d>    at <r><cyan>" + file + "<r><d>:<r><yellow>" + (at + 1) + "<r><d>:<r><yellow>" + (col + 1) + "<r>\n" : ""));
+    err("\n<r><red>Invalid Bunfig<r>: failed to load bunfig\n");
+    N.exit(1);
+  };
+  const kind = v => v === null ? "null" : Array.isArray(v) ? "array" : typeof v === "bigint" ? "number" : typeof v;
+  const want = (key, v, type) => { if (kind(v) !== type) bad(key, "expected " + type + " but received " + kind(v)); return v; };
+  const list = (key, v, empty) => {
+    if (typeof v === "string") { if (empty && v === "") bad(key, key + " cannot be an empty string"); return [v]; }
+    if (!Array.isArray(v)) bad(key, key + " must be a string or array of strings");
+    if (empty && v.length === 0) bad(key, key + " array cannot be empty");
+    for (const x of v) { if (typeof x !== "string") bad(key, key + " array must contain only strings"); if (empty && x === "") bad(key, key + " patterns cannot be empty strings"); }
+    return v;
+  };
+  if (typeof t.root === "string" && o.root === undefined) o.root = t.root;
+  if (t.preload !== undefined && t.preload !== null) {
+    if (typeof t.preload !== "string" && !Array.isArray(t.preload)) bad("preload", "Expected preload to be an array");
+    const p = [].concat(t.preload);
+    for (const x of p) want("preload", x, "string");
+    o.preload.unshift(...p.filter(x => x !== "").map(x => x[0] === "." ? P.resolve(dir, x) : x));
+  }
+  if (t.coverage !== undefined) { want("coverage", t.coverage, "boolean"); if (o.coverage === undefined) o.coverage = t.coverage; }
+  if (t.onlyFailures !== undefined) { want("onlyFailures", t.onlyFailures, "boolean"); if (o.onlyFailures === undefined) o.onlyFailures = t.onlyFailures; }
+  if (t.reporter !== undefined) {
+    want("reporter", t.reporter, "object");
+    if (t.reporter.junit !== undefined) { want("junit", t.reporter.junit, "string"); if (t.reporter.junit !== "" && !o.reporter) { o.reporter = "junit"; o.reporterOutfile ??= P.resolve(dir, t.reporter.junit); } }
+    const dots = t.reporter.dots ?? t.reporter.dot;
+    if (dots !== undefined) { want(t.reporter.dots !== undefined ? "dots" : "dot", dots, "boolean"); if (dots) o.dots = true; }
+  }
+  o.resets = {};
+  for (const k of ["restoreMocks", "mockReset", "clearMocks", "unstubEnvs", "unstubGlobals"]) if (t[k] !== undefined) o.resets[k] = want(k, t[k], "boolean");
+  if (t.randomize !== undefined) { want("randomize", t.randomize, "boolean"); if (o.randomize === undefined && t.randomize) o.randomize = true; }
+  if (t.seed !== undefined) { want("seed", t.seed, "number"); if (!(t.randomize ?? o.randomize)) bad("seed", "\"seed\" can only be used when \"randomize\" is true"); if (o.seed === undefined) o.seed = String(Math.trunc(Number(t.seed))); }
+  if (t.rerunEach !== undefined) { want("rerunEach", t.rerunEach, "number"); if (o.rerun === undefined) { o.rerun = String(Math.trunc(Number(t.rerunEach))); o.rerunFromConfig = true; } }
+  if (t.retry !== undefined) { want("retry", t.retry, "number"); if (t.rerunEach) bad("retry", "\"retry\" cannot be used with \"rerunEach\""); if (o.retry === undefined) o.retry = String(Math.trunc(Number(t.retry))); }
+  if (t.concurrentTestGlob !== undefined) o.concurrentGlob = list("concurrentTestGlob", t.concurrentTestGlob, true);
+  if (t.pathIgnorePatterns !== undefined && !o.ignore) { const l = list("pathIgnorePatterns", t.pathIgnorePatterns, false); if (l.length) o.ignore = l; }
 };
 
 // ---- the search
@@ -93,8 +128,8 @@ const looksLikePath = a => a.startsWith("./") || a.startsWith("../") || a.starts
 // ---- the summary
 const plural = (n, s = "s") => n === 1 ? "" : s;
 const ran = t0 => { const s = T.sum, n = s.pass + s.fail + s.skip + s.todo, files = s.files; err("Ran " + n + " test" + plural(n) + " across " + files + " file" + plural(files) + ". <d>[" + (N.mono() - t0).toFixed(2) + "ms]<r>\n"); };
-const summary = (o, files, t0) => {
-  const s = T.sum, snap = T.snap;
+const summary = (given, files, t0) => {
+  const s = T.sum, snap = T.snap, o = { agent: T.opt.agent, dots: T.opt.dots, onlyFailures: T.opt.onlyFailures, randomize: T.opt.randomize, seed: T.opt.seed, filter: given.filter };
   const all = T.filterOutAll = s.label > 0 && s.pass + s.fail + s.skip + s.todo === 0 && s.errors === 0;
   if (s.pass > 20 && !o.agent && !o.dots && !o.onlyFailures) {
     if (s.skip > 0) { err("\n<r><d>" + s.skip + " tests skipped:<r>\n"); raw(T.repeat.skip.join("")); }
@@ -221,12 +256,25 @@ N.testMain = async (args, pre) => {
   // the files
   let files = [], searched = 0;
   const pos = o.positionals;
-  if (o.filesFrom) for (const list of o.filesFrom) { let t; try { t = fs.readFileSync(P.resolve(cwd, list), "utf8"); } catch { fail("Failed to read --files-from " + quote(list)); } for (const l of t.split("\n")) { const s = l.trim(); if (s !== "" && s[0] !== "#") files.push(P.resolve(cwd, s)); } }
-  else if (pos.some(looksLikePath)) {
+  if (o.filesFrom) {
+    // every line is a path, never a filter; the lines join the paths of the command line
+    const typed = pos.length;
+    for (const list of o.filesFrom) {
+      let t, n = 0;
+      try { t = fs.readFileSync(P.resolve(cwd, list), "utf8"); } catch (x) { err("<r><red>error<r>: failed to read --files-from file <b>" + list + "<r>: " + (x && x.code ? x.code : "ENOENT") + "\n"); N.exit(1); }
+      for (const l of t.split("\n")) { const s = l.replace(/^[ \t\r]+|[ \t\r]+$/g, ""); if (s !== "") { pos.push(looksLikePath(s) ? s : "./" + s); n++; } }
+      if (n === 0) { err("<r><red>error<r>: --files-from file <b>" + list + "<r> lists no test files\n"); N.exit(1); }
+    }
+    const filter = pos.slice(0, typed).find(a => !looksLikePath(a));
+    if (filter !== undefined) { err("<r><red>error<r>: <b>" + filter + "<r> is a filter, and --files-from can't be combined with filters. To pass the file or folder of that name, write <b>./" + filter + "<r>\n"); N.exit(1); }
+  }
+  if (pos.some(looksLikePath)) {
     for (const a of pos) {
-      const abs = P.resolve(cwd, a);
+      let abs = P.resolve(cwd, a);
       let st = null;
       try { st = fs.statSync(abs); } catch {}
+      // a path that was written on Windows
+      if (!st && a.includes("\\")) { const other = P.resolve(cwd, a.replaceAll("\\", "/")); try { st = fs.statSync(other); abs = other; } catch {} }
       if (st && st.isFile()) { if (isScript(abs) && !ignore.some(g => g.match(P.relative(cwd, abs)))) files.push(fs.realpathSync(abs)); searched++; }
       else if (st && st.isDirectory()) { const r = scan(abs, [], ignore, cwd); files.push(...r.found); searched += r.searched; }
       else {
@@ -266,7 +314,7 @@ N.testMain = async (args, pre) => {
     none = true;
     if (!pos.length) {
       if (opt.agent) err("<r><red>error<r><d>:<r> 0 test files matching **{.test,.spec,_test_,_spec_}.{js,ts,jsx,tsx} in --cwd=" + quote(cwd) + "\n");
-      else err("<yellow>No tests found!<r>\n\nTests need \".test\", \"_test_\", \".spec\" or \"_spec_\" in the filename <d>(ex: \"MyApp.test.ts\")<r>\n\n");
+      else err("<yellow>No tests found!<r>\n\nTests need \".test\", \"_test_\", \".spec\" or \"_spec_\" in the filename <d>(ex: \"MyApp.test.ts\")<r>\n");
     } else {
       err("<yellow>The following filters did not match any test files" + (opt.agent ? " in --cwd=" + quote(cwd) : "") + ":<r>\n");
       let like = null;
@@ -287,12 +335,13 @@ N.testMain = async (args, pre) => {
     }
     T.preloading = false;
     for (const file of files) {
+      T.sum.files++;
       for (let k = 0; k < opt.rerun; k++) {
-        T.sum.files++;
         const rel = P.relative(cwd, file).split(P.sep).join("/");
         T.flushOut();
-        if (T.lastDot) { raw("\n"); T.lastDot = false; }
-        if (!opt.dots && !(opt.agent || opt.onlyFailures) || true) err("\n" + rel + ":\n");
+        // with dots, --only-failures or an agent that reads, the heading waits until the file has something to say
+        T.heading = T.pretty("<r>\n" + rel + ":" + (opt.rerun > 1 ? " <d>(run #" + (k + 1) + ")<r>\n" : "\n"));
+        if (!opt.dots && !opt.onlyFailures && !opt.agent) T.beforePrint();
         const f = T.begin(file);
         f.concurrentFile = !!opt.concurrentGlob && opt.concurrentGlob.some(g => g.match(rel) || g.match(file));
         N.main = file;
