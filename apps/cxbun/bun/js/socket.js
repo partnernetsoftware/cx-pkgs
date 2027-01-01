@@ -45,7 +45,7 @@ function options(o, server) {
   return r;
 }
 const bare = h => h[0] === "[" && h.endsWith("]") && isIP(zoneless(h.slice(1, -1))) === 6 ? h.slice(1, -1) : h;
-const lookup = h => names(bare(h), 0, 0);
+const lookup = h => { h = bare(h); return /^localhost\.?$/i.test(h) ? ["::1", "127.0.0.1"] : names(h, 0, 0); };    // the order in which Bun tries them
 
 // ---- a connection
 const OPEN = 1, GONE = -1, SHUT = 2;
@@ -217,6 +217,7 @@ function ended(o) {
 // ---- TLS over a connection (js/tls.js): what the engine says is put in a row and told when it has come back
 const LOST = { code: "ECONNRESET", reason: "Client network socket disconnected before secure TLS connection was established" };
 const toError = e => {
+  if (e?.rc) return fault(e.rc, "read");
   if (!e || e instanceof Error) return e;
   if (e.own) return e.own;
   const ssl = e.code.startsWith("ERR_SSL_"), r = coded(Error, ssl ? "EPROTO" : e.code, e.reason || LOST.reason);
@@ -300,7 +301,7 @@ function wire(o, n, b) {
     if (s.state === OPEN && !still(s) && !s.eof) want(s);
   } else {
     if (s.state !== OPEN) return;
-    if (!e.open) { if (!e.dead) { e.dead = true; if (s.mute && n === 0) s.inbox.push(["end"]); else s.inbox.push(["secure", false, LOST]); } } else if (n < 0) s.inbox.push(["lost", n]); else if (!e.gotEnd && !e.dead) { e.gotEnd = true; s.inbox.push(["end"]); }
+    if (!e.open) { if (!e.dead) { e.dead = true; if (s.mute && n === 0) s.inbox.push(["end"]); else s.inbox.push(["secure", false, n < 0 && !s.server ? { code: "ECONNRESET", reason: "read ECONNRESET", rc: n } : LOST]); } } else if (n < 0) s.inbox.push(["lost", n]); else if (!e.gotEnd && !e.dead) { e.gotEnd = true; s.inbox.push(["end"]); }
     deliver(o);
   }
 }
@@ -353,7 +354,7 @@ function secured(o, ok, error) {
   if (ok && !s.server && !s.defer && e.peer) wrong = error?.code === "ERR_TLS_CERT_ALTNAME_INVALID" ? error : misnamed(s, e.peer[0]);
   const why = error ?? wrong, yes = ok && !wrong, bad = s.t.reject && !!why && (!s.server || s.t.request);
   s.authorized = yes && !error;
-  s.verdict = error === LOST ? s.server ? parts().T.NOCERT : null : why;
+  s.verdict = error === LOST || error?.rc ? s.server ? parts().T.NOCERT : null : why;
   if (ok) s.drains = true;
   if (h.handshake) run(o, "handshake", yes, toError(why)); else if (h.open && !s.opened) { s.opened = true; run(o, "open"); }
   e.release(bad || s.state !== OPEN);
@@ -478,7 +479,7 @@ function listen(o) {
   let id;
   if (r.fd !== undefined) id = X.open(r.fd);
   else if (r.path !== undefined) id = X.listen(r.path, -1, flags, 511);
-  else { const a = lookup(r.host || "0.0.0.0"); if (typeof a === "number") id = a; else for (const h of a) if ((id = X.listen(h, r.port, flags, 511)) > 0) break; }
+  else { const a = names(bare(r.host || "0.0.0.0"), 0, 0); if (typeof a === "number") id = a; else for (const h of a) if ((id = X.listen(h, r.port, flags, 511)) > 0) break; }
   if (id <= -3000) throw noName(id, r.host);
   if (id < 0) throw fault(id, "listen", "Failed to listen at " + (r.path ?? (r.host || "0.0.0.0")), r.path !== undefined ? { address: r.path } : { address: r.host, port: r.port });
   s.id = id;
@@ -522,6 +523,7 @@ function connect(o, was) {
       const h = list[i++], id = r.fd !== undefined ? X.open(r.fd) : X.connect(h, r.path !== undefined ? -1 : r.port, o.localAddress, o.localPort ?? 0);
       if (id < 0) return lost(id);
       s.id = id;
+      o.begun?.(c);
       const joined = rc => {
         if (s.id !== id) return;
         if (rc < 0) { live.delete(id); X.close(id, 0); s.id = 0; return lost(rc); } count(s); s.state = GONE; count(s); begin(c, id, r); yes(c); try { if (r.tls) { attach(c, r.tls, false, { defer: !!was, host: r.host }); if (s.checks) s.e.o.identity = x => misnamed(s, x); begins(c); start(c); } else run(c, "open"); } finally { started(c); } };

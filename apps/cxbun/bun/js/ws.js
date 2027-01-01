@@ -302,7 +302,7 @@ class Peer {
   }
   cut() { if (this.ending) return; this.hub.leave(this); this.uncork(); this.sock.terminate(); }
   behind(b) { this.early = b; setImmediate(() => { if (!this.paused) this.read(NONE); }); }
-  ended() { if (this.early) this.read(NONE); this.held = null; this.sock.close(); }
+  ended() { if (this.paused && this.early && !this.gone) { this.fin = true; return; } if (this.early) this.read(NONE); this.held = null; this.sock.close(); }    // what came before the end of a paused one is told later
   timedOut() {
     const w = this.hub.ws, rest = w.rest - (N.mono() - this.last) / 1000;
     if (!this.ending && !this.pinged && rest > 0.05) { this.sock.timeout(rest); return; }
@@ -318,11 +318,12 @@ class Peer {
     this.hub.bare(this);
   }
   pause() { if (this.gone || this.ending || this.paused) return; this.paused = true; this.sock.pause(); this.sock.timeout(0); }
-  resume() { if (!this.paused || this.gone) return; this.paused = false; this.sock.resume(); this.sock.timeout(this.hub.ws.rest); if (this.early) setImmediate(() => this.read(NONE)); }
+  resume() { if (!this.paused || this.gone) return; this.paused = false; this.sock.resume(); this.sock.timeout(this.hub.ws.rest); if (this.early) setImmediate(() => { if (this.paused) return; this.read(NONE); if (this.fin) this.ended(); }); }
 }
 // the sockets of a server, by topic
 class Hub {
-  constructor(ws, calm) { this.ws = ws; this.topics = new Map; this.peers = new Set; this.count = 0; this.calm = calm; }
+  constructor(ws, calm) { N.exits.push(() => { for (const p of this.peers) { p.corked = false; p.uncork(); } });    // what was said before process.exit() goes out
+    this.ws = ws; this.topics = new Map; this.peers = new Set; this.count = 0; this.calm = calm; }
   join(p, t) { let l = this.topics.get(t); if (!l) this.topics.set(t, l = new Set); l.add(p); (p.topics ??= new Set).add(t); }
   part(p, t) { if (!p.topics?.delete(t)) return false; const l = this.topics.get(t); l.delete(p); if (!l.size) this.topics.delete(t); return true; }
   leave(p) { if (p.topics) for (const t of [...p.topics]) this.part(p, t); p.topics = null; }
@@ -347,7 +348,7 @@ const message = (v, name, want) => {
   if (e) throw new Error(name + " expects " + e);
   return [TEXT, Buffer.from(String(v))];
 };
-const topic = (v, name, loose) => { if (typeof v !== "string") throw N.codeError("ERR_INVALID_ARG_TYPE", "topic", "string", v); if (!v && !loose) throw new Error(name + " requires a non-empty topic name"); return v; };
+const topic = (v, name, loose) => { if (v instanceof String) v = String(v); if (typeof v !== "string") throw N.codeError("ERR_INVALID_ARG_TYPE", "topic", "string", v); if (!v && !loose) throw new Error(name + " requires a non-empty topic name"); return v; };
 const packs = (v, name) => { if (v === U) return false; if (typeof v !== "boolean") throw new Error(name + " expects compress to be a boolean"); return v; };
 const told = (k, n) => k === 1 ? n : k;
 const sends = (w, v, c, name, want) => { const p = w[S]; if (p.closed_) return 0; const z = packs(c, name), [op, b] = message(v, name, want); return p.closed_ ? 0 : told(p.send(op, b, true, z), b.length); };
@@ -371,7 +372,8 @@ class ServerWebSocket {
   }
   cork(f) { const p = this[S]; if (typeof f !== "function") throw N.codeError("ERR_INVALID_ARG_TYPE", "callback", "function", f); return p.closed_ ? f.call(this, this) : p.cork(f, this, this); }
   get data() { return this[S].data; } set data(v) { this[S].data = v; }
-  isSubscribed(t) { const p = this[S]; if (p.closed_) return false; return !!p.topics?.has(topic(t, "isSubscribed")); }
+  isSubscribed(t) { const p = this[S]; if (p.closed_) return false; t = topic(t, "isSubscribed"); return !p.closed_ && !!p.topics?.has(t); }
+  getBufferedAmount() { return this[S].left; }
   ping(v) { return controls(this, v, "ping", PING); }
   pong(v) { return controls(this, v, "pong", PONG); }
   publish(t, v, c) { return publishes(this, t, v, c, "publish", "any"); }
@@ -382,18 +384,18 @@ class ServerWebSocket {
   send(v, c) { return sends(this, v, c, "send", "any"); }
   sendBinary(v, c) { return sends(this, v, c, "sendBinary", "binary"); }
   sendText(v, c) { return sends(this, v, c, "sendText", "text"); }
-  subscribe(t) { const p = this[S]; if (p.closed_) return false; t = topic(t, "subscribe"); p.hub.join(p, t); return true; }
+  subscribe(t) { const p = this[S]; if (p.closed_) return false; t = topic(t, "subscribe"); if (p.closed_) return false; p.hub.join(p, t); return true; }
   get subscriptions() { const p = this[S]; return p.closed_ ? [] : [...p.topics ?? []]; }
   terminate() { const p = this[S]; if (p.closed_) return; p.closed_ = true; p.cut(); p.hub.fewer(p); }
   pause() { this[S].pause(); }
   resume() { this[S].resume(); }
   get isPaused() { return this[S].paused; }
-  unsubscribe(t) { const p = this[S]; if (p.closed_) return false; return p.hub.part(p, topic(t, "unsubscribe")); }
+  unsubscribe(t) { const p = this[S]; if (p.closed_) return false; t = topic(t, "unsubscribe"); return !p.closed_ && p.hub.part(p, t); }
 }
 for (const k of Reflect.ownKeys(ServerWebSocket.prototype)) if (k !== "constructor") { const d = O.getOwnPropertyDescriptor(ServerWebSocket.prototype, k); d.enumerable = true; N.define(ServerWebSocket.prototype, k, d); }
 N.define(ServerWebSocket.prototype, Symbol.toStringTag, { value: "ServerWebSocket", configurable: true });
 N.shown?.add(ServerWebSocket);
-const OWN = new Set(["upgrade", "connection", "sec-websocket-accept", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"]);
+const OWN = new Set(["upgrade", "connection", "sec-websocket-accept", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions", "content-length", "transfer-encoding"]);
 // server.upgrade(): X is the exchange whose connection is taken over
 const upgrade = (hub, x, o) => {
   const H = x.headers, key = H.get("sec-websocket-key") ?? "";
@@ -420,6 +422,7 @@ const upgrade = (hub, x, o) => {
   const sock = x.c.sock, early = x.c.leave(x), p = new Peer(hub, sock, x, d?.[1]);
   new ServerWebSocket(KEYED, p, data);
   sock.data = p;
+  if (hub.idle) sock.unref();
   hub.peers.add(p); hub.count++;
   p.last = N.mono();
   p.early = early;
@@ -557,7 +560,7 @@ class Heads {
 }
 // a line to the peer as Talk uses it
 const over = l => ({
-  left: () => { let n = 0; for (const b of l.queue) n += b.length; return n; }, open: () => !l.gone && !l.finished, put: b => l.send(b), fin: () => { l.finished = true; l.sock.shutdown(); }, resume: () => l.resume(),
+  left: () => { let n = 0; for (const b of l.queue) n += b.length; if (l.outer) for (const b of l.outer.queue) n += b.length; return n; }, open: () => !l.gone && !l.finished, put: b => l.send(b), fin: () => { l.finished = true; l.sock.shutdown(); }, resume: () => l.resume(),
   shut: () => { l.job = null; l.queue = []; l.drop(); l.sock?.close(); l.base?.close(); },
 });
 const C = () => N.client();
@@ -582,7 +585,7 @@ const tlsOf = (t, name) => {
   if (check !== U && typeof check !== "function") throw N.codeError("ERR_INVALID_ARG_TYPE", name, "function", check);
   return [s, check];
 };
-const fieldsOf = v => N.headerList(v instanceof Headers ? v : new Headers(v), true);
+const fieldsOf = v => { let h = v; if (!(v instanceof Headers)) try { h = new Headers(v); } catch (e) { if (/has invalid value$/.test(e.message)) throw new TE("Type error"); throw e; } return N.headerList(h, true); };
 const options = (v, whole) => {
   const r = { protocols: [], headers: [], tls: U, check: U, extensions: "permessage-deflate; client_max_window_bits", proxy: null };
   if (v === U) return r;
@@ -654,16 +657,18 @@ class State {
     const H1 = { protocols: new Uint8Array(Buffer.from("\x08http/1.1")) }, K = () => N.keys;
     const who = (base, host, f) => O.assign(X.aimed(base, host, f && (c => { const e = f(base.name ?? host, K().legacy(c)); if (!e) return null; this.own = true; return { own: e, code: e.code ?? "", reason: String(e.message ?? e) }; })), H1);
     const at = t.sock ? { unix: t.sock } : p ? { hostname: hostOf(p.hostname), port: +(p.port || (p.protocol === "https:" ? 443 : 80)) } : { hostname: hostOf(t.host), port: t.port };
-    const tls = t.safe ? who(r.tls ?? X.settings({}, false), hostOf(t.host), r.check) : U, first = p ? p.protocol === "https:" ? who(r.proxy.tls ?? O.assign(O.create(O.getPrototypeOf(r.tls ?? {})), r.tls ?? X.settings({}, false), { name: U }), at.hostname, r.proxy.tls ? r.proxy.check : r.check) : U : tls;
+    const tls = t.safe ? who(r.tls ?? X.settings({}, false), hostOf(t.host), r.check) : U, first = p ? p.protocol === "https:" ? who(r.proxy.tls ?? O.assign(O.create(O.getPrototypeOf(r.tls ?? {})), r.tls ?? X.settings({}, false), { name: U }), at.hostname, r.proxy.check) : U : tls;
     let l = this.line = new Line("");
     if (!this.o.ws) { const n = process.env.BUN_CONFIG_WS_HANDSHAKE_TIMEOUT; this.timer = setTimeout(() => this.broken("timeout"), (n ? +n || 0 : 120) * 1000 || 2147483647); this.timer.unref(); }
     const refused = e => {
       if (this.at !== 0) return;
       const x = e instanceof Refused ? e.e : null;
-      if (e instanceof Refused) { if (!x || x.code === "ECONNRESET") return this.broken("ended"); if (x.code === "ERR_TLS_CERT_ALTNAME_INVALID" || this.own) return this.broken("tls", "ERR_TLS_CERT_ALTNAME_INVALID", "Hostname/IP does not match certificate's altnames"); return this.broken("tls", x.code ?? "", x.message ?? ""); }
+      if (e instanceof Refused) { if (!x) return this.broken("ended");
+        if (x.syscall === "read") return this.broken("ended", "", "read ECONNRESET");
+        if (x.code === "ERR_TLS_CERT_ALTNAME_INVALID" || this.own) return this.broken("tls", "ERR_TLS_CERT_ALTNAME_INVALID", "Hostname/IP does not match certificate's altnames"); return this.broken("tls", x.code ?? "", x.message ?? ""); }
       this.broken("connect", e?.syscall === "getaddrinfo" || e?.code === "ENOTFOUND" ? "ENOTFOUND" : e?.code ?? "ECONNREFUSED");
     };
-    try { await l.open({ ...at, tls: first }); } catch (e) { refused(e); return; }
+    try { await l.open({ ...at, tls: first, begun: s => l.sock = s }); } catch (e) { refused(e); return; }
     if (this.at !== 0) { l.kill(); return; }
     if (p) {
       const ok = await new Promise(go => {
@@ -744,7 +749,7 @@ class State {
     if (rest.length) this.early = Buffer.from(rest);
     this.at = 1;
     this.opened();
-    if (!this.paused) this.feed();
+    if (!this.paused) if (this.o.ws || !this.early) this.feed(); else this.later(() => { if (!this.paused) this.feed(); });    // the microtasks of `open` come first
   }
   feed() { const e = this.early; this.early = null; if (e) this.talk?.read(e); }
   opened() { if (this.o.ws) this.call("open"); else if (this.heard("open")) this.tell(new G.Event("open")); else this.later(() => this.tell(new G.Event("open"))); }

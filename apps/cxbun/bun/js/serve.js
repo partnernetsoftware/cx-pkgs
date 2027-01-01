@@ -248,6 +248,7 @@ class Exchange {
       this.erred = true;
       let r;
       try { r = srv.o.error.call(srv.me, e); } catch (x) { return this.broke(x); }
+      if (this.left) return;
       if (r instanceof Promise) { r.then(v => v instanceof Response ? this.answer(v) : this.broke(e), x => this.broke(x)); return; }
       if (r instanceof Response) return this.answer(r);
     }
@@ -280,6 +281,7 @@ class Exchange {
     if (own) { this.route = N.cookies().route(q, params); f = own; }
     let r;
     try { r = f.call(srv.me, q, srv.me); } catch (e) { this.failed(e); return; }
+    if (this.left) return;    // nobody waits for what the handler of a WebSocket returns: a promise it rejects stays unhandled
     this.result(r);
   }
   finish() { this.state = 2; if (this.read || !this.body) this.c.next(this); else { this.expects = false; if (!this.body.out) this.body.all ??= { resolve() {}, reject() {} }; this.c.sock.resume(); } }
@@ -302,10 +304,11 @@ class Conn {
       const n = H.get("content-length"), body = H.has("transfer-encoding") || n !== null && +n > 0;
       if (+n > srv.limit) { x.keep = false; me.list.push(x); me.only("413 Request Entity Too Large"); return 0; }
       if (body) { x.body = new Incoming(x); x.cell = x.body.cell = { lazy: x.body }; x.expects = /100-continue/i.test(H.get("expect") ?? ""); if (x.expects) x.promise(); } else x.read = true;
-      x.ups = upgrade && srv.hub !== null;
+      // a proxy may have dropped `Connection`, so `Upgrade` alone will do
+      x.ups = srv.hub !== null && (upgrade || !body && /(^|,)[ \t]*websocket[ \t]*(,|$)/i.test(H.get("upgrade") ?? ""));
       me.list.push(x);
       if (me.list.length === 1) me.start(x);
-      return 0;
+      return x.ups && !upgrade ? 2 : 0;
     };
     p[BODY] = d => { if (!x?.body) return; x.size += d.length; if (x.size > srv.limit) { x.keep = false; if (!x.state) me.only("413 Payload Too Large"); return; } x.body.push(Buffer.from(d)); };
     p[DONE] = () => { if (x) x.ended = true; if (x?.body) { x.read = true; x.body.end(); if (x.state === 2) me.next(x); } };
@@ -331,7 +334,7 @@ class Conn {
     if (e instanceof Error) { if (!this.closing && !this.gone) this.refuse(); } else if (e < d.length && this.list.length) this.early = Buffer.from(d.subarray(e));
   }
   // its socket goes to a WebSocket: what came behind the head is the answer
-  leave(x) { const e = this.early; this.early = null; this.gone = true; this.srv.pending--; this.srv.conns.delete(this); this.list = []; this.queue = []; x.state = 2; x.taken = true; return e; }
+  leave(x) { const e = this.early; this.early = null; this.gone = true; this.srv.pending--; this.srv.conns.delete(this); this.list = []; this.queue = []; x.state = 2; x.taken = x.left = true; return e; }
   send(d) { if (this.gone || this.closing) return; this.queue.push(typeof d === "string" ? Buffer.from(d, "latin1") : Buffer.from(d.buffer, d.byteOffset, d.byteLength)); this.flush(); }
   flush() {
     while (this.queue.length) {
@@ -367,6 +370,8 @@ const check = (o, old) => {
 class Inner {
   constructor(o) { this.conns = new Set; this.asked = new WeakMap; this.pending = 0; this.hub = null; this.take(o); this.waits = null; }
   take(o, old) { this.routes = check(o, old); this.o = { fetch: o.fetch ?? (old ? this.o.fetch : U), error: o.error ?? U }; if (o.websocket) { const W = N.wsPart(), w = W.settings(o.websocket); if (this.hub) this.hub.ws = w; else this.hub = new W.Hub(w, () => this.calm()); } }
+  // whether the server and its connections keep the program running
+  hold(on) { this.idles = !on; if (this.hub) this.hub.idle = !on; for (const x of [this.l, ...[...this.conns].map(c => c.sock), ...[...this.hub?.peers ?? []].map(p => p.sock)]) on ? x.ref() : x.unref(); }
   calm() { if (this.stopping && this.waits && !this.conns.size && !this.hub?.peers.size) { const w = this.waits; this.waits = null; w.resolve(); } }
 }
 // the certificates of a server: the first is for all names that no other one is for
@@ -398,7 +403,7 @@ class Server {
     const certs = secured(o.tls);
     s.tls = !!certs;
     const at = { allowHalfOpen: true, reusePort: o.reusePort, ipv6Only: o.ipv6Only, socket: {
-      open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (x.ended) x.ended(); else if (!x.list.length) x.shut(); else { x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read) x.kill(); } },
+      open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); if (s.idles) c.unref(); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (x.ended) x.ended(); else if (!x.list.length) x.shut(); else { x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read) x.kill(); } },
       close(c) { c.data?.closed(); }, timeout(c) { const x = c.data; if (x?.timedOut) x.timedOut(); else x?.kill(); }, error() {},
     } };
     if (certs) { at.tls = certs[0]; at.socket.handshake = (c, ok, e) => { if (!ok || e && certs[0].request && certs[0].reject) c.data?.kill(); }; }
@@ -428,7 +433,7 @@ class Server {
   get port() { const s = this[I]; return s.unix === U ? s.port : U; }
   get protocol() { const s = this[I]; return s.tls ? "https" : s.unix === U ? "http" : "unix"; }
   publish(...a) { return N.wsPart().publish(this[I].hub, a); }
-  ref() { this[I].l.ref(); return this; }
+  ref() { this[I].hold(true); return this; }
   reload(o) { if (o === null || typeof o !== "object") throw bad("Not enough arguments"); this[I].take(o, true); return this; }
   requestIP(q) { const x = this[I].asked.get(q); if (!x || x.c.gone || this[I].unix !== U) return null; const s = x.c.sock; return { address: s.remoteAddress, family: s.remoteFamily, port: s.remotePort }; }
   stop(all) {
@@ -443,7 +448,7 @@ class Server {
   }
   subscriberCount(t) { if (typeof t !== "string") throw bad("subscriberCount requires a topic name as a string"); return this[I].hub?.topics.get(t)?.size ?? 0; }
   timeout(q, secs) { const x = this[I].asked.get(q); if (typeof secs !== "number") throw bad("timeout() expects a number"); if (x && !x.c.gone) x.c.sock.timeout(secs); }
-  unref() { this[I].l.unref(); return this; }
+  unref() { this[I].hold(false); return this; }
   upgrade(q, o) {
     const s = this[I];
     if (!s.hub) throw bad("To enable websocket support, set the \"websocket\" object in Bun.serve({})");

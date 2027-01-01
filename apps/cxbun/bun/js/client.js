@@ -46,10 +46,11 @@ class Line {
   inside(outer, t) {
     const done = Promise.withResolvers(), socket = this.hooks(t, done), o = outer.sock;
     if (!outer.tls) { outer.job = { read() {}, cut() {} }; this.sock = o.upgradeTLS({ tls: t, socket })[1]; return done.promise; }
-    const pipe = { get destroyed() { return !!outer.gone; }, writableEnded: false, write(b) { outer.send(b); } }, close = socket.close;
+    this.outer = outer;
+    const pipe = { get destroyed() { return !!outer.gone; }, writableEnded: false, write(b) { outer.send(b); }, pause() { o.pause(); }, resume() { o.resume(); }, end() { if (!this.writableEnded) { this.writableEnded = true; if (!outer.queue.length) o.shutdown(); } } }, close = socket.close;
     socket.close = () => { close(); outer.kill(); };
     const [s, [data, end, shut]] = sockets.upgradeDuplexToTLS(pipe, { tls: t, socket, strict: true }, true);
-    outer.job = { read: data, cut() { end(); if (outer.gone) shut(); } };
+    outer.job = { read: data, drained: () => { this.flush(); if (!this.queue.length) this.job?.drained?.(); }, cut() { end(); if (outer.gone) shut(); } };
     this.sock = s; this.base = o;
     return done.promise;
   }
@@ -58,6 +59,7 @@ class Line {
   resume() { this.sock.resume(); this.base?.resume(); }
   send(d) { this.queue.push(typeof d === "string" ? Buffer.from(d, "latin1") : Buffer.from(d.buffer, d.byteOffset, d.byteLength)); this.flush(); }
   flush() {
+    if (this.outer?.queue.length) return;    // it waits here, without what TLS would add
     while (this.queue.length) {
       const b = this.queue[0], n = this.sock.write(b);
       if (n < 0) { this.queue = []; break; }
@@ -214,9 +216,10 @@ const numbers = new WeakMap();
 let count = 0;
 const number = o => { let n = numbers.get(o); if (!n) numbers.set(o, n = ++count); return n; };
 const proxyText = (to, p) => {
-  let s = "CONNECT " + to + " HTTP/1.1\r\nHost: " + to + "\r\nProxy-Connection: Keep-Alive\r\n";
-  if ((p.username || p.password) && !p.more.some(x => x[0] === "proxy-authorization")) s += "Proxy-Authorization: " + basic(p) + "\r\n";
-  for (const [k, v, as] of p.more) s += (as ?? k) + ": " + v + "\r\n";
+  const own = k => p.more.find(x => x[0] === k)?.[1].trim(), auth = own("proxy-authorization") ?? (p.username || p.password ? basic(p) : undefined);
+  let s = "CONNECT " + to + " HTTP/1.1\r\nHost: " + (own("host") ?? to) + "\r\nProxy-Connection: " + (own("proxy-connection") ?? "Keep-Alive") + "\r\n";
+  if (auth !== undefined) s += "Proxy-Authorization: " + auth + "\r\n";
+  for (const [k, v, as] of p.more) if (k !== "host" && k !== "proxy-connection" && k !== "proxy-authorization") s += (as ?? k) + ": " + v.trim() + "\r\n";
   return s + "\r\n";
 };
 // a proxy is asked for a tunnel to this place
