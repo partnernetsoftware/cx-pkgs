@@ -2,6 +2,7 @@
 // src/runtime/node: util/parse_args.rs, util/validators.rs, assert/myers_diff.rs, node_assert.rs.
 const Y = N.sys, O = Object, TE = TypeError, cls = N.cls, E = N.codeError, object = v => typeof v === "object" ? v !== null : typeof v === "function";
 const coded = (C, code, m) => { const e = new C(m); e.code = code; return e; };
+const noTLS = () => { throw new Error("TLS sockets are not in cxbun yet"); };
 const out = {}, file = (name, all) => { for (const k of O.keys(all)) out[name + ":" + k] = all[k]; };
 
 // ---- validators
@@ -202,6 +203,19 @@ file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.liste
 file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.mono() });
 file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });
 file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
+const sock = (name, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => N.socketPart()[k], enumerable: true, configurable: true }); };
+sock("node_net_binding.bind.ts", "newDetachedSocket", "doConnect");
+sock("socket_body.bind.ts", "getBytesRead", "hasPendingRead");
+sock("BlockList.bind.ts", "BlockList");
+sock("SocketAddress.bind.ts", "SocketAddress");
+file("socket_body.bind.ts", { upgradeDuplexToTLS: noTLS, upgradeTLSDeferred: noTLS, checkServerIdentityInHandshake() {}, releaseHeldFlight() {}, usePsk: () => false, isNamedPipeSocket: () => false });
+sock("dns_internals.bind.ts", "ChannelWrap", "globalChannel", "preferAsyncStack", "setConnectResultOrder", "getRuntimeDefaultResultOrderOption", "getaddrinfo", "getnameinfo");
+sock("answer_jsc.bind.ts", "canonicalizeIP");
+file("rare_data.bind.ts", { getTLSDefaultCiphers: () => "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA" });
+file("NodeTLS.cpp", { loadExtraCACertificates: () => [] });
+file("Listener.bind.ts", { addServerName: noTLS, setSecureContext: noTLS });
+let maxHeader = 16384;
+file("node_http_binding.bind.ts", { httpConnectionOf: () => undefined, insecureHTTPParser: () => false, setMaxHTTPHeaderSize: n => { maxHeader = n; }, getMaxHTTPHeaderSize: () => maxHeader });
 file("jest.bind.ts", { fileGeneration: () => 0, nodeTestMarkResult() {} });
 file("environment.bind.ts", { isInPreload: () => false });
 file("NodeVM.cpp", { "Bun::createNodeVMBinding": () => N.load("vm")(N, G), jsFunctionSetNewContextsHaveGC() {} });

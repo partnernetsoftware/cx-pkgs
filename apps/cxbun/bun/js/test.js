@@ -164,12 +164,14 @@ const run1 = async (f, ms, self) => {
 const mode = t => { for (let q = t; q; q = q.up) if (q.mode === "skip" || q.mode === "todo") return q.mode; return t.mode; };
 const isOnly = t => { for (let q = t; q; q = q.up) if (q.mode === "only") return true; return false; };
 const hasOnly = g => g.test ? isOnly(g) : isOnly(g) || g.kids.some(hasOnly);
-const active = g => g.test ? mode(g) !== "skip" && mode(g) !== "todo" && (!result.only || isOnly(g)) : g.kids.some(active);
 const filter = N.testFilter ? new RegExp(N.testFilter) : null;
-let defaultTimeout = 5000;
+const chosen = t => !filter || filter.test(name(t));
+const active = g => g.test ? chosen(g) && mode(g) !== "skip" && mode(g) !== "todo" && (!result.only || isOnly(g)) : g.kids.some(active);
+let defaultTimeout = Number(N.testLimit) || 5000;
+let left = 0;    // tests whose names the option -t does not take
 const runTest = async t => {
-  const full = name(t), m = mode(t), label = (() => { const p = []; for (let q = t; q && q !== root; q = q.up) p.unshift(q.name); return p.join(" > "); })();
-  if (filter && !filter.test(full)) return;
+  const m = mode(t), label = (() => { const p = []; for (let q = t; q && q !== root; q = q.up) p.unshift(q.name); return p.join(" > "); })();
+  if (!chosen(t)) { left++; return; }
   if (m === "skip" || m === "todo" || (result.only && !isOnly(t))) { if (m === "todo") result.todo++; else result.skip++; N.write(2, (m === "todo" ? "(todo) " : "(skip) ") + label + "\n"); return; }
   const chain = [];
   for (let q = t.up; q; q = q.up) chain.unshift(q);
@@ -191,14 +193,15 @@ const runGroup = async g => {
   const go = active(g);
   let bad = null;
   if (go) for (const f of g.before) try { await run1(f, defaultTimeout * 2); } catch (e) { bad = e; N.write(2, N.inspect(e, { raw: true }) + "\n(fail) " + (g.name || "beforeAll") + " (beforeAll)\n"); }
-  for (const k of g.kids) { if (bad) { const fail = q => { if (q.test) { result.fail++; } else q.kids.forEach(fail); }; fail(k); } else if (k.test) await runTest(k); else await runGroup(k); }
+  for (const k of g.kids) { if (bad) { const fail = q => { if (q.test) { if (chosen(q)) result.fail++; else left++; } else q.kids.forEach(fail); }; fail(k); } else if (k.test) await runTest(k); else await runGroup(k); }
   if (go) for (const f of g.after) try { await run1(f, defaultTimeout * 2); } catch (e) { result.fail++; N.write(2, N.inspect(e, { raw: true }) + "\n(fail) (afterAll)\n"); }
 };
 snapCount = new Map();
 N.runTests = async () => {
   await runGroup(root);
   const r = result, n = r.pass + r.fail + r.skip + r.todo;
-  N.write(2, "\n " + r.pass + " pass\n" + (r.skip ? " " + r.skip + " skip\n" : "") + (r.todo ? " " + r.todo + " todo\n" : "") + " " + r.fail + " fail\n" + (r.expects ? " " + r.expects + " expect() calls\n" : "") + "Ran " + n + " test" + (n === 1 ? "" : "s") + " across 1 file.\n");
+  if (filter && !n) { N.write(2, "error: regex " + JSON.stringify(N.testFilter) + " matched 0 tests. Searched 1 file (skipping " + left + " test" + (left === 1 ? "" : "s") + ")\n"); return 1; }
+  N.write(2, "\n " + r.pass + " pass\n" + (r.skip ? " " + r.skip + " skip\n" : left ? " " + left + " filtered out\n" : "") + (r.todo ? " " + r.todo + " todo\n" : "") + " " + r.fail + " fail\n" + (r.expects ? " " + r.expects + " expect() calls\n" : "") + "Ran " + n + " test" + (n === 1 ? "" : "s") + " across 1 file.\n");
   return r.fail ? 1 : 0;
 };
 const jest = { fn: mock, spyOn, restoreAllMocks: mock.restore, clearAllMocks: mock.clearAllMocks, setTimeout(ms) { defaultTimeout = ms; }, useFakeTimers() { throw new Error("fake timers are not in cxbun yet"); }, useRealTimers() {} };

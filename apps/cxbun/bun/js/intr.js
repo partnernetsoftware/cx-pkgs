@@ -211,7 +211,7 @@ const errorOf = (code, C, a) => {
 N.codeError = (code, ...a) => errorOf(code, typeErrors.has(code) ? TypeError : rangeErrors.has(code) ? RangeError : otherErrors[code] ?? Error, a);
 for (const code of codes) I["$" + code] = (...a) => N.codeError(code, ...a);
 for (const [code, name, C] of [["ERR_HTTP2_INVALID_SETTING_VALUE", "RangeError", RangeError], ["ERR_INVALID_ARG_VALUE", "RangeError", RangeError], ["ERR_INVALID_STATE", "TypeError", TypeError], ["ERR_INVALID_STATE", "RangeError", RangeError]]) { I["$" + code + "_" + name] = (...a) => errorOf(code, C, a); }
-I.$makeAbortError = (m, o) => { if (m !== undefined && typeof m !== "string") throw N.codeError("ERR_INVALID_ARG_TYPE", "message", "string", m); const e = o === undefined ? new Error(m ?? "The operation was aborted.") : new Error(m ?? "The operation was aborted.", o); N.define(e, "name", { value: "AbortError", writable: true, configurable: true, enumerable: false }); e.code = "ABORT_ERR"; return e; };
+I.$makeAbortError = (m, o) => { if (m !== undefined && typeof m !== "string") throw N.codeError("ERR_INVALID_ARG_TYPE", "message", "string", m); const e = o === undefined ? new Error(m ?? "The operation was aborted") : new Error(m ?? "The operation was aborted", o); N.define(e, "name", { value: "AbortError", writable: true, configurable: true, enumerable: false }); e.code = "ABORT_ERR"; return e; };
 I.$makeTypeError = m => new TypeError(m);
 I.$throwTypeError = m => { throw new TypeError(m); };
 I.$throwRangeError = m => { throw new RangeError(m); };

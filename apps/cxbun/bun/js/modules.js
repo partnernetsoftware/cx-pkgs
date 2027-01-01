@@ -52,23 +52,33 @@ N.equals = (...a) => { equality(); return N.equals(...a); };
 N.matchObject = (...a) => { equality(); return N.matchObject(...a); };
 
 // ---- the loop. A watcher: {ref, fds(), ready(fd), check(), over()}
-const watchers = new Set(), timer = N.tick;
+const watchers = new Set(), timer = N.tick, L = N.net;
+let sockets, turns = 0;
+N.socketPart = () => sockets ??= N.load("socket")(N, G);
 N.watch = w => { watchers.add(w); };
+N.ready = fd => { for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); w.check(); break; } };
+N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.ready(e[1]); return true; };    // js/socket.js knows more kinds
+N.holds = N.listens = () => false;
+// One event, or else one timer and a look at what came. Under a load of events the timers have a turn after each 64.
 N.tick = () => {
-  let live = false;
+  if (turns < 64 && N.served()) { turns++; return 0; }
+  turns = 0;
+  let live = N.holds(), ms = -1;
   for (const w of watchers) if (w.over()) watchers.delete(w); else if (w.ref) live = true;
-  let wait = timer(live);
-  if (N.signals) { N.signals(); if (!live && wait > 10) wait = 10; }
-  if (!live) return wait;
-  const fds = [];
-  for (const w of watchers) fds.push(...w.fds());
-  const ms = Math.ceil(Math.min(wait < 0 ? 1000 : wait, 5));
-  if (fds.length) { const on = N.sys.poll(fds, ms); for (const fd of on) for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); break; } } else N.sleep(Math.min(ms, 2));
+  if (N.signals) N.signals();
+  const wait = timer(live);
+  if (wait < 0 && !live && !L.pending()) return -1;
+  if (wait >= 0) ms = Math.ceil(wait);
+  if (!watchers.size && !N.listens() && ms <= 0) return 0;
+  // a child can end and leave its pipes open to another one, so it is asked from time to time
+  for (const w of watchers) { const f = w.fds(); for (const fd of f) L.watch(fd); const most = f.length ? 50 : 3; if (ms < 0 || ms > most) ms = most; }
+  L.step(L.pending() ? 0 : ms < 0 || ms > 1000 ? 1000 : ms);
   for (const w of watchers) w.check();
   return 0;
 };
 // an error nobody caught: true when the program takes it
 N.uncaught = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
+G.reportError = function reportError(e) { N.throwOut(e); };
 N.ticks = [];
 N.drain = () => { while (N.ticks.length) { const t = N.ticks.shift(); N.context(t.ctx); try { t.f(...t.a); } catch (e) { if (!N.uncaught(e)) throw e; } } N.context(undefined); };
 N.shown = new Set();    // classes of the library whose methods are printed, as Bun does with those of the web

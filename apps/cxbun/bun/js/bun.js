@@ -102,7 +102,11 @@ N.define(inspect, "custom", { value: Symbol.for("nodejs.util.inspect.custom") })
 const native = N.bun;
 const Glob = class Glob { #p; constructor(p) { if (typeof p !== "string") throw new TE("Glob: first argument is not a string"); this.#p = p; } match(s) { if (typeof s !== "string") throw new TE("Glob.matchString: first argument is not a string"); return native.glob(this.#p, s); } scan() { throw new Error("Glob.scan is not in cxbun yet"); } *scanSync(o) { const cwd = typeof o === "string" ? o : o?.cwd ?? process.cwd(), dot = o?.dot; const walk = function* (rel) { for (const e of fs().readdirSync(path.join(cwd, rel), { withFileTypes: true })) { if (!dot && e.name[0] === ".") continue; const r = rel ? rel + "/" + e.name : e.name; if (e.isDirectory()) { if (o?.onlyFiles === false && native.glob(pattern, r)) yield r; yield* walk(r); } else if (native.glob(pattern, r)) yield o?.absolute ? path.resolve(cwd, r) : r; } }; const pattern = this.#p; yield* walk(""); } };
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#x27;" };
-const sleep = v => new Promise(ok => setTimeout(ok, v instanceof Date ? v.getTime() - Date.now() : v));
+const sleep = v => {
+  if (typeof v !== "number" && !(v instanceof Date)) throw new TE("Bun.sleep() expects a number of milliseconds or a Date");
+  const ms = v instanceof Date ? v.getTime() - Date.now() : v;
+  return new Promise(ok => setTimeout(ok, ms > 0 ? Math.min(ms, 2147483647) : 0));    // no warning, and no end of a wait that is too long
+};
 const whole = s => typeof s?.bytes === "function" ? s.bytes() : (async () => { const a = []; for await (const b of s) a.push(typeof b === "string" ? utf8(b) : N.bytesOf(b)); return join(a); })();
 const Bun = {
   version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 8) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
@@ -118,8 +122,14 @@ const Bun = {
 const t0 = N.mono();
 let formats;
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
-if (!Bun.dns) N.define(Bun, "dns", { value: { ADDRCONFIG: 32, ALL: 16, V4MAPPED: 8 }, enumerable: true, configurable: true });
+if (!Bun.dns) {
+  const dns = { async lookup(h, o) { return N.socketPart().bunLookup(h, o); } };
+  for (const k of ["resolve", "resolveSrv", "resolveTlsa", "resolveTxt", "resolveSoa", "resolveNaptr", "resolveMx", "resolveCaa", "resolveNs", "resolvePtr", "resolveCname", "resolveAny", "getServers", "setServers", "reverse", "lookupService"]) dns[k] = (...a) => N.builtin("dns/promises")[k](...a);
+  Object.assign(dns, { prefetch() {}, getCacheStats: () => ({ cacheHitsCompleted: 0, cacheHitsInflight: 0, cacheMisses: 0, size: 0, errors: 0, totalCount: 0 }), ADDRCONFIG: 32, ALL: 16, V4MAPPED: 8 });
+  N.define(Bun, "dns", { value: dns, enumerable: true, configurable: true });
+}
 for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
+for (const k of ["listen", "connect"]) N.define(Bun, k, { get: () => N.socketPart()[k], enumerable: true, configurable: true });
 N.define(Bun, Symbol.toStringTag, { value: "Bun", configurable: true });
 return { Bun, Blob, File };
