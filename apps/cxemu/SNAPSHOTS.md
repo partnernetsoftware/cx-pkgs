@@ -22,6 +22,15 @@ cxemu fw --restore DIR --firmware OVMF.fd --overlay F      # overlays kept as F-
 The snapshot tool runs only between agent calls (nothing in flight). The parent keeps running
 after a snapshot.
 
+On the x86 UEFI PC, a cold boot can also attach a raw NVMe base with a persistent overlay:
+
+```
+cxemu fw --firmware OVMF.fd --nvme-cow win.raw job.ovl
+```
+
+The base is opened read-only. Use a fresh overlay path for a new guest, or reuse the
+same base, overlay and `job.ovl.map` to keep the guest's previous writes.
+
 ## Directory format
 
 | File | What |
