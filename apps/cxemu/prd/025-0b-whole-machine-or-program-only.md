@@ -16,7 +16,7 @@ apart: they differ in **who answers the program when it calls the system**.
 
 | Kind | Tool | Who answers a system call | What must be installed |
 |---|---|---|---|
-| **Whole machine** | `cxemu` | the guest's own kernel; cxemu plays the hardware below it | a full system image (Linux, Windows, macOS) |
+| **Whole machine** | `cxemu` | the guest's own kernel; cxemu plays the hardware below it | a full system image (Linux, Windows) |
 | **Container** | `cx-ctr` | the kernel of the Linux host; only the files and the view are separate | the files of an OCI image, no kernel |
 | **Program only** (user mode) | `cxsimu`: `cx-darwin`, `cx-windows`, `cx-linux` (planned) | our own code, which carries the call over to the host | nothing |
 
@@ -36,7 +36,7 @@ machine. Say "runs under cx-darwin", never "in a macOS virtual machine".
 
 **The processor is a second question.** It is the same for all kinds but the container:
 
-- Program and host have the same processor: the code runs natively (a whole machine: with KVM accel, WHP, HVF or VZ).
+- Program and host have the same processor: the code runs natively (a whole machine: with KVM or WHP).
 - They differ: a software CPU (`vm.x86`, `vm.a64`) runs the code. It gives the same results and is many times slower.
 
 The software CPU is shared by both kinds. So "arm64 on x86_64" says nothing about which kind is meant.
@@ -85,8 +85,8 @@ A call that `cxsimu` does not have ends the run with status 125 and its name. Th
 never a pass. No result of any of the three is a receipt for a release; that comes from the real system.
 
 **Two places where the kinds meet.** `cxemu win32 PROGRAM.exe` shows a Windows program on a desktop
-and is still `cxsimu`: it starts `cx-windows`, no Windows. And a Windows or macOS guest can run
-programs of another processor with its own translator (Rosetta, the x64 emulation of Windows); that is
+and is still `cxsimu`: it starts `cx-windows`, no Windows. And a Windows guest can run
+programs of another processor with its own translator (the x64 emulation of Windows); that is
 a feature of the guest, not a tool of ours.
 
 The order in which tests use these is section 5c.
