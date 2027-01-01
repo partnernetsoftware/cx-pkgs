@@ -1,7 +1,7 @@
 // node:buffer. A Buffer is a Uint8Array with Node's methods.
 const O = Object, TE = TypeError, RE = RangeError, U8 = G.Uint8Array;
 const coded = N.coded;
-const show = v => v == null ? String(v) : typeof v === "function" ? "function " + v.name : typeof v === "object" ? v.constructor?.name ? "an instance of " + v.constructor.name : N.inspect(v) : "type " + typeof v + " (" + (typeof v === "string" ? "'" + (v.length > 28 ? v.slice(0, 25) + "..." : v) + "'" : String(v)) + ")";
+const show = v => N.received(v);
 const argType = (name, want, v) => coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be " + want + ". Received " + show(v));
 const range = (name, want, v) => coded(RE, "ERR_OUT_OF_RANGE", "The value of \"" + name + "\" is out of range. It must be " + want + ". Received " + String(v));
 const ENC = { utf8: 0, "utf-8": 0, utf16le: 1, "utf-16le": 1, ucs2: 1, "ucs-2": 1, latin1: 2, binary: 2, ascii: 3, hex: 4, base64: 5, base64url: 6 };

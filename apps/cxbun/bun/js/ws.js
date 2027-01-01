@@ -578,7 +578,7 @@ const reply = s => {
 const naming = d => "permessage-deflate" + (d[2] ? "; server_no_context_takeover" : "") + (d[3] ? "; client_no_context_takeover" : "") + (d[0] < 15 ? "; server_max_window_bits=" + d[0] : "") + (d[1] < 15 ? "; client_max_window_bits=" + d[1] : "");
 
 // ---- the options
-const there = (o, k) => { const v = o[k]; return v === null ? U : v; };
+const there = (o, k) => { const v = o[k]; return v === null || v !== U && v === O.prototype[k] ? U : v; };    // what sits on Object.prototype does not count
 const protocolsOf = v => v !== null && (typeof v === "object" || typeof v === "function") ? Array.from(v, String) : [String(v)];
 const tlsOf = (t, name) => {
   const X = N.secure ?? N.load("secure")(N, G), check = there(t, "checkServerIdentity");
