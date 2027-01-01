@@ -906,29 +906,25 @@ O.assign(module, {
   test: vtest, it: vtest, xtest: vtest.skip, xit: vtest.skip, describe: vdescribe, xdescribe: vdescribe.skip, suite: vdescribe,
   TestRunner: { getCurrentTest: N.named("getCurrentTest", () => currentTest()) },
   vi, vitest: vi,
-  assertType: N.named("assertType", () => {}), inject: N.named("inject", () => {}),
+  assertType: N.named("assertType", value => {}), inject: N.named("inject", key => {}),
 });
+// `assert` and `should` are those of the project's chai, found from the file that imports them or from the package vitest
+for (const k of ["assert", "should"]) N.define(module, k, {
+  get() {
+    const c = N.caller("testctx,test,"), from = typeof c === "string" && c[0] === "/" ? c : T.file;
+    let path;
+    try { path = N.resolve(from, "chai"); }
+    catch (x) { try { path = N.resolve(N.resolve(from, "vitest/package.json"), "chai"); } catch { throw x; } }
+    return N.mods.import(path)[k];
+  }, configurable: true, enumerable: false });
 for (const tag of ["beforeEach", "beforeAll", "afterAll", "afterEach", "aroundEach", "aroundAll", "onTestFinished", "onTestFailed"]) module[tag] = hook(tag, true, U);
 
-// ---- the globals of a file: those of "vitest" in a file that imports it, and in what it loads
-const SHARED = ["test", "it", "describe", "expect", "expectTypeOf", "beforeAll", "beforeEach", "afterEach", "afterAll", "vi", "onTestFinished", "aroundEach", "aroundAll"];
-const ONLY_VITEST = ["suite", "vitest", "onTestFailed", "assertType"], ONLY_BUN = ["jest", "xit", "xtest", "xdescribe"];
-let kept = null, globalsOf = false;
+// ---- the globals of a file: N.testNames() of js/test.js
 // `F` is null when the option globals = "vitest" asks for them before the preloads: they are then listed on globalThis,
 // as with `globals: true` in Vitest
 const begin = (F, vitest) => {
   if (F) F.vitest = vitest;
-  if (vitest === globalsOf) return;
-  globalsOf = vitest;
-  if (vitest) {
-    kept = {};
-    const listed = T.opt.globals === "vitest";
-    for (const k of [...SHARED, ...ONLY_VITEST]) { kept[k] = O.getOwnPropertyDescriptor(G, k); N.define(G, k, { value: module[k], writable: true, configurable: true, enumerable: listed }); }
-    for (const k of ONLY_BUN) { const d = O.getOwnPropertyDescriptor(G, k); if (d && d.value === T.exports[k]) { kept[k] = d; delete G[k]; } }
-  } else if (kept) {
-    for (const k of O.keys(kept)) { if (kept[k]) O.defineProperty(G, k, kept[k]); else delete G[k]; }
-    kept = null;
-  }
+  if (T.opt.globals === "vitest") for (const k of T.globalsOfVitest) if (!O.hasOwn(G, k)) N.define(G, k, { value: module[k], writable: true, configurable: true, enumerable: true });
 };
 
 return { add, rows, define, member: member2, hook, mixed, enter, enterPreload, adopt, caught, timedOut, aroundSetUp, aroundTimeout, shuffled, begin, module, paramOf, titleOf };

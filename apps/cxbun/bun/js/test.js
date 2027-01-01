@@ -155,8 +155,11 @@ const preload = newHooks();
 T.preloading = false;
 const newFile = path => ({ path, root: newScope("", null, { mode: "normal" }), active: null, phase: "collection", queue: [], waiting: [], groups: null, hasOnly: false, live: new Set() });
 // a file that imports "vitest" has the globals of Vitest, and so has what it loads
-const namesVitest = path => { let t; try { t = N.readText(path); } catch {} return typeof t === "string" && (t.includes("\"vitest\"") || t.includes("'vitest'")) && /(?:\bfrom|\bimport|\brequire\s*\()\s*["']vitest["']/.test(t); };    // the name in quotes is looked for first: the pattern alone takes seconds on megabytes
-T.begin = path => { F = newFile(path); F.active = F.root; if (T.opt.only) F.root.only = 2; T.file = path; const v = T.opt.globals === "vitest" || namesVitest(path); if (v || X !== null) T.ctx().begin(F, v); return F; };
+const VITEST = /(?:\bfrom|\bimport\s*\(?|\brequire\s*\()\s*["']vitest["']/;
+const TESTING = /(?:\bfrom|\bimport\s*\(?|\brequire\s*\()\s*["'](?:vitest|bun:test|@jest\/globals)["']/;
+const namesVitest = path => { let t; try { t = N.readText(path); } catch {} return typeof t === "string" && (t.includes("\"vitest\"") || t.includes("'vitest'")) && VITEST.test(t); };    // the name in quotes is looked for first: the pattern alone takes seconds on megabytes
+T.vitestEntry = false;
+T.begin = path => { T.vitestEntry = false; F = newFile(path); F.active = F.root; if (T.opt.only) F.root.only = 2; T.file = path; T.ownGlobals(); const v = T.opt.globals === "vitest" || namesVitest(path); if (v || X !== null) T.ctx().begin(F, v); return F; };
 T.fileOf = () => F;
 
 const fullName = (name, scope, sep) => { const p = [name]; for (let q = scope; q && q.parent; q = q.parent) if (q.name !== "") p.unshift(q.name); return p.join(sep); };
@@ -577,6 +580,7 @@ const runEntryNow = (s, e, single) => new Promise(resolve => {
   };
   s.fail = x => end("fail", x);
   s.now = e;
+  T.vitestEntry = e.vitest === true;    // stays until the next entry starts, as is_running_vitest_entry
   s.doneCalled = false;
   const ms = e.timeout;
   s.deadline = ms > 0 && ms < 2 ** 31 ? N.mono() + ms : 0;
@@ -753,8 +757,11 @@ T.caught = e => {
 };
 {
   const a = N.uncaught, b = N.rejected;
-  N.uncaught = e => { if (a(e)) return true; T.sync = true; try { return T.caught(e); } finally { T.sync = false; } };
-  N.rejected = e => b(e) || T.caught(e);
+  // the listeners of process are asked first only while a test or a hook of Vitest's flavour runs; what they throw is the runner's
+  const first = f => { if (!T.vitestEntry || busy) return false; busy = true; try { return f(); } catch (x) { T.caught(x); return true; } finally { busy = false; } };
+  let busy = false;
+  N.uncaught = e => { if (first(() => a(e))) return true; T.sync = true; try { return T.caught(e); } finally { T.sync = false; } };
+  N.rejected = (e, p) => first(() => b(e, p)) || T.caught(e);
 }
 
 // The loop has nothing left to wait for and the run is not over: something waits for what can never come.
@@ -822,6 +829,27 @@ const exports = {
 T.exports = exports;
 // what js/testctx.js takes of the runner
 T.core = { CFG, make, putTest, addDescribe, hookOf, newHooks, preload, runEntry, isFail, inherited, modeOf, fullName, phaseError, inCI, fmtName, isThenable, test, describe, file: () => F };
-T.globals = () => { for (const k of ["test", "it", "describe", "expect", "beforeAll", "afterAll", "beforeEach", "afterEach", "jest", "xit", "xtest", "xdescribe", "vi", "mock", "spyOn", "onTestFinished", "aroundEach", "aroundAll", "setDefaultTimeout", "expectTypeOf"]) N.define(G, k, { value: exports[k], writable: true, configurable: true }); };
-if (N.testing) T.globals();
+// The names that stand for themselves in the files of `bun test` (Jest::GLOBALS of parser.rs). They are no properties of
+// globalThis, unless the option globals = "vitest" asks for that (js/testctx.js). In a file that imports a test module a
+// name that globalThis had before the file was loaded is left to globalThis.
+const SHARED = ["test", "it", "describe", "expect", "expectTypeOf", "beforeAll", "beforeEach", "afterEach", "afterAll", "vi", "onTestFinished", "aroundEach", "aroundAll"];
+const OF_BUN = ["jest", "xit", "xtest", "xdescribe"], OF_VITEST = ["suite", "vitest", "onTestFailed", "assertType"];
+T.globalsOfVitest = [...SHARED, ...OF_VITEST];
+let taken = "";    // the names that globalThis had when the file was begun, each between commas
+T.ownGlobals = () => { taken = ","; for (const k of [...SHARED, ...OF_BUN, ...OF_VITEST]) if (Object.hasOwn(G, k)) taken += k + ","; };
+const nameSets = new Map();
+N.testNames = path => {
+  let text = "";
+  try { text = N.readText(path) ?? ""; } catch {}
+  const vitest = T.opt.globals === "vitest" || F !== null && F.vitest === true || namesVitest(path);
+  const own = /vitest|bun:test|@jest\/globals/.test(text) && TESTING.test(text) ? taken : "";
+  const key = (vitest ? "v" : "b") + own;
+  let o = nameSets.get(key);
+  if (o === undefined) {
+    nameSets.set(key, o = Object.create(null));
+    const from = vitest ? T.ctx().module : exports;
+    for (const k of vitest ? T.globalsOfVitest : [...SHARED, ...OF_BUN]) if (!own.includes("," + k + ",")) o[k] = from[k];
+  }
+  return o;
+};
 return exports;

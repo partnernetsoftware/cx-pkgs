@@ -326,7 +326,7 @@ const X = Symbol("expect");
 const proto = tagged("Expect");
 const labelOf = m => typeof m === "string" ? m : isObject(m) && isFn(m.toString) ? String(m) : "";
 const make = (argc, v, message, more) => { const x = Object.create(proto); N.define(x, X, { value: { v, label: labelOf(message), not: false, promise: 0, soft: false, poll: null, ran: false, seq: T.cur, file: T.cur ? T.cur.file : T.file, counted: true, ...more } }); return x; };
-N.define(proto, "not", { get() { const s = this[X], fresh = s.ran; s.ran = false; s.not = !s.not || fresh; return this; }, configurable: true });
+N.define(proto, "not", { get() { const s = this[X], fresh = s.ran; s.ran = false; s.not = !s.not || fresh || ofVitest(s.seq); return this; }, configurable: true });
 N.define(proto, "resolves", { get() { const s = this[X]; if (s.poll) throw new Error("expect.poll() does not support .resolves"); if (s.promise === 2) throw new Error("Cannot chain .resolves() after .rejects()"); s.promise = 1; return this; }, configurable: true });
 N.define(proto, "rejects", { get() { const s = this[X]; if (s.poll) throw new Error("expect.poll() does not support .rejects"); if (s.promise === 1) throw new Error("Cannot chain .rejects() after .resolves()"); s.promise = 2; return this; }, configurable: true });
 
@@ -369,6 +369,8 @@ class Call {
 
 // ---- running a call: at once, or again each time the promise it waits for has settled
 const running = s => !!s && !s.done;
+// whether to side with Vitest where it and Jest disagree: the test that runs was registered through "vitest"
+const ofVitest = s => { if (!running(s)) return false; const e = s.entry ?? s.now; return !!(e && e.vitest); };
 // One pass over the matcher. Throws a Wait when a promise is still pending.
 const pass = c => {
   const was = cur;
@@ -453,7 +455,7 @@ const invoke = (x, fn, args) => {
   x[X].ran = true;
   const c = new Call(x, fn, args);
   // in a test of Vitest's flavour .resolves and .rejects answer later, also on a promise that has settled
-  if (c.promise && running(c.seq) && (c.seq.now ?? c.seq.entry ?? NO).vitest) return defer(c, Promise.resolve());
+  if (c.promise && ofVitest(c.seq)) return defer(c, Promise.resolve());
   try { return pass(c); } catch (e) {
     if (e instanceof Wait) return defer(c, e.promise);
     if (c.soft && running(c.seq)) { failSeq(c.seq, e); return c.promise || c.poll ? Promise.resolve(U) : U; }
@@ -556,6 +558,7 @@ matcher("toEqual", 1, (m, expected) => { const received = m.start("toEqual", EXP
 matcher("toStrictEqual", 1, (m, expected) => { const received = m.start("toStrictEqual", EXPECTED); if (!m.passes(strictEquals(received, expected))) throw m.failDiff(expected, received); });
 matcher("toMatchObject", 1, (m, expected) => {
   const received = m.start("toMatchObject", EXPECTED);
+  if (m.not && !(isObject(received) && isObject(expected)) && ofVitest(m.x[X].seq)) return;    // to Vitest it is one that does not match
   if (!isObject(received)) throw m.fail(fmt("<b>Matcher error<r>: <red>received<r> value must be a non-null object\n"));
   if (!isObject(expected)) throw m.fail(fmt("<b>Matcher error<r>: <green>expected<r> value must be a non-null object\n"), { params: NO });
   const [matched, shown] = EQ.matchShown(received, expected, m.not);
@@ -603,8 +606,11 @@ const atPath = (value, path) => {
 matcher("toHaveProperty", 2, (m, path, ...value) => {
   m.begin("toHaveProperty", "<green>path<r><d>, <r><green>value<r>").count();
   const wants = value.length > 0, expected = value[0], received = m.received();
+  const vitest = ofVitest(m.x[X].seq), nothing = received === U || received === null;
+  if (nothing && vitest) throw new TypeError(".toHaveProperty() expects to receive a valid object, but got " + received);
   if (typeof path !== "string" && !(isObject(path) && isIterable(path))) throw new Error("Expected path must be a string or an array");
-  const [found, at] = received === U || received === null ? [false] : atPath(received, path);
+  // in Vitest an own key that is spelled like the whole path wins over walking the path
+  const [found, at] = nothing ? [false] : vitest && typeof path === "string" && Object.hasOwn(Object(received), path) ? [true, received[path]] : atPath(received, path);
   const matched = found && wants ? equals(at, expected) : found;
   if (m.passes(matched)) return;
   const only = { params: "<green>path<r>" };
@@ -737,11 +743,16 @@ matcher("toBeOneOf", 1, (m, expected) => {
   else throw notAList();
   if (!m.passes(matched)) throw m.failExpectedTo("be one of", expected, received);
 });
+const isDomNode = v => isFn(G.Node) && isObject(v) && v instanceof G.Node;
 matcher("toContain", 1, (m, expected) => {
   const received = m.start("toContain", EXPECTED);
   let matched;
   if (isArrayLike(received)) { matched = false; for (let i = 0; i < received.length; i++) if (received[i] === expected) { matched = true; break; } }
-  else if (typeof received === "string" && typeof expected === "string") matched = received.includes(expected);
+  else if (typeof received === "string" && (typeof expected === "string" || ofVitest(m.x[X].seq))) matched = received.includes(`${expected}`);
+  else if (ofVitest(m.x[X].seq) && isDomNode(received)) {
+    if (!isDomNode(expected)) throw new TypeError("toContain() expected a DOM node as the argument, but got " + (expected === null ? "null" : typeof expected));
+    matched = !!received.contains(expected);
+  }
   else if (isIterable(received)) matched = anyIterated(received, item => item === expected);
   else throw notAList();
   if (!m.passes(matched)) throw m.failExpectedTo("contain", expected, received);
@@ -900,7 +911,7 @@ matcher("toThrow", 1, (m, expected) => {
   else if (typeof expected === "string") { if (expected === "") expected = U; }
   else if (expected !== U) throw new Error("Expected value must be string or Error: " + show(expected));
   const received = m.received();
-  const [threw, value] = m.promise === 1 && !isFn(received) && !isError(received) ? [false, received] : callToThrow(m, received);
+  const [threw, value] = m.promise === 1 && !isFn(received) && (!isError(received) || ofVitest(m.x[X].seq)) ? [false, received] : callToThrow(m, received);
   if (!threw) {
     if (m.not) return;
     if (expected === U) throw m.fail(fmt("Received function did not throw\nReceived value: <red>{}<r>\n", show(value)), { params: NO });
@@ -1167,7 +1178,7 @@ put("getState", function () {
 }, 0);
 put("setState", function (partial) {
   if (!isObject(partial)) throw N.codeError("ERR_INVALID_ARG_TYPE", "state", "object", partial);
-  const count = (name, v) => { if (!isCount(v)) throw N.codeError("ERR_INVALID_ARG_TYPE", name, "non-negative integer", v); return v; };
+  const count = (name, v) => { if (!isCount(v)) { const e = N.codeError("ERR_INVALID_ARG_TYPE", name, "non-negative integer", v); e.message = e.message.replace(/" property must be /, "\" argument must be of type "); throw e; } return v; };
   let calls, expected, expecting;
   for (const k of Object.keys(partial)) {
     const v = partial[k];

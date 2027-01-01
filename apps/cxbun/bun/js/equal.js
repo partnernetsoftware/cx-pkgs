@@ -6,6 +6,7 @@
 // An asymmetric matcher of bun:test is an object with the method [isA](value); an object of a test with a method
 // asymmetricMatch(value) is one too, as in Jest.
 const cls = N.cls, U = undefined;
+const ofVitest = () => N.T !== U && N.T.vitestEntry === true;    // what runs is a test or a hook of Vitest's flavour
 const isA = Symbol.for("cxbun.asymmetric");
 const own = (o, strict) => N.ownKeys(o).filter(k => Object.prototype.propertyIsEnumerable.call(o, k) && (strict || o[k] !== undefined));
 // The node of a document, as Jest knows one (domNodesDequal of Bun's bindings.cpp). No getter and no trap of a Proxy
@@ -205,8 +206,12 @@ const special = (a, b, c1, c2, m, seen) => {
       if (errorType(a) !== errorType(b)) return false;
       if (String(a.name) !== String(b.name)) return false;
       if (String(a.message) !== String(b.message)) return false;
-      if (m.strict && ("cause" in a) !== ("cause" in b)) return false;
-      if (!equal(a.cause, b.cause, m, seen, true)) return false;
+      // Vitest compares the causes only if the expected error has one, and the errors of an AggregateError
+      const vitest = m.asym && ofVitest();
+      if (m.strict && !vitest && ("cause" in a) !== ("cause" in b)) return false;
+      const cause = a.cause, wanted = b.cause;
+      if (!(vitest && wanted === U) && !equal(cause, wanted, m, seen, true)) return false;
+      if (vitest && errorType(a) === "AggregateError" && !equal(a.errors, b.errors, m, seen, true)) return false;
       return namesEqual(m, seen, a, m.node ? ownNames(a) : allNames(a), b, m.node ? ownNames(b) : allNames(b));
     }
     case 20: {
@@ -277,7 +282,7 @@ function equal(a, b, m, seen, push) {
   if (isArray !== Array.isArray(b)) return false;
   if (isArray && c1 !== -1 && c2 !== -1) {
     const n1 = a.length, n2 = b.length;
-    if (m.strict && n1 !== n2) return false;
+    if (n1 !== n2 && (m.strict || m.asym && ofVitest())) return false;    // Jest takes an item that is not there for undefined, Vitest does not
     // an element that is not there, or that a getter gives, is EMPTY
     const at = (o, i) => { const d = desc(o, i); return d && "value" in d ? d.value : EMPTY; };
     let i = 0;
