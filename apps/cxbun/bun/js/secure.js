@@ -40,7 +40,7 @@ function context(o) {
   const ciphers = text(o.ciphers, "ciphers");
   if (ciphers) { const s = T.ciphers(ciphers); if (!s.length && !s.known && !/TLS_(AES|CHACHA)/.test(ciphers)) throw ossl("ERR_SSL_NO_CIPHER_MATCH", "SSL routines", "NO_CIPHER_MATCH", "error:100000b1:SSL routines:OPENSSL_internal:NO_CIPHER_MATCH"); c.suites12 = s; }
   const curves = text(o.ecdhCurve, "ecdhCurve");
-  if (curves && curves !== "auto") { const l = curves.split(":"), g = l.map(x => T.GROUPIDS[x]); if (l.some((x, i) => !g[i] && !/MLKEM|Kyber/i.test(x))) throw crypto("Failed to set ECDH curve"); c.groups = [...new Set(g.filter(Boolean))]; }
+  if (curves && curves !== "auto") { const l = curves.split(":"), g = l.map(x => T.GROUPIDS[x]); if (g.some(x => !x)) throw crypto("Failed to set ECDH curve"); c.groups = [...new Set(g.filter(Boolean))]; }
   const algs = text(o.sigalgs, "sigalgs");
   if (algs) { const l = T.sigalgs(algs); if (l.some(x => !x)) throw ossl("ERR_SSL_INVALID_SIGNATURE_ALGORITHM", "SSL routines", "INVALID_SIGNATURE_ALGORITHM", "error:10000127:SSL routines:OPENSSL_internal:INVALID_SIGNATURE_ALGORITHM"); c.signs = c.accepted = l; }
   const so = Number(o.secureOptions ?? 0);
@@ -52,12 +52,12 @@ function context(o) {
   c.request = !!o.requestCert; c.reject = o.rejectUnauthorized;
   return c;
 }
-const addCA = (c, t) => { const l = K.pems(t).filter(x => /CERTIFICATE$/.test(x[0])); if (!l.length) throw boring("Invalid CA"); for (const x of l) { try { c.store.add(K.cert(x[1])); } catch { throw boring("Invalid CA"); } } };
+const addCA = (c, t) => { const all = K.pems(t), l = all.filter(x => /CERTIFICATE$/.test(x[0])); if (!l.length) { if (all.length) return; throw boring("Invalid CA"); } for (const x of l) { try { c.store.add(K.cert(x[1])); } catch { throw boring("Invalid CA"); } } };
 const CTX = Symbol("context");
 const made = new Map();
 class SecureContext {
   constructor(o) { N.define(this, CTX, { value: o instanceof T.Context ? o : context(o ?? {}) }); }
-  get _external() { return U; }
+  get _external() { if (!O.hasOwn(this, CTX)) throw coded(TE, "ERR_INVALID_THIS", "Expected this to be instanceof SecureContext"); return U; }
   addCACert(v) {
     const t = files(v, "ca"), c = this[CTX];
     if (!t) throw arg("addCACert requires a certificate");
@@ -75,7 +75,14 @@ class SecureContext {
     if (!c) { c = new SecureContext(o); if (made.size > 100) made.clear(); made.set(id, new WeakRef(c)); }
     return c;
   }
-  static parsePkcs12() { throw new Error("PFX files are not in cxbun yet"); }
+  static parsePkcs12(v, pass) {
+    const b = v === U ? U : isBytes(v) ? N.bytesOf(v) : new Uint8Array(B.from(String(v)));
+    if (!b?.length) throw new Error("PFX certificate argument is mandatory");
+    let r;
+    try { r = K.pfx(b, pass === U || pass === null ? K.NONE : new Uint8Array(B.from(String(pass)))); } catch (e) { throw new Error({ key: "Unable to load private key from PFX data", cert: "Unable to load certificate from PFX data", mac: "PFX MAC verification failed - is the passphrase correct?" }[e] ?? "Unable to load PFX certificate"); }
+    const pem = c => K.pem("CERTIFICATE", c.raw), rest = r.certs.filter((_, i) => i !== r.mine);
+    return { key: K.pem("PRIVATE KEY", K.pkcs8(r.key)), cert: pem(r.certs[r.mine]), ...rest.length ? { ca: rest.map(pem).join("") } : {} };
+  }
 }
 N.define(SecureContext.prototype, Symbol.toStringTag, { value: "SecureContext", configurable: true });
 const wire = v => { const b = rawWire(v); return b && T.protocols(b)?.length ? b : U; };
@@ -98,16 +105,22 @@ const strict = t => { if (t !== null && typeof t === "object") for (const k of [
 const aimed = (t, host, who) => O.assign(new Ready, t, { name: t.name ?? host, who: t.reject ? who : () => null });
 // whether a certificate is for this host: null, or the error that node:tls makes of it
 const identity = (c, host) => N.builtin("tls").checkServerIdentity(host, K.legacy(c)) ?? null;
-const named = (map, name) => { name = name.toLowerCase(); let v = map.get(name); for (let at = name.indexOf("."); v === U && at >= 0; at = name.indexOf(".", at + 1)) v = map.get("*" + name.slice(at)); return v ?? map.get("*"); };
-const asPem = c => K.pem("CERTIFICATE", c.raw).trimEnd();
+const named = (map, name) => { name = name.toLowerCase(); let v = map.get(name); if (v !== U) return v;
+  // "*" stands for one label; a name that says more of its labels comes first
+  const a = name.split(".");
+  let best = -1;
+  for (const [k, x] of map) { const b = k.split("."); if (b.length !== a.length || !b.includes("*") || b.some((y, i) => y !== "*" && y !== a[i])) continue; let n = 0; b.forEach((y, i) => { if (y !== "*") n += 2 ** i; }); if (n > best) { best = n; v = x; } }
+  return v;
+};
+const asPem = c => K.pem("CERTIFICATE", c.raw);
 const extra = () => { const p = G.process.env.NODE_EXTRA_CA_CERTS; if (!p) return []; try { return T.good(N.builtin("fs").readFileSync(p, "latin1")); } catch { return []; } };
 let warned = false, base;
-const bundled = () => base ??= T.good(T.pemRoots()).map(asPem);
+const bundled = () => base ??= O.freeze(T.good(T.pemRoots()).map(c => asPem(c).trimEnd()));
 let given = null;
 const natives = {
-  getBundledRootCertificates: () => [...bundled()], getSystemCACertificates: () => [...bundled()], getExtraCACertificates: () => extra().map(asPem), getOpenSSLDefaultCertificates: () => [...bundled()],
+  getBundledRootCertificates: () => bundled(), getSystemCACertificates: () => [...bundled()], getExtraCACertificates: () => extra().map(asPem), getOpenSSLDefaultCertificates: () => [...bundled()],
   loadExtraCACertificates() { const p = G.process.env.NODE_EXTRA_CA_CERTS; if (!p || warned) return; warned = true; try { N.builtin("fs").readFileSync(p); } catch (e) { G.process.emitWarning("Ignoring extra certs from `" + p + "`, load failed: error:10000002:SSL routines:OPENSSL_internal:system library"); } },
-  parseCACertificates(list) { const r = []; for (const x of list) { const t = typeof x === "string" ? x : B.from(N.bytesOf(x)).toString("latin1"), p = K.pems(t).filter(y => /CERTIFICATE$/.test(y[0])); if (!p.length) throw noStart(); for (const y of p) r.push(asPem(K.cert(y[1]))); } return r; },
+  parseCACertificates(list) { const r = []; for (const x of list) { const t = typeof x === "string" ? x : B.from(N.bytesOf(x)).toString("latin1"), p = K.pems(t).filter(y => /CERTIFICATE$/.test(y[0])); if (/-----BEGIN (?:X509 |TRUSTED )?CERTIFICATE-----/.test(t) && !p.length) throw ossl("ERR_OSSL_PEM_ASN.1_ENCODING_ROUTINES", "PEM routines", "ASN.1_ENCODING_ROUTINES", "error:0900000c:PEM routines:OPENSSL_internal:ASN.1 encoding routines"); for (const y of p) { const s = asPem(K.cert(y[1])); if (!r.includes(s)) r.push(s); } } return r; },
   selectServerName: (map, name) => { if (!(map instanceof Map) || typeof name !== "string") return U; return named(new Map([...map].filter(x => typeof x[0] === "string").map(([k, v]) => [k.toLowerCase(), v])), name); },
 };
 const defaults = { getDefaultCA: () => given, setDefaultCA(l) { given = [...l]; N.caTurn = (N.caTurn ?? 0) + 1; N.defaultCA = new T.Trust(l.flatMap(T.good)); }, getDefaultCACertificateTypes: () => ["bundled", ...G.process.env.NODE_EXTRA_CA_CERTS ? ["extra"] : []] };

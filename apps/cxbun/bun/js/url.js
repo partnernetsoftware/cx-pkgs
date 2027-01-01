@@ -23,7 +23,7 @@ const host = (h, special) => {
   if (h[0] === "[") return h.endsWith("]") ? ipv6(h.slice(1, -1)) : null;
   if (!special) return /[\0\t\n\r #\/:<>?@[\\\]^|]/.test(h) ? null : pct(h, C0);
   h = unpct(h).toLowerCase().replace(/[\u3002\uff0e\uff61]/g, ".").replace(/\u00ad/g, "");
-  if (/[^\x00-\x7f]/.test(h)) { h = h.split(".").map(l => /[^\x00-\x7f]/.test(l) ? "xn--" + puny(l.normalize("NFC")) : l).join("."); }
+  if (/[^\x00-\x7f]/.test(h)) { h = h.split(".").map(l => /[^\x00-\x7f]/.test(l) ? l.startsWith("xn--") ? "%" : "xn--" + puny(l.normalize("NFC")) : l).join("."); }
   if (h === "" || /[\0-\x20#%\/:<>?@[\\\]^|\x7f]/.test(h)) return null;
   const p = h.split(".");
   if (p[p.length - 1] === "" && p.length > 1) p.pop();
@@ -36,6 +36,31 @@ const host = (h, special) => {
   }
   return h;
 };
+const depuny = s => {
+  const cut = s.lastIndexOf("-"), r = cut > 0 ? [...s.slice(0, cut)] : [];
+  let n = 128, i = 0, bias = 72;
+  for (let at = cut > 0 ? cut + 1 : 0; at < s.length;) {
+    const was = i;
+    for (let w = 1, k = 36; ; k += 36) {
+      const c = s.charCodeAt(at++), d = c >= 97 && c < 123 ? c - 97 : c >= 48 && c < 58 ? c - 22 : 99;
+      if (d > 35) return null;
+      i += d * w;
+      const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+      if (d < t) break;
+      w *= 36 - t;
+      if (w > 2 ** 31) return null;
+    }
+    const len = r.length + 1;
+    let d = was ? Math.floor((i - was) / 2) : Math.floor(i / 700), k = 0;
+    for (d += Math.floor(d / len); d > 455; k += 36) d = Math.floor(d / 35);
+    bias = k + Math.floor(36 * d / (d + 38));
+    n += Math.floor(i / len); i %= len;
+    if (n > 0x10ffff) return null;
+    r.splice(i++, 0, String.fromCodePoint(n));
+  }
+  return r.join("");
+};
+const wide = h => h.split(".").map(l => l.startsWith("xn--") ? depuny(l.slice(4)) ?? l : l).join(".");
 const puny = s => {
   const cp = [...s].map(c => c.codePointAt(0)), basic = cp.filter(c => c < 128), dig = d => String.fromCharCode(d < 26 ? d + 97 : d + 22);
   let o = String.fromCharCode(...basic), n = 128, delta = 0, bias = 72, h = basic.length;
@@ -209,4 +234,4 @@ const legacy = (s, q, slashes) => {
 const format = (o, opt) => { if (typeof o === "string") o = legacy(o); if (o instanceof URL) { const u = new URL(o.href); if (opt?.auth === false) { u.username = ""; u.password = ""; } if (opt?.fragment === false) u.hash = ""; if (opt?.search === false) u.search = ""; return u.href; } let p = o.protocol ?? "", h = ""; if (p && !p.endsWith(":")) p += ":"; if (o.host) h = (o.auth ? encodeURIComponent(o.auth).replace(/%3A/i, ":") + "@" : "") + o.host; else if (o.hostname) h = (o.auth ? encodeURIComponent(o.auth).replace(/%3A/i, ":") + "@" : "") + (o.hostname.includes(":") ? "[" + o.hostname + "]" : o.hostname) + (o.port ? ":" + o.port : ""); let s = o.search ?? (o.query && typeof o.query === "object" && Object.keys(o.query).length ? "?" + N.builtin("querystring").stringify(o.query) : ""), path = o.pathname ?? "", k = o.hash ?? ""; if (o.slashes || (!p || p in SPECIAL) && h) { h = "//" + h; if (path && path[0] !== "/") path = "/" + path; } if (k && k[0] !== "#") k = "#" + k; if (s && s[0] !== "?") s = "?" + s; return p + h + path.replace(/[?#]/g, encodeURIComponent) + s.replace("#", "%23") + k; };
 Url.prototype.format = function () { return format(this); };
 const resolve = (a, b) => { const u = new URL(b, new URL(a, "resolve://")); if (u.protocol === "resolve:") return u.pathname + u.search + u.hash; return u.toString(); };
-return { URL, URLSearchParams, Url, parse: legacy, format, resolve, resolveObject: (a, b) => legacy(resolve(a, b)), fileURLToPath, fileURLToPathBuffer: u => Buffer.from(fileURLToPath(u)), pathToFileURL, domainToASCII: d => host(d, true) ?? "", domainToUnicode: d => host(d, true) ?? "", urlToHttpOptions: u => ({ protocol: u.protocol, hostname: u.hostname.replace(/^\[|\]$/g, ""), hash: u.hash, search: u.search, pathname: u.pathname, path: u.pathname + u.search, href: u.href, port: u.port === "" ? undefined : +u.port, auth: u.username || u.password ? unpct(u.username) + ":" + unpct(u.password) : undefined }) };
+return { URL, URLSearchParams, Url, parse: legacy, format, resolve, resolveObject: (a, b) => legacy(resolve(a, b)), fileURLToPath, fileURLToPathBuffer: u => Buffer.from(fileURLToPath(u)), pathToFileURL, domainToASCII: d => host(d, true) ?? "", domainToUnicode: d => wide(host(d, true) ?? ""), urlToHttpOptions: u => ({ protocol: u.protocol, hostname: u.hostname.replace(/^\[|\]$/g, ""), hash: u.hash, search: u.search, pathname: u.pathname, path: u.pathname + u.search, href: u.href, port: u.port === "" ? undefined : +u.port, auth: u.username || u.password ? unpct(u.username) + ":" + unpct(u.password) : undefined }) };

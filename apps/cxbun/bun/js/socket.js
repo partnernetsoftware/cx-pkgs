@@ -330,7 +330,7 @@ class TLSSocket extends TCPSocket {
   setServername(n) { const s = this[S]; if (typeof n !== "string") throw bad('Expected "serverName" to be a string'); s.hint = n; if (s.e && !s.e.sid) s.e.name = n || undefined; else if (!s.e) s.wishes = { ...s.wishes, name: n }; }
   getTLSVersion() { const v = this[S].e?.version; return v ? v === 0x304 ? "TLSv1.3" : "TLSv1.2" : this[S].e ? "TLSv1.3" : null; }
   getCipher() { const c = this[S].e?.suite; return c ? { name: c.name, standardName: c.std, version: c.v === 0x304 ? "TLSv1.3" : "TLSv1.2" } : undefined; }
-  getEphemeralKeyInfo() { const s = this[S], g = s.e?.group; return s.server || !s.e ? null : g ? g === 29 ? { type: "ECDH", name: "X25519", size: 253 } : { type: "ECDH", name: N.tls.GROUPS[g], size: [256, 384, 521][g - 23] } : {}; }
+  getEphemeralKeyInfo() { const s = this[S], g = s.e?.group; return s.server || !s.e ? null : g ? g > 500 ? { type: "TLSGroup", name: N.tls.GROUPS[g] } : g === 29 ? { type: "ECDH", name: "X25519", size: 253 } : { type: "ECDH", name: N.tls.GROUPS[g], size: [256, 384, 521][g - 23] } : {}; }
   getSharedSigalgs() { const e = this[S].e; return e && !this[S].server && e.open || !e?.shared ? [] : []; }
   isSessionReused() { return !!this[S].e?.reused; }
   getSession() { const e = this[S].e; return e?.open ? Buffer.from(e.latest ?? N.tls.save(e, { v13: e.version === 0x304, secret: e.master12 ?? e.resumption, ticket: new Uint8Array(0), ems: e.ems, until: 0 })) : undefined; }

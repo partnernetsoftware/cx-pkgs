@@ -149,6 +149,71 @@ const open8 = (b, pass) => {     // EncryptedPrivateKeyInfo with PBES2
   if (!d || !z || z > (wide8 ? 8 : 16) || !d.subarray(d.length - z).every(x => x === z)) throw coded(Error, "ERR_OSSL_BAD_DECRYPT", "error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT", { library: "Cipher functions", function: "OPENSSL_internal", reason: "BAD_DECRYPT" });
   return d.subarray(0, d.length - z);
 };
+// PKCS#12 (RFC 7292). Its own derivation (appendix B) is for SHA-1 here, and for the hash of the checksum
+const bmp = pass => { const s = B.from(pass).toString("utf8"), r = new Uint8Array(2 * s.length + 2); for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); r[2 * i] = c >> 8; r[2 * i + 1] = c & 255; } return r; };
+const derive12 = (a, id, pass, salt, iter, n) => {
+  const v = a > 5 ? 128 : 64, fill = b => { const r = new Uint8Array(v * Math.ceil(b.length / v)); for (let i = 0; i < r.length; i++) r[i] = b[i % b.length]; return r; }, I = join([fill(salt), fill(pass)]), D = new Uint8Array(v).fill(id), out = [];
+  for (let have = 0; have < n;) {
+    let A = digest(a, D, I);
+    for (let i = 1; i < iter; i++) A = digest(a, A);
+    out.push(A); have += A.length;
+    const b = new Uint8Array(v);
+    for (let i = 0; i < v; i++) b[i] = A[i % A.length];
+    for (let j = 0; j < I.length; j += v) { let c = 1; for (let i = v - 1; i >= 0; i--) { c += I[j + i] + b[i]; I[j + i] = c & 255; c >>= 8; } }
+  }
+  return join(out).slice(0, n);
+};
+const count = (b, n) => uint(b, n).reduce((x, y) => x * 256 + y, 0), few4 = n => { if (n < 1 || n > 10000000) bad(); return n; };
+// contents that a passphrase locks; alg: the node of its algorithm
+const unlock = (b, alg, data, pass) => {
+  const [o, p] = kids(b, alg), id = oid(b, o), old = { "1.2.840.113549.1.12.1.3": [24, 24, 1], "1.2.840.113549.1.12.1.4": [24, 16, 1], "1.2.840.113549.1.12.1.5": [16, 16, 3], "1.2.840.113549.1.12.1.6": [5, 5, 3] }[id];
+  if (!old) return open8(seq(whole(b, alg), put(4, data)), pass);
+  const [salt, it] = kids(b, p), s = body(b, want(salt, 4)), n = few4(count(b, it)), w = bmp(pass), iv = derive12(3, 2, w, s, n, 8);
+  let k = derive12(3, 1, w, s, n, old[1]);
+  if (old[0] !== old[1]) k = join([k, k.subarray(0, 8)]);
+  const C = N.ciphers, v = new Uint8Array(16); v.set(iv);
+  if (!data.length || data.length % 8) bad();
+  const d = new Uint8Array(C.run(C.make(old[2], k, 8 * k.length), 1, 0, v, data, 0)), z = d[d.length - 1];
+  if (!z || z > 8 || !d.subarray(d.length - z).every(x => x === z)) bad();
+  return d.subarray(0, d.length - z);
+};
+// { key, certs: [Cert], mine: index of the certificate of the key }; throws "parse", "mac", "key" or "cert"
+const pfx = (b, pass) => {
+  let safe, mac, r;
+  try {
+    const l = kids(b, root(b)), [o, c] = kids(b, l[1]);
+    if (count(b, l[0]) !== 3 || oid(b, o) !== "1.2.840.113549.1.7.1") bad();
+    safe = body(b, want(node(b, c[2], c[3]), 4)); mac = l[2];
+  } catch { throw "parse"; }
+  try {
+    if (!mac) bad();
+    const [info, salt, it] = kids(b, mac), [alg, sum] = kids(b, info), a = { ...SIGHASH }[oid(b, kids(b, alg)[0])];
+    if (!a) bad();
+    const fits = p => same(hmac(a, derive12(a, 3, p, body(b, salt), it ? few4(count(b, it)) : 1, size(a)), safe), body(b, sum));
+    if (!fits(bmp(pass)) && (pass.length || !fits(NONE))) bad();
+    r = { key: null, certs: [], id: null, ids: [] };
+    const bags = s => { for (const g of kids(s, root(s))) bag(s, kids(s, g)); };
+    const bag = (s, [o, v, attrs]) => {
+      const t = oid(s, o), x = node(s, v[2], v[3]), id = attrs ? kids(s, attrs).map(a => kids(s, a)).filter(a => oid(s, a[0]) === "1.2.840.113549.1.9.21").map(a => hex(body(s, kids(s, a[1])[0])))[0] : U;
+      if (t === "1.2.840.113549.1.12.10.1.1") { if (!r.key) { r.key = fromPkcs8(whole(s, x).slice()); r.id = id; } }
+      else if (t === "1.2.840.113549.1.12.10.1.2") { if (!r.key) { const [alg, d] = kids(s, x); r.key = fromPkcs8(unlock(s, alg, body(s, d), pass).slice()); r.id = id; } }
+      else if (t === "1.2.840.113549.1.12.10.1.3") { const [o2, c] = kids(s, x); if (oid(s, o2) === "1.2.840.113549.1.9.22.1") { r.certs.push(cert(body(s, want(node(s, c[2], c[3]), 4)).slice())); r.ids.push(id); } }
+      else if (t === "1.2.840.113549.1.12.10.1.6") bags(whole(s, x));
+    };
+    for (const c of kids(safe, root(safe))) {
+      const [o, x] = kids(safe, c), t = oid(safe, o), y = node(safe, x[2], x[3]);
+      if (t === "1.2.840.113549.1.7.1") bags(body(safe, want(y, 4)));
+      else if (t === "1.2.840.113549.1.7.6") { const [, e] = kids(safe, y), [, alg, d] = kids(safe, e); bags(unlock(safe, alg, d[0] === 0x80 ? body(safe, d) : join(kids(safe, d).map(z => body(safe, z))), pass)); }
+      else bad();
+    }
+  } catch { throw "mac"; }
+  if (!r.key) throw "key";
+  if (!r.certs.length) throw "cert";
+  const pub = spki(open(r.key));
+  r.mine = r.certs.findIndex(c => same(c.spki, pub));
+  if (r.mine < 0) throw "cert";
+  return r;
+};
 const noPass = () => { throw coded(TypeError, "ERR_MISSING_PASSPHRASE", "Passphrase required for encrypted key"); };
 const passOf = p => p === U || p === null ? null : typeof p === "string" ? new Uint8Array(B.from(p)) : N.bytesOf(p).slice();
 // a private key from one PEM block; null for a block of another kind
@@ -304,4 +369,4 @@ const legacy = c => {
   else if (k.t === "ec") { r.bits = [256, 384, 521, 256, 224][k.c]; r.pubkey = B.from(k.pub); r.asn1Curve = CURVES[k.c][0]; if (k.c !== 3) r.nistCurve = CURVES[k.c][1] ?? "P-224"; }
   return O.assign(r, { valid_from: stamp(c.from), valid_to: stamp(c.to), fingerprint: print(3, c), fingerprint256: print(5, c), fingerprint512: print(7, c), ext_key_usage: c.uses, serialNumber: serialOf(c), raw: B.from(c.raw), ca: c.ca });
 };
-return N.keys = { old8, P, Q, PQ, rawKey, Cert, node, root, kids, body, whole, uint, bits, oid, put, seq, int, putOid, join, cut, wide, pems, pem, digest, hmac, random, size, same, HASH, CURVES, fromSpki, fromPkcs8, rsaPublic, rsaPrivate, ecPrivate, open8, passOf, privateKey, publicKey, open, pkcs1, sec1, spki, pkcs8, sign, verify, rsSeq, rsRaw, mgf, rsaRaw, rsaOpen, pad1, modBits, cert, certs, signedBy, legacy, stamp, hex, print, sanText, accessOf, serialOf, SIGS, num, coded, NONE, point };
+return N.keys = { pfx, old8, P, Q, PQ, rawKey, Cert, node, root, kids, body, whole, uint, bits, oid, put, seq, int, putOid, join, cut, wide, pems, pem, digest, hmac, random, size, same, HASH, CURVES, fromSpki, fromPkcs8, rsaPublic, rsaPrivate, ecPrivate, open8, passOf, privateKey, publicKey, open, pkcs1, sec1, spki, pkcs8, sign, verify, rsSeq, rsRaw, mgf, rsaRaw, rsaOpen, pad1, modBits, cert, certs, signedBy, legacy, stamp, hex, print, sanText, accessOf, serialOf, SIGS, num, coded, NONE, point };

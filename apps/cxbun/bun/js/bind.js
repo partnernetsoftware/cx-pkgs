@@ -210,7 +210,7 @@ sock("SocketAddress.bind.ts", "SocketAddress");
 sock("socket_body.bind.ts", "upgradeDuplexToTLS", "upgradeTLSDeferred", "checkServerIdentityInHandshake", "releaseHeldFlight", "firstFlightBeforeFin", "usePsk", "isNamedPipeSocket");
 sock("dns_internals.bind.ts", "ChannelWrap", "globalChannel", "preferAsyncStack", "setConnectResultOrder", "getRuntimeDefaultResultOrderOption", "getaddrinfo", "getnameinfo");
 sock("answer_jsc.bind.ts", "canonicalizeIP");
-let defaultCiphers = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
+let defaultCiphers = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
 file("rare_data.bind.ts", { getTLSDefaultCiphers: () => defaultCiphers, setTLSDefaultCiphers(s) { defaultCiphers = s; } });
 const secured = (name, of, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => of(N.secure ?? N.load("secure")(N, G))[k], enumerable: true, configurable: true }); };
 secured("NodeTLS.cpp", x => x.natives, "getBundledRootCertificates", "getSystemCACertificates", "getExtraCACertificates", "getOpenSSLDefaultCertificates", "parseCACertificates", "selectServerName");
@@ -218,6 +218,8 @@ file("NodeTLS.cpp", { loadExtraCACertificates: () => G.process.env.NODE_EXTRA_CA
 secured("node_tls_binding.bind.ts", x => x.defaults, "getDefaultCA", "setDefaultCA", "getDefaultCACertificateTypes");
 secured("SecureContext.bind.ts", x => x, "SecureContext");
 sock("Listener.bind.ts", "addServerName", "setSecureContext");
+for (const k of ["domainToASCII", "domainToUnicode"]) O.defineProperty(out, "node_url_binding.bind.ts:" + k, { get: () => N.builtin("url")[k], enumerable: true, configurable: true });
+O.defineProperty(out, "node_url_binding.bind.ts:idnaToASCII", { get: () => N.builtin("url").domainToASCII, enumerable: true, configurable: true });
 let maxHeader = 16384;
 for (const a of N.execArgv) { const m = /^--max-http-header-size=(\d+)$/.exec(a); if (m) maxHeader = +m[1] || 16384; }
 file("node_http_binding.bind.ts", { setServerAppFlags() {}, setServerCustomOptions() {}, setServerMaxHeadersCount() {}, setBunServerSocketHandlers: (...a) => N.servePart().handlers(...a), httpConnectionOf: () => N.beforeHTTP, insecureHTTPParser: N.execArgv.includes("--insecure-http-parser"), setMaxHTTPHeaderSize: n => { maxHeader = n; }, getMaxHTTPHeaderSize: () => maxHeader });

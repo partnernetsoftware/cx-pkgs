@@ -28,12 +28,12 @@ for (const [id, kx, k, mac, name, std] of [
   [0x002f, "rsa", 16, SHA1, "AES128-SHA", "RSA_WITH_AES_128_CBC_SHA"], [0x0035, "rsa", 32, SHA1, "AES256-SHA", "RSA_WITH_AES_256_CBC_SHA"],
   [0x008c, "psk", 16, SHA1, "PSK-AES128-CBC-SHA", "PSK_WITH_AES_128_CBC_SHA"], [0x008d, "psk", 32, SHA1, "PSK-AES256-CBC-SHA", "PSK_WITH_AES_256_CBC_SHA"],
 ]) SUITES[id] = { v: V12, h: id === 0x009d ? 6 : 5, k, alg: mac ? 2 : id === 0xccac ? 1 : 0, mac, ec: kx === "ec", psk: /psk/.test(kx), kx: kx === "rsa" || kx === "psk" ? kx : "", old: true, name, full: "TLS_" + std };
-for (const k in SUITES) { const s = SUITES[k]; s.id = +k; s.std = s.full ?? s.v === V13 ? s.name : "TLS_ECDHE_" + (s.ec ? "ECDSA" : "RSA") + "_WITH_" + (s.alg ? "CHACHA20_POLY1305_SHA256" : s.k === 16 ? "AES_128_GCM_SHA256" : "AES_256_GCM_SHA384"); }
+for (const k in SUITES) { const s = SUITES[k]; s.id = +k; s.kx ??= ""; s.std = s.full ?? s.v === V13 ? s.name : "TLS_ECDHE_" + (s.ec ? "ECDSA" : "RSA") + "_WITH_" + (s.alg ? "CHACHA20_POLY1305_SHA256" : s.k === 16 ? "AES_128_GCM_SHA256" : "AES_256_GCM_SHA384"); }
 const OLD12 = [0xccac, 0xc009, 0xc013, 0xc027, 0xc035, 0xc00a, 0xc014, 0xc036, 0x009c, 0x009d, 0x002f, 0x008c, 0x0035, 0x008d], NEW13 = [0x1301, 0x1302, 0x1303];
-const GROUPS = { 29: "X25519", 23: "prime256v1", 24: "secp384r1", 25: "secp521r1" }, GROUPIDS = { X25519: 29, x25519: 29, "P-256": 23, prime256v1: 23, "P-384": 24, secp384r1: 24, "P-521": 25, secp521r1: 25 };
+const GROUPS = { 29: "X25519", 23: "prime256v1", 24: "secp384r1", 25: "secp521r1", 4588: "X25519MLKEM768", 514: "MLKEM1024" }, GROUPIDS = { X25519MLKEM768: 4588, MLKEM1024: 514, X25519: 29, x25519: 29, "P-256": 23, prime256v1: 23, "P-384": 24, secp384r1: 24, "P-521": 25, secp521r1: 25 };
 // signatures: [key, digest, PSS, name]
 const SCHEMES = { 0x0403: ["ec", 5, 0, "ECDSA+SHA256", 0], 0x0503: ["ec", 6, 0, "ECDSA+SHA384", 1], 0x0603: ["ec", 7, 0, "ECDSA+SHA512", 2], 0x0804: ["rsa", 5, 1, "RSA-PSS+SHA256"], 0x0805: ["rsa", 6, 1, "RSA-PSS+SHA384"], 0x0806: ["rsa", 7, 1, "RSA-PSS+SHA512"], 0x0401: ["rsa", 5, 0, "RSA+SHA256"], 0x0501: ["rsa", 6, 0, "RSA+SHA384"], 0x0601: ["rsa", 7, 0, "RSA+SHA512"], 0x0807: ["ed25519", null, 0, "Ed25519+UNDEF"] };
-const ACCEPTED = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0603, 0x0807];
+const ACCEPTED = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807, 0x0603];
 
 // ---- errors, as BoringSSL numbers them
 const ALERTS = { 10: "SSLV3_ALERT_UNEXPECTED_MESSAGE", 20: "SSLV3_ALERT_BAD_RECORD_MAC", 21: "TLSV1_ALERT_DECRYPTION_FAILED", 22: "TLSV1_ALERT_RECORD_OVERFLOW", 30: "SSLV3_ALERT_DECOMPRESSION_FAILURE", 40: "SSLV3_ALERT_HANDSHAKE_FAILURE", 41: "SSLV3_ALERT_NO_CERTIFICATE", 42: "SSLV3_ALERT_BAD_CERTIFICATE", 43: "SSLV3_ALERT_UNSUPPORTED_CERTIFICATE", 44: "SSLV3_ALERT_CERTIFICATE_REVOKED", 45: "SSLV3_ALERT_CERTIFICATE_EXPIRED", 46: "SSLV3_ALERT_CERTIFICATE_UNKNOWN", 47: "SSLV3_ALERT_ILLEGAL_PARAMETER", 48: "TLSV1_ALERT_UNKNOWN_CA", 49: "TLSV1_ALERT_ACCESS_DENIED", 50: "TLSV1_ALERT_DECODE_ERROR", 51: "TLSV1_ALERT_DECRYPT_ERROR", 60: "TLSV1_ALERT_EXPORT_RESTRICTION", 70: "TLSV1_ALERT_PROTOCOL_VERSION", 71: "TLSV1_ALERT_INSUFFICIENT_SECURITY", 80: "TLSV1_ALERT_INTERNAL_ERROR", 86: "TLSV1_ALERT_INAPPROPRIATE_FALLBACK", 90: "TLSV1_ALERT_USER_CANCELLED", 100: "TLSV1_ALERT_NO_RENEGOTIATION", 110: "TLSV1_ALERT_UNSUPPORTED_EXTENSION", 111: "TLSV1_ALERT_CERTIFICATE_UNOBTAINABLE", 112: "TLSV1_ALERT_UNRECOGNIZED_NAME", 113: "TLSV1_ALERT_BAD_CERTIFICATE_STATUS_RESPONSE", 114: "TLSV1_ALERT_BAD_CERTIFICATE_HASH_VALUE", 115: "TLSV1_ALERT_UNKNOWN_PSK_IDENTITY", 116: "TLSV1_ALERT_CERTIFICATE_REQUIRED", 120: "TLSV1_ALERT_NO_APPLICATION_PROTOCOL", 121: "TLSV1_ALERT_ECH_REQUIRED" };
@@ -113,9 +113,20 @@ const protocols = w => { const r = []; for (let i = 0; i < w.length; i += w[i] +
 const DOWN = latin("DOWNGRD\x01"), RETRY = new Uint8Array(B.from("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c", "hex"));
 
 // ---- key agreement
+// with a lattice beside the curve, the one who answers needs the share of the other first: agree.answer
+const lattice = g => g > 500;
 const agree = {
-  start(g) { if (g === 29) { const k = random(32); return { g, k, pub: num(P.x25519(k)) }; } const k = new Uint8Array(P.point(g - 23, 1)); return { g, k, pub: new Uint8Array(P.point(g - 23, k)) }; },
-  finish(a, peer) { const r = a.g === 29 ? peer.length === 32 && num(P.x25519(a.k, peer)) : peer[0] === 4 && num(P.point(a.g - 23, a.k, peer))?.slice(1, 1 + CURVES[a.g - 23][3]); return r || stop(47, "WRONG_CURVE"); },
+  answer(g, peer) {
+    if (!lattice(g)) { const a = this.start(g); return [a.pub, this.finish(a, peer)]; }
+    const n = g === 514 ? 1568 : 1184, c = g === 514 ? 1568 : 1088;
+    const r = peer.length === n + (g === 514 ? 0 : 32) && num(K.Q.kemSeal(g === 514 ? 4 : 3, peer.slice(0, n), random(32)));
+    if (!r) stop(47, "BAD_ECPOINT");
+    if (g === 514) return [r.slice(0, c), r.slice(c)];
+    const a = this.start(29);
+    return [join([r.subarray(0, c), a.pub]), join([r.subarray(c), this.finish(a, peer.slice(n))])];
+  },
+  start(g) { if (lattice(g)) { const k = random(64), x = g === 514 ? null : this.start(29), e = num(K.Q.kemKey(x ? 3 : 4, k)); return { g, k, x, pub: x ? join([e, x.pub]) : e }; } if (g === 29) { const k = random(32); return { g, k, pub: num(P.x25519(k)) }; } const k = new Uint8Array(P.point(g - 23, 1)); return { g, k, pub: new Uint8Array(P.point(g - 23, k)) }; },
+  finish(a, peer) { if (lattice(a.g)) { const n = a.x ? 1088 : 1568, s = peer.length === n + (a.x ? 32 : 0) && num(K.Q.kemOpen(a.x ? 3 : 4, a.k, peer.slice(0, n))); return s ? a.x ? join([s, this.finish(a.x, peer.slice(n))]) : s : stop(47, "BAD_ECPOINT"); } const r = a.g === 29 ? peer.length === 32 && num(P.x25519(a.k, peer)) : peer[0] === 4 && num(P.point(a.g - 23, a.k, peer))?.slice(1, 1 + CURVES[a.g - 23][3]); return r || stop(47, "WRONG_CURVE"); },
 };
 
 // ---- certificates of the peer
@@ -128,7 +139,7 @@ const TEXTS = {
 const key = b => B.from(b.buffer, b.byteOffset, b.length).toString("latin1");
 class Trust {
   constructor(list = []) { this.by = new Map(); this.list = []; for (const c of list) this.add(c); }
-  add(c) { const k = key(c.subjectRaw), l = this.by.get(k); if (!c.ext) return void this.addLater(c.raw); if (l?.some(x => same(x.raw, c.raw))) return; if (l) l.push(c); else this.by.set(k, [c]); this.list.push(c); }
+  add(c) { if (!c.ext) return void this.addLater(c.raw); const k = key(c.subjectRaw), l = this.by.get(k); if (l?.some(x => same(x.raw, c.raw))) return; if (l) l.push(c); else this.by.set(k, [c]); this.list.push(c); }
   // one that is read when somebody asks for its name
   addLater(raw) { const t = K.kids(raw, K.kids(raw, K.root(raw))[0]), k = key(K.whole(raw, t[t[0][0] === 0xa0 ? 5 : 4])), l = this.by.get(k), e = { raw }; if (l) l.push(e); else this.by.set(k, [e]); this.list.push(e); }
   of(k) { const l = this.by.get(k); if (!l) return []; for (let i = 0; i < l.length; i++) if (!l[i].ext) { try { l[i] = K.cert(l[i].raw); } catch { l.splice(i--, 1); } } return l; }
@@ -347,14 +358,17 @@ class Engine {
   // ---- a client
   hello(groups, share, extra = []) {
     const c = this.ctx, { min, max } = c, l = [];
-    if (this.name) l.push(ext(0, pre2([0], pre2(utf(this.name)))));
-    l.push(ext(23), ext(0xff01, [0]), ext(10, pre2(...groups.map(u16))), ext(11, [1, 0]));
-    l.push(ext(35, this.past && !this.past.v13 ? this.past.ticket : K.NONE));
+    if (this.name && !N.builtin("net").isIP(this.name)) l.push(ext(0, pre2([0], pre2(utf(this.name)))));
+    const older = min <= V12;
+    if (older) l.push(ext(23), ext(0xff01, [0]));
+    l.push(ext(10, pre2(...groups.filter(g => max >= V13 || !lattice(g)).map(u16))));
+    if (older) l.push(ext(11, [1, 0]), ext(35, this.past && !this.past.v13 ? this.past.ticket : K.NONE));
     if (this.o.protocols?.length) l.push(ext(16, pre2(this.o.protocols)));
     l.push(ext(13, pre2(...c.accepted.map(u16))));
     if (max >= V13) l.push(ext(51, pre2(...share.map(s => join([u16(s.g), pre2(s.pub)])))), ext(45, [1, 1]), ext(43, pre1(...[V13, V12].filter(v => v >= min && v <= max).map(u16))));
     l.push(...extra);
-    const suites = [...(max >= V13 ? c.suites13 : []), ...(min <= V12 ? c.suites12 : [])], past = this.past?.v13 && max >= V13 ? this.past : null;
+    const suites = [...(max >= V13 ? c.suites13 : []), ...(older ? c.suites12.filter(s => this.o.psk || !SUITES[s].psk) : [])], past = this.past?.v13 && max >= V13 ? this.past : null;
+    if (!suites.length) throw new Halt(0, { code: "ERR_SSL_NO_CIPHERS_AVAILABLE", reason: sslText(REASONS.NO_CIPHERS_AVAILABLE ?? 175, "NO_CIPHERS_AVAILABLE") });
     const body = l => message(1, u16(Math.min(max, V12)), this.random, pre1(this.sid), pre2(...suites.map(u16)), [1, 0], pre2(...l));
     if (!past) return body(l);
     const s = SUITES[past.suite], n = K.size(s.h), age = (Date.now() - past.at + past.add) % 4294967296, id = pre2(pre2(past.ticket), u32(age)), m = body([...l, ext(41, id, pre2(pre1(new Uint8Array(n))))]), cut = m.length - n - 3;
@@ -366,7 +380,7 @@ class Engine {
     const c = this.ctx, past = this.o.resume?.(), now = Date.now();
     if (past && past.until > now && past.version >= c.min && past.version <= c.max && (past.v13 ? c.suites13 : c.suites12).includes(past.suite)) this.past = past;
     this.sid = c.max >= V13 || this.past ? random(32) : K.NONE;
-    let share = c.max >= V13 ? [agree.start(c.groups[0])] : [], m = this.hello(c.groups, share);
+    let share = c.max >= V13 ? (lattice(c.groups[0]) ? [c.groups[0], ...c.groups.filter(g => !lattice(g)).slice(0, 1)] : [c.groups[0]]).map(g => agree.start(g)) : [], m = this.hello(c.groups, share);
     this.put(m);
     let sh = yield* this.next(2), r = this.answer(sh);
     if (r.retry) {
@@ -475,7 +489,7 @@ class Engine {
       if (s.psk) hint = q.list(2).slice();
       if (s.kx !== "psk") {
         const kind = q.n(1); g = q.n(2); pub = q.list(1).slice();
-        if (kind !== 3 || !this.ctx.groups.includes(g)) stop(47, "WRONG_CURVE");
+        if (kind !== 3 || lattice(g) || !this.ctx.groups.includes(g)) stop(47, "WRONG_CURVE");
         if (!s.psk) {
           const signed = m.subarray(4, q.at), scheme = q.n(2), sig = q.list(2), a = SCHEMES[scheme], k = this.leafKey();
           if (!a || !ACCEPTED.includes(scheme) || !fits(k, scheme, V12) || (k.t === "rsa") !== !s.ec) stop(47, "WRONG_SIGNATURE_TYPE");
@@ -517,7 +531,7 @@ class Engine {
     this.verify12(f, "server finished");
     this.done();
   }
-  make12(shared, ems) { const h = this.suite.h; this.ems = ems; this.master12 = ems ? prf(h, shared, "extended master secret", this.hash(), 48) : prf(h, shared, "master secret", join(this.server ? [this.peerRandom, this.random] : [this.random, this.peerRandom]), 48); this.log("CLIENT_RANDOM", this.master12); }
+  make12(shared, ems) { if (!shared?.length) stop(80, "INTERNAL_ERROR"); const h = this.suite.h; this.ems = ems; this.master12 = ems ? prf(h, shared, "extended master secret", this.hash(), 48) : prf(h, shared, "master secret", join(this.server ? [this.peerRandom, this.random] : [this.random, this.peerRandom]), 48); this.log("CLIENT_RANDOM", this.master12); }
   keys12() {     // the client's and the server's
     const s = this.suite, n = s.mac ? 0 : s.alg ? 12 : 4, z = s.mac ? K.size(s.mac) : 0, b = prf(s.h, this.master12, "key expansion", join(this.server ? [this.random, this.peerRandom] : [this.peerRandom, this.random]), 2 * (z + s.k + n)), k = (w) => { const a = 2 * z + w * s.k, i = 2 * (z + s.k) + w * n; return { v13: false, alg: s.alg, mac: s.mac, hide: b.slice(w * z, w * z + z), key: b.slice(a, a + s.k), iv: b.slice(i, i + n), seq: 0 }; };
     return [k(0), k(1)];
@@ -565,7 +579,7 @@ class Engine {
     const c = this.ctx, suite = this.suite = SUITES[(c.ownOrder ? c.suites13.find(s => q.suites.includes(s)) : q.suites.find(s => c.suites13.includes(s))) ?? stop(40, "NO_SHARED_CIPHER")], h = suite.h;
     const shares = new Map(), read = e => { shares.clear(); const l = new In(new In(e.get(51) ?? stop(109, "MISSING_KEY_SHARE")).list(2)); while (l.left) { const g = l.n(2); shares.set(g, l.list(2).slice()); } };
     read(q.ext);
-    const g = c.groups.find(x => q.groups?.includes(x)) ?? stop(40, "NO_SHARED_GROUP");
+    const g = (c.ownOrder ? c.groups.find(x => q.groups?.includes(x)) : q.groups?.find(x => c.groups.includes(x))) ?? stop(40, "NO_SHARED_GROUP");
     const compat = () => { if (q.sid.length && !this.ccs) { this.ccs = true; this.record(20, [1]); } };
     if (!shares.has(g)) {
       const head = m => message(2, [3, 3], RETRY, pre1(q.sid), u16(suite.id), [0], pre2(ext(43, u16(V13)), ext(51, u16(g))));
@@ -590,9 +604,9 @@ class Engine {
         past = old;
       }
     }
-    const extra = yield* this.alpn(q), mine = agree.start(g), shared = agree.finish(mine, shares.get(g));
+    const extra = yield* this.alpn(q), [pub, shared] = agree.answer(g, shares.get(g));
     this.reused = !!past;
-    this.put(message(2, [3, 3], this.random, pre1(q.sid), u16(suite.id), [0], pre2(...(past ? [ext(41, [0, 0])] : []), ext(51, u16(g), pre2(mine.pub)), ext(43, u16(V13)))));
+    this.put(message(2, [3, 3], this.random, pre1(q.sid), u16(suite.id), [0], pre2(...(past ? [ext(41, [0, 0])] : []), ext(51, u16(g), pre2(pub)), ext(43, u16(V13)))));
     compat();
     this.early(past?.secret); this.mix(shared);
     const [cs, ss] = this.traffic();
@@ -602,8 +616,9 @@ class Engine {
     if (past) { this.peer = past.peer; this.error = past.error; } else {
       if (ask) this.put(message(13, [0], pre2(ext(13, pre2(...c.accepted.map(u16))))));
       if (!q.algs) stop(109, "NO_COMMON_SIGNATURE_ALGORITHMS");
-      if (!c.ids.length) stop(80, "NO_CERTIFICATE_SET");
-      const id = c.ids.find(i => choose(i.key, q.algs, V13, c.signs)) ?? stop(40, "NO_COMMON_SIGNATURE_ALGORITHMS"), a = choose(id.key, q.algs, V13, c.signs);
+      const own = this.ctx.ids;     // the program may have put another certificate in place
+      if (!own.length) stop(80, "NO_CERTIFICATE_SET");
+      const id = own.find(i => choose(i.key, q.algs, V13, c.signs)) ?? stop(40, "NO_COMMON_SIGNATURE_ALGORITHMS"), a = choose(id.key, q.algs, V13, c.signs);
       this.sentCert = id;
       this.put(this.certificate(id));
       this.put(message(15, u16(a), pre2(this.signature("server", a, id.key))));
@@ -627,19 +642,18 @@ class Engine {
     this.done();
   }
   *serve12(q) {
-    const c = this.ctx, g = c.groups.find(x => (q.groups ?? [23]).includes(x)), ems = q.ext.has(23), algs = q.algs ?? [0x0401];
+    const extra = yield* this.alpn(q), c = this.ctx, g = (c.ownOrder ? c.groups.find(x => !lattice(x) && (q.groups ?? [23]).includes(x)) : (q.groups ?? [23]).find(x => !lattice(x) && c.groups.includes(x))), ems = q.ext.has(23), algs = q.algs ?? [0x0401];
     if (c.max >= V13) this.random.set(DOWN, 24);
     const usable = n => { const s = SUITES[n]; return c.suites12.includes(n) && (s.kx !== "" || g) && (s.psk ? !!this.o.psk : c.ids.some(i => s.ec ? i.key.t !== "rsa" : i.key.t === "rsa")); };
     const past = q.ext.get(35)?.length && q.sid.length && !(this.o.psk && !c.idContext) ? this.unticket(q.ext.get(35), false) : null, reuse = past && past.ems === ems && q.suites.includes(past.suite) && c.suites12.includes(past.suite) && past.name === (this.name ?? "") ? past : null;
     const id0 = reuse ? reuse.suite : c.ownOrder ? c.suites12.find(s => q.suites.includes(s) && usable(s)) : q.suites.find(usable);
     if (!id0) stop(40, !c.ids.length && !this.o.psk ? "NO_CERTIFICATE_SET" : "NO_SHARED_CIPHER");
-    const s = this.suite = SUITES[id0], tickets = q.ext.has(35) && !c.noTickets && !(this.o.psk && !c.idContext), extra = yield* this.alpn(q);
-    const hello = sid => message(2, [3, 3], this.random, pre1(sid), u16(s.id), [0], pre2(ext(0xff01, [0]), ...(ems ? [ext(23)] : []), ...(tickets ? [ext(35)] : []), ...(q.ext.has(11) && !reuse ? [ext(11, [1, 0])] : []), extra));
+    const s = this.suite = SUITES[id0], tickets = q.ext.has(35) && !c.noTickets && !(this.o.psk && !c.idContext);
+    const hello = sid => message(2, [3, 3], this.random, pre1(sid), u16(s.id), [0], pre2(ext(0xff01, [0]), ...(ems ? [ext(23)] : []), ...(tickets && !reuse ? [ext(35)] : []), ...(q.ext.has(11) && !reuse ? [ext(11, [1, 0])] : []), extra));
     if (reuse) {
       this.reused = true; this.ems = ems; this.master12 = reuse.secret; this.peer = reuse.peer; this.error = reuse.error;
       this.put(hello(q.sid));
       const k = this.keys12();
-      if (tickets) this.put(message(4, u32(c.life), pre2(this.ticketFor({ v13: false, secret: this.master12, ems }))));
       this.end12(k[1], "server finished");
       this.flush();
       this.nextRd = k[0];
@@ -731,16 +745,16 @@ const unpack = b => { try { const o = JSON.parse(B.from(b).toString()), u = s =>
 const save = (e, t) => pack({ ...t, suite: e.suite.id, version: e.version, at: Date.now(), peer: e.peer, error: e.error, judged: true });
 
 // ---- what the options of a context choose
-const DEF12 = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8];
-const OLDWORDS = new Set(["RSA", "kRSA", "PSK", "kPSK", "aPSK", "SHA", "SHA1"]), GONE = /^(DES-CBC3-SHA|3DES)$/;
-const WORDS = { PSK: s => s.psk, kPSK: s => s.kx === "psk", aPSK: s => s.psk, SHA: s => s.mac === SHA1, SHA1: s => s.mac === SHA1, ALL: () => true, DEFAULT: () => true, HIGH: () => true, FIPS: s => !s.alg, ECDHE: s => !s.kx, EECDH: s => !s.kx, kECDHE: s => !s.kx, kEECDH: s => !s.kx, ECDSA: s => s.ec, aECDSA: s => s.ec, RSA: s => s.kx === "rsa", kRSA: s => s.kx === "rsa", aRSA: s => !s.ec && !s.psk, AES: s => s.alg !== 1, AESGCM: s => !s.alg, AES128: s => s.k === 16, AES256: s => s.k === 32 && s.alg !== 1, CHACHA20: s => s.alg === 1, SHA256: s => s.h === 5, SHA384: s => s.h === 6, "TLSv1.2": () => true };
+const DEF12 = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc009, 0xc013, 0xc00a, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035], ALL12 = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, ...OLD12];
+const GONE = /^(DES-CBC3-SHA|3DES)$/;
+const WORDS = { PSK: s => s.psk, kPSK: s => s.kx === "psk", aPSK: s => s.psk, SHA: s => s.mac === SHA1, SHA1: s => s.mac === SHA1, ALL: () => true, DEFAULT: () => true, HIGH: () => true, FIPS: () => true, ECDHE: s => !s.kx, EECDH: s => !s.kx, kECDHE: s => !s.kx, kEECDH: s => !s.kx, ECDSA: s => s.ec, aECDSA: s => s.ec, RSA: s => s.kx === "rsa", kRSA: s => s.kx === "rsa", aRSA: s => !s.ec && !s.psk, AES: s => s.alg !== 1, AESGCM: s => !s.alg, AES128: s => s.k === 16, AES256: s => s.k === 32 && s.alg !== 1, CHACHA20: s => s.alg === 1, SSLv3: s => s.mac === SHA1, TLSv1: s => s.mac === SHA1, "TLSv1.2": s => s.mac !== SHA1 };
 const ciphers = text => {
   let on = [], dead = new Set(), known = false;
   for (let w of text.split(/[:, ;]+/)) {
     if (!w || w[0] === "@") continue;
     const op = /^[!+-]/.test(w) ? w[0] : "";
     if (op) w = w.slice(1);
-    const parts = w.split("+"), older = op || parts.some(p => OLDWORDS.has(p)), hit = [...DEF12, ...OLD12].filter(i => { const s = SUITES[i]; return s.name === w || s.std === w || (!s.old || older) && parts.every(p => WORDS[p]?.(s)); });
+    const parts = w.split("+"), hit = ALL12.filter(i => { const s = SUITES[i]; return s.name === w || s.std === w || (op || i !== 0xc027) && parts.every(p => WORDS[p]?.(s)); });
     if (GONE.test(w) && !op) known = true;
     if (op === "!") { for (const i of hit) dead.add(i); on = on.filter(i => !hit.includes(i)); } else if (op === "-") on = on.filter(i => !hit.includes(i)); else if (op === "+") on = [...on.filter(i => !hit.includes(i)), ...on.filter(i => hit.includes(i))]; else on.push(...hit.filter(i => !on.includes(i) && !dead.has(i)));
   }
@@ -750,7 +764,7 @@ const ciphers = text => {
 const SIGNAMES = { ecdsa_secp256r1_sha256: 0x0403, ecdsa_secp384r1_sha384: 0x0503, ecdsa_secp521r1_sha512: 0x0603, rsa_pss_rsae_sha256: 0x0804, rsa_pss_rsae_sha384: 0x0805, rsa_pss_rsae_sha512: 0x0806, rsa_pkcs1_sha256: 0x0401, rsa_pkcs1_sha384: 0x0501, rsa_pkcs1_sha512: 0x0601, ed25519: 0x0807 };
 const sigalgs = s => s.split(":").map(x => SIGNAMES[x] ?? +(O.entries(SCHEMES).find(y => y[1][3].toUpperCase() === x.toUpperCase()) ?? [0])[0]);
 class Context {
-  constructor() { this.ids = []; this.min = V12; this.max = V13; this.suites12 = DEF12; this.suites13 = NEW13; this.groups = [29, 23, 24]; this.accepted = ACCEPTED; this.signs = U; this.partial = false; this.life = TICKETLIFE; this.store = null; this.crls = U; }
+  constructor() { this.ids = []; this.min = V12; this.max = V13; this.suites12 = DEF12; this.suites13 = NEW13; this.groups = [4588, 29, 23, 24]; this.accepted = ACCEPTED; this.signs = U; this.partial = false; this.life = TICKETLIFE; this.store = null; this.crls = U; }
   trust() { return this.store ?? roots(); }
   ticketKeys() { return this.ticket ??= random(48); }
 }
