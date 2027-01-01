@@ -2072,6 +2072,13 @@ runs as strict code. `\p{...}` in a regular expression knows ASCII only and refu
 
 `cx run apps/cxbun/tests/check-cxbun-run.cx` compares it with what Bun 1.5.0 prints.
 
+`apps/cxbun/tests/suite.cx` runs Bun's own test files, or those of Node.js in Bun's tree, on the engine and writes a
+line for each. It needs Linux, `/bin/sh`, `timeout`, and a checkout of Bun 1.5.0. With a limit for all together:
+
+    cx build apps/cxbun/cxrun.cx -o /tmp/cxrun && cx build apps/cxbun/tests/suite.cx -o /tmp/suite
+    systemd-run --user --wait --pipe --collect -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=continue \
+      -p TasksMax=600 -p RuntimeMaxSec=3h /tmp/suite /tmp/cxrun /path/to/bun/test /tmp/cxbun-suite 5 bun -aot/
+
 ## Open on Windows
 
 The walk builds for Windows and the 133 upstream cases are judged there like everywhere else.
