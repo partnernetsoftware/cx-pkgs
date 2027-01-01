@@ -43,4 +43,5 @@ class PerformanceObserver {
 const out = { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceServerTiming, PerformanceTiming, Performance, PerformanceObserver, PerformanceObserverEntryList };
 for (const k of O.keys(out)) N.define(out[k].prototype, Symbol.toStringTag, { value: k, configurable: true });
 N.performance = out.performance = new Performance(KEY);    // kept for js/faketimers.js: a test may put another object on globalThis
+N.define(N.performance, "now", { value: Performance.prototype.now, writable: true, enumerable: true, configurable: true });    // its own, as in Bun
 return out;

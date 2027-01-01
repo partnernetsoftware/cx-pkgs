@@ -102,7 +102,9 @@ let warned = false;
 const t0 = N.mono(), ok = (rc, c, p) => { if (typeof rc === "number" && rc < 0) throw N.sysError(rc, c, p); return rc; };
 const out = fd => { let s; return () => s ??= Object.assign(new EventEmitter(), { fd, isTTY: Y.isatty(fd) || undefined, writable: true, columns: 80, rows: 24, _type: "fs", write(v, e, cb) { if (typeof e === "function") cb = e; if (typeof v === "string") N.write(fd, v); else { const b = N.bytesOf(v); let at = 0; while (at < b.length) { const k = Y.write(fd, b, at, b.length - at, -1); if (k <= 0) break; at += k; } } if (cb) process.nextTick(cb); return true; }, end(v, e, cb) { if (v !== undefined && typeof v !== "function") this.write(v, e); (typeof v === "function" ? v : cb)?.(); return this; }, cork() {}, uncork() {}, getColorDepth: () => 1, hasColors: () => false, getWindowSize: () => [80, 24], ref() { return this; }, unref() { return this; } }); };
 const so = out(1), se = out(2);
-const hr = Object.assign(p => { const c = N.fake, t = c && c.hr ? c.now : N.mono(), s = Math.floor(t / 1000), n = Math.floor((t - s * 1000) * 1e6); if (!p) return [s, n]; let a = s - p[0], b = n - p[1]; if (b < 0) { a--; b += 1e9; } return [a, b]; }, {});
+// whole ms and the ns after them; the clock of bun:test (N.fake) keeps whole ns in the fraction of its ms
+const hrNow = () => { const c = N.fake, fake = c && c.hr, t = fake ? c.now : N.mono(), ms = Math.floor(t), x = (t - ms) * 1e6; return [ms, fake ? Math.round(x) : Math.floor(x)]; };
+const hr = Object.assign(p => { const [ms, ns] = hrNow(), s = Math.floor(ms / 1000), n = (ms - s * 1000) * 1e6 + ns; if (!p) return [s, n]; let a = s - p[0], b = n - p[1]; if (b < 0) { a--; b += 1e9; } return [a, b]; }, { bigint() { const [ms, ns] = hrNow(); return BigInt(ms) * 1000000n + BigInt(ns); } });
 let title = Y.exe(), exiting = false, exitCode;
 const exit = c => { if (c !== undefined) process.exitCode = c; if (!exiting) { exiting = true; process.emit("exit", process.exitCode ?? 0); } N.exit(+(process.exitCode ?? 0)); };
 const P = {
