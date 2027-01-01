@@ -82,14 +82,20 @@ const wire = v => { const b = rawWire(v); return b && T.protocols(b)?.length ? b
 const rawWire = v => { if (v === U || v === null) return U; if (typeof v === "string") return v ? K.join([B.from(v)]) : U; if (isBytes(v)) { const b = N.bytesOf(v).slice(); return b.length ? b : U; } throw arg("TLSOptions.ALPNProtocols must be of type string, ArrayBuffer, or null"); };
 const lax = () => N.env?.NODE_TLS_REJECT_UNAUTHORIZED === "0" || G.process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0";
 // what a socket or a listener needs to know; given: a context beside the options
+class Ready {}
 const settings = (t, server, given) => {
+  if (t instanceof Ready) return t;
   if (given === U && t !== null && typeof t === "object") given = t.secureContext;
   if (given !== U && given !== null && !(given instanceof SecureContext)) throw E("ERR_INVALID_ARG_TYPE", "secureContext", "SecureContext", given);
   if (t === true || t === U || t === null) t = {};
   if (typeof t !== "object") throw arg("TLSOptions must be an object");
   const c = given ? given[CTX] : SecureContext.intern(t)[CTX], name = text(t.serverName ?? t.servername, "serverName");
-  return { ctx: c, name, protocols: wire(t.ALPNProtocols), request: t.requestCert === U ? c.request : !!t.requestCert, reject: t.rejectUnauthorized === U || t.rejectUnauthorized === null ? c.reject ?? (server ? false : !lax()) : !!t.rejectUnauthorized };
+  return O.assign(new Ready, { ctx: c, name, protocols: wire(t.ALPNProtocols), request: t.requestCert === U ? c.request : !!t.requestCert, reject: t.rejectUnauthorized === U || t.rejectUnauthorized === null ? c.reject ?? (server ? false : !lax()) : !!t.rejectUnauthorized });
 };
+// Bun.serve and fetch take no other kinds of values for these
+const strict = t => { if (t !== null && typeof t === "object") for (const k of ["rejectUnauthorized", "requestCert"]) if (t[k] !== U && t[k] !== null && typeof t[k] !== "boolean") throw arg("TLSOptions." + k + " must be a boolean"); return t; };
+// the same settings for a host, when they name none; who: a check of the certificate in place of the usual one
+const aimed = (t, host, who) => O.assign(new Ready, t, { name: t.name ?? host, who: t.reject ? who : () => null });
 // whether a certificate is for this host: null, or the error that node:tls makes of it
 const identity = (c, host) => N.builtin("tls").checkServerIdentity(host, K.legacy(c)) ?? null;
 const named = (map, name) => { name = name.toLowerCase(); let v = map.get(name); for (let at = name.indexOf("."); v === U && at >= 0; at = name.indexOf(".", at + 1)) v = map.get("*" + name.slice(at)); return v ?? map.get("*"); };
@@ -105,4 +111,4 @@ const natives = {
   selectServerName: (map, name) => { if (!(map instanceof Map) || typeof name !== "string") return U; return named(new Map([...map].filter(x => typeof x[0] === "string").map(([k, v]) => [k.toLowerCase(), v])), name); },
 };
 const defaults = { getDefaultCA: () => given, setDefaultCA(l) { given = [...l]; N.caTurn = (N.caTurn ?? 0) + 1; N.defaultCA = new T.Trust(l.flatMap(T.good)); }, getDefaultCACertificateTypes: () => ["bundled", ...G.process.env.NODE_EXTRA_CA_CERTS ? ["extra"] : []] };
-return N.secure = { SecureContext, CTX, settings, identity, named, natives, defaults, versionCode };
+return N.secure = { SecureContext, CTX, noStart, settings, strict, aimed, identity, named, natives, defaults, versionCode };

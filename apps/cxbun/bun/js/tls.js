@@ -275,7 +275,7 @@ class Engine {
   finished(secret) { return hmac(this.suite.h, label(this.suite.h, secret, "finished", K.NONE, K.size(this.suite.h)), this.hash()); }
   done() { if (this.server && !this.peer) this.error = NOCERT; this.open = true; this.gen = null; this.tr = []; if (this.server) this.held = true; else this.flush(); this.o.secure(true, this.error); if (this.fresh && !this.reused) this.o.session?.(this.latest); }
   // what a server sends at the end of its handshake waits until the program has seen it
-  release(drop) { if (!this.held) return; this.held = false; if (drop) this.out = []; else this.flush(); }
+  release(drop) { if (!this.held) return; this.held = false; if (drop) { this.out = []; if (this.version === V13) this.wr.seq = this.mark; else this.sentEnd = true; } else this.flush(); }
 
   // ---- the schedule of 1.3
   early(psk) { const h = this.suite.h; this.secret = hmac(h, zeros(h), psk ?? zeros(h)); }
@@ -561,6 +561,7 @@ class Engine {
     this.theirFinished = f.slice(4); this.tr.push(f);
     this.resumption = derive(h, this.secret, "res master", this.hash());
     this.newKeys(keys13(suite, ca));
+    this.mark = this.wr.seq;
     if (!c.noTickets && modes) for (let i = 0; i < 2; i++) { const non = [i], t = this.ticketFor({ v13: true, secret: label(h, this.resumption, "resumption", non, K.size(h)) }), m = message(4, u32(c.life), random(4), pre1(non), pre2(t), pre2()); this.record(22, m); }
     this.done();
   }

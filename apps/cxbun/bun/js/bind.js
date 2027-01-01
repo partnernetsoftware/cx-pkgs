@@ -220,7 +220,7 @@ secured("SecureContext.bind.ts", x => x, "SecureContext");
 sock("Listener.bind.ts", "addServerName", "setSecureContext");
 let maxHeader = 16384;
 for (const a of N.execArgv) { const m = /^--max-http-header-size=(\d+)$/.exec(a); if (m) maxHeader = +m[1] || 16384; }
-file("node_http_binding.bind.ts", { setServerAppFlags() {}, setServerCustomOptions() {}, setServerMaxHeadersCount() {}, setBunServerSocketHandlers: (...a) => N.servePart().handlers(...a), httpConnectionOf: () => undefined, insecureHTTPParser: N.execArgv.includes("--insecure-http-parser"), setMaxHTTPHeaderSize: n => { maxHeader = n; }, getMaxHTTPHeaderSize: () => maxHeader });
+file("node_http_binding.bind.ts", { setServerAppFlags() {}, setServerCustomOptions() {}, setServerMaxHeadersCount() {}, setBunServerSocketHandlers: (...a) => N.servePart().handlers(...a), httpConnectionOf: () => N.beforeHTTP, insecureHTTPParser: N.execArgv.includes("--insecure-http-parser"), setMaxHTTPHeaderSize: n => { maxHeader = n; }, getMaxHTTPHeaderSize: () => maxHeader });
 file("jest.bind.ts", { fileGeneration: () => 0, nodeTestMarkResult() {} });
 file("environment.bind.ts", { isInPreload: () => false });
 file("NodeVM.cpp", { "Bun::createNodeVMBinding": () => N.load("vm")(N, G), jsFunctionSetNewContextsHaveGC() {} });

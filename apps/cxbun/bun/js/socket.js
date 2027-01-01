@@ -50,6 +50,7 @@ const view = (d, at, n, enc) => {
   return b;
 };
 const S = Symbol("state");
+N.under = Symbol("listener");
 class TCPSocket {
   constructor() { N.define(this, S, { value: { id: 0, state: GONE, h: null, half: false, ref: true, counted: false, paused: false, got: null, eof: false, shut: false, ending: false, later: [], wants: false, sent: 0, read: 0, owner: undefined, timer: null, secs: 0, seen: {}, e: null, inbox: null, early: null, main: null, twin: null, pipe: null } }); N.define(this, "data", { value: undefined, writable: true, enumerable: true, configurable: true }); }
   get readyState() { const s = this[S]; return s.state === OPEN && s.shut ? SHUT : s.state; }
@@ -190,7 +191,7 @@ function ended(o) {
 
 // ---- TLS over a connection (js/tls.js): what the engine says is put in a row and told when it has come back
 const LOST = { code: "ECONNRESET", reason: "Client network socket disconnected before secure TLS connection was established" };
-const toError = e => e && (e instanceof Error ? e : coded(Error, e.code.startsWith("ERR_SSL_") ? "EPROTO" : e.code, e.reason || LOST.reason));
+const toError = e => e && (e instanceof Error ? e : e.own ? e.own : coded(Error, e.code.startsWith("ERR_SSL_") ? "EPROTO" : e.code, e.reason || LOST.reason));
 const send = (s, b) => {       // what the engine wrote
   if (s.pipe) { if (!s.pipe.destroyed && !s.pipe.writableEnded) s.pipe.write(Buffer.from(b.buffer, b.byteOffset, b.length)); return; }
   const k = plain(s, b);
@@ -212,7 +213,7 @@ function attach(o, t, server, more) {
   s.t = t; s.inbox = []; s.early = []; s.fail = 0; s.server = server; s.defer = !!more?.defer; s.authorized = false; s.verdict = server ? T.NOCERT : null; s.names = more?.names; s.hint = more?.host;
   if (t.name) s.hint = t.name;
   const say = (...a) => { s.inbox.push(a); };
-  const h = s.h, hooks = { server, ctx: t.ctx, send: b => send(s, b), data: b => say("data", b), secure: (ok, e) => say("secure", ok, e), fault: e => say("fault", e), end: () => say("end"), request: t.request, reject: t.reject, serverName: server ? undefined : s.hint && zoneless(s.hint), protocols: t.protocols };
+  const h = s.h, hooks = { server, ctx: t.ctx, send: b => send(s, b), data: b => say("data", b), secure: (ok, e) => say("secure", ok, e), fault: e => say("fault", e), end: () => say("end"), request: t.request, reject: t.reject, serverName: server || !s.hint || t.who && isIP(zoneless(s.hint)) ? undefined : zoneless(s.hint), protocols: t.protocols };
   if (h.keylog) hooks.keylog = l => say("keylog", Buffer.from(l));
   if (server) {
     hooks.sni = (name, go) => {
@@ -234,7 +235,10 @@ function attach(o, t, server, more) {
   s.e = new T.Engine(hooks);
 }
 const parts = () => ({ T: (secure(), N.tls) });
-const misnamed = (s, c) => { const e = secure().identity(c, s.hint ?? ""); return e && { code: e.code, reason: e.message }; };
+const misnamed = (s, c) => {
+  if (s.t.who) { if (!s.t.reject) return null; if (s.asked) return s.answer; s.asked = true; return s.answer = s.t.who(c); }
+  const e = secure().identity(c, s.hint ?? ""); return e && { code: e.code, reason: e.message };
+};
 const start = o => { const s = o[S]; if (s.state !== OPEN) return; s.e.start(); deliver(o); };
 function wire(o, n, b) {
   const s = o[S], e = s.e;
@@ -388,7 +392,7 @@ function overStream(p, o, half) {
   c.data = o.data;
   begin(c, --pipes, { h, half }, undefined);
   s.pipe = p; s.ref = false; count(s);
-  attach(c, t, server, { defer: true });
+  attach(c, t, server, { defer: !o.strict });
   const late = setImmediate(() => { if (s.state === OPEN && !s.e.gen && !s.e.open) { begins(c); start(c); } });
   const ready = () => { if (s.state === OPEN && !s.e.gen && !s.e.open && !s.e.dead) { clearImmediate(late); begins(c); start(c); } };
   return [c, [d => { ready(); if (s.state === OPEN) came(c, d.length, Buffer.from(typeof d === "string" ? Buffer.from(d) : d)); }, () => { ready(); if (s.state === OPEN) came(c, 0); }, () => { if (s.state === OPEN) { s.pipe = null; if (!s.e.open && !s.e.dead) came(c, 0); if (s.state === OPEN) gone(c, undefined, 0); } }]];
@@ -628,4 +632,4 @@ class SocketAddress {
     try { return new SocketAddress({ address: m[1] ?? short(m[2]) ?? m[2], family: m[1] ? "ipv6" : "ipv4", port: +(m[3] ?? 0) }); } catch { return undefined; }
   }
 }
-return { listen, connect: o => connect(o), doConnect: (h, o) => connect(o, h instanceof TCPSocket ? h : undefined), newDetachedSocket: tls => tls ? new TLSSocket() : new TCPSocket(), TLSSocket, upgradeTLSDeferred: (h, o) => h instanceof TCPSocket && h[S].state === OPEN ? upgrade(h, o, true) : undefined, upgradeDuplexToTLS: overStream, checkServerIdentityInHandshake(h, on) { const s = h?.[S]; if (!s) return; s.checks = on; if (s.e) s.e.o.identity = on ? c => misnamed(s, c) : undefined; }, releaseHeldFlight(h) { h?.[S]?.e?.release(true); }, firstFlightBeforeFin() {}, usePsk: () => false, isNamedPipeSocket: () => false, addServerName(l, name, c) { l?.[S]?.names?.set(name.toLowerCase(), c[secure().CTX]); }, setSecureContext(l, c) { const s = l?.[S]; if (s?.tls) s.tls = { ...s.tls, ctx: c[secure().CTX] }; }, getBytesRead: h => h?.[S]?.read ?? 0, hasPendingRead: h => !!h?.[S]?.got, BlockList, SocketAddress, TCPSocket, Listener, canonicalizeIP: s => X.canon(s), bunLookup, ...dns };
+return { listen, connect: o => connect(o), doConnect: (h, o) => connect(o, h instanceof TCPSocket ? h : undefined), newDetachedSocket: tls => tls ? new TLSSocket() : new TCPSocket(), TLSSocket, upgradeTLSDeferred: (h, o) => h instanceof TCPSocket && h[S].state === OPEN ? upgrade(h, o, true) : undefined, upgradeDuplexToTLS: overStream, checkServerIdentityInHandshake(h, on) { const s = h?.[S]; if (!s) return; s.checks = on; if (s.e) s.e.o.identity = on ? c => misnamed(s, c) : undefined; }, releaseHeldFlight(h) { h?.[S]?.e?.release(true); }, firstFlightBeforeFin() {}, usePsk: () => false, isNamedPipeSocket: () => false, addServerName(l, name, c) { (l?.[N.under] ?? l)?.[S]?.names?.set(name.toLowerCase(), c[secure().CTX]); }, setProtocols(l, b) { const s = l[S]; if (s.tls) s.tls = O.assign(O.create(O.getPrototypeOf(s.tls)), s.tls, { protocols: b }); }, setSecureContext(l, c) { const s = (l?.[N.under] ?? l)?.[S]; if (s?.tls) s.tls = O.assign(O.create(O.getPrototypeOf(s.tls)), s.tls, { ctx: c[secure().CTX] }); }, getBytesRead: h => h?.[S]?.read ?? 0, hasPendingRead: h => !!h?.[S]?.got, BlockList, SocketAddress, TCPSocket, Listener, canonicalizeIP: s => X.canon(s), bunLookup, ...dns };

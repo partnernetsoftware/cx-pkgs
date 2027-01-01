@@ -9,21 +9,53 @@ const cut = url => fault("ECONNRESET", "ECONNRESET: The socket connection was cl
 const unreachable = (e, url) => {
   if (e?.syscall === "getaddrinfo" || e?.code === "ENOTFOUND") return fault("ENOTFOUND", "getaddrinfo ENOTFOUND " + new URL(url).hostname, url, { syscall: "getaddrinfo", hostname: new URL(url).hostname, errno: -3008 });
   const code = e?.code ?? "ECONNREFUSED";
+  if (code === "ENOENT") return fault(code, "ENOENT: Was there a typo in the url or port?", url);
   return fault(code, code + ": Unable to connect. Is the computer able to access the url?", url, { syscall: "connect" });
 };
+
+const basic = u => "Basic " + Buffer.from(decodeURIComponent(u.username) + ":" + decodeURIComponent(u.password)).toString("base64");
+const noTLS = url => fault("EPROTO", "EPROTO: The TLS handshake failed. Does the server speak TLS on this port?", url);
+// a handshake that came to nothing
+class Refused {
+  constructor(e) { this.e = e; }
+  for(url) {
+    const e = this.e, c = e?.code;
+    return !c ? e ?? cut(url) : c === "ERR_TLS_CERT_ALTNAME_INVALID" ? during(c, url) : c === "EPROTO" ? noTLS(url) : c === "ECONNRESET" ? cut(url) : fault(c, e.message, url);
+  }
+}
 
 // ---- connections that wait for their next request, by where they lead
 const idle = new Map(), HIGH = 1 << 20;
 class Line {
-  constructor(key) { this.key = key; this.job = null; this.old = false; this.queue = []; this.sock = null; }
-  open(at) {
-    const l = this;
-    return sockets.connect({ ...at, allowHalfOpen: true, socket: {
+  constructor(key) { this.key = key; this.job = null; this.old = false; this.queue = []; this.sock = null; this.base = null; }
+  // the handlers of its socket; t: the settings of TLS, done: what to call when it may be used
+  hooks(t, done) {
+    const l = this, h = {
       open(s) { l.sock = s; }, data(s, d) { l.job ? l.job.read(d) : s.terminate(); },
       drain() { l.flush(); }, end(s) { l.ended = true; if (l.job) l.job.cut(); else s.terminate(); },
       close() { l.gone = true; l.drop(); l.job?.cut(); }, error(s, e) { l.fail = e; }, connectError() {},
-    } }).then(s => { l.sock = s; return l; });
+    };
+    if (t) h.handshake = (s, ok, e) => { l.sock = s; if (ok && !(e && t.reject)) done.resolve(l); else { done.reject(new Refused(e)); s.terminate(); } };
+    return h;
   }
+  open(at) {
+    const t = at.tls, done = t && Promise.withResolvers();
+    return sockets.connect({ ...at, allowHalfOpen: true, socket: this.hooks(t, done) }).then(s => { this.sock = s; return t ? done.promise : this; });
+  }
+  // TLS inside of another line, which has become a tunnel
+  inside(outer, t) {
+    const done = Promise.withResolvers(), socket = this.hooks(t, done), o = outer.sock;
+    if (!outer.tls) { outer.job = { read() {}, cut() {} }; this.sock = o.upgradeTLS({ tls: t, socket })[1]; return done.promise; }
+    const pipe = { get destroyed() { return !!outer.gone; }, writableEnded: false, write(b) { outer.send(b); } }, close = socket.close;
+    socket.close = () => { close(); outer.kill(); };
+    const [s, [data, end, shut]] = sockets.upgradeDuplexToTLS(pipe, { tls: t, socket, strict: true }, true);
+    outer.job = { read: data, cut() { end(); if (outer.gone) shut(); } };
+    this.sock = s; this.base = o;
+    return done.promise;
+  }
+  ref() { (this.base ?? this.sock).ref(); }
+  pause() { this.sock.pause(); this.base?.pause(); }
+  resume() { this.sock.resume(); this.base?.resume(); }
   send(d) { this.queue.push(typeof d === "string" ? Buffer.from(d, "latin1") : Buffer.from(d.buffer, d.byteOffset, d.byteLength)); this.flush(); }
   flush() {
     while (this.queue.length) {
@@ -36,19 +68,19 @@ class Line {
   }
   roomy() { return this.queue.length ? new Promise(r => this.room = r) : null; }
   drop() { const l = idle.get(this.key), i = l ? l.indexOf(this) : -1; if (i >= 0) { l.splice(i, 1); if (!l.length) idle.delete(this.key); } }
-  rest() { this.job = null; this.old = true; this.sock.resume(); this.sock.unref(); let l = idle.get(this.key); if (!l) idle.set(this.key, l = []); l.push(this); }
+  rest() { this.job = null; this.old = true; this.resume(); (this.base ?? this.sock).unref(); let l = idle.get(this.key); if (!l) idle.set(this.key, l = []); l.push(this); }
   kill() { this.job = null; this.drop(); this.room?.(); this.sock?.terminate(); }
 }
 // a line is used again only after the loop has turned twice: the end of it may have come right behind the last answer
-const line = async (key, at, fresh) => {
+const line = async (key, make, fresh) => {
   for (let l; !fresh && (l = idle.get(key));) {
     const c = l.pop();
     if (!l.length) idle.delete(key);
-    c.sock.ref();
+    c.ref();
     await new Promise(setImmediate); await new Promise(setImmediate);
     if (!c.gone) return c;
   }
-  return new Line(key).open(at);
+  return make(new Line(key));
 };
 
 // ---- the body of an answer: kept until somebody wants it, and the socket waits when that is much
@@ -89,7 +121,7 @@ const unpack = (kinds, job) => {
 };
 class Job {
   constructor(l, r) {
-    this.line = l; this.r = r; this.url = r.url; this.body = new Incoming(this); this.seen = false; this.over = false; this.sentAll = false; this.p = Promise.withResolvers(); this.list = [];
+    this.line = l; this.r = r; this.url = r.first; this.body = new Incoming(this); this.seen = false; this.over = false; this.sentAll = false; this.p = Promise.withResolvers(); this.list = [];
     const me = this, q = this.parser = new HTTPParser;
     q.initialize(HTTPParser.RESPONSE, {}, 1 << 30, 0);
     q[HEADERS] = h => { me.list.push(...h); };
@@ -125,13 +157,13 @@ class Job {
     if (this.keep && !l.ended && !l.gone) l.rest(); else l.kill();
   }
   sent() { this.sentAll = true; if (this.finished && (!this.zip || this.body.done)) this.free(); }
-  hold(on) { const s = this.line.sock; if (this.over) return; if (on) s.pause(); else s.resume(); }
+  hold(on) { const l = this.line; if (this.over) return; if (on) l.pause(); else l.resume(); }
   cut() {
     if (this.over) return;
     if (this.seen && !this.finished) { this.parser.finish(); if (this.finished) { this.keep = false; this.sentAll = true; if (this.body.done) this.free(); return; } }
     if (this.finished) { this.sentAll = true; if (this.body.done) this.free(); return; }
     this.again = this.line.old && !this.seen;
-    this.broken(cut(this.url));
+    this.broken(this.line.fail?.code === "EPROTO" && !this.seen ? noTLS(this.url) : cut(this.url));
   }
   broken(e) { this.p.reject(e); this.body.fail(e); this.leave(); }
   // nobody wants the body, which is read to its end so that the line can serve again
@@ -141,12 +173,13 @@ class Job {
 const KNOWN = { "content-md5": "Content-MD5", dnt: "DNT", te: "TE", etag: "ETag", "www-authenticate": "WWW-Authenticate", "x-xss-protection": "X-XSS-Protection", "x-dns-prefetch-control": "X-DNS-Prefetch-Control", "sec-websocket-key": "Sec-WebSocket-Key", "sec-websocket-accept": "Sec-WebSocket-Accept", "sec-websocket-extensions": "Sec-WebSocket-Extensions", "sec-websocket-protocol": "Sec-WebSocket-Protocol", "sec-websocket-version": "Sec-WebSocket-Version" };
 const spelled = k => KNOWN[k] ?? k.replace(/(^|-)[a-z]/g, c => c.toUpperCase());
 const headText = (r, u) => {
-  let s = r.method + " " + (r.proxy ? u.origin : "") + u.pathname + u.search + " HTTP/1.1\r\n";
+  const through = r.proxy && !r.secure;
+  let s = r.method + " " + (through ? u.origin : "") + u.pathname + u.search + " HTTP/1.1\r\n";
   const has = k => r.headers.has(k), skip = new Set(["content-length", "transfer-encoding"]);
-  if (r.proxy) {
+  if (through) {
     const p = r.proxy;
     s += "Proxy-Connection: Keep-Alive\r\n";
-    if ((p.username || p.password) && !has("proxy-authorization") && !p.more.some(x => x[0] === "proxy-authorization")) s += "Proxy-Authorization: Basic " + Buffer.from(decodeURIComponent(p.username) + ":" + decodeURIComponent(p.password)).toString("base64") + "\r\n";
+    if ((p.username || p.password) && !has("proxy-authorization") && !p.more.some(x => x[0] === "proxy-authorization")) s += "Proxy-Authorization: " + basic(p) + "\r\n";
     for (const [k, v, as] of p.more) s += (as ?? spelled(k)) + ": " + v + "\r\n";
   }
   for (const [k, v, as] of N.headerList(r.headers, true)) if (!skip.has(k)) s += (as ?? spelled(k)) + ": " + v + "\r\n";
@@ -176,14 +209,54 @@ const pour = async (job, r) => {
   } catch (e) { job.broken(e); return; }
   job.sent();
 };
+const safety = () => N.secure ?? N.load("secure")(N, G);
+const numbers = new WeakMap();
+let count = 0;
+const number = o => { let n = numbers.get(o); if (!n) numbers.set(o, n = ++count); return n; };
+// a proxy is asked for a tunnel to this place
+const tunnel = (l, to, p, url) => {
+  const { promise, resolve, reject } = Promise.withResolvers(), told = e => { N.define(e, "told", { value: true }); reject(e); };
+  let got = "";
+  l.job = {
+    read(d) {
+      got += Buffer.from(d).toString("latin1");
+      const m = /^HTTP\/1\.[01] (\d{3}) ?([^\r\n]*)\r?\n/.exec(got);
+      if (!got.includes("\r\n\r\n")) { if (got.length > 65536) told(during("Malformed_HTTP_Response", url)); return; }
+      if (!m) told(during("Malformed_HTTP_Response", url)); else if (m[1][0] === "2") resolve(); else told(O.assign(new Error("Proxy refused to open a tunnel: " + m[1] + " " + m[2]), { code: "ERR_PROXY_TUNNEL" }));
+    },
+    cut() { told(cut(url)); },
+  };
+  let s = "CONNECT " + to + " HTTP/1.1\r\nHost: " + to + "\r\nProxy-Connection: Keep-Alive\r\n";
+  if ((p.username || p.password) && !p.more.some(x => x[0] === "proxy-authorization")) s += "Proxy-Authorization: " + basic(p) + "\r\n";
+  for (const [k, v, as] of p.more) s += (as ?? k) + ": " + v + "\r\n";
+  l.send(s + "\r\n");
+  return promise;
+};
 // one exchange; a line that was kept and turns out to be closed is replaced once
 const exchange = async r => {
-  const u = new URL(r.url), port = +(u.port || 80), host = u.hostname.replace(/^\[|\]$/g, "");
-  if (u.protocol === "https:") throw new Error("cxbun: fetch of https: is not there yet, it needs TLS");
-  const at = r.unix ? { unix: r.unix } : r.proxy ? { hostname: r.proxy.hostname, port: +(r.proxy.port || 80) } : { hostname: host, port }, key = r.unix ? "unix:" + r.unix : at.hostname + ":" + at.port;
+  const u = new URL(r.url), safe = r.secure = u.protocol === "https:", port = +(u.port || (safe ? 443 : 80)), host = u.hostname.replace(/^\[|\]$/g, ""), p = r.proxy;
+  const at = r.unix ? { unix: r.unix } : p ? { hostname: p.hostname.replace(/^\[|\]$/g, ""), port: +(p.port || (p.protocol === "https:" ? 443 : 80)) } : { hostname: host, port };
+  let key = r.unix ? "unix:" + r.unix : at.hostname + ":" + at.port, t, tp;
+  if (safe || p?.protocol === "https:") {
+    if (r.tls === null) throw fault("FailedToOpenSocket", "FailedToOpenSocket: Was there a typo in the url or port?", r.first);
+    const X = safety(), base = r.tls ?? X.settings({}, false), H1 = { protocols: new Uint8Array(Buffer.from("\x08http/1.1")) };
+    if (safe) t = O.assign(X.aimed(base, host, r.check && (c => { const e = r.check(host, N.keys.legacy(c)); return e instanceof Error ? { own: e, code: "", reason: e.message } : null; })), H1);
+    if (p?.protocol === "https:") tp = O.assign(X.aimed({ ...base, name: U }, at.hostname), H1);
+    key += "|" + [number(base.ctx), base.name ?? "", base.reject, r.check ? number(r.check) : "", safe, !!tp].join();
+  }
+  if (p && safe) key += "|" + u.host + "|" + [p.username, p.password, JSON.stringify(p.more)].join("|");
+  const make = async l => {
+    if (!p || !safe) { at.tls = tp ?? t; return l.open(at); }
+    const outer = new Line("");
+    await outer.open({ ...at, tls: tp });
+    outer.tls = !!tp;
+    const drop = () => outer.kill();
+    r.signal?.addEventListener("abort", drop, { once: true });
+    try { await tunnel(outer, u.hostname + ":" + port, p, r.first); return await l.inside(outer, t); } catch (e) { outer.kill(); throw e; } finally { r.signal?.removeEventListener("abort", drop); }
+  };
   for (let fresh = !r.keep; ; fresh = true) {
     let l;
-    try { l = await line(key, at, fresh); } catch (e) { if (r.signal?.aborted) throw r.signal.reason; throw unreachable(e, r.url); }
+    try { l = await line(key, make, fresh); } catch (e) { if (r.signal?.aborted) throw r.signal.reason; throw e instanceof Refused ? e.for(r.first) : e.told ? e : unreachable(e, r.first); }
     if (r.signal?.aborted) { l.kill(); throw r.signal.reason; }
     if (l.gone) continue;
     const job = new Job(l, r);
@@ -195,7 +268,7 @@ const exchange = async r => {
 };
 const proxyFor = (o, u) => {
   const E = process.env, q = o.proxy, given = typeof q === "string" ? q || U : q !== null && typeof q === "object" ? q instanceof URL ? q.href : q.url === U || q.url === null ? U : q.url instanceof URL ? q.url.href : q.url : U;
-  const wrong = () => coded("ERR_INVALID_ARG_VALUE", "fetch() proxy URL is invalid"), p = given === U ? E.http_proxy || E.HTTP_PROXY : given;
+  const wrong = () => coded("ERR_INVALID_ARG_VALUE", "fetch() proxy URL is invalid"), p = given === U ? u.protocol === "https:" ? E.https_proxy || E.HTTPS_PROXY : E.http_proxy || E.HTTP_PROXY : given;
   if (given === U) {
     if (!p) return null;
     const no = (E.no_proxy ?? E.NO_PROXY ?? "").split(",").map(x => x.trim()).filter(Boolean), h = u.hostname;
@@ -203,7 +276,7 @@ const proxyFor = (o, u) => {
   }
   let r;
   try { if (typeof p !== "string" || !p) throw 0; r = new URL(p); if (!r.hostname && !p.includes("://")) r = new URL("http://" + p); } catch { throw wrong(); }    // `localhost:80` is a URL too, of a scheme nobody knows
-  if (r.protocol !== "http:") throw r.protocol === "https:" ? new Error("cxbun: a proxy of https: is not there yet, it needs TLS") : during("UnsupportedProxyProtocol", u.href);
+  if (r.protocol !== "http:" && r.protocol !== "https:") throw during("UnsupportedProxyProtocol", u.href);
   r.more = given !== U && q.headers ? N.headerList(new Headers(q.headers), true) : [];
   return r;
 };
@@ -237,22 +310,28 @@ async function run(input, o) {
   if (r.signal?.aborted) throw r.signal.reason;
   if (x.type && !x.text && !r.headers.has("content-type")) r.headers.set("content-type", x.type);
   if (x.s) { if (x.s.locked || N.streamState(x.s).dist) throw coded("ERR_BODY_ALREADY_USED", "Body already used"); r.stream = x.s; } else if (x.b !== null) r.bytes = await N.readBody(x);
-  if (u.username || u.password) { if (!r.headers.has("authorization")) r.headers.set("authorization", "Basic " + Buffer.from(decodeURIComponent(u.username) + ":" + decodeURIComponent(u.password)).toString("base64")); }
+  if (u.username || u.password) { if (!r.headers.has("authorization")) r.headers.set("authorization", basic(u)); }
   const redirect = o.redirect ?? from?.redirect ?? "follow";
   const clean = v => { const w = new URL(v); w.hash = ""; return w.href; };
-  r.url = clean(u);
+  r.url = r.first = clean(u);
+  if (o.tls === true || o.tls !== null && typeof o.tls === "object") {
+    const X = safety(), f = o.tls.checkServerIdentity;
+    if (f !== U && typeof f !== "function") throw coded("ERR_INVALID_ARG_TYPE", "The \"tls.checkServerIdentity\" property must be of type function. Received " + typeof f);
+    r.check = f;
+    try { r.tls = X.settings({ ...X.strict(o.tls === true ? {} : o.tls), ALPNProtocols: U }, false); } catch (e) { if (e?.code === "ERR_INVALID_ARG_TYPE") throw e; r.tls = null; }
+  }
   for (let n = 0; ; n++) {
     r.proxy = proxyFor(o, new URL(r.url));
     const a = await exchange(r), to = a.headers.get("location");
     if (![301, 302, 303, 307, 308].includes(a.status) || to === null || redirect === "manual") return answer(a, r.url, n > 0);
     a.job.skip();
-    if (redirect === "error") throw during("UnexpectedRedirect", r.url);
-    if (n >= 127) throw fault("TooManyRedirects", "TooManyRedirects: The response redirected too many times. " + MORE, r.url);
+    if (redirect === "error") throw during("UnexpectedRedirect", r.first);
+    if (n >= 127) throw fault("TooManyRedirects", "TooManyRedirects: The response redirected too many times. " + MORE, r.first);
     const turns = a.status === 303 && r.method !== "HEAD" || a.status < 303 && r.method === "POST";
     if (r.stream && !turns) throw new TE("Request body is a ReadableStream and cannot be replayed for this redirect");
     let next;
-    try { next = new URL(Buffer.from(to, "latin1").toString(), r.url); } catch { throw during("RedirectURLInvalid", r.url); }
-    if (next.protocol !== "http:" && next.protocol !== "https:") throw during("UnsupportedRedirectProtocol", r.url);
+    try { next = new URL(Buffer.from(to, "latin1").toString(), r.url); } catch { throw during("RedirectURLInvalid", r.first); }
+    if (next.protocol !== "http:" && next.protocol !== "https:") throw during("UnsupportedRedirectProtocol", r.first);
     if (turns && r.method !== "GET") { r.method = "GET"; r.bytes = r.stream = U; for (const k of TYPES) r.headers.delete(k); }
     if (next.origin !== new URL(r.url).origin) for (const k of SECRET) r.headers.delete(k);
     r.url = clean(next);
