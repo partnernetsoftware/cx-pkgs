@@ -429,7 +429,7 @@ const spyOnAs = (vitest, argv) => {
   if (isObject(original) && S.has(original)) return original;
   const mineOwn = O.getOwnPropertyDescriptor(object, key);
   // The object itself answers for the `length` of an array or the elements of a typed array, so an accessor there would be ignored.
-  if (mineOwn && !opaque && ((Array.isArray(object) && key === "length") || (object instanceof String && (key === "length" || isIndex(key))) || (ArrayBuffer.isView(object) && isIndex(key))))
+  if (mineOwn && !opaque && ((Array.isArray(object) && key === "length") || (object instanceof RegExp && key === "lastIndex") || (object instanceof String && (key === "length" || isIndex(key))) || (ArrayBuffer.isView(object) && isIndex(key))))
     throw new TypeError("Cannot spy on the " + (access === 2 ? "setter" : "getter") + " of the `" + keyForMessage(key) + "` property because it cannot be redefined");
   const f = make(vitest), st = S.get(f);
   if (isCallable(original)) wrapFunction(f, st, original, U);
@@ -584,7 +584,7 @@ give(vi, "restoreAllMocks", restoreAllMocks);
 give(vi, "resetAllMocks", resetAllMocks);
 give(vi, "clearAllMocks", clearAllMocks);
 // the timers: js/faketimers.js has them, written to be called with `this` = jest or vi
-for (const k of ["setSystemTime", "now", "useFakeTimers", "useRealTimers", "isFakeTimers", "getRealSystemTime", "getMockedSystemTime", "advanceTimersByTime", "advanceTimersByTimeAsync", "advanceTimersToNextTimer", "advanceTimersToNextTimerAsync", "advanceTimersToNextFrame", "runAllTimers", "runAllTimersAsync", "runOnlyPendingTimers", "runOnlyPendingTimersAsync", "runAllTicks", "clearAllTimers", "getTimerCount", "setTimerTickMode"]) {
+for (const k of ["setSystemTime", "now", "useFakeTimers", "useRealTimers", "isFakeTimers", "getRealSystemTime", "getMockedSystemTime", "advanceTimersByTime", "advanceTimersByTimeAsync", "advanceTimersToNextTimer", "advanceTimersToNextTimerAsync", "advanceTimersToNextFrame", "runAllTimers", "runAllTimersAsync", "runOnlyPendingTimers", "runOnlyPendingTimersAsync", "runAllTicks", "runAllImmediates", "clearAllTimers", "getTimerCount", "setTimerTickMode"]) {
   const g = function (...a) { return T.part("faketimers").api[k].apply(this, a); };
   give(jest, k, g); give(vi, k, g);
 }
@@ -615,11 +615,22 @@ const M = {
   S, make, isNamespace, restoreAll, clearAll, resetAll, isRestoredSpy: v => { const st = isObject(v) ? S.get(v) : U; return !!st && st.spy && !st.at; },
   mockObject: (v, spy, leaveAlone) => automock(v, EXPORTS, spy, leaveAlone),
   fileEnd: [], resets: [],
+  viConfig: null,    // what vi.setConfig() set (js/viutils.js)
 };
+// Before each test: what vi.setConfig(), bunfig.toml or the command line ask for; a test of Vitest's flavour starts with clear mocks.
+const RESETS = ["restoreMocks", "mockReset", "clearMocks", "unstubEnvs", "unstubGlobals"];
+T.atTestStart.push(s => {
+  const vitest = !!(s && s.entry && s.entry.vitest), set = M.viConfig, configured = T.opt.resets;
+  for (let i = 0; i < RESETS.length; i++) {
+    if (!((set !== null ? set.resets[i] : U) ?? (configured ? configured[RESETS[i]] : U) ?? (vitest && i === 2))) continue;
+    if (i === 0) restoreAll(); else if (i === 1) resetAll(); else if (i === 2) clearAll();
+    else if (i === 3) T.part("viutils").unstubEnvs(); else T.part("viutils").unstubGlobals();
+  }
+});
 T.atFileEnd.push(async () => {
   let first, failed = false;
   for (const g of [didFinishTestFile, ...M.fileEnd]) { try { await g(); } catch (e) { if (!failed) { failed = true; first = e; } } }
-  if (failed) T.printError(first);
+  if (failed) T.unhandled(first);
 });
 M.resetForFile = () => {
   for (const l of [CALLED, CONFIGURED, SPIES]) { for (const r of lists[l]) { const f = r.deref(), st = f && S.get(f); if (st) st.lists &= ~l; } lists[l] = []; }

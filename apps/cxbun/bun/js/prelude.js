@@ -471,5 +471,21 @@ const console = G.console = {
   time(l = "default") { times.set(l, N.mono()); }, timeEnd(l = "default") { if (times.has(l)) { put(1, ["[" + (N.mono() - times.get(l)).toFixed(2) + "ms] " + l]); times.delete(l); } }, timeLog(l = "default", ...a) { put(1, ["[" + (N.mono() - times.get(l)).toFixed(2) + "ms] " + l, ...a]); },
   clear() {},
 };
+tag(console, "console");
+// import.meta.env: process.env, and under `bun test` with the variables Vite gives a test (jr_exec of jsrun.cx asks here)
+let viteEnv;
+N.metaEnv = () => {
+  const env = () => G.process.env, flags = { DEV: true, PROD: false, SSR: true }, texts = { MODE: "test", BASE_URL: "/" };
+  if (!N.testing) return env();
+  return viteEnv ??= new Proxy({}, {
+    get(t, k) { const e = env(), v = e[k]; if (typeof k !== "string") return v; if (k in flags) return Object.hasOwn(e, k) ? v !== "" : flags[k]; return v === undefined && k in texts ? texts[k] : v; },
+    set(t, k, v) { env()[k] = typeof k === "string" && k in flags ? (v ? "1" : "") : v; return true; },
+    has: (t, k) => k in env(),
+    deleteProperty(t, k) { delete env()[k]; return true; },
+    ownKeys: () => Reflect.ownKeys(env()),
+    getOwnPropertyDescriptor(t, k) { const d = Reflect.getOwnPropertyDescriptor(env(), k); if (d) d.configurable = true; return d; },
+    defineProperty(t, k, d) { Object.defineProperty(env(), k, d); return true; },
+  });
+};
 hide(G);
 const t0 = N.mono();
