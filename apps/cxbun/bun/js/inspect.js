@@ -79,6 +79,8 @@ function inspect(v, opt, old) {
     const c = N.cls(v);
     if (v === G) { say("[Global Object]"); return; }
     if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
+    const wait = N.timerText(v);
+    if (wait) { say(wait); return; }
     const f = v[custom];
     if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max - depth, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
     if (c === 2) {

@@ -373,22 +373,66 @@ G.global = G;
 hide(G);
 
 // ---- timers; the loop of the runner asks for the next one
-const timers = new Map();
-let tid = 0, seq = 0;
-class Timeout { constructor(id) { this.id = id; this.ref_ = true; } ref() { this.ref_ = true; return this; } unref() { this.ref_ = false; return this; } hasRef() { return this.ref_; } refresh() { const t = timers.get(this.id); if (t) { t.at = N.mono() + t.ms; t.seq = seq++; } return this; } close() { timers.delete(this.id); return this; } [Symbol.toPrimitive]() { return this.id; } }
-const start = (f, ms, a, again) => { fnCheck(f, "callback"); ms = +ms; if (!(ms >= 1)) ms = again === 2 ? 0 : 1; const h = new Timeout(++tid); timers.set(tid, { f, a, ms, ctx: N.context(), at: N.mono() + (again === 2 ? 0 : ms), again: again === 1, seq: seq++, h, now: again === 2 }); return h; };
-const stop = h => { if (h != null) timers.delete(typeof h === "object" ? h.id : +h); };
-give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { stop(h); }, clearInterval(h) { stop(h); }, clearImmediate(h) { stop(h); } });
+// Those that wait are in a heap by time and order; an entry that was stopped or put off is passed over when it comes up.
+// Immediates are a list. `refs` counts the timers that keep the program running.
+const timers = new Map(), heap = [], soon = [];
+let tid = 0, seq = 0, refs = 0, head = 0, till = 0, mark = 0;
+const before = (a, b) => a.at !== b.at ? a.at < b.at : a.seq < b.seq;
+const sink = (e, i) => { const n = heap.length; for (;;) { let c = 2 * i + 1; if (c >= n) break; if (c + 1 < n && before(heap[c + 1], heap[c])) c++; if (!before(heap[c], e)) break; heap[i] = heap[c]; i = c; } heap[i] = e; };
+const drop = () => { const e = heap.pop(); if (heap.length) sink(e, 0); };
+const arm = (t, ms) => {
+  if (!timers.has(t.id)) { timers.set(t.id, t); if (t.ref) refs++; }
+  t.from = Math.floor(N.mono());
+  const e = { at: t.at = N.mono() + ms, seq: t.seq = seq++, t };
+  if (heap.length > 2 * timers.size + 64) { let k = 0; for (const x of heap) if (x.t.seq === x.seq && timers.has(x.t.id)) heap[k++] = x; heap.length = k; for (let i = k >> 1; i-- > 0;) sink(heap[i], i); }
+  let i = heap.length;
+  heap.push(e);
+  while (i > 0) { const p = (i - 1) >> 1; if (!before(e, heap[p])) break; heap[i] = heap[p]; i = p; }
+  heap[i] = e;
+};
+const stop = h => { if (h == null) return; const t = typeof h === "object" ? h.t_ : typeof h === "string" && !/^(0|[1-9]\d*)$/.test(h) ? undefined : timers.get(+h); if (!t || t.off) return; t.off = true; if (timers.delete(t.id) && t.ref) refs--; };
+const hold = (h, on) => { const t = h.t_; if (t.ref !== on) { t.ref = on; if (timers.has(t.id)) refs += on ? 1 : -1; } return h; };
+class Immediate { constructor(t) { N.define(this, "t_", { value: t }); } ref() { return hold(this, true); } unref() { return hold(this, false); } hasRef() { return this.t_.ref && timers.has(this.t_.id); } [Symbol.toPrimitive]() { return this.t_.id; } [Symbol.dispose]() { stop(this); } }
+class Timeout { constructor(t) { N.define(this, "t_", { value: t }); } close() { stop(this); return this; } hasRef() { return this.t_.ref && timers.has(this.t_.id); } ref() { return hold(this, true); } refresh() { const t = this.t_; if (!t.off && !(t.runs && t.again)) arm(t, t.ms); return this; } unref() { return hold(this, false); } [Symbol.toPrimitive]() { return this.t_.id; } [Symbol.dispose]() { stop(this); } get _idleStart() { return this.t_.from; } set _idleStart(v) { this.t_.from = v; } get _idleTimeout() { return this.t_.ms; } set _idleTimeout(v) { this.t_.ms = v; } get _onTimeout() { return this.t_.f; } set _onTimeout(f) { this.t_.f = f; } get _repeat() { return this.t_.again ? this.t_.ms : null; } set _repeat(v) { this.t_.again = typeof v === "number"; if (v >= 1) this.t_.ms = v; } }
+for (const C of [Timeout, Immediate]) N.define(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true }), N.define(C.prototype, "_destroyed", { get() { return !timers.has(this.t_.id); }, configurable: true });
+N.timerText = v => v instanceof Timeout ? "Timeout (#" + v.t_.id + (v.t_.again ? ", repeats)" : ")") : v instanceof Immediate ? "Immediate (#" + v.t_.id + ")" : undefined;
+const warned = new Set();
+N.timerWarning = (name, text) => { G.process.emitWarning(text, name); };
+const start = (f, ms, a, again) => {
+  if (typeof f !== "function") { const e = new TypeError((again === 2 ? "setImmediate" : again ? "setInterval" : "setTimeout") + " expects a function"); e.code = "ERR_INVALID_ARG_TYPE"; throw e; }
+  if (again !== 2) {
+    const n = +ms, why = n > 2147483647 ? "Overflow" : n < 0 ? "Negative" : n !== n && ms !== undefined ? "NaN" : "";
+    if (why && !(why !== "Overflow" && warned.has(why))) { warned.add(why); N.timerWarning("Timeout" + why + "Warning", n + (why === "Overflow" ? " does not fit into a 32-bit signed integer." : why === "NaN" ? " is not a number." : " is a negative number.") + "\nTimeout duration was set to 1."); }
+    ms = n >= 1 && !why ? Math.trunc(n) : 1;
+  } else ms = 0;
+  const t = { id: ++tid, f, a, ms, ctx: N.context(), at: 0, seq: 0, again: again === 1, ref: true, off: false };
+  if (again === 2) { timers.set(tid, t); refs++; soon.push(t); return t.h = new Immediate(t); }
+  arm(t, ms);
+  return t.h = new Timeout(t);
+};
+give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { if (!(h instanceof Immediate)) stop(h); }, clearInterval(h) { if (!(h instanceof Immediate)) stop(h); }, clearImmediate(h) { if (h instanceof Immediate) stop(h); } });
+for (const k of ["setTimeout", "setInterval", "setImmediate"]) N.define(G[k], Symbol.for("nodejs.util.promisify.custom"), { get: () => N.builtin("timers/promises")[k], enumerable: true, configurable: true });
 // how long to wait for the next timer, -1 when there is none; runs it when its time has come
 N.tick = force => {
-  let best = null, id, live = false;
-  for (const [k, t] of timers) { if (t.h.ref_) live = true; if (!best || (t.now !== best.now ? t.now : t.at !== best.at ? t.at < best.at : t.seq < best.seq)) { best = t; id = k; } }
-  if (!best || !(live || force)) return -1;
-  const wait = best.now ? 0 : best.at - N.mono();
-  if (wait > 0) return wait;
-  if (best.again) { best.at = N.mono() + best.ms; best.seq = seq++; } else timers.delete(id);
-  N.context(best.ctx);
-  best.f(...best.a);
+  let t;
+  if (!refs && !force) return -1;
+  // as in Node: the immediates of this turn, then the timers whose time has come, then the immediates those have left
+  for (;;) {
+    while (head < till && soon[head].off) head++;
+    if (head < till) { t = soon[head++]; break; }
+    if (till) { soon.splice(0, head); head = till = 0; mark = seq; }
+    while (heap.length && (heap[0].t.seq !== heap[0].seq || heap[0].t.off)) drop();
+    const e = heap[0], wait = e ? e.at - N.mono() : -1, some = head < soon.length;
+    if (e && wait <= 0 && (!some || e.seq < mark)) { t = e.t; drop(); break; }
+    if (!some) return e ? wait : -1;
+    till = soon.length;
+  }
+  // an interval counts from the start of its callback, which cannot put it off but can change or stop it
+  if (t.again) arm(t, t.ms);
+  const s = t.seq, was = t.again;
+  t.runs = true;
+  N.context(t.ctx);
+  try { if (t.f != null) t.f.apply(t.h, t.a); else t.again = false; } finally { t.runs = false; if (!t.off) { if (!was && t.again) arm(t, t.ms); else if (!t.again && t.seq === s) { t.seq = -1; if (timers.delete(t.id) && t.ref) refs--; } } }
   N.context(undefined);
   return 0;
 };

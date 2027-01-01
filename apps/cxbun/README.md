@@ -2053,17 +2053,23 @@ refused. `cxrun.cx` is the engine alone, with the same command line.
 | `bun/jszip.cx` | deflate and inflate as streams, for `zlib` and `Bun.gzipSync` |
 | `bun/jsup.cx`, `bun/jsin.cx` | files of Bun's own library (`src/js`), as text |
 | `bun/jslib.cx`, `bun/js/*.js` | the library: natives in cx, the rest in JavaScript |
+| `bun/jsnet.cx`, `bun/js/socket.js` | the event loop over `sys.aio` (epoll, kqueue, a completion port) and the sockets of `Bun.listen`, `Bun.connect` and `node:net` |
 | `bun/jsrun.cx` | modules (`import`, `require`, JSON, `node_modules`) and the event loop |
 
 The files of `bun/js` are built in as `bun/jstext.cx`, which `bun/js/pack.cx` writes.
 
 Bun writes much of its Node.js library in TypeScript. The engine runs those files as they are: `util`,
 `assert`, `events`, `stream`, `readline`, `timers`, `async_hooks`, `diagnostics_channel`, `perf_hooks`,
-`tty`, `crypto`, `zlib`, `vm`, `worker_threads`, `node:test` and the file streams are Bun's own text in `bun/jsup.cx` and `bun/jsin.cx`, which
+`tty`, `net`, `dns`, `crypto`, `zlib`, `vm`, `worker_threads`, `node:test` and the file streams are Bun's own text in `bun/jsup.cx` and `bun/jsin.cx`, which
 `bun/js/up.cx` writes, and `bun/js/bind.js` and `bun/js/crypto.js` have the functions that are native in
 Bun. `fs`, `path`, `os`, `url`, `child_process`, `process`, `Buffer`, the streams of the web, `Headers`,
 `Request`, `Response`, `FormData` and the `Bun` object are written here, each with the part that programs
 and Bun's tests use most. `crypto` has digests, HMAC, PBKDF2, scrypt, HKDF, random bytes and secret keys.
+
+Sockets: a callback of the loop never runs a program. It leaves an event, and each turn hands out one, so `nextTick` and the promises
+are served after every event; after 64 of them the timers have their turn. Names are looked up by the resolver of the system, in the
+call that waits. TLS, questions to a name server (`dns.resolve*`), UDP, socket paths of more than 107 bytes, abstract
+sockets, named pipes of Windows, and the type of service are not there.
 
 A program may take 2 GB (`CXBUN_HEAP_MB` changes it), then it ends with "out of memory"; a test that never ends is stopped at its time limit, also inside an endless loop.
 
@@ -2073,7 +2079,7 @@ Nth allocation and fills what it frees, which shows a root that was forgotten. `
 `FinalizationRegistry` still hold what they know.
 
 Not there yet: ciphers, signatures and
-key pairs; Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `net`, `dgram`, `dns`,
+key pairs; Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `dgram`,
 `tls`, `http`, `https`, `http2` and `cluster` load, and say so when a connection is asked for, as `fetch` does;
 `declare enum`, BigInt as a property key. All code runs as strict code; a script of `vm` may make global names. Its
 context has a global object of its own and shares `Array`, `Error` and the like with the program. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
