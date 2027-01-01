@@ -52,7 +52,7 @@ const asymmetric = not => {
 
 // ---- expect
 class Failure extends Error { constructor(m) { super(m); this.name = "Error"; } }
-const show = v => N.inspect(v, { depth: 8 });
+const show = v => { N.domDepth = 0; try { return N.inspect(v, { depth: 8 }); } finally { N.domDepth = -1; } };
 let asserts = null, snapshots = null, snapCount;
 const strip = s => { const l = s.split("\n"); if (l.length < 2 || l[0].trim() !== "") return s; l.shift(); if (l[l.length - 1].trim() === "") l.pop(); const n = Math.min(...l.filter(x => x.trim()).map(x => /^\s*/.exec(x)[0].length)); return l.map(x => x.slice(n)).join("\n"); };
 const pretty = (v, pad = "") => {    // the layout of snapshots
