@@ -331,7 +331,18 @@ N.testMain = async (args, pre) => {
         N.main = file;
         if (k > 0 || opt.isolate) N.mods.drop(file);
         let loaded = true;
-        try { if (noEnv) throw noEnv.x; N.mods.import(file); } catch (x) {
+        try {
+          if (noEnv) throw noEnv.x;
+          N.mods.import(file);
+          // an `await` at the top level that nothing can settle anymore: the loop ran empty while the file was read
+          const stuck = N.mods.unsettled();
+          if (stuck.length) {
+            const name = p => quote(p.startsWith(cwd + P.sep) ? p : p);
+            const x = new Error(name(file) + " never finished loading\nnote: the event loop is empty, so nothing can settle it anymore" + stuck.slice(0, 5).map(p => "\nnote: unsettled top-level await in " + name(p)).join("") + (stuck.length > 5 ? "\nnote: and " + (stuck.length - 5) + " more" : ""));
+            x.stack = "Error: " + x.message;
+            throw x;
+          }
+        } catch (x) {
           loaded = false;
           T.unhandled(x, false);
           T.sum.fail++;

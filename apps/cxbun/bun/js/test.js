@@ -87,6 +87,7 @@ T.annotate = (e, thrown) => {
   if (!T.gha()) return;
   let name = "", msg = "";
   try { if (e !== null && (typeof e === "object" || typeof e === "function")) { name = String(e.name ?? ""); msg = String(e.message ?? ""); } else msg = String(e); } catch {}
+  msg = msg.replace(/\x1b\[[0-9;]*m/g, "");    /* the message of a matcher has colours; a workflow command has none */
   const frames = [];
   for (const l of stackOf(e).split("\n")) {
     const m = /^\s+at (.*)$/.exec(l);
