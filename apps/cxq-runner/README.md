@@ -48,6 +48,9 @@ Offline testing: `--jit-response FILE` takes FILE as the 201 body instead of cal
 `--dry-run` (once, pool, jit, remove) prints the plan: API request (token shown only as
 `<token from FILE>`), files it would create, the policy, the kernel command line and the full
 `cxemu` argv; pool: the slots, their targets and the memory plan. No network, no VM, no files.
+The `exec:` line displays the child argv using POSIX-style quoting on all hosts. The runner
+passes that argv directly to the process launcher. Dry-run paths can refer to files that
+would only be created during a real run.
 
 Exit status: 0 done (once: the guest reported `rc=0`); 1 the guest reported a failure or no exit
 marker; 2 usage or host error; 3 GitHub API error; 124 the guest or the VM timed out; 130 `once`
