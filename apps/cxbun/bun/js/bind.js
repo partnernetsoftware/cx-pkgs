@@ -201,7 +201,7 @@ file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd =
 file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.listeners(t, k) : [], countEventListeners: (t, k) => N.listeners ? N.listeners(t, k).length : 0 });
 file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.mono() });
 file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });
-file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h });
+file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
 file("jest.bind.ts", { fileGeneration: () => 0, nodeTestMarkResult() {} });
 file("environment.bind.ts", { isInPreload: () => false });
 file("NodeVM.cpp", { "Bun::createNodeVMBinding": () => N.load("vm")(N, G), jsFunctionSetNewContextsHaveGC() {} });
