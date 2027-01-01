@@ -136,7 +136,11 @@ N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = 
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
 let shell;
 N.shellPart = () => shell ??= N.load("shell")(N, G);
-N.shellFile = file => { N.shellPart().runFile(N.readText(file), process.argv.slice(1)).then(code => { process.exitCode = code; }, e => { console.error("error: " + (e?.message ?? e)); process.exitCode = 1; }); };
+N.shellFile = (file, text, zero) => {
+  // `bun FILE.sh ARGS` and `bun exec SCRIPT`
+  const bad = e => { console.error(`error: Failed to run ${text === undefined ? zero.slice(zero.lastIndexOf("/") + 1) : "script " + file}: ${e?.message ?? e}`); process.exitCode = 1; };
+  try { N.shellPart().runFile(text ?? N.readText(file), [zero, ...(text === undefined ? process.argv.slice(2) : [])]).then(code => { process.exitCode = code; }, bad); } catch (e) { bad(e); }
+};
 let more, jar;
 N.cookies = () => jar ??= N.load("cookie")(N, G);
 N.extra = () => more ??= N.load("extra")(N, G);

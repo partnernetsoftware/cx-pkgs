@@ -40,7 +40,7 @@ function follow(c, onData, onExit) {
   const fds = new Map();
   if (c.out >= 0) fds.set(c.out, 1);
   if (c.err >= 0) fds.set(c.err, 2);
-  const w = { ref: true, fds: () => [...fds.keys()], ready(fd) { const k = fds.get(fd), b = readSome(fd); if (b === null) fds.delete(fd); onData(k, b); }, check() { if (w.done) return true; const e = exitOf(c.h); if (e === undefined) return false; w.done = true; onExit(e[1] ? null : e[0], e[1] ? N.sigName(e[1]) : null); return true; }, over: () => w.done && !fds.size };
+  const w = { ref: true, fds: () => [...fds.keys()], ready(fd) { const k = fds.get(fd), b = readSome(fd); if (b === null) fds.delete(fd); onData(k, b); }, check() { if (w.done) return true; const e = exitOf(c.h); if (e === undefined) return false; w.done = true; onExit(e[1] ? null : e[0], e[1] ? N.sigName(e[1]) : null, e[1]); return true; }, over: () => w.done && !fds.size };
   N.watch(w);
   return w;
 }

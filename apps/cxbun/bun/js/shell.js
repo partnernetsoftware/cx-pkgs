@@ -3,7 +3,7 @@
 // A command that is not built in is another process: its pipes to its neighbours are pipes of the system, and what the
 // script answers with is read from a pipe while the loop turns.
 const Y = N.sys, native = N.bun, TE = TypeError, fs = N.builtin("fs"), path = N.builtin("path"), { Buffer } = N.builtin("buffer");
-const C = (N.builtin("child_process"), N.child), win = process.platform === "win32";
+const C = (N.builtin("child_process"), N.child), win = process.platform === "win32", Blob0 = G.Blob;
 const EAGAIN = Math.abs(Y.errno("EAGAIN")), EPIPE = Math.abs(Y.errno("EPIPE")), ENOSPC = Math.abs(Y.errno("ENOSPC"));
 // what the tools of the system say of an error, as Bun's coreutils_error_map has it
 const WORDS = { ENOENT: "No such file or directory", EACCES: "Permission denied", EISDIR: "Is a directory", ENOTDIR: "Not a directory", EEXIST: "File exists", ENOTEMPTY: "Directory not empty", EPERM: "Operation not permitted", EINVAL: "Invalid argument", ENAMETOOLONG: "File name too long", EBUSY: "Device or resource busy", EXDEV: "Invalid cross-device link", ELOOP: "Too many levels of symbolic links", EMFILE: "Too many open files", ENFILE: "Too many open files in system", ENOSPC: "No space left on device", EROFS: "Read-only file system", EPIPE: "Broken pipe", EBADF: "Bad file descriptor", EIO: "Input/output error", ETXTBSY: "Text file busy", EFBIG: "File too large", EMLINK: "Too many links", ENXIO: "No such device or address", ENODEV: "No such device", EAGAIN: "Resource temporarily unavailable", ENOMEM: "Cannot allocate memory", EFAULT: "Bad address", EINTR: "Interrupted system call", E2BIG: "Argument list too long", ENOEXEC: "Exec format error", ECHILD: "No child processes", ESPIPE: "Illegal seek", EDQUOT: "Disk quota exceeded", ENOTSUP: "Operation not supported", EOPNOTSUPP: "Operation not supported", ENOSYS: "Function not implemented", EOVERFLOW: "Value too large for defined data type", ERANGE: "Numerical result out of range", EDOM: "Numerical argument out of domain", ESRCH: "No such process" };
@@ -11,6 +11,7 @@ const words = e => WORDS[e?.code] ?? (e?.code !== undefined ? "unknown error " +
 const sysErr = (code, call, p) => { const e = new Error(WORDS[code] ?? code); e.code = code; e.errno = -Math.abs(Y.errno(code)); e.syscall = call; if (p !== undefined) e.path = p; return e; };
 const enc = s => Buffer.from(s, "utf8");
 const pause = ms => new Promise(ok => setTimeout(ok, ms));
+let alive = 0;    // the children of all the scripts that run
 const isBytes = v => v !== null && typeof v === "object" && (N.bufInfo(v, 0) !== undefined || N.viewInfo(v, 0) !== undefined);
 const loaded = k => { const d = Object.getOwnPropertyDescriptor(G, k); return d && !d.get ? d.value : undefined; };
 const shut = fd => { if (fd >= 0) Y.close(fd); };
@@ -96,7 +97,7 @@ function build(raw, args) {
       return;
     }
     const r = Object.hasOwn(v, "raw") ? v.raw : undefined;
-    if (r) return text(`${r}`, false);
+    if (r !== undefined) return text(`${r}`, false);
     if (typeof v.toString === "function" && v.toString !== Object.prototype.toString) return text(`${v}`, true);
     throw new Error("Invalid JS object used in shell: " + Object.prototype.toString.call(v) + ", you might need to call `.toString()` on it");
   };
@@ -366,9 +367,18 @@ async function spawn(it, env, argv, cin, out, err) {
   if (cin) { if (cin.fd !== undefined) i = cin.fd; else if (cin.rd) i = C.PIPE; else if (!cin.bytes.length) i = C.NUL; else { i = C.PIPE; feed = cin.bytes; } }
   if (o === C.PIPE && err === out) { both = Y.pipe(); if (typeof both === "number") return failing({ err }, "bun: " + words(N.sysError(-both, "pipe")) + "\n"); o = r = both[1]; }
   let c;
-  try { c = C.launch({ argv, env: e, cwd: env.cwd, io: [i, o, r] }); } catch (x) { if (both) { shut(both[0]); shut(both[1]); } if (x?.errno === undefined) throw x; return failing({ err }, "bun: " + words(x) + ": " + argv[0] + "\n"); }
+  for (;;) {
+    try { c = C.launch({ argv, env: e, cwd: env.cwd, io: [i, o, r] }); break; } catch (x) {
+      // the engine's table of children is full: ours end, and then there is room
+      if (x?.code === "EAGAIN" && alive > 0 && !it.failed) { await pause(1); continue; }
+      if (both) { shut(both[0]); shut(both[1]); }
+      if (x?.errno === undefined) throw x;
+      return failing({ err }, "bun: " + words(x) + ": " + argv[0] + "\n");
+    }
+  }
   if (both) { shut(both[1]); c.out = both[0]; }
   it.live.add(c.pid);
+  alive++;
   let code = 0, gone = false;
   if (c.in >= 0) (async () => {
     // what it reads is written as the pipe has room; a body that fails is the failure of the script
@@ -384,7 +394,7 @@ async function spawn(it, env, argv, cin, out, err) {
   await new Promise(ok => {
     let left = 1 + (c.out >= 0) + (c.err >= 0);
     const one = () => { if (--left === 0) ok(); };
-    C.follow(c, (k, b) => { if (b === null) one(); else (k === 1 ? out : err).push(b); }, (cd, sig) => { code = cd ?? 128 + N.sigNo(sig); gone = true; it.live.delete(c.pid); one(); });
+    C.follow(c, (k, b) => { if (b === null) one(); else (k === 1 ? out : err).push(b); }, (cd, sig, no) => { code = cd ?? 128 + no; gone = true; alive--; it.live.delete(c.pid); one(); });
   });
   return code;
 }
@@ -428,7 +438,7 @@ const builtins = {
   },
   echo(c, a) {
     let nl = true, esc = false, at = 0;
-    for (; at < a.length && /^-[neE]+$/.test(a[at]); at++) for (const ch of a[at].slice(1)) { if (ch === "n") nl = false; else esc = ch === "e"; }
+    for (; at < a.length && a[at].length < 64 && /^-[neE]+$/.test(a[at]); at++) for (const ch of a[at].slice(1)) { if (ch === "n") nl = false; else esc = ch === "e"; }
     const parts = [], n = a.length;
     for (let i = at; i < n; i++) {
       const s = a[i];
@@ -447,7 +457,7 @@ const builtins = {
         }
         parts.push(Buffer.from(o));
         if (stop) { nl = false; break; }
-      } else if (i === n - 1) { if (s.endsWith("\n")) nl = false; parts.push(enc(s === "" ? s : s[0] + s.slice(1).replace(/\n+$/, "\n"))); }
+      } else if (i === n - 1) { if (s.endsWith("\n")) nl = false; let e = s.length; while (e > 1 && s.charCodeAt(e - 1) === 10) e--; parts.push(enc(e < s.length ? s.slice(0, e) + "\n" : s)); }
       else parts.push(enc(s));
     }
     if (nl) parts.push(enc("\n"));
@@ -751,7 +761,7 @@ class ShellOutput {
   json() { return JSON.parse(this.stdout.toString()); }
   arrayBuffer() { return this.stdout.buffer; }
   bytes() { return new Uint8Array(this.arrayBuffer()); }
-  blob() { return new Blob([this.stdout]); }
+  blob() { return new Blob0([this.stdout]); }
 }
 let defaultEnv = process.env || {}, defaultCwd;
 const originalDefaultEnv = defaultEnv;
@@ -799,7 +809,7 @@ class ShellPromise extends Promise {
   async *lines() { const { stdout } = await this.#quiet(true); if (win) yield* stdout.toString().split(/\r?\n/); else yield* stdout.toString().split("\n"); }
   async arrayBuffer() { const { stdout } = await this.#quiet(true); return stdout.buffer; }
   async bytes() { return this.arrayBuffer().then(x => new Uint8Array(x)); }
-  async blob() { const { stdout } = await this.#quiet(true); return new Blob([stdout]); }
+  async blob() { const { stdout } = await this.#quiet(true); return new Blob0([stdout]); }
   #throwIfRunning() { if (this.#hasRun) throw new Error("Shell is already running"); }
   run() { this.#run(); return this; }
   then(onfulfilled, onrejected) { this.#run(); return super.then(onfulfilled, onrejected); }
@@ -846,10 +856,14 @@ Object.setPrototypeOf(BunShell, ShellPrototype.prototype);
 BunShell[cwdSymbol] = defaultCwd;
 BunShell[envSymbol] = defaultEnv;
 BunShell[throwsSymbol] = true;
-const text1 = (v, name) => { if (typeof v !== "string" && !(v instanceof String)) throw new TE(name + ": expected a string"); return String(v); };
 Object.defineProperties(BunShell, {
   Shell: { value: Shell, enumerable: true }, ShellPromise: { value: ShellPromise, enumerable: true }, ShellError: { value: ShellError, enumerable: true },
-  braces: { value: N.named("braces", function (s, o) { s = text1(s, "braces"); return native.braces(s, o?.tokenize ? 1 : o?.parse ? 2 : 0); }), enumerable: true, writable: true, configurable: true },
+  braces: { value: N.named("braces", function (s, o) {
+    s = `${s}`;
+    if (o != null && typeof o !== "object" && typeof o !== "function") throw N.coded(TE, "ERR_INVALID_ARG_TYPE", "BracesOptions must be an object");
+    const how = o?.tokenize ? 1 : o?.parse ? 2 : 0;
+    return !how && !s.includes("{") ? [s] : native.braces(s, how);
+  }), enumerable: true, writable: true, configurable: true },
   escape: { value: N.named("escape", function (s) { return native.escape(`${s}`); }), enumerable: true, writable: true, configurable: true },
 });
 // `bun run FILE.sh`: the text of a file as a script; the exit code
@@ -857,7 +871,8 @@ const runFile = (text, argv) => new Promise((ok, bad) => { const p = parseText(t
 const lexOrParse = (raw, args, tokens) => {
   // the template as Bun.$ reads it, then the tokens or the tree as JSON
   const b = build(raw, args), r = native.shell(b.src, b.strs, b.objs.length, tokens);
+  if (r[0] === 2) throw new RangeError("Maximum call stack size exceeded.");
   if (r[0]) throw new Error(r[1]);
   return r[1];
 };
-return { $: BunShell, runFile, internals: { lex: (a, ...b) => lexOrParse(a.raw, b, 1), parse: (a, ...b) => lexOrParse(a.raw, b, 0), builtinDisabled: name => !win && !flagged && (name === "cat" || name === "cp") } };
+return { $: BunShell, runFile, internals: { lex: (a, ...b) => lexOrParse(a.raw, b, 1), parse: (a, ...b) => lexOrParse(a.raw, b, 2), builtinDisabled: name => !win && !flagged && (name === "cat" || name === "cp") } };
