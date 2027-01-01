@@ -232,6 +232,8 @@ file("NodeVM.cpp", { "Bun::createNodeVMBinding": () => N.load("vm")(N, G), jsFun
 file("NodeV8.cpp", { "Bun::createNodeV8Binding": () => ({ isStringOneByteRepresentation: s => !/[^\0-\xff]/.test(s), startGCProfiler: () => 1, stopGCProfiler: () => [], discardGCProfiler() {} }) });
 file("NodeHTTP.cpp", { createNodeHTTPInternalBinding: () => ({ drainMicrotasks() {} }) });
 file("node/NodeTimers.cpp", { functionSetImmediate: G.setImmediate });
+for (const k of ["onInternalMessageChild", "onInternalMessagePrimary", "setRef", "channelIgnoreOneDisconnectEventListener", "sendHelperPrimary", "clusterRawBind", "clusterValidateFd", "clusterCloseHandle"]) file("node_cluster_binding.bind.ts", { [k]: (...a) => N.ipc().natives[k](...a) });
+file("streams/BunStreamConsumers.cpp", { jsFunctionTransferToNativeReadableStream: s => N.nativeOf?.(s) });
 file("Worker.bind.ts", { postMessageToParent() {} });
 O.defineProperty(out, "Worker.bind.ts:binding", { get: () => { G.MessagePort; return N.workerBinding; }, enumerable: true });
 file("SSLConfig.bind.ts", { protocolVersionCode: n => ({ "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 })[n] ?? 0 });

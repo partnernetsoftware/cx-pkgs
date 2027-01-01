@@ -43,7 +43,7 @@ function inspect(v, opt, old) {
         if (!d.enumerable && !(p !== o && (d.get || d.set))) continue;
         if (p === o && N.cls(o) === 1 && typeof k === "string" && /^\d+$/.test(k)) continue;
         had.add(k);
-        const lib = p !== o && N.shown.has(p.constructor);
+        const lib = p !== o && (N.shown.has(p.constructor) || N.shown.has(p));
         if (lib && typeof k === "string" && k.endsWith("_")) continue;
         f(k, lib && d.get || d.get && d.get === N.trusted ? { value: o[k] } : d);
       }
