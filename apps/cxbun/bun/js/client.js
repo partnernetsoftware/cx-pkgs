@@ -20,7 +20,7 @@ class Refused {
   constructor(e) { this.e = e; }
   for(url) {
     const e = this.e, c = e?.code;
-    return !c ? e ?? cut(url) : c === "ERR_TLS_CERT_ALTNAME_INVALID" ? during(c, url) : c === "EPROTO" ? noTLS(url) : c === "ECONNRESET" ? cut(url) : fault(c, e.message, url);
+    return !c ? e ?? cut(url) : c === "ERR_TLS_CERT_ALTNAME_INVALID" ? during(c, url) : c === "EPROTO" ? noTLS(url) : c === "ECONNRESET" ? cut(url) : O.defineProperty(fault(c, e.message, url), "cause", { value: O.assign(new Error(e.message), { code: c }), writable: true, configurable: true, enumerable: false });
   }
 }
 

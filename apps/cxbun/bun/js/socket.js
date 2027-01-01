@@ -157,6 +157,8 @@ function gone(o, err, reset) {
   s.owner?.[S].open.delete(o);
   const t = s.twin;
   if (t) { s.twin = null; O.assign(t[S], { id: 0, state: GONE, main: null }); run(t, "close"); }
+  // a write that was still waiting is told that it will not happen
+  if (s.tells) { s.tells = false; run(o, "writeComplete", -N.sys.errno("ECANCELED")); }
   if (was === OPEN) { if (err && !s.e) run(o, "close", err); else run(o, "close"); }
 }
 function begin(o, id, r, owner) {
@@ -166,12 +168,14 @@ function begin(o, id, r, owner) {
   count(s);
 }
 const want = s => { if (s.reading || s.id <= 0) return; s.reading = true; X.read(s.id); };
-const started = o => { const s = o[S]; if (s.state === OPEN && !s.paused) want(s); };
+// a pause is for the program: under TLS the handshake goes on, and what comes later is read until there are data for it
+const still = s => s.paused && (!s.e || s.e.dead || s.e.open && s.inbox.length > 0);
+const started = o => { const s = o[S]; if (s.state === OPEN && !still(s)) want(s); };
 // what was read: n bytes, the end, or an error
 function came(o, n, b) {
   const s = o[S];
   s.reading = false;
-  if (s.paused) { s.got = [n, b]; return; }
+  if (still(s)) { s.got = [n, b]; return; }
   touch(o);
   if (s.e) return wire(o, n, b);
   if (n > 0) {
@@ -262,9 +266,9 @@ function wire(o, n, b) {
   if (n > 0) {
     if (s.twin) { s.twin[S].read += n; run(s.twin, "data", Buffer.from(b)); if (s.state !== OPEN) return; }
     e.feed(b);
-    if (s.sni || e.waiting) { if (!s.paused) want(s); return; }
+    if (s.sni || e.waiting) { if (!still(s)) want(s); return; }
     deliver(o);
-    if (s.state === OPEN && !s.paused && !s.eof) want(s);
+    if (s.state === OPEN && !still(s) && !s.eof) want(s);
   } else {
     if (s.twin && n === 0) run(s.twin, "end");
     if (s.state !== OPEN) return;
@@ -282,7 +286,7 @@ function deliver(o) {
   try {
     while (s.inbox.length && s.state === OPEN) {
       const [k, a, e] = s.inbox[0];
-      if (s.paused && (k === "data" || k === "end")) break;
+      if (s.paused && k === "data") break;
       s.inbox.shift();
       if (k === "data") {
         if (s.closing) continue;

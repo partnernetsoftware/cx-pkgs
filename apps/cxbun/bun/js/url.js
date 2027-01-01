@@ -22,7 +22,7 @@ const ipv6 = s => {
 const host = (h, special) => {
   if (h[0] === "[") return h.endsWith("]") ? ipv6(h.slice(1, -1)) : null;
   if (!special) return /[\0\t\n\r #\/:<>?@[\\\]^|]/.test(h) ? null : pct(h, C0);
-  h = unpct(h).toLowerCase().replace(/[\u3002\uff0e\uff61]/g, ".").replace(/\u00ad/g, "");
+  h = unpct(h).toLowerCase().replace(/[\u3002\uff0e\uff61]/g, ".").replace(/\u00ad/g, "").replace(/[\uff01-\uff5e]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).toLowerCase();
   if (/[^\x00-\x7f]/.test(h)) { h = h.split(".").map(l => /[^\x00-\x7f]/.test(l) ? l.startsWith("xn--") ? "%" : "xn--" + puny(l.normalize("NFC")) : l).join("."); }
   if (h === "" || /[\0-\x20#%\/:<>?@[\\\]^|\x7f]/.test(h)) return null;
   const p = h.split(".");
