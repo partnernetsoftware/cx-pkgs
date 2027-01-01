@@ -1,0 +1,394 @@
+// The part of the built-in library that is JavaScript. N: the natives of bun/jslib.cx, G: the global object.
+const hide = N.hide, O = Object, A = Array, TE = TypeError;
+const give = (to, from) => { for (const k of N.ownKeys(from)) { const d = O.getOwnPropertyDescriptor(from, k); d.enumerable = false; N.define(to, k, d); } return to; };
+const fnCheck = (f, w) => { if (typeof f !== "function") throw new TE(w + " must be a function"); };
+const int = (v, d) => v === undefined ? d : (v = Math.trunc(+v)) !== v ? 0 : v;
+const clip = (v, n) => v < 0 ? Math.max(0, n + v) : Math.min(v, n);
+
+give(O, {
+  fromEntries(it) { const o = {}; for (const e of it) { const k = e[0]; N.define(o, k, { value: e[1], writable: true, enumerable: true, configurable: true }); } return o; },
+  getOwnPropertyDescriptors(o) { const r = {}; for (const k of N.ownKeys(O(o))) r[k] = O.getOwnPropertyDescriptor(o, k); return r; },
+  groupBy(it, f) { const r = O.create(null); let i = 0; for (const x of it) { const k = f(x, i++); (r[k] ??= []).push(x); } return r; },
+});
+give(O.prototype, {
+  get __proto__() { return O.getPrototypeOf(this); },
+  set __proto__(p) { if (p === null || typeof p === "object" || typeof p === "function") O.setPrototypeOf(this, p); },
+  __defineGetter__(k, f) { O.defineProperty(this, k, { get: f, enumerable: true, configurable: true }); },
+  __defineSetter__(k, f) { O.defineProperty(this, k, { set: f, enumerable: true, configurable: true }); },
+  __lookupGetter__(k) { for (let o = this; o; o = O.getPrototypeOf(o)) { const d = O.getOwnPropertyDescriptor(o, k); if (d) return d.get; } },
+  __lookupSetter__(k) { for (let o = this; o; o = O.getPrototypeOf(o)) { const d = O.getOwnPropertyDescriptor(o, k); if (d) return d.set; } },
+});
+
+give(A, {
+  from(src, f, self) {
+    if (f !== undefined) fnCheck(f, "Array.from callback");
+    const C = typeof this === "function" && this !== A && N.ctor(this) ? this : null, r = C ? new C() : [];
+    let i = 0;
+    if (src == null) throw new TE("Array.from requires an array-like object - not null or undefined");
+    if (src[Symbol.iterator] != null) for (const x of src) { r[i] = f ? f.call(self, x, i) : x; i++; }
+    else for (const n = int(src.length, 0); i < n; i++) r[i] = f ? f.call(self, src[i], i) : src[i];
+    if (C) r.length = i;
+    return r;
+  },
+  of(...a) { return a; },
+  async fromAsync(src, f) { const r = []; let i = 0; if (src[Symbol.asyncIterator] || src[Symbol.iterator]) for await (const x of src) r.push(f ? await f(x, i++) : x); else for (; i < src.length; i++) { const x = await src[i]; r.push(f ? await f(x, i) : x); } return r; },
+});
+const flat = (r, a, d) => { for (let i = 0; i < a.length; i++) if (i in a) { const x = a[i]; if (d > 0 && A.isArray(x)) flat(r, x, d - 1); else r.push(x); } return r; };
+give(A.prototype, {
+  at(i) { i = int(i, 0); return this[i < 0 ? this.length + i : i]; },
+  flat(d) { return flat([], this, int(d, 1)); },
+  flatMap(f, self) { fnCheck(f, "flatMap callback"); const r = []; for (let i = 0; i < this.length; i++) if (i in this) { const x = f.call(self, this[i], i, this); if (A.isArray(x)) for (let j = 0; j < x.length; j++) { if (j in x) r.push(x[j]); } else r.push(x); } return r; },
+  copyWithin(to, from, end) { const n = this.length, s = this.slice(clip(int(from, 0), n), clip(int(end, n), n)); to = clip(int(to, 0), n); for (let i = 0; i < s.length && to + i < n; i++) if (i in s) this[to + i] = s[i]; else delete this[to + i]; return this; },
+  toReversed() { return A.from(this).reverse(); },
+  toSorted(f) { if (f !== undefined) fnCheck(f, "comparator"); return A.from(this).sort(f); },
+  toSpliced(...a) { const r = A.from(this); r.splice(...a); return r; },
+  with(i, v) { const r = A.from(this); i = int(i, 0); if (i < 0) i += r.length; if (i < 0 || i >= r.length) throw new RangeError("index out of range"); r[i] = v; return r; },
+  toLocaleString() { return this.map(x => x == null ? "" : x.toLocaleString()).join(","); },
+});
+
+function Function(...a) { const body = a.length ? String(a.pop()) : ""; return N.eval("(function anonymous(" + a.join(",") + "\n) {\n" + body + "\n})"); }
+Function.prototype = N.FunctionProto;
+N.define(N.FunctionProto, "constructor", { value: Function, writable: true, configurable: true });
+give(G, { Function, eval(s) { if (typeof s !== "string") return s; let f; try { f = N.eval("(" + s + "\n)"); } catch (e) { if (!(e instanceof SyntaxError)) throw e; N.eval(s, true); } return f; } });
+// ---- iterator helpers
+function Iterator() { if (new.target === undefined || new.target === Iterator) throw new TE("Iterator cannot be constructed directly"); }
+Iterator.prototype = N.IterProto;
+give(Iterator, { from(x) { const f = x[Symbol.iterator]; const it = f ? f.call(x) : x; if (it instanceof Iterator) return it; return (function* () { for (;;) { const r = it.next(); if (r.done) return r.value; yield r.value; } })(); } });
+const wrap = it => ({ [Symbol.iterator]: () => it });
+give(N.IterProto, {
+  constructor: Iterator,
+  *map(f) { fnCheck(f, "callback"); let i = 0; for (const x of wrap(this)) yield f(x, i++); },
+  *filter(f) { fnCheck(f, "callback"); let i = 0; for (const x of wrap(this)) if (f(x, i++)) yield x; },
+  *take(n) { if (!(n >= 0)) throw new RangeError("take argument must be non-negative"); if (n > 0) for (const x of wrap(this)) { yield x; if (--n <= 0) break; } },
+  *drop(n) { if (!(n >= 0)) throw new RangeError("drop argument must be non-negative"); for (const x of wrap(this)) if (n > 0) n--; else yield x; },
+  *flatMap(f) { let i = 0; for (const x of wrap(this)) yield* f(x, i++); },
+  reduce(f, ...a) { let acc, has = a.length > 0, i = 0; if (has) acc = a[0]; for (const x of wrap(this)) { if (has) acc = f(acc, x, i); else { acc = x; has = true; } i++; } if (!has) throw new TE("Iterator.prototype.reduce requires an initial value or an iterator that is not done."); return acc; },
+  toArray() { return [...wrap(this)]; },
+  forEach(f) { let i = 0; for (const x of wrap(this)) f(x, i++); },
+  some(f) { let i = 0; for (const x of wrap(this)) if (f(x, i++)) return true; return false; },
+  every(f) { let i = 0; for (const x of wrap(this)) if (!f(x, i++)) return false; return true; },
+  find(f) { let i = 0; for (const x of wrap(this)) if (f(x, i++)) return x; },
+});
+N.define(N.IterProto, Symbol.toStringTag, { value: "Iterator", configurable: true, writable: true });
+
+// ---- regular expressions and the methods of strings that take them
+const RP = RegExp.prototype, SP = String.prototype, isRx = x => N.cls(x) === 15;
+const advance = (s, i, u) => u && i + 1 < s.length && s.codePointAt(i) > 65535 ? i + 2 : i + 1;
+const builtinExec = (r, s) => {
+  const g = r.global, y = r.sticky, from = g || y ? int(r.lastIndex, 0) : 0;
+  const at = from > s.length ? null : N.exec(r, s, from, y);
+  if (!at) { if (g || y) r.lastIndex = 0; return null; }
+  if (g || y) r.lastIndex = at[1];
+  const m = [];
+  for (let i = 0; i < at.length; i += 2) m.push(at[i] < 0 ? undefined : s.slice(at[i], at[i + 1]));
+  m.index = at[0];
+  m.input = s;
+  const names = N.groupNames(r);
+  let groups;
+  if (names) { groups = O.create(null); for (let i = 1; i < names.length; i++) if (names[i] !== undefined && groups[names[i]] === undefined) groups[names[i]] = m[i]; }
+  m.groups = groups;
+  if (r.hasIndices) { m.indices = []; for (let i = 0; i < at.length; i += 2) m.indices.push(at[i] < 0 ? undefined : [at[i], at[i + 1]]); m.indices.groups = undefined; if (names) { m.indices.groups = O.create(null); for (let i = 1; i < names.length; i++) if (names[i] !== undefined) m.indices.groups[names[i]] = m.indices[i]; } }
+  return m;
+};
+const exec = (r, s) => { const f = r.exec; return f === rexec || typeof f !== "function" ? builtinExec(r, s) : f.call(r, s); };
+give(RP, {
+  exec(s) { return builtinExec(this, String(s)); },
+  test(s) { return exec(this, String(s)) !== null; },
+  toString() { return "/" + this.source + "/" + this.flags; },
+  compile() { return this; },
+  get flags() { let f = ""; if (this.hasIndices) f += "d"; if (this.global) f += "g"; if (this.ignoreCase) f += "i"; if (this.multiline) f += "m"; if (this.dotAll) f += "s"; if (this.unicode) f += "u"; if (this.unicodeSets) f += "v"; if (this.sticky) f += "y"; return f; },
+  [Symbol.match](s) { s = String(s); if (!this.global) return exec(this, s); const r = []; let m; this.lastIndex = 0; while ((m = exec(this, s))) { const t = String(m[0]); r.push(t); if (t === "") this.lastIndex = advance(s, this.lastIndex, this.unicode); } return r.length ? r : null; },
+  *[Symbol.matchAll](s) { s = String(s); const r = new RegExp(this.source, this.flags); r.lastIndex = this.lastIndex; let m; while ((m = exec(r, s))) { yield m; if (!r.global) return; if (m[0] === "") r.lastIndex = advance(s, r.lastIndex, r.unicode); } },
+  [Symbol.search](s) { const was = this.lastIndex; this.lastIndex = 0; const m = exec(this, String(s)); this.lastIndex = was; return m ? m.index : -1; },
+  [Symbol.replace](s, by) {
+    s = String(s);
+    const fn = typeof by === "function", g = this.global, all = [];
+    if (!fn) by = String(by);
+    if (g) this.lastIndex = 0;
+    for (let m; (m = exec(this, s));) { all.push(m); if (!g) break; if (String(m[0]) === "") this.lastIndex = advance(s, this.lastIndex, this.unicode); }
+    let out = "", at = 0;
+    for (const m of all) {
+      const t = String(m[0]), i = Math.max(Math.min(m.index, s.length), 0);
+      const r = fn ? String(m.groups ? by(...m, i, s, m.groups) : by(...m, i, s)) : expand(by, t, s, i, m, m.groups);
+      if (i >= at) { out += s.slice(at, i) + r; at = i + t.length; }
+    }
+    return out + s.slice(at);
+  },
+  [Symbol.split](s, lim) {
+    s = String(s);
+    lim = lim === undefined ? 4294967295 : lim >>> 0;
+    const r = [], n = s.length;
+    if (!lim) return r;
+    if (!n) return N.exec(this, s, 0, true) ? r : [s];
+    let p = 0, q = 0;
+    while (q < n) {
+      const m = N.exec(this, s, q, false);
+      if (!m || m[0] >= n) break;
+      if (m[1] === p || (m[1] === m[0] && m[0] === p)) { q = advance(s, Math.max(q, m[0]), this.unicode); if (m[1] > m[0] || m[0] < q) continue; continue; }
+      r.push(s.slice(p, m[0]));
+      if (r.length === lim) return r;
+      p = m[1];
+      for (let i = 2; i < m.length; i += 2) { r.push(m[i] < 0 ? undefined : s.slice(m[i], m[i + 1])); if (r.length === lim) return r; }
+      q = m[1] === m[0] ? advance(s, p, this.unicode) : p;
+    }
+    r.push(s.slice(p));
+    return r;
+  },
+});
+const rexec = RP.exec;
+const expand = (by, t, s, at, m, groups) => {
+  if (!by.includes("$")) return by;
+  let o = "";
+  for (let i = 0; i < by.length; i++) {
+    const c = by[i], d = by[i + 1];
+    if (c !== "$" || d === undefined) { o += c; continue; }
+    if (d === "$") { o += "$"; i++; }
+    else if (d === "&") { o += t; i++; }
+    else if (d === "`") { o += s.slice(0, at); i++; }
+    else if (d === "'") { o += s.slice(at + t.length); i++; }
+    else if (d >= "0" && d <= "9") {
+      let k = +d, n = 1;
+      const e = by[i + 2];
+      if (e >= "0" && e <= "9" && k * 10 + +e < m.length && k * 10 + +e > 0) { k = k * 10 + +e; n = 2; }
+      if (k > 0 && k < m.length) { o += m[k] ?? ""; i += n; } else o += c;
+    } else if (d === "<" && groups) { const e = by.indexOf(">", i); if (e < 0) o += c; else { o += groups[by.slice(i + 2, e)] ?? ""; i = e; } }
+    else o += c;
+  }
+  return o;
+};
+const str = (s, w) => { if (s == null) throw new TE("String.prototype." + w + " called on null or undefined"); return String(s); };
+give(SP, {
+  match(r) { const s = str(this, "match"); if (r != null && typeof r === "object" && r[Symbol.match]) return r[Symbol.match](s); return new RegExp(r)[Symbol.match](s); },
+  matchAll(r) { const s = str(this, "matchAll"); if (isRx(r)) { if (!r.global) throw new TE("String.prototype.matchAll argument must not be a non-global regular expression"); return r[Symbol.matchAll](s); } return new RegExp(r, "g")[Symbol.matchAll](s); },
+  search(r) { const s = str(this, "search"); return (isRx(r) ? r : new RegExp(r))[Symbol.search](s); },
+  replace(r, by) {
+    const s = str(this, "replace");
+    if (r != null && typeof r === "object" && r[Symbol.replace]) return r[Symbol.replace](s, by);
+    r = String(r);
+    if (typeof by !== "function") by = String(by);
+    const i = s.indexOf(r);
+    if (i < 0) return s;
+    return s.slice(0, i) + (typeof by === "function" ? String(by(r, i, s)) : expand(by, r, s, i, [r])) + s.slice(i + r.length);
+  },
+  replaceAll(r, by) {
+    const s = str(this, "replaceAll");
+    if (isRx(r) && !r.global) throw new TE("String.prototype.replaceAll argument must not be a non-global regular expression");
+    if (r != null && typeof r === "object" && r[Symbol.replace]) return r[Symbol.replace](s, by);
+    r = String(r);
+    if (typeof by !== "function") by = String(by);
+    let o = "", at = 0;
+    for (let i = s.indexOf(r); i >= 0; i = i + Math.max(r.length, 1) > s.length ? -1 : s.indexOf(r, i + Math.max(r.length, 1))) { o += s.slice(at, i) + (typeof by === "function" ? String(by(r, i, s)) : expand(by, r, s, i, [r])); at = i + r.length; }
+    return o + s.slice(at);
+  },
+  split(sep, lim) { const s = str(this, "split"); if (sep != null && typeof sep === "object" && sep[Symbol.split]) return sep[Symbol.split](s, lim); return N.split.call(s, sep, lim); },
+  normalize() { return str(this, "normalize"); },
+});
+give(String, { raw(t, ...a) { let o = ""; const r = t.raw, n = r.length; for (let i = 0; i < n; i++) { o += r[i]; if (i < n - 1 && i < a.length) o += a[i]; } return o; } });
+give(RegExp, { escape(s) { return s.replace(/[\\^$.*+?()[\]{}|\/]/g, "\\$&"); } });
+Object.defineProperty(BigInt.prototype, "toLocaleString", { value: { toLocaleString() { return String(this).replace(/\B(?=(\d{3})+$)/g, ","); } }.toLocaleString, writable: true, configurable: true });
+Number.prototype.toLocaleString = function (l, o) {
+  if (!isFinite(this)) return isNaN(this) ? "NaN" : this < 0 ? "-∞" : "∞";
+  const max = o?.maximumFractionDigits ?? Math.max(3, o?.minimumFractionDigits ?? 0), min = o?.minimumFractionDigits ?? 0;
+  let [w, f = ""] = Math.abs(this).toFixed(max).split(".");
+  while (f.length > min && f.endsWith("0")) f = f.slice(0, -1);
+  return (this < 0 ? "-" : "") + w.replace(/\B(?=(\d{3})+$)/g, ",") + (f ? "." + f : "");
+};
+hide(Number.prototype);
+
+// ---- promises
+give(Promise.prototype, {
+  catch(f) { return this.then(undefined, f); },
+  finally(f) { if (typeof f !== "function") return this.then(f, f); return this.then(v => Promise.resolve(f()).then(() => v), e => Promise.resolve(f()).then(() => { throw e; })); },
+});
+const each = (C, it, one, end) => new C((ok, bad) => { let n = 1, i = 0; const r = [], done = () => { if (--n === 0) end(r, ok, bad); }; for (const p of it) { const k = i++; n++; one(C.resolve(p), r, k, done, ok, bad); } done(); });
+give(Promise, {
+  all(it) { return each(this, it, (p, r, k, done, ok, bad) => p.then(v => { r[k] = v; done(); }, bad), (r, ok) => ok(r)); },
+  allSettled(it) { return each(this, it, (p, r, k, done) => p.then(value => { r[k] = { status: "fulfilled", value }; done(); }, reason => { r[k] = { status: "rejected", reason }; done(); }), (r, ok) => ok(r)); },
+  race(it) { return new this((ok, bad) => { for (const p of it) this.resolve(p).then(ok, bad); }); },
+  any(it) { return each(this, it, (p, r, k, done, ok) => p.then(ok, e => { r[k] = e; done(); }), (r, ok, bad) => bad(new AggregateError(r, "All promises were rejected"))); },
+  withResolvers() { let resolve, reject; const promise = new this((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; },
+  try(f, ...a) { return new this(ok => ok(f(...a))); },
+});
+class AggregateError extends Error { constructor(errors, message, o) { super(message, o); N.define(this, "errors", { value: [...errors], writable: true, configurable: true }); } }
+AggregateError.prototype.name = "AggregateError";
+hide(AggregateError.prototype);
+
+give(Map, { groupBy(it, f) { const r = new Map(); let i = 0; for (const x of it) { const k = f(x, i++), l = r.get(k); if (l) l.push(x); else r.set(k, [x]); } return r; } });
+give(Set.prototype, {
+  union(o) { const r = new Set(this); for (const x of wrap(o.keys())) r.add(x); return r; },
+  intersection(o) { const r = new Set(); for (const x of this) if (o.has(x)) r.add(x); return r; },
+  difference(o) { const r = new Set(); for (const x of this) if (!o.has(x)) r.add(x); return r; },
+  symmetricDifference(o) { const r = new Set(this); for (const x of wrap(o.keys())) if (this.has(x)) r.delete(x); else r.add(x); return r; },
+  isSubsetOf(o) { for (const x of this) if (!o.has(x)) return false; return true; },
+  isSupersetOf(o) { for (const x of wrap(o.keys())) if (!this.has(x)) return false; return true; },
+  isDisjointFrom(o) { for (const x of this) if (o.has(x)) return false; return true; },
+});
+class WeakRef { #v; constructor(v) { this.#v = v; } deref() { return this.#v; } }
+class FinalizationRegistry { register() {} unregister() {} }
+N.define(WeakRef.prototype, Symbol.toStringTag, { value: "WeakRef", configurable: true });
+
+const Reflect = give({}, {
+  apply(f, self, a) { fnCheck(f, "Reflect.apply target"); return N.apply.call(f, self, a); },
+  construct(F, a, T = F) { if (!N.ctor(F)) throw new TE("Reflect.construct requires the first argument be a constructor"); if (!N.ctor(T)) throw new TE("Reflect.construct requires the third argument be a constructor if present"); return N.construct(F, a, T); },
+  defineProperty(o, k, d) { try { O.defineProperty(o, k, d); return true; } catch { return false; } },
+  deleteProperty(o, k) { try { return delete o[k]; } catch { return false; } },
+  get(o, k, self = o) { return N.getAs(o, k, self); },
+  set(o, k, v, self = o) {
+    for (let p = o; p; p = O.getPrototypeOf(p)) {
+      const t = N.proxied(p, 0);
+      if (t !== undefined) { const h = N.proxied(p, 1), f = h.set; return f == null ? Reflect.set(t, k, v, self === p && f === undefined && h.defineProperty === undefined ? t : self) : !!N.apply.call(f, h, [t, typeof k === "symbol" ? k : String(k), v, self]); }
+      const d = O.getOwnPropertyDescriptor(p, k);
+      if (!d) continue;
+      if (d.get || d.set) { if (!d.set) return false; N.apply.call(d.set, self, [v]); return true; }
+      if (!d.writable) return false;
+      break;
+    }
+    if (N.cls(self) < 0) return false;
+    const d = O.getOwnPropertyDescriptor(self, k);
+    if (d && (d.get || d.set || !d.writable)) return false;
+    return Reflect.defineProperty(self, k, d ? { value: v } : { value: v, writable: true, enumerable: true, configurable: true });
+  },
+  has(o, k) { return k in o; },
+  ownKeys(o) { if (N.cls(o) < 0) throw new TE("Reflect.ownKeys requires the first argument be an object"); return N.ownKeys(o); },
+  getPrototypeOf(o) { return O.getPrototypeOf(o); },
+  setPrototypeOf(o, p) { try { O.setPrototypeOf(o, p); return true; } catch { return false; } },
+  getOwnPropertyDescriptor(o, k) { return O.getOwnPropertyDescriptor(o, k); },
+  isExtensible(o) { return O.isExtensible(o); },
+  preventExtensions(o) { O.preventExtensions(o); return true; },
+});
+N.define(Proxy, "revocable", { value: { revocable(t, h) { const proxy = N.proxy(t, h); return { proxy, revoke: () => N.revoke(proxy) }; } }.revocable, writable: true, configurable: true });
+N.define(Reflect, Symbol.toStringTag, { value: "Reflect", configurable: true });
+
+// ---- dates
+const DAY = 864e5, two = n => String(n).padStart(2, "0"), DN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const days = (y, m) => { y += Math.floor(m / 12); m = ((m % 12) + 12) % 12; const a = m < 2 ? y - 1 : y, e = Math.floor(a / 400), yo = a - e * 400, mp = (m + 10) % 12; return e * 146097 + yo * 365 + Math.floor(yo / 4) - Math.floor(yo / 100) + Math.floor((153 * mp + 2) / 5) - 719468; };
+const civil = t => { const d = Math.floor(t / DAY), ms = t - d * DAY, z = d + 719468, e = Math.floor(z / 146097), o = z - e * 146097, yo = Math.floor((o - Math.floor(o / 1460) + Math.floor(o / 36524) - Math.floor(o / 146096)) / 365), dy = o - (365 * yo + Math.floor(yo / 4) - Math.floor(yo / 100)), mp = Math.floor((5 * dy + 2) / 153), m = mp < 10 ? mp + 2 : mp - 10; return [yo + e * 400 + (m < 2 ? 1 : 0), m, dy - Math.floor((153 * mp + 2) / 5) + 1, Math.floor(ms / 36e5), Math.floor(ms / 6e4) % 60, Math.floor(ms / 1e3) % 60, ms % 1e3, (((d + 4) % 7) + 7) % 7]; };
+const make = (y, m, d = 1, h = 0, i = 0, s = 0, ms = 0) => { [y, m, d, h, i, s, ms] = [y, m, d, h, i, s, ms].map(x => Math.trunc(+x)); return (days(y, m) + d - 1) * DAY + h * 36e5 + i * 6e4 + s * 1e3 + ms; };
+const local = t => t + N.offset(t) * 1e3, utc = t => { const g = t - N.offset(t) * 1e3; return t - N.offset(g) * 1e3; };
+const clipT = t => Math.abs(t) <= 864e13 ? Math.trunc(t) + 0 : NaN;
+const parse = s => {
+  let m = /^([+-]\d{6}|\d{4})(?:-(\d\d)(?:-(\d\d))?)?(?:[T ](\d\d):(\d\d)(?::(\d\d)(?:[.,](\d+))?)?)?\s*(Z|[+-]\d\d:?\d\d)?$/i.exec(s);
+  if (m) {
+    const mo = +(m[2] ?? 1), d = +(m[3] ?? 1), h = +(m[4] ?? 0);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || +(m[5] ?? 0) > 59 || +(m[6] ?? 0) > 59) return NaN;
+    const t = make(+m[1], mo - 1, d, h, m[5] ?? 0, m[6] ?? 0, m[7] ? Math.trunc(+("0." + m[7]) * 1e3 + 1e-6) : 0);
+    if (m[8] && m[8] !== "Z" && m[8] !== "z") { const z = m[8].replace(":", ""); return t - (z[0] === "-" ? -1 : 1) * (+z.slice(1, 3) * 60 + +z.slice(3)) * 6e4; }
+    return m[8] || m[4] === undefined ? t : utc(t);
+  }
+  m = /^(?:[a-z]{3,9},?\s+)?(?:([a-z]{3,9})\.?\s+(\d{1,2})|(\d{1,2})[\s-]([a-z]{3,9}))[,\s-]+(\d{2,4})(?:[,\s]+(\d{1,2}):(\d\d)(?::(\d\d))?\s*(am|pm)?)?\s*(?:(?:GMT|UTC|Z)?\s*([+-]\d{4})?|)\s*(?:\(.*\))?$/i.exec(s);
+  if (m) {
+    const mo = MN.findIndex(x => x.toLowerCase() === (m[1] ?? m[4]).slice(0, 3).toLowerCase());
+    if (mo < 0) return NaN;
+    let h = +(m[6] ?? 0);
+    if (m[9]) h = h % 12 + (/pm/i.test(m[9]) ? 12 : 0);
+    const t = make(+m[5], mo, m[2] ?? m[3], h, m[7] ?? 0, m[8] ?? 0);
+    if (m[10]) return t - (m[10][0] === "-" ? -1 : 1) * (+m[10].slice(1, 3) * 60 + +m[10].slice(3)) * 6e4;
+    return /GMT|UTC|Z\s*$/i.test(s) ? t : utc(t);
+  }
+  m = /^(\d{1,4})[\/-](\d{1,2})[\/-](\d{1,4})(?:[,\s]+(\d{1,2}):(\d\d)(?::(\d\d))?\s*(am|pm)?)?$/i.exec(s);
+  if (m) { let h = +(m[4] ?? 0); if (m[7]) h = h % 12 + (/pm/i.test(m[7]) ? 12 : 0); return m[1].length > 2 ? utc(make(+m[1], m[2] - 1, m[3], h, m[5] ?? 0, m[6] ?? 0)) : utc(make(+m[3], m[1] - 1, m[2], h, m[5] ?? 0, m[6] ?? 0)); }
+  return NaN;
+};
+function Date(...a) {
+  if (new.target === undefined) return new Date().toString();
+  let t;
+  if (!a.length) t = N.now();
+  else if (a.length === 1) { let v = a[0]; if (N.cls(v) === 8) t = N.prim(v); else { if (typeof v === "object" && v !== null) v = v[Symbol.toPrimitive] ? v[Symbol.toPrimitive]("default") : v.valueOf() === v ? v.toString() : v.valueOf(); t = typeof v === "string" ? parse(v.trim()) : clipT(+v); } }
+  else { const y = Math.trunc(+a[0]); if (y >= 0 && y <= 99) a[0] = 1900 + y; t = clipT(utc(make(...a))); }
+  return N.setPrim(N.make(new.target, 8), t);
+}
+Date.prototype = N.DateProto;
+give(Date, { now: N.now, parse: s => parse(String(s).trim()), UTC(y, m = 0, ...r) { y = Math.trunc(+y); if (y >= 0 && y <= 99) y += 1900; return clipT(make(y, m, ...r)); } });
+const T = d => { if (N.cls(d) !== 8) throw new TE("Type error"); return N.prim(d); };
+const zone = t => { const o = N.offset(t) / 60, a = Math.abs(o); return "GMT" + (o < 0 ? "-" : "+") + two(Math.floor(a / 60)) + two(a % 60); };
+const year = y => y < 0 || y > 9999 ? (y < 0 ? "-" : "+") + String(Math.abs(y)).padStart(6, "0") : String(y).padStart(4, "0");
+const DP = {
+  constructor: Date,
+  getTime() { return T(this); }, valueOf() { return T(this); },
+  setTime(t) { T(this); N.setPrim(this, clipT(+t)); return N.prim(this); },
+  getTimezoneOffset() { const t = T(this); return t !== t ? NaN : -N.offset(t) / 60; },
+  toISOString() { const t = T(this); if (t !== t) throw new RangeError("Invalid Date"); const c = civil(t); return year(c[0]) + "-" + two(c[1] + 1) + "-" + two(c[2]) + "T" + two(c[3]) + ":" + two(c[4]) + ":" + two(c[5]) + "." + String(c[6]).padStart(3, "0") + "Z"; },
+  toJSON() { const t = this.valueOf(); return typeof t === "number" && !isFinite(t) ? null : this.toISOString(); },
+  toUTCString() { const t = T(this); if (t !== t) return "Invalid Date"; const c = civil(t); return DN[c[7]] + ", " + two(c[2]) + " " + MN[c[1]] + " " + String(c[0]).padStart(4, "0") + " " + two(c[3]) + ":" + two(c[4]) + ":" + two(c[5]) + " GMT"; },
+  toDateString() { const t = T(this); if (t !== t) return "Invalid Date"; const c = civil(local(t)); return DN[c[7]] + " " + MN[c[1]] + " " + two(c[2]) + " " + String(c[0]).padStart(4, "0"); },
+  toTimeString() { const t = T(this); if (t !== t) return "Invalid Date"; const c = civil(local(t)); return two(c[3]) + ":" + two(c[4]) + ":" + two(c[5]) + " " + zone(t) + (N.offset(t) === 0 ? " (Coordinated Universal Time)" : ""); },
+  toString() { const t = T(this); return t !== t ? "Invalid Date" : this.toDateString() + " " + this.toTimeString(); },
+  toLocaleDateString() { const t = T(this); if (t !== t) return "Invalid Date"; const c = civil(local(t)); return c[1] + 1 + "/" + c[2] + "/" + c[0]; },
+  toLocaleTimeString() { const t = T(this); if (t !== t) return "Invalid Date"; const c = civil(local(t)); return (c[3] % 12 || 12) + ":" + two(c[4]) + ":" + two(c[5]) + " " + (c[3] < 12 ? "AM" : "PM"); },
+  toLocaleString() { const t = T(this); return t !== t ? "Invalid Date" : this.toLocaleDateString() + ", " + this.toLocaleTimeString(); },
+  getYear() { return this.getFullYear() - 1900; },
+  [Symbol.toPrimitive](h) { if (h === "number") return this.valueOf(); return this.toString(); },
+};
+["FullYear", "Month", "Date", "Hours", "Minutes", "Seconds", "Milliseconds", "Day"].forEach((w, i) => {
+  for (const z of ["", "UTC"]) {
+    const un = z ? utcT => utcT : utc, to = z ? t => t : local;
+    N.define(DP, "get" + z + w, { value: { ["get" + z + w]() { const t = T(this); return t !== t ? NaN : civil(to(t))[i]; } }["get" + z + w], writable: true, configurable: true, enumerable: true });
+    if (i < 7) N.define(DP, "set" + z + w, { value: { ["set" + z + w](...a) { let t = T(this); if (t !== t) { if (i) return NaN; t = 0; } const c = civil(to(t)); for (let k = 0; k < Math.max(a.length, 1) && i + k < 7; k++) c[i + k] = +a[k]; N.setPrim(this, clipT(un(make(...c.slice(0, 7))))); return N.prim(this); } }["set" + z + w], writable: true, configurable: true, enumerable: true });
+  }
+});
+give(N.DateProto, DP);
+N.define(N.DateProto, "toGMTString", { value: DP.toUTCString, writable: true, configurable: true });
+
+// ---- URI coding
+const utf8 = s => { const b = []; for (const c of s) { const p = c.codePointAt(0); if (p >= 0xd800 && p < 0xe000) throw new URIError("String contained an illegal UTF-16 sequence."); if (p < 128) b.push(p); else if (p < 2048) b.push(192 | p >> 6, 128 | p & 63); else if (p < 65536) b.push(224 | p >> 12, 128 | p >> 6 & 63, 128 | p & 63); else b.push(240 | p >> 18, 128 | p >> 12 & 63, 128 | p >> 6 & 63, 128 | p & 63); } return b; };
+const enc = keep => s => { s = String(s); let o = ""; for (const c of s) if (keep.includes(c)) o += c; else for (const b of utf8(c)) o += "%" + (b < 16 ? "0" : "") + b.toString(16).toUpperCase(); return o; };
+const AN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()", RES = ";/?:@&=+$,#";
+const dec = keep => s => {
+  s = String(s);
+  let o = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "%") { o += s[i]; continue; }
+    const from = i, byte = () => { const h = s.slice(i + 1, i + 3); if (s[i] !== "%" || !/^[0-9a-f]{2}$/i.test(h)) throw new URIError("URI error"); i += 3; return parseInt(h, 16); };
+    let b = byte(), n = b < 128 ? 0 : b >= 0xc2 && b < 0xe0 ? 1 : b >= 0xe0 && b < 0xf0 ? 2 : b >= 0xf0 && b < 0xf5 ? 3 : -1;
+    if (n < 0) throw new URIError("URI error");
+    let p = n === 0 ? b : b & (63 >> n);
+    for (let k = 0; k < n; k++) { const c = byte(); if ((c & 192) !== 128) throw new URIError("URI error"); p = p << 6 | c & 63; }
+    if ((n === 2 && (p < 2048 || (p >= 0xd800 && p < 0xe000))) || (n === 3 && (p < 65536 || p > 0x10ffff))) throw new URIError("URI error");
+    i--;
+    const c = String.fromCodePoint(p);
+    o += keep.includes(c) ? s.slice(from, i + 1) : c;
+  }
+  return o;
+};
+give(G, { Iterator, AggregateError, WeakRef, FinalizationRegistry, Reflect, Date, encodeURIComponent: enc(AN), encodeURI: enc(AN + RES), decodeURIComponent: dec(""), decodeURI: dec(RES) });
+G.global = G;
+hide(G);
+
+// ---- timers; the loop of the runner asks for the next one
+const timers = new Map();
+let tid = 0, seq = 0;
+class Timeout { constructor(id) { this.id = id; this.ref_ = true; } ref() { this.ref_ = true; return this; } unref() { this.ref_ = false; return this; } hasRef() { return this.ref_; } refresh() { const t = timers.get(this.id); if (t) { t.at = N.mono() + t.ms; t.seq = seq++; } return this; } close() { timers.delete(this.id); return this; } [Symbol.toPrimitive]() { return this.id; } }
+const start = (f, ms, a, again) => { fnCheck(f, "callback"); ms = +ms; if (!(ms >= 1)) ms = again === 2 ? 0 : 1; const h = new Timeout(++tid); timers.set(tid, { f, a, ms, at: N.mono() + (again === 2 ? 0 : ms), again: again === 1, seq: seq++, h, now: again === 2 }); return h; };
+const stop = h => { if (h != null) timers.delete(typeof h === "object" ? h.id : +h); };
+give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { stop(h); }, clearInterval(h) { stop(h); }, clearImmediate(h) { stop(h); } });
+// how long to wait for the next timer, -1 when there is none; runs it when its time has come
+N.tick = force => {
+  let best = null, id, live = false;
+  for (const [k, t] of timers) { if (t.h.ref_) live = true; if (!best || (t.now !== best.now ? t.now : t.at !== best.at ? t.at < best.at : t.seq < best.seq)) { best = t; id = k; } }
+  if (!best || !(live || force)) return -1;
+  const wait = best.now ? 0 : best.at - N.mono();
+  if (wait > 0) return wait;
+  if (best.again) { best.at = N.mono() + best.ms; best.seq = seq++; } else timers.delete(id);
+  best.f(...best.a);
+  return 0;
+};
+
+// ---- console: the printer is loaded when something is printed that is not a text
+const show = v => typeof v === "string" ? v : typeof v === "object" && N.cls(v) === 6 ? N.prim(v) : N.inspect(v);
+const line = a => { if (a.length && typeof a[0] === "string" && a[0].includes("%") && a.length > 1) a = format(a); let o = ""; for (let i = 0; i < a.length; i++) o += (i ? " " : "") + show(a[i]); return o; };
+const format = a => { const s = a[0]; let k = 1, o = ""; for (let i = 0; i < s.length; i++) { const c = s[i + 1]; if (s[i] !== "%" || (c !== "%" && (k >= a.length || !"sdifjoOc".includes(c)))) { o += s[i]; continue; } i++; if (c === "%") o += "%"; else { const v = a[k++]; if (c === "s") o += typeof v === "string" ? v : typeof v === "object" && v !== null ? N.inspect(v) : String(v); else if (c === "d") o += typeof v === "object" ? "NaN" : typeof v === "bigint" ? v + "n" : Math.trunc(Number(v)); else if (c === "i") o += typeof v === "number" ? Math.trunc(v) : parseInt(v); else if (c === "f") o += parseFloat(v); else if (c === "j") o += JSON.stringify(v); else if (c !== "c") o += N.inspect(v); } } return [o, ...a.slice(k)]; };
+N.format = (a, each) => { if (a.length > 1 && typeof a[0] === "string" && a[0].includes("%")) a = format(a); return a.map(each).join(" "); };
+let indent = "";
+const put = (fd, a) => { let t = line(a); if (indent) t = indent + t.replace(/\n/g, "\n" + indent); N.write(fd, t + "\n"); };
+const counts = new Map(), times = new Map();
+const console = G.console = {
+  log(...a) { put(1, a); }, info(...a) { put(1, a); }, debug(...a) { put(1, a); }, warn(...a) { put(2, a); }, error(...a) { put(2, a); }, trace(...a) { put(2, a); }, dir(v) { put(1, [v]); }, dirxml(...a) { put(1, a); },
+  assert(c, ...a) { if (!c) put(2, a.length ? ["Assertion failed:", ...a] : ["Assertion failed"]); },
+  group(...a) { if (a.length) put(1, a); indent += "  "; }, groupCollapsed(...a) { console.group(...a); }, groupEnd() { indent = indent.slice(2); },
+  count(l = "default") { const n = (counts.get(l) ?? 0) + 1; counts.set(l, n); put(1, [l + ": " + n]); }, countReset(l = "default") { counts.delete(l); },
+  time(l = "default") { times.set(l, N.mono()); }, timeEnd(l = "default") { if (times.has(l)) { put(1, ["[" + (N.mono() - times.get(l)).toFixed(2) + "ms] " + l]); times.delete(l); } }, timeLog(l = "default", ...a) { put(1, ["[" + (N.mono() - times.get(l)).toFixed(2) + "ms] " + l, ...a]); },
+  clear() {},
+};
+hide(G);
+G.performance = { now: () => N.mono() - t0, timeOrigin: N.now(), mark() {}, measure() {}, toJSON() { return { timeOrigin: this.timeOrigin }; } };
+const t0 = N.mono();

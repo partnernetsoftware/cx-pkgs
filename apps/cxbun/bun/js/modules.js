@@ -1,0 +1,86 @@
+// The built-in modules, the globals that are made when they are first used, and the part of the loop that waits for more
+// than timers. N.builtin(name): the exports, or undefined.
+const made = new Map(), makers = {};
+N.version = "1.5.0";
+N.revision = "9749a871ac9f4fec0bc51eea60116890314e5e37";
+const bare = name => name.startsWith("node:") ? name.slice(5) : name;
+N.builtin = name => {
+  const k = bare(name);
+  if (made.has(k)) return made.get(k);
+  const f = makers[k];
+  if (!f || name.startsWith("node:") && k.startsWith("bun")) return undefined;
+  const m = f();
+  made.set(k, m);
+  return m;
+};
+N.isBuiltin = name => Object.hasOwn(makers, bare(name));
+N.builtinNames = () => Object.keys(makers);
+let printer;
+N.inspect = (v, o, old) => (printer ??= N.load("inspect")(N, G))(v, o, old);
+const late = (names, part) => { let all; for (const k of names) Object.defineProperty(G, k, { get() { all ??= part(); const v = all[k]; N.define(G, k, { value: v, writable: true, configurable: true, enumerable: false }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: false, configurable: true }); };
+late(["ArrayBuffer", "SharedArrayBuffer", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView", "Atomics", "TextEncoder", "TextDecoder", "atob", "btoa"], () => N.load("bytes")(N, G));
+late(["Buffer"], () => N.builtin("buffer"));
+late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorEvent", "CloseEvent", "EventTarget", "AbortSignal", "AbortController", "structuredClone"], () => N.load("web")(N, G));
+late(["URL", "URLSearchParams"], () => N.builtin("url"));
+const bun = () => N.load("bun")(N, G);
+let bunAll;
+late(["Bun", "Blob", "File"], () => bunAll ??= bun());
+for (const [k, f] of Object.entries(N.load("node")(N, G))) makers[k] = f;
+makers["bun:test"] = () => N.load("test")(N, G);
+const equality = () => N.load("equal")(N, G);
+N.equals = (...a) => { equality(); return N.equals(...a); };
+N.matchObject = (...a) => { equality(); return N.matchObject(...a); };
+
+// ---- the loop. A watcher: {ref, fds(), ready(fd), check(), over()}
+const watchers = new Set(), timer = N.tick;
+N.watch = w => { watchers.add(w); };
+N.tick = () => {
+  let live = false;
+  for (const w of watchers) if (w.over()) watchers.delete(w); else if (w.ref) live = true;
+  const wait = timer(live);
+  if (!live) return wait;
+  const fds = [];
+  for (const w of watchers) fds.push(...w.fds());
+  const ms = Math.ceil(Math.min(wait < 0 ? 1000 : wait, 5));
+  if (fds.length) { const on = N.sys.poll(fds, ms); for (const fd of on) for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); break; } } else N.sleep(Math.min(ms, 2));
+  for (const w of watchers) w.check();
+  return 0;
+};
+// an error nobody caught: true when the program takes it
+N.uncaught = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
+N.ticks = [];
+N.drain = () => { while (N.ticks.length) N.ticks.shift()(); };
+N.shown = new Set();    // classes of the library whose methods are printed, as Bun does with those of the web
+N.rejected = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
+// the program has come to its end: the exit code
+N.finish = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
+N.ending = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode ??= code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
+
+// ---- "paths" and "baseUrl" of the tsconfig.json above a file: where a name could be
+const configs = new Map();
+const plain = s => { let o = "", q = false; for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { o += c; if (c === "\\") o += s[++i]; else if (c === "\"") q = false; } else if (c === "\"") { q = true; o += c; } else if (c === "/" && s[i + 1] === "/") { while (i < s.length && s[i] !== "\n") i++; o += "\n"; } else if (c === "/" && s[i + 1] === "*") { i = s.indexOf("*/", i + 2) + 1; if (!i) break; } else if (c === ",") { let j = i + 1; for (;;) { while (/\s/.test(s[j] ?? "")) j++; if (s[j] === "/" && s[j + 1] === "/") { while (j < s.length && s[j] !== "\n") j++; continue; } if (s[j] === "/" && s[j + 1] === "*") { j = s.indexOf("*/", j) + 2; continue; } break; } if (s[j] !== "}" && s[j] !== "]") o += c; } else o += c; } return o; };
+const config = (file, deep) => {
+  const t = N.readText(file);
+  if (t === undefined || deep > 8) return undefined;
+  let j;
+  try { j = JSON.parse(plain(t)); } catch { return undefined; }
+  const dir = N.sys.path(0, 1, file), r = { dir, base: null, paths: null };
+  for (const up of [].concat(j.extends ?? [])) if (typeof up === "string" && up[0] === ".") { const f = N.sys.path(0, 4, dir, up), u = config(f.endsWith(".json") ? f : f + ".json", deep + 1); if (u?.paths) { r.paths = u.paths; r.dir = u.dir; } if (u?.base) r.base = u.base; }
+  const c = j.compilerOptions ?? {};
+  if (typeof c.baseUrl === "string") r.base = N.sys.path(0, 4, dir, c.baseUrl);
+  if (c.paths && typeof c.paths === "object") { r.paths = c.paths; r.dir = dir; }
+  return r;
+};
+const above = dir => { if (configs.has(dir)) return configs.get(dir); let r = config(dir + (dir === "/" ? "" : "/") + "tsconfig.json", 0); if (!r) { const up = N.sys.path(0, 1, dir); r = up === dir ? null : above(up); } configs.set(dir, r); return r; };
+N.paths = (from, name) => {
+  const c = above(from), out = [];
+  if (!c) return out;
+  const root = c.base ?? c.dir;
+  let best = null, star = "";
+  if (c.paths) for (const k in c.paths) { const i = k.indexOf("*"); if (i < 0) { if (k === name) { best = k; star = ""; break; } } else if (name.length >= k.length - 1 && name.startsWith(k.slice(0, i)) && name.endsWith(k.slice(i + 1)) && (best === null || i > best.indexOf("*"))) { best = k; star = name.slice(i, name.length - (k.length - i - 1)); } }
+  if (best !== null) for (const t of c.paths[best]) out.push(N.sys.path(0, 4, root, t.replace("*", () => star)));
+  if (c.base) out.push(N.sys.path(0, 4, c.base, name));
+  return out;
+};
+
+N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = f => { const s = P.stat(f, true); return typeof s !== "number" && (s[2] & 61440) === 32768 && (win || P.access(f, 1) === 0); }; if (c === "") return null; const cwd = o.cwd ?? process.cwd(); if (c.includes("/")) { const f = P.path(0, 5, cwd, c); return ok(f) ? f : null; } for (const d of String(o.PATH ?? process.env.PATH ?? "").split(win ? ";" : ":")) { if (d === "") continue; const f = P.path(win ? 1 : 0, 4, P.path(win ? 1 : 0, 5, cwd, d), c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; } return null; };

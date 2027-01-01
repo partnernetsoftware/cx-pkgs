@@ -10,9 +10,9 @@ missing something. Those findings are the result of this app and are kept in
 
 ## Version
 
-`cxbun --version` prints four numbers, as `1.5.0.1`: the Bun release whose behaviour and tests cxbun
+`cxbun --version` prints four numbers, as `1.5.0.3`: the Bun release whose behaviour and tests cxbun
 follows, then the number of our own release on it. The first three change only when the answers have
-been compared with that Bun release. Where semver is asked for, write `1.5.0+cx.1`.
+been compared with that Bun release. Where semver is asked for, write `1.5.0+cx.2`.
 
 ## What is here
 
@@ -93,11 +93,9 @@ shared: `FINDINGS.md`, F30).
 ## What is in reach and what is not
 
 Bun 1.5.0 (December 2026) is written in Rust and is MIT licensed. Its JavaScript engine is
-JavaScriptCore, a C++ library from WebKit that Bun links and does not contain. cx has no JavaScript
-engine: `apps/ujs` is a separate language that compiles to WebAssembly, not JavaScript. So
-everything that runs JavaScript (`src/runtime`, `src/jsc`, the test runner, the Node.js
-modules) is out of reach until an engine exists, and is listed as `out-of-reach` in
-[upstream.tsv](upstream.tsv) only so that its churn stays visible.
+JavaScriptCore, a C++ library from WebKit that Bun links and does not contain. cxbun has an engine
+of its own, written in cx (see "The engine"). It is young: what it cannot do yet it says and stops.
+Rows marked `out-of-reach` in [upstream.tsv](upstream.tsv) were marked before the engine existed.
 
 The parts that never run JavaScript are in reach, and they are a large share of Bun. The planned
 order goes from small to large, and each step is chosen for what it makes cx do:
@@ -2033,6 +2031,38 @@ both stay as written. Still not ported there: a second function of a name (upstr
 a `var` in a block of the file, and one in a `catch` of the same name. Statements that only read a
 known global or its member (`Symbol.iterator;`, `Math;`) are dropped, with upstream's own list of
 names (`bun/jsglobals.cx`).
+
+## The engine
+
+`cxbun run FILE` runs a JavaScript or TypeScript file and `cxbun test FILE` runs a file written for
+`bun:test`, both without Bun. `cxbun -e CODE`, `-p CODE` and `-` (standard input) run a program that
+is not in a file; `--preload`, `--cwd` and `--smol` are taken, an option that is not ported is
+refused. `cxrun.cx` is the engine alone, with the same command line.
+
+| File | What it does |
+|---|---|
+| `bun/jsparse.cx` | the transpiler's parser; `bje_tree` gives the engine the tree as written |
+| `bun/jscode.cx` | tree to bytecode |
+| `bun/jsvm.cx` | runs the bytecode: calls, generators, async functions, promises |
+| `bun/jsval.cx` | values, strings, objects |
+| `bun/jsbig.cx` | BigInt |
+| `bun/jsbytes.cx` | `ArrayBuffer`, typed arrays, `Buffer` |
+| `bun/jsfmt.cx` | the ported parsers (YAML, TOML, JSON5, XML, Markdown, colors) as functions of `Bun` |
+| `bun/jsregex.cx` | regular expressions |
+| `bun/jslib.cx`, `bun/js/*.js` | the library: natives in cx, the rest in JavaScript |
+| `bun/jsrun.cx` | modules (`import`, `require`, JSON, `node_modules`) and the event loop |
+
+The files of `bun/js` are built in as `bun/jstext.cx`, which `bun/js/pack.cx` writes.
+
+There are `fs`, `path`, `os`, `events`, `util`, `assert`, `url`, `child_process`, `process`, `Buffer` and
+the `Bun` object, each with the part that programs and Bun's tests use most.
+
+Not there yet: freeing memory (it only grows while a program runs); `crypto`, streams, `http`, `net`,
+`tls`, `zlib`, `vm`, `worker_threads`, `fetch`; `declare enum`, BigInt as a property key. `util.inspect`
+prints in the layout of `console.log`, not in that of Node.js. All code runs
+as strict code. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
+
+`cx run apps/cxbun/tests/check-cxbun-run.cx` compares it with what Bun 1.5.0 prints.
 
 ## Open on Windows
 
