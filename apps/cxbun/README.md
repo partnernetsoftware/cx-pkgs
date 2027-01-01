@@ -10,7 +10,7 @@ missing something. Those findings are the result of this app and are kept in
 
 ## Version
 
-`cxbun --version` prints four numbers, as `1.5.0.4`: the Bun release whose behaviour and tests cxbun
+`cxbun --version` prints four numbers, as `1.5.0.5`: the Bun release whose behaviour and tests cxbun
 follows, then the number of our own release on it. The first three change only when the answers have
 been compared with that Bun release. Where semver is asked for, write `1.5.0+cx.2`.
 
@@ -2050,7 +2050,8 @@ refused. `cxrun.cx` is the engine alone, with the same command line.
 | `bun/jsfmt.cx` | the ported parsers (YAML, TOML, JSON5, XML, Markdown, colors) as functions of `Bun` |
 | `bun/jsregex.cx` | regular expressions |
 | `bun/jshash.cx` | digests, HMAC, key derivation, random bytes, over `pkgs/crypto` |
-| `bun/jsup.cx` | files of Bun's own library (`src/js`), as text |
+| `bun/jszip.cx` | deflate and inflate as streams, for `zlib` and `Bun.gzipSync` |
+| `bun/jsup.cx`, `bun/jsin.cx` | files of Bun's own library (`src/js`), as text |
 | `bun/jslib.cx`, `bun/js/*.js` | the library: natives in cx, the rest in JavaScript |
 | `bun/jsrun.cx` | modules (`import`, `require`, JSON, `node_modules`) and the event loop |
 
@@ -2058,15 +2059,17 @@ The files of `bun/js` are built in as `bun/jstext.cx`, which `bun/js/pack.cx` wr
 
 Bun writes much of its Node.js library in TypeScript. The engine runs those files as they are: `util`,
 `assert`, `events`, `stream`, `readline`, `timers`, `async_hooks`, `diagnostics_channel`, `perf_hooks`,
-`tty`, `crypto`, `node:test` and the file streams are Bun's own text in `bun/jsup.cx`, which
+`tty`, `crypto`, `zlib`, `vm`, `worker_threads`, `node:test` and the file streams are Bun's own text in `bun/jsup.cx` and `bun/jsin.cx`, which
 `bun/js/up.cx` writes, and `bun/js/bind.js` and `bun/js/crypto.js` have the functions that are native in
 Bun. `fs`, `path`, `os`, `url`, `child_process`, `process`, `Buffer`, the streams of the web, `Headers`,
 `Request`, `Response`, `FormData` and the `Bun` object are written here, each with the part that programs
 and Bun's tests use most. `crypto` has digests, HMAC, PBKDF2, scrypt, HKDF, random bytes and secret keys.
 
 Not there yet: freeing memory (it only grows while a program runs); ciphers, signatures and
-key pairs; `http`, `net`, `tls`, `zlib`, `vm`, `worker_threads`, `fetch`; `declare enum`, BigInt as a property key. All code
-runs as strict code. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
+key pairs; Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `net`, `dgram`, `dns`,
+`tls`, `http`, `https`, `http2` and `cluster` load, and say so when a connection is asked for, as `fetch` does;
+`declare enum`, BigInt as a property key. All code runs as strict code; a script of `vm` may make global names. Its
+context has a global object of its own and shares `Array`, `Error` and the like with the program. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
 
 `cx run apps/cxbun/tests/check-cxbun-run.cx` compares it with what Bun 1.5.0 prints.
 

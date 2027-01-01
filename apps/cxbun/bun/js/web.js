@@ -42,12 +42,25 @@ class AbortSignal extends EventTarget {
 }
 class AbortController { #s = new AbortSignal(key); get signal() { return this.#s; } abort(r) { this.#s.fire_(r); } }
 N.define(AbortSignal.prototype, Symbol.toStringTag, { value: "AbortSignal", configurable: true }); N.define(AbortController.prototype, Symbol.toStringTag, { value: "AbortController", configurable: true });
+let uvAll;
+const uv = () => {
+  if (uvAll) return uvAll;
+  uvAll = {};
+  const map = new Map(), text = N.uvTexts?.() ?? {};
+  for (const w of N.consts().uv.split(" ")) { const i = w.indexOf(":"), k = w.slice(0, i), n = +w.slice(i + 1); uvAll["UV_" + k] = n; map.set(n, [k, text[k] ?? k]); }
+  uvAll.errname = n => map.get(n)?.[0] ?? "Unknown system error " + n;
+  uvAll.getErrorMap = () => map;
+  uvAll.getErrorMessage = n => map.get(n)?.[1];
+  return uvAll;
+};
 const structuredClone = (v, o) => {
   const seen = new Map(), no = w => { throw new DOMException("The object can not be cloned.", "DataCloneError"); };
   const go = v => {
     if (typeof v === "function" || typeof v === "symbol") no();
     if (v === null || typeof v !== "object") return v;
     if (seen.has(v)) return seen.get(v);
+    if (o?.moved?.has(v)) return o.moved.get(v);
+    if (N.workerBinding && (v instanceof G.MessagePort || N.uncloneable(v))) no();
     const c = N.cls(v); let r;
     const keep = x => { seen.set(v, x); return x; };
     if (c === 1) { r = keep([]); r.length = v.length; for (const k of Object.keys(v)) r[k] = go(v[k]); return r; }
@@ -87,7 +100,7 @@ let title = Y.exe(), exiting = false, exitCode;
 const exit = c => { if (c !== undefined) process.exitCode = c; if (!exiting) { exiting = true; process.emit("exit", process.exitCode ?? 0); } N.exit(+(process.exitCode ?? 0)); };
 const P = {
   env, platform: plat, arch, argv: N.noFile ? [Y.exe(), ...N.argv.slice(1)] : [Y.exe(), N.main, ...N.argv.slice(1)], argv0: Y.exe(), execArgv: N.execArgv, execPath: Y.exe(), pid: Y.id(0), ppid: Y.id(1), version: "v26.12.1",
-  versions: { node: "26.12.1", bun: N.version, v8: "14.6.202.34-node.40", modules: "147", uv: "1.48.0", napi: "10" }, release: { name: "node", sourceUrl: "", headersUrl: "" }, config: { variables: {}, target_defaults: {} }, features: { inspector: false, debug: false, uv: true, ipv6: true, tls: true, typescript: "transform" }, allowedNodeEnvironmentFlags: new Set(), exitCode: undefined, moduleLoadList: [], noDeprecation: false, isBun: true, revision: N.revision, browser: false,
+  versions: { node: "26.12.1", bun: N.version, v8: "14.6.202.34-node.40", modules: "147", uv: "1.48.0", napi: "10", openssl: "1.1.0", boringssl: "3b0ec9f1c48faf732ff266a876053a503da3cb2d", zlib: "1.3.2.1-motley", llhttp: "9.4.4", ares: "1.34.9", unicode: "18.0" }, release: { name: "node", sourceUrl: "", headersUrl: "" }, config: { target_defaults: {}, variables: { v8_enable_i18n_support: 1, enable_lto: false, node_module_version: 147, napi_build_version: 10, node_builtin_shareable_builtins: [], node_byteorder: "little", node_without_node_options: true, clang: 0, coverage: false, debug_node: false, host_arch: arch, target_arch: arch, asan: 0 } }, features: { inspector: true, debug: false, uv: true, ipv6: true, tls_alpn: true, tls_sni: true, tls_ocsp: true, tls: true, cached_builtins: true, openssl_is_boringssl: true, quic: false, require_module: true, typescript: "transform" }, allowedNodeEnvironmentFlags: new Set(), exitCode: undefined, moduleLoadList: [], noDeprecation: false, isBun: true, revision: N.revision, browser: false,
   get title() { return title; }, set title(v) { title = String(v); }, get stdout() { return so(); }, get stderr() { return se(); }, get stdin() { return stdin(); },
   cwd: () => ok(Y.cwd(), "getcwd"), chdir(d) { if (typeof d !== "string") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"directory\" argument must be of type string. Received " + N.received(d)); ok(Y.chdir(d), "chdir", d); }, exit, reallyExit: c => N.exit(c), abort() { Y.kill(Y.id(0), N.sigNo("SIGABRT")); },
   nextTick(f, ...a) { if (typeof f !== "function") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function. Received " + N.received(f)); N.ticks.push({ f, a, ctx: N.context() }); },
@@ -95,7 +108,7 @@ const P = {
   memoryUsage: Object.assign(() => { const r = Y.times()[2] * 1024; return { rss: r, heapTotal: r, heapUsed: r, external: 0, arrayBuffers: 0 }; }, { rss: () => Y.times()[2] * 1024 }), cpuUsage(p) { const [u, s] = Y.times(); return { user: u * 1000 - (p?.user ?? 0), system: s * 1000 - (p?.system ?? 0) }; }, resourceUsage: () => { const [u, s, m] = Y.times(); return { userCPUTime: u * 1000, systemCPUTime: s * 1000, maxRSS: m }; }, constrainedMemory: () => 0, availableMemory: () => N.builtin("os").freemem(), getActiveResourcesInfo: () => [],
   kill(pid, s) { if (typeof pid !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"pid\" argument must be of type number. Received " + N.received(pid)); ok(Y.kill(pid, N.sigNo(s)), "kill"); return true; },
   emitWarning(w, t, c) { if (t !== null && typeof t === "object") ({ type: t, code: c } = t); const e = w instanceof Error ? w : new Error(String(w)); if (!(w instanceof Error)) { e.name = typeof t === "string" ? t : "Warning"; if (c) e.code = c; } queueMicrotask(() => { if (!process.emit("warning", e)) N.write(2, "(" + (e.code ? "[" + e.code + "] " : "") + e.name + ": " + e.message + ")\n"); }); },
-  report: { getReport: () => ({ header: { glibcVersionRuntime: plat === "linux" ? "2.35" : undefined } }) }, binding(n) { if (n === "constants") { N.library(); return N.bindingConstants; } throw new Error("No such binding: " + n); }, getBuiltinModule: n => N.isBuiltin(n) ? N.builtin(n) : undefined, setUncaughtExceptionCaptureCallback() {}, hasUncaughtExceptionCaptureCallback: () => false, setSourceMapsEnabled() {}, loadEnvFile() {}, assert(c, m) { if (!c) throw new Error(m ?? "assertion error"); },
+  report: { getReport: () => ({ header: { glibcVersionRuntime: plat === "linux" ? "2.35" : undefined } }) }, binding(n) { if (n === "constants") { N.library(); return N.bindingConstants; } if (n === "uv") return uv(); if (n === "http_parser") return N.httpParser(); throw new Error("No such binding: " + n); }, getBuiltinModule: n => N.isBuiltin(n) ? N.builtin(n) : undefined, setUncaughtExceptionCaptureCallback() {}, hasUncaughtExceptionCaptureCallback: () => false, setSourceMapsEnabled() {}, loadEnvFile() {}, assert(c, m) { if (!c) throw new Error(m ?? "assertion error"); },
 };
 if (plat !== "win32") Object.assign(P, { getuid: () => Y.id(2), geteuid: () => Y.id(3), getgid: () => Y.id(4), getegid: () => Y.id(5), getgroups: () => [Y.id(4)], setuid() {}, setgid() {} });
 Object.defineProperties(process, Object.getOwnPropertyDescriptors(P));

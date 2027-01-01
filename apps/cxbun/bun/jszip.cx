@@ -1,0 +1,791 @@
+/* Deflate and inflate as streams (RFC 1950, 1951, 1952), for node:zlib and Bun.gzipSync: windows of 256 bytes to 32 KB,
+ * levels, strategies, preset dictionaries and every kind of flush.  The output waits in a buffer that grows, so the
+ * encoder never stops in the middle of a step.  The search follows the levels of zlib's documentation.  Our own work. */
+#pragma cx module jszip
+#pragma cx use jsval
+#pragma cx use jsvm
+#pragma cx use jsbytes
+#pragma cx use crypto.crc32
+
+#define A(i) ((i) < argc ? argv[i] : JX_UNDEF)
+#define OBJ(o) JX_MK(JT_OBJ, o)
+#define LONG(i) ((long)jx_dbl(A(i)))
+
+enum { Z_NONE, Z_PARTIAL, Z_SYNC, Z_FULL, Z_FINISH, Z_BLOCK };
+enum { ZS_DEFAULT, ZS_FILTERED, ZS_HUFFMAN, ZS_RLE, ZS_FIXED };
+enum { ZR_OK = 0, ZR_END = 1, ZR_DICT = 2, ZR_STREAM = -2, ZR_DATA = -3, ZR_MEM = -4, ZR_BUF = -5 };
+enum { ZW_RAW, ZW_ZLIB, ZW_GZIP, ZW_AUTO };
+enum { MINM = 3, MAXM = 258, NEED = 262, NLIT = 286, NDIST = 30, NCL = 19 };
+
+static const unsigned short z_lbase[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+static const unsigned char z_lext[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+static const unsigned short z_dbase[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+static const unsigned char z_dext[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+static const unsigned char z_order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+/* good length, lazy length, nice length, chain; 0 stored, 1 fast, 2 slow */
+static const short z_level[10][5] = { { 0, 0, 0, 0, 0 }, { 4, 4, 8, 4, 1 }, { 4, 5, 16, 8, 1 }, { 4, 6, 32, 32, 1 }, { 4, 4, 16, 16, 2 }, { 8, 16, 32, 32, 2 },
+                                      { 8, 16, 128, 128, 2 }, { 8, 32, 128, 256, 2 }, { 32, 128, 258, 1024, 2 }, { 32, 258, 258, 4096, 2 } };
+
+typedef struct { unsigned short code[288]; unsigned char len[288]; } z_codes;
+typedef struct { short count[16]; short sym[288]; } z_tree;
+
+typedef struct {
+    int encoder, wrap, wbits, level, mem, strategy;
+    const char *msg;
+    unsigned check;             /* Adler-32, or CRC-32 in gzip */
+    unsigned total;             /* bytes in the clear, modulo 2^32 */
+    uint64_t bits;
+    int nbits;
+    /* encoder */
+    unsigned char *win;         /* two windows */
+    unsigned short *head, *prev;
+    long wsize, hmask;
+    int hshift;
+    long at, ahead, block, match_at, prev_len, filled;
+    int waiting, lastflush, headed, ended, unhashed;
+    unsigned char *sl;
+    unsigned short *sd;
+    long nsym, maxsym;
+    unsigned lf[NLIT + 2], df[NDIST + 2];
+    unsigned char *pend;
+    long npend, pendat, cpend;
+    int pendbad;
+    /* decoder; `win` is a ring */
+    int phase, last, gz, have_dict, flags, started;
+    long need, hold, wat, wfull, wmax;
+    int nlen, ndist, ncode, nhave;
+    unsigned char lens[320];
+    z_tree lt, dt;
+    long copy, dist;
+} z_st;
+
+static unsigned z_adler(unsigned a, const unsigned char *p, long n) {
+    unsigned x = a & 65535, y = a >> 16;
+    while (n > 0) {
+        long k = n > 5552 ? 5552 : n;
+        n -= k;
+        while (k--) { x += *p++; y += x; }
+        x %= 65521;
+        y %= 65521;
+    }
+    return y << 16 | x;
+}
+static void z_sum(z_st *s, const unsigned char *p, long n, int gz) { s->check = gz ? cs_crc32_update(s->check, p, n) : z_adler(s->check, p, n); s->total += (unsigned)n; }
+
+/* ---- encoder: bits and trees ---- */
+
+static void z_byte(z_st *s, int c) {
+    if (s->npend == s->cpend) {
+        long n = s->cpend ? s->cpend * 2 : 4096;
+        unsigned char *p = (unsigned char *)realloc(s->pend, (unsigned long)n);
+        if (!p) { s->pendbad = 1; return; }
+        s->pend = p;
+        s->cpend = n;
+    }
+    s->pend[s->npend++] = (unsigned char)c;
+}
+static void z_bits(z_st *s, uint64_t v, int n) {
+    s->bits |= v << s->nbits;
+    s->nbits += n;
+    while (s->nbits >= 8) { z_byte(s, (int)(s->bits & 255)); s->bits >>= 8; s->nbits -= 8; }
+}
+static void z_align(z_st *s) { if (s->nbits) z_byte(s, (int)(s->bits & 255)); s->bits = 0; s->nbits = 0; }
+static unsigned z_turn(unsigned v, int n) { unsigned r = 0; while (n--) { r = r << 1 | (v & 1); v >>= 1; } return r; }
+
+static void z_assign(z_codes *c, int n) {
+    int count[16], next[16], i, code = 0;
+    for (i = 0; i < 16; i++) count[i] = 0;
+    for (i = 0; i < n; i++) count[c->len[i]]++;
+    count[0] = 0;
+    next[0] = 0;
+    for (i = 1; i < 16; i++) { code = (code + count[i - 1]) << 1; next[i] = code; }
+    for (i = 0; i < n; i++) if (c->len[i]) c->code[i] = (unsigned short)z_turn((unsigned)next[c->len[i]]++, c->len[i]);
+}
+/* code lengths of at most `max` bits for the counts; gives the last symbol in use */
+static int z_build(const unsigned *freq, int n, int max, z_codes *c) {
+    int heap[600], parent[600], depth[600], count[16], order[288];
+    unsigned f[600];
+    int nh = 0, node = n, last = -1, i, k, norder = 0, over = 0;
+    for (i = 0; i < n; i++) { c->len[i] = 0; c->code[i] = 0; f[i] = freq[i]; depth[i] = 0; if (freq[i]) { heap[++nh] = i; last = i; } }
+    while (nh < 2) { int v = last < 2 ? ++last : 0; f[v] = 1; heap[++nh] = v; }
+#define LESS(a, b) (f[a] < f[b] || (f[a] == f[b] && depth[a] <= depth[b]))
+#define DOWN(from) { int j = from, v = heap[j], q; for (;;) { q = 2 * j; if (q > nh) break; if (q < nh && LESS(heap[q + 1], heap[q])) q++; if (LESS(v, heap[q])) break; heap[j] = heap[q]; j = q; } heap[j] = v; }
+    for (i = nh / 2; i > 0; i--) DOWN(i)
+    for (i = 0; i < n; i++) parent[i] = -1;
+    while (nh > 1) {
+        int a = heap[1], b;
+        heap[1] = heap[nh--];
+        DOWN(1)
+        b = heap[1];
+        f[node] = f[a] + f[b];
+        depth[node] = (depth[a] > depth[b] ? depth[a] : depth[b]) + 1;
+        parent[a] = parent[b] = node;
+        parent[node] = -1;
+        if (a < n) order[norder++] = a;
+        if (b < n) order[norder++] = b;
+        heap[1] = node++;
+        DOWN(1)
+    }
+#undef DOWN
+#undef LESS
+    for (i = 0; i < 16; i++) count[i] = 0;
+    depth[node - 1] = 0;
+    for (i = node - 2; i >= n; i--) depth[i] = depth[parent[i]] + 1;
+    for (i = 0; i < norder; i++) { k = depth[parent[order[i]]] + 1; if (k > max) { k = max; over++; } count[k]++; }
+    if (over) {    /* move leaves down until the code is complete again */
+        long sum = 0;
+        for (i = 1; i <= max; i++) sum += (long)count[i] << (max - i);
+        while (sum > (1L << max)) {
+            k = max - 1;
+            while (!count[k]) k--;
+            count[k]--;
+            count[k + 1] += 2;
+            count[max]--;
+            sum--;
+        }
+    }
+    k = max;    /* the rarest symbols come first in `order` */
+    for (i = 0; i < norder; i++) { while (!count[k]) k--; c->len[order[i]] = (unsigned char)k; count[k]--; }
+    z_assign(c, n);
+    return last;
+}
+static int z_lsym(int len) { int i = 28; if (len == 258) return 28; i = 27; while (z_lbase[i] > len) i--; return i; }
+static int z_dsym(int d) { int lo = 0, hi = 29; while (lo < hi) { int m = (lo + hi + 1) / 2; if (z_dbase[m] <= d) lo = m; else hi = m - 1; } return lo; }
+static void z_fixed(z_codes *l, z_codes *d) {
+    int i;
+    for (i = 0; i < 288; i++) l->len[i] = (unsigned char)(i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
+    z_assign(l, 288);
+    for (i = 0; i < 30; i++) { d->len[i] = 5; d->code[i] = (unsigned short)z_turn((unsigned)i, 5); }
+}
+static void z_symbols(z_st *s, const z_codes *l, const z_codes *d) {
+    long i;
+    for (i = 0; i < s->nsym; i++) {
+        int c = s->sl[i], dist = s->sd[i];
+        if (!dist) z_bits(s, l->code[c], l->len[c]);
+        else {
+            int k = z_lsym(c + 3), q = z_dsym(dist);
+            z_bits(s, l->code[257 + k], l->len[257 + k]);
+            z_bits(s, (unsigned long)(c + 3 - z_lbase[k]), z_lext[k]);
+            z_bits(s, d->code[q], d->len[q]);
+            z_bits(s, (unsigned long)(dist - z_dbase[q]), z_dext[q]);
+        }
+    }
+    z_bits(s, l->code[256], l->len[256]);
+}
+static void z_stored(z_st *s, const unsigned char *p, long n, int last) {
+    long i;
+    z_bits(s, (unsigned long)last, 3);
+    z_align(s);
+    z_byte(s, (int)(n & 255)); z_byte(s, (int)(n >> 8)); z_byte(s, (int)(~n & 255)); z_byte(s, (int)(~n >> 8 & 255));
+    for (i = 0; i < n; i++) z_byte(s, p[i]);
+}
+/* the block from s->block to s->at, in the shortest of the three forms */
+static void z_emit(z_st *s, int last) {
+    long n = s->at - s->block, i, dyn, fix, run;
+    z_codes *l = (z_codes *)malloc(3 * sizeof(z_codes)), *d = l + 1, *c = l + 2;
+    unsigned cf[NCL];
+    unsigned char seq[320], ext[320], all[320];
+    int nl, nd, nc, total, ns = 0;
+    if (!l) { s->pendbad = 1; return; }
+    if (s->level == 0) {
+        const unsigned char *p = s->win + s->block;
+        do { long k = n > 65535 ? 65535 : n; z_stored(s, p, k, last && k == n); p += k; n -= k; } while (n);
+        goto done;
+    }
+    s->lf[256] = 1;
+    nl = z_build(s->lf, NLIT, 15, l) + 1;
+    nd = z_build(s->df, NDIST, 15, d) + 1;
+    for (i = 0; i < nl; i++) all[i] = l->len[i];
+    for (i = 0; i < nd; i++) all[nl + i] = d->len[i];
+    for (i = 0; i < NCL; i++) cf[i] = 0;
+    total = nl + nd;
+    for (i = 0; i < total; i += run) {
+        long stop = i < nl ? nl : total;    /* runs do not cross from one tree to the other */
+        int v = all[i];
+        for (run = 1; i + run < stop && all[i + run] == v; run++) ;
+        if (v == 0 && run >= 3) { if (run > 138) run = 138; seq[ns] = run <= 10 ? 17 : 18; ext[ns++] = (unsigned char)(run <= 10 ? run - 3 : run - 11); }
+        else if (v && run >= 4) { if (run > 7) run = 7; seq[ns] = (unsigned char)v; ext[ns++] = 0; cf[v]++; seq[ns] = 16; ext[ns++] = (unsigned char)(run - 4); }
+        else { run = 1; seq[ns] = (unsigned char)v; ext[ns++] = 0; }
+        cf[seq[ns - 1]]++;
+    }
+    z_build(cf, NCL, 7, c);
+    for (nc = 19; nc > 4 && !c->len[z_order[nc - 1]]; nc--) ;
+    dyn = 3 + 14 + 3 * nc;
+    fix = 3;
+    for (i = 0; i < ns; i++) dyn += c->len[seq[i]] + (seq[i] == 16 ? 2 : seq[i] == 17 ? 3 : seq[i] == 18 ? 7 : 0);
+    for (i = 0; i < NLIT; i++) if (s->lf[i]) {
+        int e = i > 256 ? z_lext[i - 257] : 0;
+        dyn += (long)s->lf[i] * (l->len[i] + e);
+        fix += (long)s->lf[i] * ((i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8) + e);
+    }
+    for (i = 0; i < NDIST; i++) if (s->df[i]) { dyn += (long)s->df[i] * (d->len[i] + z_dext[i]); fix += (long)s->df[i] * (5 + z_dext[i]); }
+    dyn = (dyn + 7) >> 3;
+    fix = (fix + 7) >> 3;
+    if (fix <= dyn || s->strategy == ZS_FIXED) dyn = fix;
+    if (n + 4 <= dyn && n <= 65535 && s->block >= 0) z_stored(s, s->win + s->block, n, last);
+    else if (dyn == fix) { z_bits(s, (unsigned long)(2 | last), 3); z_fixed(l, d); z_symbols(s, l, d); }
+    else {
+        z_bits(s, (unsigned long)(4 | last), 3);
+        z_bits(s, (unsigned long)(nl - 257), 5);
+        z_bits(s, (unsigned long)(nd - 1), 5);
+        z_bits(s, (unsigned long)(nc - 4), 4);
+        for (i = 0; i < nc; i++) z_bits(s, c->len[z_order[i]], 3);
+        for (i = 0; i < ns; i++) { z_bits(s, c->code[seq[i]], c->len[seq[i]]); if (seq[i] >= 16) z_bits(s, ext[i], seq[i] == 16 ? 2 : seq[i] == 17 ? 3 : 7); }
+        z_symbols(s, l, d);
+    }
+done:
+    free(l);
+    for (i = 0; i < NLIT; i++) s->lf[i] = 0;
+    for (i = 0; i < NDIST; i++) s->df[i] = 0;
+    s->nsym = 0;
+    s->block = s->at;
+    if (last) z_align(s);
+}
+
+/* ---- encoder: the search ---- */
+
+static int z_lit(z_st *s, int c) { s->sl[s->nsym] = (unsigned char)c; s->sd[s->nsym++] = 0; s->lf[c]++; return s->nsym == s->maxsym; }
+static int z_pair(z_st *s, long len, long dist) {
+    s->sl[s->nsym] = (unsigned char)(len - 3);
+    s->sd[s->nsym++] = (unsigned short)dist;
+    s->lf[257 + z_lsym((int)len)]++;
+    s->df[z_dsym((int)dist)]++;
+    return s->nsym == s->maxsym;
+}
+/* enters the three bytes at `at`; gives the last place they were seen, or 0 */
+static long z_enter(z_st *s, long at) {
+    const unsigned char *p = s->win + at;
+    long h = (((long)p[0] << (2 * s->hshift)) ^ ((long)p[1] << s->hshift) ^ p[2]) & s->hmask, was = s->head[h];
+    s->prev[at & (s->wsize - 1)] = (unsigned short)was;
+    s->head[h] = (unsigned short)at;
+    return was;
+}
+static void z_fill(z_st *s, const unsigned char **in, long *n) {
+    while (s->ahead < NEED && *n) {
+        long room;
+        if (s->at >= s->wsize + s->wsize - NEED) {
+            long i, w = s->wsize;
+            memcpy(s->win, s->win + w, (unsigned long)w);
+            s->at -= w;
+            s->block -= w;
+            s->match_at -= w;
+            for (i = 0; i <= s->hmask; i++) s->head[i] = (unsigned short)(s->head[i] >= w ? s->head[i] - w : 0);
+            for (i = 0; i < w; i++) s->prev[i] = (unsigned short)(s->prev[i] >= w ? s->prev[i] - w : 0);
+        }
+        room = 2 * s->wsize - s->at - s->ahead;
+        if (room > *n) room = *n;
+        memcpy(s->win + s->at + s->ahead, *in, (unsigned long)room);
+        if (s->wrap != ZW_RAW) z_sum(s, *in, room, s->wrap == ZW_GZIP);
+        *in += room;
+        *n -= room;
+        s->ahead += room;
+        while (s->unhashed && s->unhashed + s->ahead >= MINM) { z_enter(s, s->at - s->unhashed); s->unhashed--; }
+    }
+}
+static long z_longest(z_st *s, long cand) {
+    const short *c = z_level[s->level];
+    int chain = c[3];
+    long best = s->prev_len, nice = c[2], limit = s->at > s->wsize - NEED ? s->at - (s->wsize - NEED) : 0, most = s->ahead < MAXM ? s->ahead : MAXM;
+    const unsigned char *p = s->win + s->at;
+    if (s->prev_len >= c[0]) chain >>= 2;
+    if (nice > s->ahead) nice = s->ahead;
+    if (best >= most) return most;
+    do {
+        const unsigned char *q = s->win + cand;
+        if (q[best] == p[best] && q[best - 1] == p[best - 1] && q[0] == p[0] && q[1] == p[1]) {
+            long k = 2;
+            while (k < most && q[k] == p[k]) k++;
+            if (k > best) { s->match_at = cand; best = k; if (k >= nice || k >= most) break; }
+        }
+        cand = s->prev[cand & (s->wsize - 1)];
+    } while (cand > limit && --chain);
+    return best;
+}
+/* takes all the input; 1 when the caller asked for what is not a plain write and everything is in blocks */
+static void z_run(z_st *s, const unsigned char **in, long *n, int flush) {
+    const short *c = z_level[s->level];
+    int how = s->level == 0 ? 0 : s->strategy == ZS_HUFFMAN ? 3 : s->strategy == ZS_RLE ? 4 : c[4], full;
+    long maxblock = s->wsize - NEED;    /* the window keeps a stored block whole */
+    for (;;) {
+        if (s->ahead < NEED) {
+            z_fill(s, in, n);
+            if (s->ahead < NEED && flush == Z_NONE && (how == 1 || how == 2 || how == 4)) return;
+            if (!s->ahead) break;
+        }
+        full = 0;
+        if (how == 0) {
+            long k = maxblock - (s->at - s->block);
+            if (k > s->ahead) k = s->ahead;
+            s->at += k;
+            s->ahead -= k;
+            full = s->at - s->block >= maxblock;
+        } else if (how == 3) { full = z_lit(s, s->win[s->at++]); s->ahead--; }
+        else if (how == 4) {
+            const unsigned char *p = s->win + s->at;
+            long k = 0, most = s->ahead < MAXM ? s->ahead : MAXM;
+            if (s->at > 0) while (k < most && p[k] == p[-1]) k++;
+            if (k >= MINM) { full = z_pair(s, k, 1); s->at += k; s->ahead -= k; }
+            else { full = z_lit(s, *p); s->at++; s->ahead--; }
+        } else {
+            long cand = s->ahead >= MINM ? z_enter(s, s->at) : 0, len = MINM - 1, far = s->wsize - NEED;
+            if (how == 1) {
+                s->prev_len = MINM - 1;
+                if (cand && s->at - cand <= far) len = z_longest(s, cand);
+                if (len >= MINM) {
+                    full = z_pair(s, len, s->at - s->match_at);
+                    s->ahead -= len;
+                    if (len <= c[1] && s->ahead >= MINM) { while (--len) z_enter(s, ++s->at); s->at++; }
+                    else { s->at += len; }
+                } else { full = z_lit(s, s->win[s->at++]); s->ahead--; }
+            } else {
+                long was = s->filled, was_at = s->match_at;
+                s->prev_len = was;
+                if (cand && was < c[1] && s->at - cand <= far) {
+                    len = z_longest(s, cand);
+                    if (len <= 5 && (s->strategy == ZS_FILTERED || (len == MINM && s->at - s->match_at > 4096))) len = MINM - 1;
+                }
+                if (was >= MINM && len <= was) {
+                    long most = s->at + s->ahead - MINM, k = was - 2;
+                    full = z_pair(s, was, s->at - 1 - was_at);
+                    s->ahead -= was - 1;
+                    while (k--) if (++s->at <= most) z_enter(s, s->at);
+                    s->at++;
+                    s->waiting = 0;
+                    s->filled = MINM - 1;
+                } else {
+                    if (s->waiting) { if (z_lit(s, s->win[s->at - 1])) { s->filled = len; z_emit(s, 0); } }
+                    s->waiting = 1;
+                    s->filled = len;
+                    s->at++;
+                    s->ahead--;
+                }
+            }
+        }
+        if (full) z_emit(s, 0);
+    }
+    if (s->waiting && flush != Z_NONE) { z_lit(s, s->win[s->at - 1]); s->waiting = 0; s->filled = MINM - 1; }
+    if (flush == Z_FINISH) { z_emit(s, 1); return; }
+    if (flush != Z_NONE && s->at > s->block) z_emit(s, 0);
+}
+static void z_enc_reset(z_st *s) {
+    long i;
+    s->check = s->wrap == ZW_ZLIB ? 1 : 0;
+    s->total = 0;
+    s->bits = 0;
+    s->nbits = 0;
+    s->at = 0; s->ahead = 0; s->block = 0; s->match_at = 0;
+    s->filled = MINM - 1;
+    s->prev_len = MINM - 1;
+    s->waiting = 0; s->headed = 0; s->ended = 0; s->unhashed = 0; s->lastflush = -2;
+    s->nsym = 0; s->npend = 0; s->pendat = 0;
+    for (i = 0; i <= s->hmask; i++) s->head[i] = 0;
+    for (i = 0; i < NLIT; i++) s->lf[i] = 0;
+    for (i = 0; i < NDIST; i++) s->df[i] = 0;
+}
+static void z_head(z_st *s) {
+    int lv = s->strategy >= ZS_HUFFMAN || s->level < 2 ? 0 : s->level < 6 ? 1 : s->level == 6 ? 2 : 3;
+    int i;
+    s->headed = 1;
+    if (s->wrap == ZW_ZLIB) {
+        int h = (8 + ((s->wbits - 8) << 4)) << 8 | lv << 6 | (s->at ? 32 : 0);
+        h += 31 - h % 31;
+        z_byte(s, h >> 8);
+        z_byte(s, h & 255);
+        if (s->at) for (i = 24; i >= 0; i -= 8) z_byte(s, (int)(s->check >> i & 255));
+        s->check = 1;
+    } else if (s->wrap == ZW_GZIP) {
+        z_byte(s, 31); z_byte(s, 139); z_byte(s, 8);
+        for (i = 0; i < 5; i++) z_byte(s, 0);
+        z_byte(s, s->level == 9 ? 2 : lv == 0 ? 4 : 0);
+#ifdef __APPLE__
+        z_byte(s, 19);
+#elif defined(_WIN32)
+        z_byte(s, 10);
+#else
+        z_byte(s, 3);
+#endif
+    }
+}
+static void z_drain(z_st *s, unsigned char *out, long cap, long *made) {
+    long k = s->npend - s->pendat;
+    if (k > cap - *made) k = cap - *made;
+    if (k > 0) { memcpy(out + *made, s->pend + s->pendat, (unsigned long)k); *made += k; s->pendat += k; }
+    if (s->pendat == s->npend) s->pendat = s->npend = 0;
+}
+static int z_deflate(z_st *s, const unsigned char *in, long n, long *left, unsigned char *out, long cap, long *made, int flush) {
+    int i, old = s->lastflush;
+    *made = 0;
+    *left = n;
+    if (!s->win) return ZR_STREAM;
+    if (s->ended && n) { s->msg = "buffer error"; return ZR_BUF; }
+    if (!s->headed) z_head(s);
+    z_drain(s, out, cap, made);
+    if (s->npend) return ZR_OK;    /* no room yet: nothing new is taken */
+    s->lastflush = flush;
+    if (!s->ended && (n || s->ahead || s->waiting || (flush != Z_NONE && (flush != old || s->at > s->block)))) {
+        z_run(s, &in, &n, flush);
+        if (flush == Z_PARTIAL) { z_bits(s, 2, 3); z_bits(s, 0, 7); }
+        else if (flush == Z_SYNC || flush == Z_FULL) {
+            z_stored(s, in, 0, 0);
+            if (flush == Z_FULL) { long k; for (k = 0; k <= s->hmask; k++) s->head[k] = 0; s->unhashed = 0; }
+        } else if (flush == Z_FINISH) {
+            s->ended = 1;
+            if (s->wrap == ZW_ZLIB) for (i = 24; i >= 0; i -= 8) z_byte(s, (int)(s->check >> i & 255));
+            if (s->wrap == ZW_GZIP) { for (i = 0; i < 32; i += 8) z_byte(s, (int)(s->check >> i & 255)); for (i = 0; i < 32; i += 8) z_byte(s, (int)(s->total >> i & 255)); }
+        }
+    }
+    if (s->pendbad) { s->msg = "insufficient memory"; return ZR_MEM; }
+    *left = n;
+    z_drain(s, out, cap, made);
+    return s->ended && !s->npend ? ZR_END : ZR_OK;
+}
+static int z_enc_dict(z_st *s, const unsigned char *d, long n) {
+    long i;
+    if (s->headed || s->ahead || s->wrap == ZW_GZIP) return ZR_STREAM;
+    if (s->wrap == ZW_ZLIB) s->check = z_adler(1, d, n);
+    if (n > s->wsize - NEED) { d += n - (s->wsize - NEED); n = s->wsize - NEED; }
+    memcpy(s->win, d, (unsigned long)n);
+    for (i = 0; i + MINM <= n; i++) z_enter(s, i);
+    s->unhashed = (int)(n - i);
+    s->at = s->block = n;
+    return ZR_OK;
+}
+
+/* ---- decoder ---- */
+
+enum { ZP_HEAD, ZP_GZ, ZP_EXTRALEN, ZP_EXTRA, ZP_NAME, ZP_COMMENT, ZP_HCRC, ZP_DICTID, ZP_DICT, ZP_TYPE, ZP_STORED, ZP_COPY, ZP_TABLE, ZP_CLENS, ZP_LENS, ZP_CODES, ZP_MATCH, ZP_CHECK, ZP_LENGTH, ZP_DONE, ZP_BAD };
+
+static void z_dec_reset(z_st *s) {
+    s->phase = s->wrap == ZW_RAW ? ZP_TYPE : ZP_HEAD;
+    s->bits = 0; s->nbits = 0; s->last = 0; s->gz = 0; s->have_dict = 0; s->check = 1; s->total = 0; s->started = 0;
+    s->wat = 0; s->wfull = 0; s->copy = 0; s->hold = 0;
+    s->wmax = s->wbits ? 1L << s->wbits : 32768;
+}
+/* counts and symbols in the order of the codes; <0 too many codes, >0 codes missing */
+static int z_table(z_tree *t, const unsigned char *len, int n) {
+    int i, left = 1;
+    short at[16];
+    for (i = 0; i < 16; i++) t->count[i] = 0;
+    for (i = 0; i < n; i++) t->count[len[i]]++;
+    if (t->count[0] == n) return 0;
+    for (i = 1; i < 16; i++) { left <<= 1; left -= t->count[i]; if (left < 0) return left; }
+    at[1] = 0;
+    for (i = 1; i < 15; i++) at[i + 1] = (short)(at[i] + t->count[i]);
+    for (i = 0; i < n; i++) if (len[i]) t->sym[at[len[i]]++] = (short)i;
+    return left;
+}
+/* the symbol at the head of `b`, with its size in *used; -1 when `have` bits do not reach, -2 for no such code */
+static int z_sym(const z_tree *t, uint64_t b, int have, int *used) {
+    int code = 0, first = 0, index = 0, k;
+    for (k = 1; k < 16; k++) {
+        int n = t->count[k];
+        if (k > have) return -1;
+        code |= (int)(b & 1);
+        b >>= 1;
+        if (code - n < first) { *used = k; return t->sym[index + (code - first)]; }
+        index += n;
+        first = (first + n) << 1;
+        code <<= 1;
+    }
+    return -2;
+}
+static int z_bad(z_st *s, const char *msg) { s->msg = msg; s->phase = ZP_BAD; return ZR_DATA; }
+static void z_put(z_st *s, unsigned char *out, long *made, int c) {
+    out[(*made)++] = (unsigned char)c;
+    s->win[s->wat] = (unsigned char)c;
+    s->wat = (s->wat + 1) & 32767;
+    if (s->wfull < 32768) s->wfull++;
+}
+static int z_inflate(z_st *s, const unsigned char *in, long n, long *left, unsigned char *out, long cap, long *made, int flush) {
+    long at = 0, sum = 0;
+    int rc = ZR_OK, v, used, i, stop = 0;
+    *made = 0;
+    if (!s->win) return ZR_STREAM;
+/* more bits, or leave: what is held then belongs to the value that is not whole */
+#define WANT(k) while (s->nbits < (k)) { if (at == n) goto out; s->bits |= (uint64_t)in[at++] << s->nbits; s->nbits += 8; }
+#define DROP(k) { s->bits >>= (k); s->nbits -= (k); }
+#define HCRC(k) if (s->flags & 2) { unsigned char b[4]; for (i = 0; i < (k); i++) b[i] = (unsigned char)(s->bits >> (8 * i)); s->check = cs_crc32_update(s->check, b, (k)); }
+    for (;;) switch (s->phase) {
+    case ZP_HEAD:
+        WANT(16)
+        if ((s->wrap == ZW_GZIP || s->wrap == ZW_AUTO) && (s->bits & 65535) == 0x8b1f) {
+            s->gz = 1;
+            s->check = 0;
+            s->flags = 2;
+            HCRC(2)
+            DROP(16)
+            s->phase = ZP_GZ;
+            break;
+        }
+        v = (int)((s->bits & 255) << 8 | (s->bits >> 8 & 255));
+        if (s->wrap == ZW_GZIP || v % 31) { rc = z_bad(s, "incorrect header check"); goto out; }
+        if ((v >> 8 & 15) != 8) { rc = z_bad(s, "unknown compression method"); goto out; }
+        if ((v >> 12) + 8 > 15 || (s->wbits && (v >> 12) + 8 > s->wbits)) { rc = z_bad(s, "invalid window size"); goto out; }
+        if (!s->wbits) s->wmax = 1L << ((v >> 12) + 8);
+        DROP(16)
+        s->check = 1;
+        s->phase = v & 32 ? ZP_DICTID : ZP_TYPE;
+        break;
+    case ZP_GZ:
+        WANT(16)
+        if ((s->bits & 255) != 8) { rc = z_bad(s, "unknown compression method"); goto out; }
+        v = (int)(s->bits >> 8 & 255);
+        if (v & 0xe0) { rc = z_bad(s, "unknown header flags set"); goto out; }
+        s->flags = v;
+        if (!(v & 2)) s->check = 0;
+        HCRC(2)
+        DROP(16)
+        s->hold = 6;    /* time, extra flags, system */
+        s->phase = ZP_EXTRALEN;
+        break;
+    case ZP_EXTRALEN:
+        while (s->hold) { WANT(8) HCRC(1) DROP(8) s->hold--; }
+        if (s->flags & 4) { WANT(16) HCRC(2) s->hold = (long)(s->bits & 65535); DROP(16) }
+        s->phase = ZP_EXTRA;
+        break;
+    case ZP_EXTRA:
+        while (s->hold) { WANT(8) HCRC(1) DROP(8) s->hold--; }
+        s->phase = ZP_NAME;
+        break;
+    case ZP_NAME: case ZP_COMMENT:
+        if (s->flags & (s->phase == ZP_NAME ? 8 : 16)) do { WANT(8) HCRC(1) v = (int)(s->bits & 255); DROP(8) } while (v);
+        s->phase++;
+        break;
+    case ZP_HCRC:
+        if (s->flags & 2) {
+            WANT(16)
+            if ((s->bits & 65535) != (s->check & 65535)) { rc = z_bad(s, "header crc mismatch"); goto out; }
+            DROP(16)
+        }
+        s->check = 0;
+        s->phase = ZP_TYPE;
+        break;
+    case ZP_DICTID:
+        WANT(32)
+        s->check = (unsigned)((s->bits & 255) << 24 | (s->bits >> 8 & 255) << 16 | (s->bits >> 16 & 255) << 8 | (s->bits >> 24 & 255));
+        DROP(32)
+        s->phase = ZP_DICT;
+        break;
+    case ZP_DICT:
+        if (!s->have_dict) { rc = ZR_DICT; goto out; }
+        s->check = 1;
+        s->phase = ZP_TYPE;
+        break;
+    case ZP_TYPE:
+        if (s->last) { DROP(s->nbits & 7) s->phase = ZP_CHECK; break; }
+        if (flush == Z_BLOCK && s->started) { s->started = 0; stop = 1; goto out; }
+        WANT(3)
+        s->started = 1;
+        s->last = (int)(s->bits & 1);
+        v = (int)(s->bits >> 1 & 3);
+        DROP(3)
+        if (v == 3) { rc = z_bad(s, "invalid block type"); goto out; }
+        if (v == 0) { DROP(s->nbits & 7) s->phase = ZP_STORED; }
+        else if (v == 2) s->phase = ZP_TABLE;
+        else {
+            for (i = 0; i < 288; i++) s->lens[i] = (unsigned char)(i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
+            z_table(&s->lt, s->lens, 288);
+            for (i = 0; i < 32; i++) s->lens[i] = 5;
+            z_table(&s->dt, s->lens, 32);
+            s->phase = ZP_CODES;
+        }
+        break;
+    case ZP_STORED:
+        WANT(32)
+        if ((s->bits & 65535) != (~(s->bits >> 16) & 65535)) { rc = z_bad(s, "invalid stored block lengths"); goto out; }
+        s->copy = (long)(s->bits & 65535);
+        DROP(32)
+        s->phase = ZP_COPY;
+        break;
+    case ZP_COPY:
+        while (s->copy) {
+            if (*made == cap) goto out;
+            WANT(8)
+            z_put(s, out, made, (int)(s->bits & 255));
+            DROP(8)
+            s->copy--;
+        }
+        s->phase = ZP_TYPE;
+        break;
+    case ZP_TABLE:
+        WANT(14)
+        s->nlen = (int)(s->bits & 31) + 257;
+        s->ndist = (int)(s->bits >> 5 & 31) + 1;
+        s->ncode = (int)(s->bits >> 10 & 15) + 4;
+        DROP(14)
+        if (s->nlen > 286 || s->ndist > 30) { rc = z_bad(s, "too many length or distance symbols"); goto out; }
+        for (i = 0; i < 19; i++) s->lens[i] = 0;
+        s->nhave = 0;
+        s->phase = ZP_CLENS;
+        break;
+    case ZP_CLENS:
+        while (s->nhave < s->ncode) { WANT(3) s->lens[z_order[s->nhave++]] = (unsigned char)(s->bits & 7); DROP(3) }
+        if (z_table(&s->lt, s->lens, 19) || s->lt.count[0] == 19) { rc = z_bad(s, "invalid code lengths set"); goto out; }
+        s->nhave = 0;
+        s->phase = ZP_LENS;
+        break;
+    case ZP_LENS:
+        while (s->nhave < s->nlen + s->ndist) {
+            int rep, len = 0, more;
+            while ((v = z_sym(&s->lt, s->bits, s->nbits, &used)) == -1) { if (at == n) goto out; s->bits |= (uint64_t)in[at++] << s->nbits; s->nbits += 8; }
+            if (v < 0) { rc = z_bad(s, "invalid code lengths set"); goto out; }
+            if (v < 16) { DROP(used) s->lens[s->nhave++] = (unsigned char)v; continue; }
+            more = v == 16 ? 2 : v == 17 ? 3 : 7;
+            WANT(used + more)
+            rep = (int)(s->bits >> used & ((1 << more) - 1)) + (v == 18 ? 11 : 3);
+            DROP(used + more)
+            if (v == 16) { if (!s->nhave) { rc = z_bad(s, "invalid bit length repeat"); goto out; } len = s->lens[s->nhave - 1]; }
+            if (s->nhave + rep > s->nlen + s->ndist) { rc = z_bad(s, "invalid bit length repeat"); goto out; }
+            while (rep--) s->lens[s->nhave++] = (unsigned char)len;
+        }
+        if (!s->lens[256]) { rc = z_bad(s, "invalid code -- missing end-of-block"); goto out; }
+        v = z_table(&s->lt, s->lens, s->nlen);
+        if (v && (v < 0 || s->nlen - s->lt.count[0] != 1)) { rc = z_bad(s, "invalid literal/lengths set"); goto out; }
+        v = z_table(&s->dt, s->lens + s->nlen, s->ndist);
+        if (v && (v < 0 || s->ndist - s->dt.count[0] != 1)) { rc = z_bad(s, "invalid distances set"); goto out; }
+        s->phase = ZP_CODES;
+        break;
+    case ZP_CODES: {
+        int u2, e;
+        if (*made == cap) goto out;
+        while (s->nbits < 48 && at < n) { s->bits |= (uint64_t)in[at++] << s->nbits; s->nbits += 8; }
+        v = z_sym(&s->lt, s->bits, s->nbits, &used);
+        if (v == -1) goto out;
+        if (v == -2) { rc = z_bad(s, "invalid literal/length code"); goto out; }
+        if (v < 256) { DROP(used) z_put(s, out, made, v); break; }
+        if (v == 256) { DROP(used) s->phase = ZP_TYPE; break; }
+        v -= 257;
+        if (v > 28) { rc = z_bad(s, "invalid literal/length code"); goto out; }
+        e = z_lext[v];
+        if (used + e > s->nbits) goto out;
+        s->copy = z_lbase[v] + (long)(s->bits >> used & (((uint64_t)1 << e) - 1));
+        used += e;
+        v = z_sym(&s->dt, s->bits >> used, s->nbits - used, &u2);
+        if (v == -1) goto out;
+        if (v < 0 || v > 29) { rc = z_bad(s, "invalid distance code"); goto out; }
+        used += u2;
+        e = z_dext[v];
+        if (used + e > s->nbits) goto out;
+        s->dist = z_dbase[v] + (long)(s->bits >> used & (((uint64_t)1 << e) - 1));
+        DROP(used + e)
+        if (s->dist > s->wfull || s->dist > s->wmax) { rc = z_bad(s, "invalid distance too far back"); goto out; }
+        s->phase = ZP_MATCH;
+        break;
+    }
+    case ZP_MATCH:
+        while (s->copy) { if (*made == cap) goto out; z_put(s, out, made, s->win[(s->wat - s->dist) & 32767]); s->copy--; }
+        s->phase = ZP_CODES;
+        break;
+    case ZP_CHECK:
+        if (s->wrap == ZW_RAW) { s->phase = ZP_DONE; break; }
+        z_sum(s, out + sum, *made - sum, s->gz);
+        sum = *made;
+        WANT(32)
+        if (s->gz ? (unsigned)(s->bits & 0xffffffff) != s->check
+                  : (unsigned)((s->bits & 255) << 24 | (s->bits >> 8 & 255) << 16 | (s->bits >> 16 & 255) << 8 | (s->bits >> 24 & 255)) != s->check) { rc = z_bad(s, "incorrect data check"); goto out; }
+        DROP(32)
+        s->phase = s->gz ? ZP_LENGTH : ZP_DONE;
+        break;
+    case ZP_LENGTH:
+        WANT(32)
+        if ((unsigned)(s->bits & 0xffffffff) != s->total) { rc = z_bad(s, "incorrect length check"); goto out; }
+        DROP(32)
+        s->phase = ZP_DONE;
+        break;
+    case ZP_DONE: rc = ZR_END; goto out;
+    default: rc = ZR_DATA; goto out;
+    }
+out:
+#undef WANT
+#undef DROP
+#undef HCRC
+    if (s->wrap != ZW_RAW && *made > sum) z_sum(s, out + sum, *made - sum, s->gz);
+    if (*made == cap || rc == ZR_END || stop) while (s->nbits >= 8 && at > 0) { at--; s->nbits -= 8; }    /* read too far: given back */
+    s->bits = s->nbits ? s->bits & (((uint64_t)1 << s->nbits) - 1) : 0;
+    *left = n - at;
+    return rc;
+}
+static int z_dec_dict(z_st *s, const unsigned char *d, long n) {
+    if (s->wrap != ZW_RAW) { if (s->phase != ZP_DICT) return ZR_STREAM; if (z_adler(1, d, n) != s->check) return ZR_DATA; }
+    if (n > 32768) { d += n - 32768; n = 32768; }
+    while (n--) { s->win[s->wat] = *d++; s->wat = (s->wat + 1) & 32767; if (s->wfull < 32768) s->wfull++; }
+    s->have_dict = 1;
+    return ZR_OK;
+}
+
+/* ---- for JavaScript ---- */
+
+static void z_free(z_st *s) { if (!s) return; free(s->win); free(s->head); free(s->prev); free(s->sl); free(s->sd); free(s->pend); free(s); }
+static z_st *z_new(int encoder, int wrap, int wbits, int level, int mem, int strategy) {
+    z_st *s;
+    if (encoder) {
+        if (level == -1) level = 6;
+        if (level < 0 || level > 9 || mem < 1 || mem > 9 || strategy < 0 || strategy > 4 || wbits < 8 || wbits > 15 || (wbits == 8 && wrap != ZW_ZLIB)) return 0;
+        if (wbits == 8) wbits = 9;
+    } else if (wbits && (wbits < 8 || wbits > 15)) return 0;
+    s = (z_st *)calloc(1, sizeof *s);
+    if (!s) return 0;
+    s->encoder = encoder; s->wrap = wrap; s->wbits = wbits; s->level = level; s->mem = mem; s->strategy = strategy;
+    if (encoder) {
+        int hb = mem + 7;
+        s->wsize = 1L << wbits;
+        s->hmask = (1L << hb) - 1;
+        s->hshift = (hb + 2) / 3;
+        s->maxsym = (1L << (mem + 6)) - 1;
+        s->win = (unsigned char *)calloc((unsigned long)(2 * s->wsize + MAXM), 1);
+        s->head = (unsigned short *)calloc((unsigned long)(s->hmask + 1), 2);
+        s->prev = (unsigned short *)calloc((unsigned long)s->wsize, 2);
+        s->sl = (unsigned char *)malloc((unsigned long)s->maxsym + 2);
+        s->sd = (unsigned short *)malloc(((unsigned long)s->maxsym + 2) * 2);
+        if (!s->win || !s->head || !s->prev || !s->sl || !s->sd) { z_free(s); return 0; }
+        z_enc_reset(s);
+    } else {
+        s->win = (unsigned char *)calloc(32768, 1);
+        if (!s->win) { z_free(s); return 0; }
+        z_dec_reset(s);
+    }
+    return s;
+}
+static z_st *z_of(jv v) { return (z_st *)(uintptr_t)jx_dbl(v); }
+/* (encoder, wrap, window bits, level, memory level, strategy): a handle, or 0 */
+static jv zn_open(jv self, int argc, jv *argv, jv newt) { return jx_num((double)(uintptr_t)z_new((int)LONG(0), (int)LONG(1), (int)LONG(2), (int)LONG(3), (int)LONG(4), (int)LONG(5))); }
+static jv zn_free(jv self, int argc, jv *argv, jv newt) { z_free(z_of(A(0))); return JX_UNDEF; }
+static jv zn_reset(jv self, int argc, jv *argv, jv newt) { z_st *s = z_of(A(0)); if (s->encoder) z_enc_reset(s); else z_dec_reset(s); return JX_UNDEF; }
+static jv zn_dict(jv self, int argc, jv *argv, jv newt) { z_st *s = z_of(A(0)); long n; unsigned char *p = jb_bytes(A(1), &n); return jx_num(s->encoder ? z_enc_dict(s, p, n) : z_dec_dict(s, p, n)); }
+static jv zn_msg(jv self, int argc, jv *argv, jv newt) { z_st *s = z_of(A(0)); return s->msg ? jx_cstr(s->msg) : JX_UNDEF; }
+/* (handle, flush, in, from, length, out, from, length, Float64Array): the code; room left and input left go to the array */
+static jv zn_step(jv self, int argc, jv *argv, jv newt) {
+    z_st *s = z_of(A(0));
+    long ni = 0, no = 0, nr = 0, left = LONG(4), made = 0, in = LONG(3), len = LONG(4), at = LONG(6), cap = LONG(7);
+    unsigned char *pi = jb_bytes(A(2), &ni), *po = jb_bytes(A(5), &no);
+    double *r = (double *)jb_bytes(A(8), &nr);
+    int rc;
+    if (!r || nr < 16 || in < 0 || len < 0 || in + len > ni || at < 0 || cap < 0 || at + cap > no) return jx_num(ZR_STREAM);
+    rc = s->encoder ? z_deflate(s, pi + in, len, &left, po + at, cap, &made, (int)LONG(1)) : z_inflate(s, pi + in, len, &left, po + at, cap, &made, (int)LONG(1));
+    r[0] = (double)(cap - made);
+    r[1] = (double)left;
+    return jx_num(rc);
+}
+/* (handle, level, strategy, Float64Array unused): what is written so far keeps the old ones */
+static jv zn_params(jv self, int argc, jv *argv, jv newt) {
+    z_st *s = z_of(A(0));
+    int level = (int)LONG(1), strategy = (int)LONG(2);
+    const unsigned char *none = 0;
+    long n = 0;
+    if (level == -1) level = 6;
+    if (!s->encoder || level < 0 || level > 9 || strategy < 0 || strategy > 4) return jx_num(ZR_STREAM);
+    if ((level != s->level || strategy != s->strategy) && s->headed && !s->ended) {
+        z_run(s, &none, &n, Z_BLOCK);
+        if (s->level == 0) { long k; for (k = 0; k <= s->hmask; k++) s->head[k] = 0; }
+    }
+    s->level = level;
+    s->strategy = strategy;
+    return jx_num(ZR_OK);
+}
+static void zn_add(jx_obj *n, const char *name, jx_native f) { jx_def(n, jx_name(name), OBJ(jx_fn(name, f, 0)), JP_ALL); }
+void jz_natives(jx_obj *n) {
+    jx_obj *s = jx_new(JC_OBJECT, jx_p_object);
+    jx_def(n, jx_name("zip"), OBJ(s), JP_ALL);
+    zn_add(s, "open", zn_open); zn_add(s, "free", zn_free); zn_add(s, "reset", zn_reset); zn_add(s, "dict", zn_dict); zn_add(s, "msg", zn_msg);
+    zn_add(s, "step", zn_step); zn_add(s, "params", zn_params);
+}

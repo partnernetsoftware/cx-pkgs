@@ -27,6 +27,10 @@ late(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader
 late(["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming", "PerformanceServerTiming", "PerformanceTiming", "PerformanceObserver", "PerformanceObserverEntryList"], () => N.load("perf")(N, G));
 late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G));
 let cryptoAll;
+let zipAll;
+late(["WebSocket", "MessageChannel", "MessagePort", "BroadcastChannel", "Worker"], () => N.load("ports")(N, G));
+N.zipPart = () => zipAll ??= N.load("zip")(N, G);
+late(["CompressionStream", "DecompressionStream"], () => N.zipPart());
 N.cryptoPart = () => cryptoAll ??= N.load("crypto")(N, G);
 late(["crypto", "Crypto", "SubtleCrypto", "CryptoKey"], () => N.cryptoPart());
 late(["URL", "URLSearchParams"], () => N.builtin("url"));
