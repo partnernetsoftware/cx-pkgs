@@ -29,7 +29,7 @@ class Hash {
   update(self, v, enc) { if (this.#done) throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); const d = data(v, "data", enc); for (const s of this.#s) H.update(s, d); return self; }
   digest(enc, close = true) { if (this.#done) { if (!close && this.#out) return give(this.#out, enc); throw coded(Error, "ERR_CRYPTO_HASH_FINALIZED", "Digest already called"); } if (close) this.#done = true; if (!this.#out) { const p = this.#s.map(s => buf(H.final(s, this.#n))); this.#out = p.length > 1 ? B.concat(p) : p[0]; } return give(this.#out, enc); }
 }
-const keyBytes = (k, enc, name = "key") => k instanceof KeyObject ? secretOf(k) : k instanceof CryptoKey ? k[RAW] : typeof k === "string" ? N.bytesOf(B.from(k, enc)) : k instanceof ArrayBuffer || ArrayBuffer.isView(k) ? N.bytesOf(k) : bad(name, k);
+const keyBytes = (k, enc, name = "key") => isKeyObject(k) ? secretOf(k) : isCryptoKey(k) ? secretOf(asObject(k)) : typeof k === "string" ? N.bytesOf(B.from(k, enc)) : k instanceof ArrayBuffer || ArrayBuffer.isView(k) ? N.bytesOf(k) : bad(name, k);
 const bad = (name, k) => { throw E("ERR_INVALID_ARG_TYPE", name, ["ArrayBuffer", "Buffer", "TypedArray", "DataView", "string", "KeyObject", "CryptoKey"], k); };
 class Hmac {
   #s; #done;
@@ -110,68 +110,81 @@ const hkdfArgs = (d, key, salt, info, len) => { if (typeof d !== "string") throw
 const hkdfSync = (...a) => hkdfRaw(...hkdfArgs(...a)), hkdf = (d, k, s, i, n, cb) => { cbIs(cb); const a = hkdfArgs(d, k, s, i, n); call(cb, () => hkdfRaw(...a)); };
 const timingSafeEqual = (a, b) => { for (const [v, n] of [[a, "buf1"], [b, "buf2"]]) if (!(v instanceof ArrayBuffer || ArrayBuffer.isView(v))) throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + n + "\" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView."); a = N.bytesOf(a); b = N.bytesOf(b); if (a.length !== b.length) throw coded(RangeError, "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", "Input buffers must have the same byte length"); let d = 0; for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i]; return d === 0; };
 
-// ---- keys: only secret ones
-const RAW = Symbol("raw"), ME = Symbol();
-const secretOf = k => { if (!(k instanceof SecretKeyObject)) throw E("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", k.type, "secret"); return k[RAW]; };
+// ---- keys. What a key holds lies in a private field: nothing of it shows, and a look-alike has none
+const ME = Symbol();
+let objectSlot, cryptoSlot;
+const slot = (k, web) => web ? cryptoSlot(k) : objectSlot(k), isKeyObject = k => objectSlot(k) !== U, isCryptoKey = k => cryptoSlot(k) !== U;
+const warned = new Set(), old = (n, m) => { if (!warned.has(n)) { warned.add(n); G.process.emitWarning(m, "DeprecationWarning", "DEP0" + n); } };
+const ofCrypto = k => { const d = cryptoSlot(k); return d.type === "secret" ? new SecretKeyObject(d.data) : N.asymParts().wrap(d.data); };
+// a CryptoKey where node:crypto wants a key of its own
+const asObject = k => { old(203, "Passing a CryptoKey to node:crypto functions is deprecated."); return ofCrypto(k); };
+const secretOf = k => { const d = objectSlot(k); if (!(d instanceof Uint8Array)) throw E("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", k.type, "secret"); return d; };
+const notThis = (k, what) => coded(TE, "ERR_INVALID_THIS", 'Value of "this" must be of type ' + (isKeyObject(k) ? what : "KeyObject")), called = (name, f) => coded(TE, "ERR_INVALID_THIS", "Can only call " + name + "." + f + " on instances of " + name);
 class KeyObject {
-  constructor(t, h) { if (t !== "secret" && t !== "public" && t !== "private") throw E("ERR_INVALID_ARG_VALUE", "type", t); if (h !== ME) throw E("ERR_INVALID_ARG_TYPE", "handle", "object", h); N.define(this, "type", { value: t, enumerable: true }); }
-  static from(k) { if (!(k instanceof CryptoKey)) throw E("ERR_INVALID_ARG_TYPE", "key", "CryptoKey", k); return secret(k[RAW]); }
+  #d; #t;
+  static { objectSlot = k => k !== null && typeof k === "object" && #d in k ? k.#d : U; }
+  constructor(t, h, d) { if (t !== "secret" && t !== "public" && t !== "private") throw E("ERR_INVALID_ARG_VALUE", "type", t); if (h !== ME) throw E("ERR_INVALID_ARG_TYPE", "handle", "object", h); this.#t = t; this.#d = d; }
+  static from(k) { if (!isCryptoKey(k)) throw E("ERR_INVALID_ARG_TYPE", "key", "CryptoKey", k); if (!cryptoSlot(k).ext) old(204, "Passing a non-extractable CryptoKey to KeyObject.from() is deprecated."); return ofCrypto(k); }
+  equals(k) { if (!isKeyObject(this)) throw called("KeyObject", "equals"); if (!isKeyObject(k)) throw E("ERR_INVALID_ARG_TYPE", "otherKeyObject", "KeyObject", k); if (this.#t !== k.#t) return false; const a = this.#d, b = k.#d; return this.#t === "secret" ? a.length === b.length && timingSafeEqual(a, b) : N.asymParts().same(a, b); }
+  get type() { if (!isKeyObject(this)) throw notThis(this); return this.#t; }
 }
 class SecretKeyObject extends KeyObject {
-  constructor(b) { super("secret", ME); N.define(this, RAW, { value: b }); }
-  get symmetricKeySize() { return this[RAW].length; }
-  export(o) { if (o !== U) { if (o === null || typeof o !== "object") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (o.format !== U && o.format !== "buffer" && o.format !== "jwk") throw E("ERR_INVALID_ARG_VALUE", "options.format", o.format, "must be one of: undefined, 'buffer', 'jwk'"); if (o.format === "jwk") return { kty: "oct", k: B.from(this[RAW]).toString("base64url") }; } return B.from(this[RAW]); }
-  equals(k) { if (!(k instanceof KeyObject)) throw E("ERR_INVALID_ARG_TYPE", "otherKeyObject", "KeyObject", k); return k.type === "secret" && k[RAW].length === this[RAW].length && timingSafeEqual(k[RAW], this[RAW]); }
-  toCryptoKey(a, ext, uses) { return new CryptoKey(ME, "secret", ext, typeof a === "string" ? { name: a } : a, uses, this[RAW]); }
+  constructor(b) { if (!(b instanceof Uint8Array)) throw E("ERR_INVALID_ARG_TYPE", "handle", "object", b); super("secret", ME, b); }
+  export(o) { const d = objectSlot(this); if (!(d instanceof Uint8Array)) throw called("SecretKeyObject", "export"); if (o !== U) { if (o === null || typeof o !== "object") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (o.format !== U && o.format !== "buffer" && o.format !== "jwk") throw E("ERR_INVALID_ARG_VALUE", "options.format", o.format, "must be one of: undefined, 'buffer', 'jwk'"); if (o.format === "jwk") return { kty: "oct", k: B.from(d).toString("base64url") }; } return B.from(d); }
+  get symmetricKeySize() { const d = objectSlot(this); if (!(d instanceof Uint8Array)) throw notThis(this, "SecretKeyObject"); return d.length; }
+  toCryptoKey(a, ext, uses) { return subtleParts().fromKeyObject("secret", secretOf(this), a, ext, uses); }
 }
 const secret = b => { const c = new Uint8Array(b.length); c.set(b); return new SecretKeyObject(c); };
 const createSecretKey = (k, enc) => secret(typeof k === "string" ? N.bytesOf(B.from(k, enc)) : k instanceof ArrayBuffer || ArrayBuffer.isView(k) ? N.bytesOf(k) : (() => { throw E("ERR_INVALID_ARG_TYPE", "key", ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], k); })());
 const genSecret = (t, o) => { if (typeof t !== "string") throw E("ERR_INVALID_ARG_TYPE", "type", "string", t); if (o === null || typeof o !== "object") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (t === "hmac") whole(o.length, "options.length", 8, 2147483647); else if (t === "aes") { if (![128, 192, 256].includes(o.length)) throw E("ERR_INVALID_ARG_VALUE", "options.length", o.length, "must be one of: 128, 192, 256"); } else throw E("ERR_INVALID_ARG_VALUE", "type", t, "must be a supported key type"); return secret(fill(new Uint8Array(Math.floor(o.length / 8)))); };
-class CryptoKey { #i; constructor(me, type, ext, algorithm, usages, raw) { if (me !== ME) throw new TE("Illegal constructor"); this.#i = { type, ext, algorithm, usages }; N.define(this, RAW, { value: raw }); } get type() { return this.#i.type; } get extractable() { return this.#i.ext; } get algorithm() { return this.#i.algorithm; } get usages() { return this.#i.usages; } }
+const illegal = () => { throw coded(TE, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); };
+const getterOf = n => new TE("The CryptoKey." + n + " getter can only be used on instances of CryptoKey");
+class CryptoKey {
+  #d; #a; #u;
+  static { cryptoSlot = k => k !== null && typeof k === "object" && #d in k ? k.#d : U; }
+  constructor(me, d) { if (me !== ME) illegal(); this.#d = d; }
+  get type() { if (!isCryptoKey(this)) throw getterOf("type"); return this.#d.type; }
+  get extractable() { if (!isCryptoKey(this)) throw getterOf("extractable"); return this.#d.ext; }
+  get algorithm() { if (!isCryptoKey(this)) throw getterOf("algorithm"); return this.#a ??= subtleParts().algorithmOf(this.#d); }
+  get usages() { if (!isCryptoKey(this)) throw getterOf("usages"); return this.#u ??= subtleParts().useNames(this.#d.uses); }
+}
+N.define(CryptoKey.prototype, Symbol.for("nodejs.util.inspect.custom"), { value(depth, o) { if (!isCryptoKey(this)) throw called("CryptoKey", "inspect"); if (depth < 0) return this; const d = cryptoSlot(this), p = subtleParts(); return "CryptoKey " + N.builtin("util").inspect({ type: d.type, extractable: d.ext, algorithm: p.algorithmOf(d), usages: p.useNames(d.uses) }, { ...o, depth: o?.depth === null || o?.depth === U ? null : o.depth - 1 }); }, writable: true, configurable: true });
+N.cloneKey = v => { const c = cryptoSlot(v); if (c) return new CryptoKey(ME, c); const d = objectSlot(v); return d === U ? U : d instanceof Uint8Array ? new SecretKeyObject(d) : N.asymParts().wrap(d); };
 
-// ---- crypto.subtle
-const dom = (m, n) => new DOMException(m, n), algo = a => { const o = typeof a === "string" ? { name: a } : a; if (o === null || typeof o !== "object" || o.name === U) throw new TE("Member AlgorithmIdentifier.name is required and must be an instance of DOMString"); return o; };
-const webHash = h => { const n = String(typeof h === "object" && h !== null ? h.name : h).toUpperCase(), i = { "SHA-1": 3, "SHA-224": 4, "SHA-256": 5, "SHA-384": 6, "SHA-512": 7, "SHA3-256": 11, "SHA3-384": 12, "SHA3-512": 13 }[n]; if (i === U) throw dom("Unrecognized algorithm name", "NotSupportedError"); return [i, n]; };
-const src = v => { if (!(v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v))) throw new TE("The data argument must be an instance of ArrayBuffer or ArrayBufferView"); return N.bytesOf(v); };
-const need = (k, name, use) => { if (!(k instanceof CryptoKey)) throw new TE("key is not a CryptoKey"); if (k.algorithm.name.toUpperCase() !== name.toUpperCase()) throw dom("CryptoKey doesn't match AlgorithmIdentifier", "InvalidAccessError"); if (!k.usages.includes(use)) throw dom("CryptoKey doesn't support " + ({ sign: "signing", verify: "verification", deriveBits: "bits derivation", deriveKey: "CryptoKey derivation" }[use] ?? use), "InvalidAccessError"); };
-const notYet = n => dom("cxbun: crypto.subtle has no " + n + " yet", "NotSupportedError");
-const derive = async (a, k, bits, use) => { a = algo(a); need(k, a.name, use); const n = a.name.toUpperCase(); if (bits === null || bits % 8) throw dom("length must be a multiple of 8", "OperationError"); if (n === "PBKDF2") return H.pbkdf2(webHash(a.hash)[0], k[RAW], src(a.salt), a.iterations, bits / 8); if (n === "HKDF") return hkdfRaw(webHash(a.hash)[0], k[RAW], src(a.salt), src(a.info), bits / 8); throw notYet(a.name); };
-const keySize = a => { const n = a.name.toUpperCase(); return n === "HMAC" ? a.length ?? 8 * block(webHash(a.hash)[0]) : a.length; };
+// ---- crypto.subtle is js/subtle.js
+let webParts;
+const subtleParts = N.webCrypto = () => webParts ??= N.load("subtle")(N, G), dom = (m, n) => new DOMException(m, n), COUNTS = { encrypt: 3, decrypt: 3, sign: 3, verify: 4, digest: 2, generateKey: 3, deriveKey: 5, deriveBits: 2, importKey: 5, exportKey: 2, wrapKey: 4, unwrapKey: 7, getPublicKey: 2, encapsulateBits: 2, encapsulateKey: 5, decapsulateBits: 3, decapsulateKey: 6 };
 class SubtleCrypto {
-  constructor(k) { if (k !== ME) throw new TE("Illegal constructor"); }
-  async digest(a, v) { const i = webHash(algo(a).name)[0], s = H.make(i); H.update(s, src(v)); return H.final(s); }
-  async importKey(f, k, a, ext, uses) {
-    a = algo(a); const n = a.name.toUpperCase(); let b;
-    if (!["HMAC", "PBKDF2", "HKDF", "AES-CBC", "AES-GCM", "AES-CTR", "AES-KW"].includes(n)) throw notYet(a.name);
-    if (f === "raw") b = src(k).slice(); else if (f === "jwk") { if (k?.kty !== "oct") throw dom("JWK's kty is not oct", "DataError"); b = new Uint8Array(B.from(k.k, "base64url")); } else throw dom("Unsupported key format", "NotSupportedError");
-    if (!uses.length) throw dom("Usages cannot be empty when importing a secret or private CryptoKey", "SyntaxError");
-    const g = { name: n }; if (n === "HMAC") { g.hash = { name: webHash(a.hash)[1] }; g.length = a.length ?? b.length * 8; if (!b.length) throw dom("Data provided to an operation does not meet requirements", "DataError"); } else if (n.startsWith("AES")) { g.length = b.length * 8; if (![128, 192, 256].includes(g.length)) throw dom("Data provided to an operation does not meet requirements", "DataError"); } else if (ext) throw dom("extractable must be false", "SyntaxError");
-    return new CryptoKey(ME, "secret", !!ext, g, [...uses], b);
-  }
-  async exportKey(f, k) { if (!(k instanceof CryptoKey)) throw new TE("key is not a CryptoKey"); if (!k.extractable) throw dom("The CryptoKey is nonextractable", "InvalidAccessError"); if (f === "raw") return k[RAW].slice().buffer; if (f !== "jwk") throw dom("Unsupported key format", "NotSupportedError"); const a = k.algorithm; return { alg: a.name === "HMAC" ? "HS" + a.hash.name.slice(4) : "A" + a.length + a.name.slice(4), ext: true, k: B.from(k[RAW]).toString("base64url"), key_ops: [...k.usages], kty: "oct" }; }
-  async generateKey(a, ext, uses) { a = algo(a); const n = a.name.toUpperCase(); if (n !== "HMAC" && !n.startsWith("AES-")) throw notYet("key pair of " + a.name); if (!uses?.length) throw dom("Usages cannot be empty when creating a key.", "SyntaxError"); const bits = keySize(a); if (n !== "HMAC" && ![128, 192, 256].includes(bits)) throw dom("The operation failed for an operation-specific reason", "OperationError"); return this.importKey("raw", fill(new Uint8Array(bits / 8)), { ...a, length: bits }, ext, uses); }
-  async sign(a, k, v) { a = algo(a); if (a.name.toUpperCase() !== "HMAC") throw notYet(a.name); need(k, "HMAC", "sign"); return mac(webHash(k.algorithm.hash)[0], k[RAW], src(v)).buffer; }
-  async verify(a, k, s, v) { a = algo(a); if (a.name.toUpperCase() !== "HMAC") throw notYet(a.name); need(k, "HMAC", "verify"); const m = mac(webHash(k.algorithm.hash)[0], k[RAW], src(v)), g = src(s); return m.length === g.length && timingSafeEqual(m, g); }
-  async deriveBits(a, k, n) { return derive(a, k, n, "deriveBits"); }
-  async deriveKey(a, k, d, ext, uses) { d = algo(d); return this.importKey("raw", await derive(a, k, keySize(d), "deriveKey"), d, ext, uses); }
-  async encrypt(a) { throw notYet(algo(a).name); } async decrypt(a) { throw notYet(algo(a).name); } async wrapKey() { throw notYet("wrapKey"); } async unwrapKey() { throw notYet("unwrapKey"); }
+  #own = true;
+  static { N.isSubtle = s => s !== null && typeof s === "object" && #own in s; }
+  constructor(k) { if (k !== ME) illegal(); }
 }
+for (const n of O.keys(COUNTS)) { const f = { [n](...a) { return subtleParts().call(n, this, a); } }[n]; N.define(f, "length", { value: COUNTS[n], configurable: true }); N.define(SubtleCrypto.prototype, n, { value: f, writable: true, configurable: true }); }
+N.define(SubtleCrypto, "supports", { value: { supports(op, a) { if (this !== SubtleCrypto) throw coded(TE, "ERR_INVALID_THIS", "Value of \"this\" must be of type SubtleCrypto constructor"); return subtleParts().supports(...arguments); } }.supports, writable: true, enumerable: true, configurable: true });
 const subtle = new SubtleCrypto(ME);
+let isCrypto;
+const mine = c => { if (!isCrypto(c)) throw coded(TE, "ERR_INVALID_THIS", "Expected this to be instanceof Crypto, but received " + N.received(c)); };
 class Crypto {
-  constructor(k) { if (k !== ME) throw new TE("Illegal constructor"); }
+  #own = true;
+  static { isCrypto = s => s !== null && typeof s === "object" && #own in s; }
+  constructor(k) { if (k !== ME) illegal(); }
+  getRandomValues(v) { mine(this); if (!arguments.length) throw coded(TE, "ERR_MISSING_ARGS", 'The "array" argument must be specified'); if (!ArrayBuffer.isView(v)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView."); if (v instanceof Float32Array || v instanceof Float64Array || v instanceof DataView || v instanceof Float16Array) throw dom("The data argument must be an integer-type TypedArray", "TypeMismatchError"); return fill(v); }
+  randomUUID() { mine(this); return randomUUID(); }
+  timingSafeEqual(a, b) { return timingSafeEqual(a, b); }
   get subtle() { return subtle; }
-  getRandomValues(v) { if (!arguments.length) throw E("ERR_MISSING_ARGS", "typedArray"); if (!ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer)) throw new TE("The data argument must be an integer-type TypedArray"); if (v instanceof Float32Array || v instanceof Float64Array || v instanceof DataView || v instanceof Float16Array) throw dom("The data argument must be an integer-type TypedArray", "TypeMismatchError"); return fill(v); }
-  randomUUID() { return randomUUID(); } timingSafeEqual(a, b) { return timingSafeEqual(a, b); }
 }
-for (const [C, n] of [[Crypto, "Crypto"], [SubtleCrypto, "SubtleCrypto"], [CryptoKey, "CryptoKey"]]) { N.define(C.prototype, Symbol.toStringTag, { value: n, configurable: true }); N.shown.add(C); for (const k of Reflect.ownKeys(C.prototype)) if (typeof k === "string" && k !== "constructor") N.define(C.prototype, k, { ...O.getOwnPropertyDescriptor(C.prototype, k), enumerable: true }); }
+for (const [C, n] of [[Crypto, "Crypto"], [SubtleCrypto, "SubtleCrypto"], [CryptoKey, "CryptoKey"], [KeyObject, "KeyObject"]]) { N.define(C.prototype, Symbol.toStringTag, { value: n, configurable: true }); N.shown.add(C); }
+for (const C of [Crypto, SubtleCrypto, CryptoKey, KeyObject, SecretKeyObject]) for (const k of Reflect.ownKeys(C.prototype)) if (typeof k === "string" && k !== "constructor") N.define(C.prototype, k, { ...O.getOwnPropertyDescriptor(C.prototype, k), enumerable: true });
 const missing = name => N.named(name, function () { throw new Error("cxbun: crypto." + name + " is not there yet"); });
 const binding = { getCurves: () => ["secp224r1", "prime256v1", "secp384r1", "secp521r1", "secp256k1"], getHashes: () => HASHES.slice(), oneShotDigest,  Hmac, Hash, hkdf, hkdfSync, KeyObject, createSecretKey, generateKey: (t, o, cb) => { cbIs(cb); const k = genSecret(t, o); setImmediate(() => cb(null, k)); }, generateKeySync: genSecret };
 for (const k of "certVerifySpkac certExportPublicKey certExportChallenge".split(" ")) binding[k] = missing(k);
 let ciphers;
 N.cipherPart = () => ciphers ??= N.load("cipher")(N, G);
-N.cryptoParts = { data, keyBytes, coded, KeyObject, SecretKeyObject, CryptoKey, RAW, ME, find, NAMES, call, cbIs, secretOf };
+N.cryptoParts = { data, keyBytes, coded, KeyObject, SecretKeyObject, CryptoKey, slot, isKeyObject, isCryptoKey, asObject, hkdfRaw, ME, find, NAMES, call, cbIs, secretOf };
 let pairs;
-for (const k of "Sign sign Verify verify ECDH DiffieHellman DiffieHellmanGroup diffieHellman checkPrime checkPrimeSync generatePrime generatePrimeSync publicEncrypt publicDecrypt privateEncrypt privateDecrypt createPublicKey createPrivateKey generateKeyPair generateKeyPairSync X509Certificate".split(" ")) N.define(binding, k, { enumerable: true, configurable: true, get: () => (pairs ??= N.load("asym")(N, G)).binding[k] });
+const asym = () => pairs ??= N.load("asym")(N, G);
+N.asymParts = () => asym().parts;
+for (const k of "Sign sign Verify verify ECDH DiffieHellman DiffieHellmanGroup diffieHellman checkPrime checkPrimeSync generatePrime generatePrimeSync publicEncrypt publicDecrypt privateEncrypt privateDecrypt createPublicKey createPrivateKey generateKeyPair generateKeyPairSync X509Certificate".split(" ")) N.define(binding, k, { enumerable: true, configurable: true, get: () => asym().binding[k] });
 for (const k of ["Cipher", "getCiphers", "getCipherInfo"]) N.define(binding, k, { enumerable: true, configurable: true, get: () => N.cipherPart()[k] });
 N.cryptoBinding = binding;
 N.cryptoRest = { pbkdf2, pbkdf2Sync, randomInt, randomUUID, randomUUIDv7: uuid7, randomBytes, randomFillSync, randomFill, secureHeapUsed: () => ({ total: 0, used: 0, utilization: 0, min: 0 }), getFips: () => 0, setFips() {}, setEngine() {}, scrypt, scryptSync, argon2: missing("argon2"), argon2Sync: missing("argon2Sync") };

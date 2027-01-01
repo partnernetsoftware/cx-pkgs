@@ -143,7 +143,7 @@ const spki = k => seq(alg(k), put(3, [0], k.n ? pkcs1(open(k)) : k.pub));
 const pkcs8 = k => seq(int([0]), alg(k), put(4, k.n ? pkcs1(k) : k.t === "ec" ? sec1(k, false) : put(4, k.k)));
 
 // ---- signatures
-const INFO = { 3: "1.3.14.3.2.26", ...HASHOID }, modBits = k => k.n.length * 8 - Math.clz32(k.n[0]) + 24;
+const INFO = { 3: "1.3.14.3.2.26", ...HASHOID, 10: "2.16.840.1.101.3.4.2.7", 11: "2.16.840.1.101.3.4.2.8", 12: "2.16.840.1.101.3.4.2.9", 13: "2.16.840.1.101.3.4.2.10" }, modBits = k => k.n.length * 8 - Math.clz32(k.n[0]) + 24;
 const mgf = (a, seed, n) => { const r = new Uint8Array(n); for (let i = 0, at = 0; at < n; i++) { const h = digest(a, seed, [i >>> 24, i >>> 16 & 255, i >>> 8 & 255, i & 255]); r.set(h.subarray(0, n - at), at); at += h.length; } return r; };
 const rsaRaw = (k, m) => num(P.rsa(m, k.n, k.e, k.d, k.p ?? NONE, k.q ?? NONE, k.dp ?? NONE, k.dq ?? NONE, k.qi ?? NONE)), rsaOpen = (k, s) => s.length === k.n.length ? num(P.power(s, k.e, k.n)) : null;
 const small = () => { throw coded(Error, "ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY", "error:04000073:RSA routines:OPENSSL_internal:DIGEST_TOO_BIG_FOR_RSA_KEY"); };

@@ -2,8 +2,8 @@
 // X509Certificate, over js/keys.js. Names, checks and texts are those of Bun 1.5.0.
 N.library();
 const O = Object, TE = TypeError, U = undefined, E = (...a) => N.codeError(...a), B = G.Buffer, K = N.keys ?? N.load("keys")(N, G), { coded, CURVES, P } = K;
-const { KeyObject, SecretKeyObject, CryptoKey, RAW, ME, find, NAMES, call, cbIs, secretOf } = N.cryptoParts;
-const KEY = Symbol("key"), buf = b => B.from(b.buffer, b.byteOffset, b.byteLength), give = (b, enc) => enc === U || enc === null || enc === "buffer" ? buf(b) : buf(b).toString(enc);
+const { KeyObject, SecretKeyObject, CryptoKey, slot, isKeyObject, isCryptoKey, asObject, ME, find, NAMES, call, cbIs, secretOf } = N.cryptoParts;
+const buf = b => B.from(b.buffer, b.byteOffset, b.byteLength), give = (b, enc) => enc === U || enc === null || enc === "buffer" ? buf(b) : buf(b).toString(enc);
 const isObj = v => v !== null && typeof v === "object", isBytes = v => v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v);
 const big = b => { let s = "0x0"; for (const x of b) s += (x < 16 ? "0" : "") + x.toString(16); return BigInt(s); };
 const fromBig = (x, n) => { let s = x.toString(16); if (s.length & 1) s = "0" + s; const b = new Uint8Array(B.from(s, "hex")); return n === U ? b : K.wide(b, n); };
@@ -67,17 +67,17 @@ const fromJwk = (j, want) => {
 const KINDS = ["ArrayBuffer", "Buffer", "TypedArray", "DataView", "string", "KeyObject", "CryptoKey"];
 // what a caller gave as a key: a key record. want: "private", "public" or "secret" too
 const keyIn = (v, want, name = "key", create = false) => {
-  if (v instanceof CryptoKey) v = KeyObject.from(v);
-  if (v instanceof KeyObject) {
-    if (create) { if (v.type !== "private") throw E("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", v.type, "private"); return K.open(v[KEY]); }
+  if (isCryptoKey(v)) v = asObject(v);
+  if (isKeyObject(v)) {
+    if (create) { if (v.type !== "private") throw E("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", v.type, "private"); return K.open(slot(v)); }
     if (v.type === "secret") throw E("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", "secret", want === "private" ? "private" : "private or public");
     if (want === "private" && v.type !== "private") throw E("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", v.type, "private");
-    return v[KEY];
+    return slot(v);
   }
   let o = {}, data = v;
   if (isObj(v) && !isBytes(v)) {
     o = v; data = v.key;
-    if (data instanceof KeyObject || data instanceof CryptoKey) { if (create) throw E("ERR_INVALID_ARG_TYPE", name + ".key", ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], data); return keyIn(data, want, name); }
+    if (isKeyObject(data) || isCryptoKey(data)) { if (create) throw E("ERR_INVALID_ARG_TYPE", name + ".key", ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], data); return keyIn(data, want, name); }
     if (o.format === "jwk") { const k = fromJwk(data, want); return want === "private" && create !== "public" ? k : want === "private" ? k : k; }
     if (typeof data !== "string" && !isBytes(data)) throw E("ERR_INVALID_ARG_TYPE", name + ".key", create || want === "private" && create === null ? ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"] : KINDS, data);
   } else if (typeof v !== "string" && !isBytes(v)) throw E("ERR_INVALID_ARG_TYPE", name, create === null || create ? ["ArrayBuffer", "Buffer", "TypedArray", "DataView", "string", "object"] : KINDS, v);
@@ -138,16 +138,15 @@ const details = k => {
   if (k.pss) { r.hashAlgorithm = NAMES[k.pss.hash]; r.mgf1HashAlgorithm = NAMES[k.pss.mgf]; r.saltLength = k.pss.salt; }
   return r;
 };
+const own = (k, name) => { const d = slot(k); if (d === U || d instanceof Uint8Array) throw coded(TE, "ERR_INVALID_THIS", 'Value of "this" must be of type ' + (d === U ? "KeyObject" : name)); return d; };
 class AsymmetricKeyObject extends KeyObject {
-  constructor(t, k) { super(t, ME); N.define(this, KEY, { value: k }); }
-  get asymmetricKeyType() { return this[KEY].t; }
-  get asymmetricKeyDetails() { return details(this[KEY]); }
-  equals(k) { if (!(k instanceof KeyObject)) throw E("ERR_INVALID_ARG_TYPE", "otherKeyObject", "KeyObject", k); if (k.type !== this.type) return false; const a = this[KEY], b = k[KEY], f = a.priv ? K.pkcs8 : K.spki; return a.t === b.t && K.same(f(a), f(b)); }
-  toCryptoKey(a, ext, uses) { return new CryptoKey(ME, this.type, ext, typeof a === "string" ? { name: a } : a, uses, this[KEY]); }
+  constructor(t, k) { super(t, ME, k); }
+  get asymmetricKeyType() { return own(this, "AsymmetricKeyObject").t; }
+  get asymmetricKeyDetails() { return details(own(this, "AsymmetricKeyObject")); }
 }
 const wantOptions = o => { if (!isObj(o)) throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); return o; };
-class PublicKeyObject extends AsymmetricKeyObject { constructor(k) { super("public", k); } export(o) { return encode(this[KEY], encoding(wantOptions(o), this[KEY], false, "options")); } }
-class PrivateKeyObject extends AsymmetricKeyObject { constructor(k) { super("private", k); } export(o) { return encode(this[KEY], encoding(wantOptions(o), this[KEY], true, "options")); } }
+class PublicKeyObject extends AsymmetricKeyObject { constructor(k) { super("public", k); } export(o) { return encode(slot(this), encoding(wantOptions(o), slot(this), false, "options")); } toCryptoKey(a, ext, uses) { return N.webCrypto().fromKeyObject("public", slot(this), a, ext, uses); } }
+class PrivateKeyObject extends AsymmetricKeyObject { constructor(k) { super("private", k); } export(o) { return encode(slot(this), encoding(wantOptions(o), slot(this), true, "options")); } toCryptoKey(a, ext, uses) { return N.webCrypto().fromKeyObject("private", slot(this), a, ext, uses); } }
 const wrap = k => k.priv ? new PrivateKeyObject(k) : new PublicKeyObject(k);
 for (const C of [PublicKeyObject, PrivateKeyObject]) { N.shown.add(C); N.define(C, "name", { value: C.name }); }
 const createPrivateKey = v => { const k = keyIn(v, "private", "key", null); if (!k.priv) noJ(); return new PrivateKeyObject(k); }, noJ = () => noJwk("JWK does not contain private key material");
@@ -156,7 +155,7 @@ const createPublicKey = v => new PublicKeyObject(K.open(keyIn(v, "public", "key"
 // ---- signatures
 const PKCS1 = 1, NOPAD = 3, OAEP = 4, PSSPAD = 6, intOpt = (o, n) => { const v = o[n]; if (v === U) return U; if (typeof v !== "number" || (v | 0) !== v) throw E("ERR_INVALID_ARG_VALUE", "options." + n, v); return v; };
 const sigOptions = (o, k) => {
-  if (!isObj(o) || isBytes(o) || o instanceof KeyObject || o instanceof CryptoKey) return {};
+  if (!isObj(o) || isBytes(o) || isKeyObject(o) || isCryptoKey(o)) return {};
   const pad = intOpt(o, "padding"), salt = intOpt(o, "saltLength"), d = o.dsaEncoding;
   if (d !== U && d !== "der" && d !== "ieee-p1363") throw E("ERR_INVALID_ARG_VALUE", "options.dsaEncoding", d);
   if (k?.n && pad !== U && pad !== PKCS1 && pad !== PSSPAD) throw coded(Error, "ERR_OSSL_RSA_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE", "error:06000073:public key routines:OPENSSL_internal:ILLEGAL_OR_UNSUPPORTED_PADDING_MODE");
@@ -209,7 +208,7 @@ const xor = (a, b) => { for (let i = 0; i < a.length; i++) a[i] ^= b[i]; };
 const oaep = (k, m, h, lab) => { const n = k.n.length, l = K.digest(h, lab), hl = l.length, room = n - 2 * hl - 2 - m.length; sized(k, room); const db = K.join([l, new Uint8Array(room), [1], m]), seed = K.random(hl); xor(db, K.mgf(h, seed, db.length)); xor(seed, K.mgf(h, db, hl)); return K.join([[0], seed, db]); };
 const unoaep = (k, em, h, lab) => { const l = K.digest(h, lab), hl = l.length, seed = em.slice(1, 1 + hl), db = em.slice(1 + hl); if (em.length < 2 * hl + 2) rsaFail(); xor(seed, K.mgf(h, db, hl)); xor(db, K.mgf(h, seed, db.length)); let bad = em[0], at = 0, seen = 0; for (let i = 0; i < hl; i++) bad |= db[i] ^ l[i]; for (let i = hl; i < db.length; i++) { const one = +(db[i] === 1), zero = +(db[i] === 0); if (!seen) { if (one) { seen = 1; at = i + 1; } else if (!zero) bad |= 1; } } if (bad || !seen) rsaFail(); return db.subarray(at); };
 const rsaArgs = (o, data, priv) => {
-  const k = keyIn(o, priv ? "private" : "public"), p = isObj(o) && !isBytes(o) && !(o instanceof KeyObject) ? o : {}, pad = intOpt(p, "padding"), m = bytes(data, "buffer", p.encoding);
+  const k = keyIn(o, priv ? "private" : "public"), p = isObj(o) && !isBytes(o) && !(isKeyObject(o)) ? o : {}, pad = intOpt(p, "padding"), m = bytes(data, "buffer", p.encoding);
   if (k.t !== "rsa") throw coded(Error, "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", "error:06000074:public key routines:OPENSSL_internal:OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE");
   let h = 3;
   if (p.oaepHash !== U && p.oaepHash !== null) { str(p.oaepHash, "key.oaepHash"); h = find(p.oaepHash); if (h < 0) throw coded(TE, "ERR_OSSL_EVP_INVALID_DIGEST", "Invalid digest used"); }
@@ -371,9 +370,9 @@ const diffieHellman = (o, cb) => {
   obj(o, "options");
   if (cb !== U) cbIs(cb);
   const { privateKey: a, publicKey: b } = o;
-  if (!(a instanceof KeyObject)) throw E("ERR_INVALID_ARG_VALUE", "options.privateKey", a); if (!(b instanceof KeyObject)) throw E("ERR_INVALID_ARG_VALUE", "options.publicKey", b);
+  if (!(isKeyObject(a))) throw E("ERR_INVALID_ARG_VALUE", "options.privateKey", a); if (!(isKeyObject(b))) throw E("ERR_INVALID_ARG_VALUE", "options.publicKey", b);
   if (a.type !== "private") throw E("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", a.type, "private"); if (b.type !== "public" && b.type !== "private") throw E("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", b.type, "private or public");
-  const x = a[KEY], y = b[KEY];
+  const x = slot(a), y = slot(b);
   if (x.t !== y.t) throw coded(Error, "ERR_CRYPTO_INCOMPATIBLE_KEY", "Incompatible key types for Diffie-Hellman: " + x.t + " and " + y.t);
   const f = () => { const r = x.t === "x25519" ? K.num(P.x25519(x.k, y.pub)) : x.t === "ec" && x.c === y.c ? K.num(P.point(x.c, x.k, y.pub))?.slice(1, 1 + CURVES[x.c][3]) : null; if (!r) throw coded(Error, "ERR_CRYPTO_OPERATION_FAILED", "diffieHellman operation failed"); return buf(r); };
   return cb ? call(cb, f) : f();
@@ -391,7 +390,7 @@ const hostOk = (pattern, host, wild, partial) => {
 };
 const nameLines = l => l.length ? l.map(([k, v]) => k + "=" + v.replace(/[\x00-\x1f\x7f]/g, x => "\\" + x.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")).replace(/[,+"\\<>;]/g, "\\$&")).join("\n") : U;
 const checkOptions = o => { if (o === U) return {}; obj(o, "options"); if (o.subject !== U) { str(o.subject, "options.subject"); if (!["always", "never", "default"].includes(o.subject)) throw E("ERR_INVALID_ARG_VALUE", "options.subject", o.subject); } for (const k of ["wildcards", "partialWildcards", "multiLabelWildcards", "singleLabelSubdomains"]) if (o[k] !== U && typeof o[k] !== "boolean") throw E("ERR_INVALID_ARG_TYPE", "options." + k, "boolean", o[k]); return o; };
-const pkeyIn = (k, t) => { if (!(k instanceof KeyObject)) throw E("ERR_INVALID_ARG_TYPE", "pkey", "KeyObject", k); if (k.type !== t) throw E("ERR_INVALID_ARG_VALUE", "pkey", k); return k[KEY]; };
+const pkeyIn = (k, t) => { if (!(isKeyObject(k))) throw E("ERR_INVALID_ARG_TYPE", "pkey", "KeyObject", k); if (k.type !== t) throw E("ERR_INVALID_ARG_VALUE", "pkey", k); return slot(k); };
 const issued = (c, by) => K.same(c.issuerRaw, by.subjectRaw) && (!c.akid || !by.skid || K.same(c.akid, by.skid)) && (by.usage === U || (by.usage & 4) !== 0);
 class X509Certificate {
   constructor(v) {
@@ -431,6 +430,6 @@ class X509Certificate {
 }
 N.shown.add(X509Certificate);
 for (const C of [X509Certificate, AsymmetricKeyObject, PublicKeyObject, PrivateKeyObject]) for (const k of Reflect.ownKeys(C.prototype)) if (k !== "constructor") { const d = O.getOwnPropertyDescriptor(C.prototype, k); d.enumerable = true; N.define(C.prototype, k, d); }
-N.keyOfObject = k => k[KEY];
+N.keyOfObject = k => slot(k);
 N.certObject = c => new X509Certificate(c);
-return { issued, hostOk, CERT, KEY, binding: { Sign, sign, Verify, verify, ECDH, DiffieHellman: loose(DiffieHellman), DiffieHellmanGroup: loose(DiffieHellmanGroup), diffieHellman, checkPrime, checkPrimeSync, generatePrime, generatePrimeSync, publicEncrypt, publicDecrypt, privateEncrypt, privateDecrypt, createPublicKey, createPrivateKey, generateKeyPair, generateKeyPairSync, X509Certificate } };
+return { issued, hostOk, CERT, parts: { big, jwk, oaep, unoaep, makeRsa, makeEc, wrap, same: (a, b) => { const f = a.priv ? K.pkcs8 : K.spki; return a.t === b.t && K.same(f(a), f(b)); } }, binding: { Sign, sign, Verify, verify, ECDH: loose(ECDH), DiffieHellman: loose(DiffieHellman), DiffieHellmanGroup: loose(DiffieHellmanGroup), diffieHellman, checkPrime, checkPrimeSync, generatePrime, generatePrimeSync, publicEncrypt, publicDecrypt, privateEncrypt, privateDecrypt, createPublicKey, createPrivateKey, generateKeyPair, generateKeyPairSync, X509Certificate } };

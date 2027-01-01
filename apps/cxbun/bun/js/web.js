@@ -61,6 +61,8 @@ const structuredClone = (v, o) => {
     if (v === null || typeof v !== "object") return v;
     if (seen.has(v)) return seen.get(v);
     if (o?.moved?.has(v)) return o.moved.get(v);
+    const key = N.cloneKey?.(v);
+    if (key) { seen.set(v, key); return key; }
     if (N.workerBinding && (v instanceof G.MessagePort || N.uncloneable(v))) no();
     const c = N.cls(v); let r;
     const keep = x => { seen.set(v, x); return x; };
