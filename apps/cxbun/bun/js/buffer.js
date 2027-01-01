@@ -112,7 +112,7 @@ const P = {
     return N.fill(this, v, a, b);
   },
   write(s, a, n, e) {
-    if (typeof s !== "string") throw argType("argument", "of type string", s);
+    if (typeof s !== "string") throw argType("string", "of type string", s);
     if (typeof a === "string") { e = a; a = n = undefined; } else if (typeof n === "string") { e = n; n = undefined; }
     a = a === undefined ? 0 : a;
     if (a < 0 || a > this.length) throw range("offset", ">= 0 && <= " + this.length, a);
