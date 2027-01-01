@@ -8,7 +8,7 @@
 or a CI job drive it. It is written in cx from public specifications, with no QEMU code.
 
 It is not the tool for running a single program of another system: that is `cxsimu`
-([cx-darwin](../cx-darwin/README.md), [cx-win32](../cx-win32/README.md)).
+([cx-darwin](../cx-darwin/README.md), [cx-windows](../cx-win32/README.md), until now `cx-win32`).
 [Section 0b](prd/025-0b-whole-machine-or-program-only.md) says which tool is for what.
 
 - Plan, architecture and what works where: [prd/](prd/), one file per section.

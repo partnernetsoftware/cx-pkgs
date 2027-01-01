@@ -5,7 +5,7 @@ its code natively. Nothing boots: the program's calls into the system DLLs are a
 `vm.win32` module (`pkgs/vm/win32.cx`), which is written in cx from the public Windows
 documentation. It is the Windows counterpart of `cx-darwin`.
 
-It is a part of `cxsimu` (programs in user mode). The name is that of the Windows interface: the programs are
+It is a part of `cxsimu` (programs in user mode) and will be renamed `cx-windows`: "win32" is the Windows interface, the programs are
 64-bit. Which tool is for what, and how this
 differs from a whole machine in `cxemu`: [section 0b of the cxemu PRD](../cxemu/prd/025-0b-whole-machine-or-program-only.md).
 
