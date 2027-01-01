@@ -167,6 +167,8 @@ const run = (n, self, args) => {
   if (!isCallable(g)) throw new TypeError("Expected mock implementation to be callable");
   return Reflect.apply(g, self, args);
 };
+// A script has had the result since the call was recorded, and may have frozen it.
+const complete = (r, type, v) => { try { r.type = type; r.value = v; } catch (e) { N.putRaw(r, "type", all(type)); N.putRaw(r, "value", all(v)); } };
 const call = (f, st, self, args) => {
   const pm = st.pm, pst = pm && S.get(pm);
   let n = take(f, st);
@@ -178,8 +180,8 @@ const call = (f, st, self, args) => {
   record(f, st, args, self, id, result, U);
   if (pm) record(pm, pst, args, self, id, result, U);
   if (!incomplete) return v;
-  try { v = run(n, self, args); } catch (e) { result.type = "throw"; result.value = e; throw e; }
-  result.type = "return"; result.value = v;
+  try { v = run(n, self, args); } catch (e) { complete(result, "throw", e); throw e; }
+  complete(result, "return", v);
   return v;
 };
 const printsNative = g => /\{\s*\[native code\]\s*\}$/.test(Function.prototype.toString.call(g));
@@ -224,8 +226,8 @@ const construct = (f, st, args, target, self) => {
     if (!isObject(v)) v = self;
     if (st.vitest) shown = v;
     if (st.automock) mockInstanceMethods(f, st, v);
-  } catch (e) { result.type = "throw"; result.value = e; throw e; }
-  result.type = "return"; result.value = shown;
+  } catch (e) { complete(result, "throw", e); throw e; }
+  complete(result, "return", shown);
   if (constructs) {
     inv.contexts[inv.ci] = v; inv.instances[inv.ii] = v;
     if (pm) { pinv.contexts[pinv.ci] = v; pinv.instances[pinv.ii] = v; }
@@ -406,7 +408,7 @@ const spyOnAs = (vitest, argv) => {
       wrapFunction(f, st, value, U);
       if (ns) T.part("mockmodule").setExport(object, key, f); else put(object, key, { value: f, writable, enumerable, configurable }, opaque);
     } else {
-      if (key === "prototype" && isCallable(object) && !isProxy(object)) throw new Error("Cannot spy on the `prototype` property because it is not a function");
+      if (key === "prototype" && isCallable(object) && !isProxy(object) && !S.has(object)) throw new Error("Cannot spy on the `prototype` property because it is not a function");
       pushImpl(f, st, VALUE, value);
       if (ns) T.part("mockmodule").setExport(object, key, f); else put(object, key, { get: f, set: f, enumerable, configurable }, opaque);
     }
@@ -416,7 +418,7 @@ const spyOnAs = (vitest, argv) => {
   // a getter or a setter of a property, or the method a getter returns
   if (!has) throw new TypeError("spyOn(target, prop, accessType) expects target to have the property `" + keyForMessage(key) + "`");
   if (ns) throw new TypeError("Cannot spy on the " + (access === 1 ? "getter" : "setter") + " of the `" + keyForMessage(key) + "` export because the exports of a module namespace object are not accessors");
-  if (key === "prototype" && isCallable(object) && !isProxy(object)) throw new Error("Cannot spy on the `prototype` property because it is not a function");
+  if (key === "prototype" && isCallable(object) && !isProxy(object) && !S.has(object)) throw new Error("Cannot spy on the `prototype` property because it is not a function");
   let get = data ? U : d.get, set = data ? U : d.set;
   let original = access === 2 ? set : get;
   // One mock as both getter and setter is the spy that was made for a value that is no function. It is returned as it is below.
@@ -606,6 +608,7 @@ give(jest, "mocked", mocked); give(vi, "mocked", mocked);
 give(vi, "mockObject", named("mockObject", 1, { f(v, options) { return automock(v, MEMBER, isObject(options) && !!options.spy, false); } }.f));
 
 // ---- the runner: before each test, and after each file
+N.isMock = v => S.has(v);
 const M = {
   mock, spyOn, jest, vi, isMock: v => isObject(v) && S.has(v), context: () => U,
   // for the other parts of the mocks

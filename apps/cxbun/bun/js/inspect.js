@@ -90,7 +90,7 @@ function inspect(v, opt, old) {
     if (c === 2) {
       const n = typeof v.name === "string" ? v.name : "";
       if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w("[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]"); return; }
-      if (N.ctor(v) >= 2) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w("[class " + (n || "(anonymous)") + up + "]"); return; }
+      if (N.ctor(v) >= 2 || (N.isMock !== undefined && N.isMock(v))) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w("[class " + (n || "(anonymous)") + up + "]"); return; }
       const kind = ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][N.fnKind(v)];
       w(n && n !== kind ? "[" + kind + ": " + n + "]" : "[" + kind + "]");
       return;
