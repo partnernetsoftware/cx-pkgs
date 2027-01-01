@@ -12,7 +12,7 @@ class Blob {
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } return new Blob([this[stored]().slice(a, b)], { type: t }); }
-  stream(n) { const b = this[stored]().slice(); return new ReadableStream({ type: "bytes", pull(c) { if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
+  stream(n) { const s = new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); (N.fileOf ??= new WeakMap).set(s, this); return s; }
   [Symbol.for("nodejs.util.inspect.custom")]() { const n = this.size; return "Blob (" + (n < 1000 ? n + " bytes" : (n / 1000).toFixed(2) + " KB") + ")" + (this.#type ? " {\n  type: " + JSON.stringify(this.#type) + "\n}" : ""); }
 }
 N.hide(Blob.prototype);

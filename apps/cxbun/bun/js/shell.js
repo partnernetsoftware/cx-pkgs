@@ -408,7 +408,7 @@ const drain = (fd, sink, done) => {
   N.watch({ ref: true, fds: () => open ? [fd] : [], check: () => !open, over: () => !open, ready() {
     const n = Y.read(fd, gulp, 0, gulp.length, -1);
     if (n === -EAGAIN) return;
-    if (n > 0) sink.push(Buffer.from(gulp.subarray(0, n))); else { open = false; shut(fd); done(); }
+    if (n > 0) sink.push(Buffer.from(gulp.subarray(0, n))); else { open = false; shut(fd); done(-n); }
   } });
 };
 async function spawn(it, env, argv, cin, out, err, started) {
@@ -423,7 +423,7 @@ async function spawn(it, env, argv, cin, out, err, started) {
     if (o === undefined) { const p = pair(); o = p[1]; reads.push([p[0], out]); if (err === out) r = o; }
     if (r === undefined) { const p = pair(); r = p[1]; reads.push([p[0], err]); }
   } catch (x) { its.forEach(shut); ours.forEach(shut); return failing({ err }, "bun: " + words(x) + "\n"); }
-  let code = 0, gone = false, pid, one;
+  let code = 0, bad = 0, gone = false, pid, one;    // bad: what the system said when the output could not be read, which is then the exit code
   const ended = c => { code = c; gone = true; alive--; it.live.delete(pid); one(); };
   for (;;) {
     try { pid = begin(argv, e, env.cwd, [i, o, r], ended); break; } catch (x) {
@@ -451,10 +451,10 @@ async function spawn(it, env, argv, cin, out, err, started) {
   })();
   await new Promise(ok => {
     left += reads.length;
-    one = () => { if (--left === 0) ok(); };
+    one = e => { if (e) bad = e; if (--left === 0) ok(); };
     for (const [fd, sink] of reads) drain(fd, sink, one);
   });
-  return code;
+  return bad || code;
 }
 
 // ---- the commands that run here. (what it was called with and where it writes, its arguments): the exit code
