@@ -795,7 +795,25 @@ class Context {
   get mark() { return this.marked ??= B.from(digest(5, ...this.ids.map(i => i.chain[0].raw), [this.partial ? 1 : 0], ...this.store ? this.store.list.map(c => c.raw) : [])).toString("base64"); }    // whose tickets these are
 }
 let system = null;
-const pemRoots = () => { const fs = N.builtin("fs"); for (const p of ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]) { try { return fs.readFileSync(p, "latin1"); } catch { } } return ""; };
+// Where trust comes from: the roots of Bun, the file and the directory OpenSSL looks in, and with a flag those of the system
+const PLACES = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"];
+const text = p => { try { return N.builtin("fs").readFileSync(p, "latin1"); } catch { return ""; } };
+const systemPem = () => { for (const p of PLACES) { const t = text(p); if (t) return t; } return ""; };
+const opensslPem = () => {
+  const env = G.process.env, f = env.SSL_CERT_FILE, d = env.SSL_CERT_DIR;
+  let out = f === undefined ? systemPem() : f === "" ? "" : text(f);
+  if (d) for (const dir of d.split(G.process.platform === "win32" ? ";" : ":")) { let l = []; try { l = N.builtin("fs").readdirSync(dir); } catch { } for (const n of l) if (/^[0-9a-f]{8}\.\d+$/i.test(n)) out += "\n" + text(dir + "/" + n); }
+  return out;
+};
+let carried;
+const bundled = () => {
+  if (carried) return carried;
+  const b = B.from(N.rootText(), "base64"), n = b.readUInt32LE(0), at = 4 + 4 * (n + 1);
+  carried = [];
+  for (let i = 0; i < n; i++) carried.push(new Uint8Array(b.buffer, b.byteOffset + at + b.readUInt32LE(4 + 4 * i), b.readUInt32LE(8 + 4 * i) - b.readUInt32LE(4 + 4 * i)));
+  return carried;
+};
+const sources = () => N.caFlag === "--use-system-ca" ? { bundled: true, system: true } : N.caFlag === "--use-openssl-ca" ? { bundled: false, system: false } : { bundled: true, system: /^(1|true)$/i.test(G.process.env.NODE_USE_SYSTEM_CA ?? "") };
 const good = text => K.pems(text).filter(x => /CERTIFICATE$/.test(x[0])).flatMap(x => { try { return [K.cert(x[1])]; } catch { return []; } });
-const roots = () => { if (!system) { system = new Trust(); for (const x of K.pems(pemRoots())) { try { system.addLater(x[1]); } catch { } } const p = G.process.env.NODE_EXTRA_CA_CERTS; if (p) { try { for (const c of good(N.builtin("fs").readFileSync(p, "latin1"))) system.add(c); } catch { } } } return system; };
-return N.tls = { NOCERT, save, saved, Engine, Context, Trust, Halt, SUITES, GROUPS, GROUPIDS, SCHEMES, ACCEPTED, V12, V13, ciphers, sigalgs, readCrl, check, roots, pemRoots, good, unpack, sslText, REASONS, protocols, stop, TEXTS, own, join, setRoots: t => { system = t; } };
+const roots = () => { if (!system) { system = new Trust(); const from = sources(), put = r => { try { system.addLater(r); } catch { } }; if (from.bundled) bundled().forEach(put); for (const t of [opensslPem(), from.system ? systemPem() : ""]) for (const x of K.pems(t)) put(x[1]); const p = G.process.env.NODE_EXTRA_CA_CERTS; if (p) { try { for (const c of good(N.builtin("fs").readFileSync(p, "latin1"))) system.add(c); } catch { } } } return system; };
+return N.tls = { NOCERT, save, saved, Engine, Context, Trust, Halt, SUITES, GROUPS, GROUPIDS, SCHEMES, ACCEPTED, V12, V13, ciphers, sigalgs, readCrl, check, roots, bundled, systemPem, opensslPem, sources, good, unpack, sslText, REASONS, protocols, stop, TEXTS, own, join, setRoots: t => { system = t; } };

@@ -2056,6 +2056,10 @@ refused. `cxrun.cx` is the engine alone, with the same command line.
 | `bun/js/client.js` | `fetch`: kept connections, redirects, proxies, bodies as streams |
 | `bun/js/cookie.js` | `Bun.Cookie`, `Bun.CookieMap`, the request of a route |
 | `bun/js/plugin.js` | `Bun.plugin` |
+| `bun/js/tls.js`, `bun/js/secure.js` | TLS 1.3 and 1.2 for both sides, without input or output; the contexts and the checks of `node:tls`. `bun/js/socket.js` carries the records |
+| `bun/js/keys.js`, `bun/js/asym.js`, `bun/js/subtle.js`, `bun/js/cipher.js` | key files and certificates, signatures and key exchange, `crypto.subtle`, ciphers |
+| `bun/jspk.cx`, `bun/jspq.cx`, `bun/jscipher.cx` | the arithmetic under them: RSA and the curves, ML-KEM and ML-DSA, the block and stream ciphers |
+| `bun/js/cjs.js` | `module`, `require.cache`, `require.extensions`, `node:module` |
 | `bun/jssum.cx` | the hashes of `Bun.hash` |
 | `bun/js/extra.js` | `Bun.hash`, `navigator`, `escape`, `DisposableStack` and other small names |
 | `bun/jsup.cx`, `bun/jsin.cx` | files of Bun's own library (`src/js`), as text |
@@ -2066,16 +2070,21 @@ refused. `cxrun.cx` is the engine alone, with the same command line.
 The files of `bun/js` are built in as `bun/jstext.cx`, which `bun/js/pack.cx` writes.
 
 Bun writes much of its Node.js library in TypeScript. The engine runs those files as they are: `util`,
-`assert`, `events`, `stream`, `readline`, `timers`, `async_hooks`, `diagnostics_channel`, `perf_hooks`,
+`tls`, `https`, `assert`, `events`, `stream`, `readline`, `timers`, `async_hooks`, `diagnostics_channel`, `perf_hooks`,
 `tty`, `net`, `dns`, `crypto`, `zlib`, `vm`, `worker_threads`, `node:test` and the file streams are Bun's own text in `bun/jsup.cx` and `bun/jsin.cx`, which
 `bun/js/up.cx` writes, and `bun/js/bind.js` and `bun/js/crypto.js` have the functions that are native in
 Bun. `fs`, `path`, `os`, `url`, `child_process`, `process`, `Buffer`, the streams of the web, `Headers`,
 `Request`, `Response`, `FormData` and the `Bun` object are written here, each with the part that programs
-and Bun's tests use most. `crypto` has digests, HMAC, PBKDF2, scrypt, HKDF, random bytes and secret keys.
+and Bun's tests use most.
+
+TLS: `tls.connect`, `tls.createServer`, `https`, `fetch`, `Bun.serve`, `Bun.listen` and `Bun.connect` refuse a certificate they cannot trust unless the program says
+otherwise. The trusted roots are the 118 of Bun (`bun/jsroots.cx`), the file and the directory OpenSSL looks in, and with `--use-system-ca` those of the system,
+which on Windows are not read yet. TLS 1.0 and 1.1 are not there.
+What Bun offers although it is no longer safe (key files protected through MD5, old ciphers) is there too, marked `@deprecated` in the source and never a default.
 
 Sockets: a callback of the loop never runs a program. It leaves an event, and each turn hands out one, so `nextTick` and the promises
 are served after every event; after 64 of them the timers have their turn. Names are looked up by the resolver of the system, in the
-call that waits. TLS, questions to a name server (`dns.resolve*`), UDP, socket paths of more than 107 bytes, abstract
+call that waits. Questions to a name server (`dns.resolve*`), UDP, socket paths of more than 107 bytes, abstract
 sockets, named pipes of Windows, and the type of service are not there.
 
 A program may take 2 GB (`CXBUN_HEAP_MB` changes it), then it ends with "out of memory"; a test that never ends is stopped at its time limit, also inside an endless loop.
@@ -2085,10 +2094,10 @@ was taken since the last time exceeds what was alive then, and at least 32 MB. `
 Nth allocation and fills what it frees, which shows a root that was forgotten. `WeakMap`, `WeakRef` and
 `FinalizationRegistry` still hold what they know.
 
-Not there yet: ciphers, signatures and
-key pairs; Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `dgram`,
-`tls`, `https`, `http2` and `cluster` load, and say so when a connection is asked for, as `fetch` of `https:` does.
-`Bun.serve` has no TLS, no WebSocket and no HTML bundles yet;
+Not there yet: Argon2; HTTP/2;
+Brotli and Zstandard; `vm.Module`; `Worker` (`MessageChannel` works in one thread). `dgram`,
+`http2` and `cluster` load, and say so when a connection is asked for.
+`Bun.serve` has no WebSocket and no HTML bundles yet;
 `declare enum`, BigInt as a property key. CommonJS files, `Function()` and scripts run as loose code unless
 they say "use strict"; of that, `with` and the tie between `arguments` and the parameters are not there. The context of a script of `vm` has a global object of its own and shares `Array`, `Error` and the like with the program. `\p{...}` in a regular expression knows ASCII only and refuses the rest.
 

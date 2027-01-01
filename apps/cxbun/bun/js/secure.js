@@ -121,14 +121,15 @@ const named = (map, name) => { name = name.toLowerCase().replace(/\.$/, ""); let
 const asPem = c => K.pem("CERTIFICATE", c.raw);
 const extra = () => { const p = G.process.env.NODE_EXTRA_CA_CERTS; if (!p) return []; try { return T.good(N.builtin("fs").readFileSync(p, "latin1")); } catch { return []; } };
 let warned = false, base;
-const bundled = () => base ??= O.freeze(T.good(T.pemRoots()).map(c => asPem(c).trimEnd()));
+const bundled = () => base ??= O.freeze(T.bundled().map(r => K.pem("CERTIFICATE", r).trimEnd()));
+const listed = t => T.good(t).map(c => asPem(c).trimEnd());
 let given = null;
 const noDer = () => ossl("ERR_OSSL_PEM_ASN.1_ENCODING_ROUTINES", "PEM routines", "ASN.1_ENCODING_ROUTINES", "error:0900000c:PEM routines:OPENSSL_internal:ASN.1 encoding routines");
 const natives = {
-  getBundledRootCertificates: () => bundled(), getSystemCACertificates: () => [...bundled()], getExtraCACertificates: () => extra().map(asPem), getOpenSSLDefaultCertificates: () => [...bundled()],
+  getBundledRootCertificates: () => bundled(), getSystemCACertificates: () => listed(T.systemPem()), getExtraCACertificates: () => extra().map(asPem), getOpenSSLDefaultCertificates: () => listed(T.opensslPem()),
   loadExtraCACertificates() { const p = G.process.env.NODE_EXTRA_CA_CERTS; if (!p || warned) return; warned = true; try { N.builtin("fs").readFileSync(p); } catch (e) { G.process.emitWarning("Ignoring extra certs from `" + p + "`, load failed: error:10000002:SSL routines:OPENSSL_internal:system library"); } },
   parseCACertificates(list) { const r = []; for (const x of list) { const t = typeof x === "string" ? x : B.from(N.bytesOf(x)).toString("latin1"), p = K.pems(t).filter(y => /CERTIFICATE$/.test(y[0])); if (/-----BEGIN (?:X509 |TRUSTED )?CERTIFICATE-----/.test(t) && !p.length) throw noDer(); for (const y of p) { let s; try { s = asPem(K.cert(y[1])); } catch { throw noDer(); } if (!r.includes(s)) r.push(s); } } return r; },
   selectServerName: (map, name) => { if (!(map instanceof Map) || typeof name !== "string") return U; return named(new Map([...map].filter(x => typeof x[0] === "string").map(([k, v]) => [k.toLowerCase(), v])), name); },
 };
-const defaults = { getDefaultCA: () => given, setDefaultCA(l) { given = [...l]; N.caTurn = (N.caTurn ?? 0) + 1; N.defaultCA = new T.Trust(l.flatMap(T.good)); }, getDefaultCACertificateTypes: () => ["bundled", ...G.process.env.NODE_EXTRA_CA_CERTS ? ["extra"] : []] };
+const defaults = { getDefaultCA: () => given, setDefaultCA(l) { given = [...l]; N.caTurn = (N.caTurn ?? 0) + 1; N.defaultCA = new T.Trust(l.flatMap(T.good)); }, getDefaultCACertificateTypes: () => [...T.sources().bundled ? ["bundled"] : [], ...T.sources().system ? ["system"] : [], ...G.process.env.NODE_EXTRA_CA_CERTS ? ["extra"] : []] };
 return N.secure = { SecureContext, CTX, noStart, settings, strict, aimed, identity, named, natives, defaults, versionCode };

@@ -165,6 +165,7 @@ function inspect(v, opt, old) {
     if (!single && (nice)) { est = ind * 2; w("\n"); tab(); w("]"); est = ind * 2 + 1; } else say(" ]");
   };
   const error = e => {
+    if (N.unfound.has(e)) { w("error: " + N.unfound.get(e)); return; }
     w(frame(e) + errorHead(e));
     const text = typeof e.code === "string", ks = Object.keys(e).filter(k => k !== "stack" && k !== "message" && k !== "name" && !(text && k === "code"));
     if (text) ks.push("code");

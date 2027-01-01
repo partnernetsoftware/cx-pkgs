@@ -27,6 +27,11 @@ late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorE
 late(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController", "ReadableByteStreamController", "ReadableStreamBYOBRequest", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream"], () => N.load("streams")(N, G));
 late(["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming", "PerformanceServerTiming", "PerformanceTiming", "PerformanceObserver", "PerformanceObserverEntryList"], () => N.load("perf")(N, G));
 late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G));
+let cjs;
+N.unfound = new WeakMap();    // what is printed of an error of a name that is not found
+N.cjs = () => cjs ??= N.load("cjs")(N, G);
+for (const k of ["missing", "moduleFor", "requireFor", "metaResolve"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
+late(["ResolveMessage"], () => N.cjs());
 let client;
 N.client = () => client ??= N.load("client")(N, G);
 late(["fetch"], () => N.client());
@@ -48,6 +53,7 @@ const library = () => core ??= N.load("intr")(N, G);
 let numbers;
 N.consts = () => numbers ??= N.load("consts")(N, G);
 N.library = library;
+N.httpParser = () => { library(); return N.httpParser(); };
 N.up = name => { library(); return N.up(name); };
 N.codeError = (...a) => { library(); return N.codeError(...a); };
 let nodePrinter;
@@ -79,7 +85,7 @@ N.tick = () => {
   if (wait === 0 && N.moreTimers()) return 0;
   if (wait < 0 && !live && !L.pending()) return -1;
   if (wait >= 0) ms = Math.ceil(wait);
-  if (!watchers.size && !N.listens() && ms <= 0) return 0;
+  if (!watchers.size && !N.listens() && ms <= 0 && !L.pending()) return 0;
   // a child can end and leave its pipes open to another one, so it is asked from time to time
   for (const w of watchers) { const f = w.fds(); for (const fd of f) L.watch(fd); const most = f.length ? 50 : 3; if (ms < 0 || ms > most) ms = most; }
   L.step(L.pending() ? 0 : ms < 0 || ms > 1000 ? 1000 : ms);

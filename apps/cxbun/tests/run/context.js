@@ -1,7 +1,7 @@
 const { AsyncLocalStorage } = require("async_hooks");
 const s = new AsyncLocalStorage, t = new AsyncLocalStorage;
 const log = (...a) => console.log(...a, s.getStore(), t.getStore());
-s.run(1, () => { log("run"); setTimeout(() => log("timeout"), 2); setImmediate(() => log("immediate")); process.nextTick(() => log("tick")); queueMicrotask(() => log("micro")); Promise.resolve().then(() => log("then")); (async () => { await 1; log("await"); await null; t.run(2, () => log("inner")); log("await2"); })(); });
+s.run(1, () => { log("run"); setTimeout(() => log("timeout"), 1); setImmediate(() => log("immediate")); process.nextTick(() => log("tick")); queueMicrotask(() => log("micro")); Promise.resolve().then(() => log("then")); (async () => { await 1; log("await"); await null; t.run(2, () => log("inner")); log("await2"); })(); });
 log("out");
 const p = new Promise(r => setTimeout(r, 1));
 s.run(7, () => p.then(() => log("late")));

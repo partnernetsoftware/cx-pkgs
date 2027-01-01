@@ -7,7 +7,7 @@ T("rename", () => fs.renameSync("/nope", "/nope2"));
 T("fstat", () => fs.fstatSync(999));
 T("readdir", () => fs.readdirSync("/nope"));
 T("write", () => fs.writeFileSync("/nope/x", "a"));
-T("chdir", () => process.chdir("/nope"));
+T("chdir", () => { try { process.chdir("/nope"); } catch (e) { const c = process.cwd(); e.message = e.message.replaceAll(c, "HERE"); if (e.path === c) e.path = "HERE"; throw e; } });
 T("rm", () => fs.rmSync("/nope"));
 T("readFile", () => fs.readFileSync(5.5));
 T("url", () => new URL("zz"));

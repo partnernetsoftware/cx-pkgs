@@ -94,7 +94,7 @@ M.string_decoder = () => {
 };
 M.process = () => process;
 M.constants = () => ({ ...N.builtin("os").constants.errno, ...N.builtin("os").constants.signals, ...N.builtin("fs").constants });
-M.module = () => { function Module(id) { this.id = id; this.exports = {}; } Module.createRequire = f => N.requireFrom(f instanceof URL || String(f).startsWith("file:") ? N.builtin("url").fileURLToPath(f) : String(f)); Module.builtinModules = N.builtinNames(); Module.isBuiltin = n => typeof n === "string" && N.isBuiltin(n); Module.Module = Module; Module._extensions = { ".js": null, ".json": null, ".node": null }; Module._cache = {}; Module.findPackageJSON = () => undefined; Module.register = () => {}; return Module; };
+M.module = () => N.cjs().Module;
 // parts that are not written yet: the names are there, and using one says so
 const absent = (mod, ...names) => { const o = {}; for (const n of names) o[n] = { [n]: function () { throw new Error(mod + "." + n + " is not in cxbun yet"); } }[n]; return o; };
 M["bun:ffi"] = () => ({ ...absent("bun:ffi", "dlopen", "ptr", "toBuffer", "toArrayBuffer", "cc", "linkSymbols", "viewSource", "CString", "JSCallback", "CFunction"), suffix: process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so", FFIType: {}, read: {} });
