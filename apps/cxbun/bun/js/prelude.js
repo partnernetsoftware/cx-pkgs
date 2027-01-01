@@ -209,7 +209,6 @@ give(SP, {
     return o + s.slice(at);
   },
   split(sep, lim) { const s = str(this, "split"); if (sep != null && typeof sep === "object" && sep[Symbol.split]) return sep[Symbol.split](s, lim); return N.split.call(s, sep, lim); },
-  normalize() { return str(this, "normalize"); },
 });
 give(String, { raw(t, ...a) { let o = ""; const r = t.raw, n = r.length; for (let i = 0; i < n; i++) { o += r[i]; if (i < n - 1 && i < a.length) o += a[i]; } return o; } });
 give(RegExp, { escape(s) { return s.replace(/[\\^$.*+?()[\]{}|\/]/g, "\\$&"); } });

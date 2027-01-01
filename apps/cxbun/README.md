@@ -2048,7 +2048,9 @@ refused. `cxrun.cx` is the engine alone, with the same command line.
 | `bun/jsbig.cx` | BigInt |
 | `bun/jsbytes.cx` | `ArrayBuffer`, typed arrays, `Buffer` |
 | `bun/jsfmt.cx` | the ported parsers (YAML, TOML, JSON5, XML, Markdown, colors) as functions of `Bun` |
-| `bun/jsregex.cx` | regular expressions |
+| `bun/jsregex.cx` | regular expressions, all of ES2025 with the flags `d g i m s u v y`: a pattern becomes numbers for a small machine that goes back through a stack of its own, so a long text cannot end the program. 120,000 random patterns find the same as in Bun 1.5.0 and are refused in the same words |
+| `bun/ucd.cx`, `bun/ucdtab.cx` | the sets of `\p{}`, the change of case, and `String.prototype.normalize`, from tables that `tools/extract-unicode-tables.cx` makes of the Unicode Character Database. Every character gives what Bun 1.5.0 gives |
+| `bun/js/more.js` | `Bun.CSRF` and `Bun.FileSystemRouter` |
 | `bun/jshash.cx` | digests, HMAC, key derivation, random bytes, over `pkgs/crypto` |
 | `bun/jszip.cx` | deflate and inflate as streams, for `zlib` and `Bun.gzipSync` |
 | `bun/jsbrotli.cx` | Brotli (RFC 7932) as streams, both directions, written from the RFC; not there: the large window of more than 24 bits, and the words of the static dictionary in what the encoder writes |
