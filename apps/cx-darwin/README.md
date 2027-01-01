@@ -101,6 +101,11 @@ macOS; the program's handler runs nested and its sigreturn resumes the translati
 Without the binfmt_misc entry the runner still works, but tools that a check builds stay Linux
 builds (host tools could not start macOS ones), so those checks test less.
 
+## Known stdio limits
+
+Output a guest program prints through its own static libc is written when the program flushes, like on a pipe.
+If a program prints through its own libc and closes stdout or stderr through the imported fclose, output still held in the guest buffer can be lost.
+
 ## Next
 
 - Speed for osx/arm64 on x86_64: switch to the a64 block translator when it lands.

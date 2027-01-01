@@ -97,6 +97,106 @@ static int run_cap(char **argv, char *out, int cap) {
     return sy_run(argv, out, cap, &cut);
 }
 
+/* cx caps source identifiers before these Mach-O symbol lengths. Append a
+   replacement bind stream and point LC_DYLD_INFO at it. The loader reads it
+   by file offset, so no mapped segment needs to change. */
+static const char bind_prefix[] = "cx-darwin: unimplemented libSystem!";
+static void long_bind_name(char *name, char last) {
+    memset(name, 'x', 159);
+    name[159] = last;
+    name[160] = 0;
+}
+
+static int bind_variant(const char *src, const char *dst, int repeated) {
+    unsigned char *image = 0;
+    int64_t n = 0;
+    if (sy_read_file(src, &image, &n, 1 << 20) != 0) return -1;
+    int rc = -1;
+    if (n < 32 || *(unsigned int *)image != 0xfeedfacfU) goto done;
+    unsigned long end = 32UL + *(unsigned int *)(image + 20);
+    if (end > (unsigned long)n) goto done;
+    for (unsigned long p = 32; p + 8 <= end;) {
+        unsigned int cmd = *(unsigned int *)(image + p);
+        unsigned int size = *(unsigned int *)(image + p + 4);
+        if (size < 8 || size > end - p) break;
+        if (cmd == 0x80000022U && size == 48) {
+            unsigned int *bind = (unsigned int *)(image + p + 16);
+            unsigned long off = bind[0], len = bind[1];
+            if (off > (unsigned long)n || len > (unsigned long)n - off) break;
+            const unsigned char *ops = image + off;
+            const char first[] = "@_miss_000";
+            const char second[] = "@_miss_001";
+            unsigned long a = 0, b = 0;
+            for (unsigned long j = 0; j + sizeof first < len; j++) {
+                if (!memcmp(ops + j, first, sizeof first) && ops[j + sizeof first] == 0x90) a = j;
+                if (!memcmp(ops + j, second, sizeof second) && ops[j + sizeof second] == 0x90) b = j;
+            }
+            if (!a || b != a + sizeof first + 1 || a > 16) break;
+            unsigned char *out = malloc(n + len + 4096);
+            if (!out) break;
+            memcpy(out, image, n);
+            unsigned char *q = out + n;
+            if (repeated) {
+                /* Replay the first bind with its original address each time.
+                   An implementation consuming a thunk per bind runs out. */
+                for (int j = 0; j < 129; j++) {
+                    memcpy(q, ops, b);
+                    q += b;
+                }
+                memcpy(q, ops, len);
+                q += len;
+            } else {
+                memcpy(q, ops, a);
+                q += a;
+                for (int j = 0; j < 2; j++) {
+                    *q++ = 0x40;
+                    *q++ = '_';
+                    long_bind_name((char *)q, 'A' + j);
+                    q += 161;
+                    *q++ = 0x90;
+                }
+                unsigned long rest = b + sizeof second + 1;
+                memcpy(q, ops + rest, len - rest);
+                q += len - rest;
+            }
+            unsigned int *new_bind = (unsigned int *)(out + p + 16);
+            new_bind[0] = (unsigned int)n;
+            new_bind[1] = (unsigned int)(q - (out + n));
+            rc = sy_write_file(dst, out, q - out, 0600);
+            free(out);
+            break;
+        }
+        p += size;
+    }
+done:
+    free(image);
+    return rc;
+}
+
+static void case_bind_variants(char *runner, const char *dir, const char *app,
+                               const char *target, int built, char *out, int cap) {
+    for (int repeated = 0; repeated < 2; repeated++) {
+        char path[256];
+        cx_fmt(path, sizeof path, "%s/bind-%s-%s", dir,
+               !strcmp(target, "osx/arm64") ? "arm64" : "x86_64",
+               repeated ? "repeat" : "long");
+        int made = built ? built : bind_variant(app, path, repeated);
+        for (int j = 0; j < (repeated ? 1 : 2); j++) {
+            char symbol[161], want[240], name[100];
+            if (repeated) memcpy(symbol, "miss_000", sizeof "miss_000");
+            else long_bind_name(symbol, 'A' + j);
+            cx_fmt(want, sizeof want, "%s%s\n", bind_prefix, symbol);
+            cx_fmt(name, sizeof name, "e2e-bind-%s-%s",
+                   repeated ? "repeat" : j ? "long-B" : "long-A", target);
+            char *args[] = {runner, path, j ? "x" : 0, 0};
+            int rc = made ? made : run_cap(args, out, cap);
+            int pass = rc == 125 && !strcmp(out, want);
+            ok(pass, name);
+            if (!pass && !made) printf("INFO\t%s rc=%d out=[%s]\n", name, rc, out);
+        }
+    }
+}
+
 static void case_e2e(const char *cx) {
     static char out[8192];
     const char *dir = "/tmp/check-xnu.d";
@@ -108,6 +208,8 @@ static void case_e2e(const char *cx) {
         char *a[] = {"sh", "-c", "rm -rf /tmp/check-xnu.d && mkdir -p /tmp/check-xnu.d && "
                      "cp pkgs/vm/fixtures/xnu-fixture.c.txt /tmp/check-xnu.d/fixture.c", 0};
         ok(run_cap(a, out, sizeof out) == 0, "e2e-scratch");
+        char *missing[] = {"cp", "pkgs/vm/fixtures/xnu-missing.c.txt", "/tmp/check-xnu.d/missing.c", 0};
+        ok(run_cap(missing, out, sizeof out) == 0, "e2e-copy-missing");
     }
     {
         char *a[] = {(char *)cx, "build", "-b", (char *)osx_target(), src, "-o", fx, 0};
@@ -122,13 +224,199 @@ static void case_e2e(const char *cx) {
         int rc = run_cap(a, out, sizeof out);
         if (rc != 0) { printf("INFO\tno syscall user dispatch here (rc=%d): e2e stops\n", rc); return; }
     }
+    /* Build enough imports to cross both the software CPU's first page and the
+       original name table, then check the exact names at both boundaries. */
+    {
+        char file[256], app[256], cmd[1024];
+        cx_fmt(file, sizeof file, "%s/many-missing.c", dir);
+        cx_fmt(cmd, sizeof cmd, "sh pkgs/vm/fixtures/xnu-many-missing.sh.txt > '%s'", file);
+        char *gen[] = {"sh", "-c", cmd, 0};
+        int generated = run_cap(gen, out, sizeof out);
+        const char *targets[] = {"osx/x86_64", "osx/arm64"};
+        for (int i = 0; i < 2; i++) {
+#if defined(__aarch64__)
+            if (i == 0) continue;
+#endif
+            cx_fmt(app, sizeof app, "%s/many-missing-%d", dir, i);
+            char *build[] = {(char *)cx, "build", "-b", (char *)targets[i], file, "-o", app, 0};
+            int built = generated ? generated : run_cap(build, out, sizeof out);
+            for (int j = 0; j < 2; j++) {
+                int id = j ? 139 : 119;
+                char *args[144] = {runner, app};
+                for (int a = 0; a < id; a++) args[2 + a] = "x";
+                char want[128], name[80];
+                cx_fmt(want, sizeof want, "cx-darwin: unimplemented libSystem!miss_%03d\n", id);
+                cx_fmt(name, sizeof name, "e2e-many-missing-%d-%s", id, targets[i]);
+                int rc = built ? built : run_cap(args, out, sizeof out);
+                ok(rc == 125 && strstr(out, want), name);
+                if (rc != 125 || !strstr(out, want)) printf("INFO\t%s rc=%d out=[%s]\n", name, rc, out);
+            }
+            case_bind_variants(runner, dir, app, targets[i], built, out, sizeof out);
+        }
+    }
     {
         char cmd[512];
-        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_FIXTURE=yes %s %s alpha 'b c'", dir, runner, fx);
+        cx_fmt(cmd, sizeof cmd, "cd %s && unset XNU_SELF && XNU_FIXTURE=yes %s %s alpha 'b c'", dir, runner, fx);
         char *a[] = {"sh", "-c", cmd, 0};
         int rc = run_cap(a, out, sizeof out);
         ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture");
+        ok(rc == 42 && strstr(out, "xnu-perror: No such file or directory"), "e2e-perror");
         if (rc != 42) printf("INFO\tfixture rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd, "cd %s && unset XNU_SELF && XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fx, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-exec-sh");
+        if (rc != 42) printf("INFO\texec-sh rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=/proc/self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fx, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-exec-sh-proc-self");
+        if (rc != 42) printf("INFO\texec-sh-proc-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=/proc/0/exe %s %s --print-self", dir, runner, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-unreadable-proc-self");
+        if (rc != 3) printf("INFO\tunreadable-proc-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && cp %s cx-darwin.del && exec 3<cx-darwin.del && rm -f cx-darwin.del && "
+               "unset XNU_SELF && /proc/self/fd/3 %s --print-self", dir, runner, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "deleted") && strstr(out, "leaving XNU_SELF unset") &&
+           strstr(out, "XNU_SELF=<unset>"), "e2e-fixture-deleted-runner");
+        if (rc != 3) printf("INFO\tdeleted-runner rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=//proc/thread-self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fx, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-exec-sh-thread-self");
+        if (rc != 42) printf("INFO\texec-sh-thread-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=//proc/self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fx, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-exec-sh-noncanon-proc");
+        if (rc != 42) printf("INFO\texec-sh-noncanon-proc rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=/./proc/self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fx, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-exec-sh-dot-proc");
+        if (rc != 42) printf("INFO\texec-sh-dot-proc rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=//proc/./self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fx, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-exec-sh-proc-dot-self");
+        if (rc != 42) printf("INFO\texec-sh-proc-dot-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && rm -f hop1 hop2 hop3 && ln -s /proc/self/exe hop3 && ln -s hop3 hop2 && "
+               "ln -s %s/hop2 hop1 && XNU_SELF=%s/hop1 XNU_FIXTURE=yes %s %s --exec-sh %s",
+               dir, dir, dir, runner, fx, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-exec-sh-symlink-chain");
+        if (rc != 42) printf("INFO\texec-sh-symlink-chain rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && rm -f bad1 bad2 && ln -s /proc/0/exe bad2 && ln -s bad2 bad1 && "
+               "XNU_SELF=%s/bad1 %s %s --print-self", dir, dir, runner, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-unreadable-symlink-chain");
+        if (rc != 3) printf("INFO\tunreadable-symlink-chain rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && rm -f loop1 loop2 && ln -s loop2 loop1 && ln -s loop1 loop2 && "
+               "XNU_SELF=%s/loop1 %s %s --print-self", dir, dir, runner, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-symlink-loop");
+        if (rc != 3) printf("INFO\tsymlink-loop rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && s=aaaaaaaaaa; s=$s$s$s$s$s$s$s$s$s$s; s=$s$s$s$s$s$s$s$s$s$s; "
+               "XNU_SELF=/$s$s$s$s$s %s %s --print-self", dir, runner, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-oversized-self");
+        if (rc != 3) printf("INFO\toversized-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[2048];
+        cx_fmt(cmd, sizeof cmd,
+               "D=%s; R=%s; F=%s; d=$(cd \"$D\" && pwd -P)/l4095; rm -rf \"$d\"; "
+               "a=dddddddddd; s=$a$a$a$a$a$a$a$a$a$a; s=$s$s; "
+               "p=\"$d\"; while [ $((4095 - ${#p} - 1)) -gt 201 ]; do p=\"$p/$s\"; done; "
+               "mkdir -p \"$p\"; rem=$((4095 - ${#p} - 1)); f=; "
+               "while [ ${#f} -lt $rem ]; do f=\"${f}x\"; done; p=\"$p/$f\"; "
+               "cp \"$R\" \"$p\" && chmod +x \"$p\" && [ ${#p} -eq 4095 ] && "
+               "o1=$(cd \"$D\" && unset XNU_SELF && \"$p\" \"$F\" --print-self) && [ \"$o1\" = \"XNU_SELF=$p\" ] && "
+               "o2=$(cd \"$D\" && XNU_SELF=\"$p\" \"$p\" \"$F\" --print-self) && [ \"$o2\" = \"XNU_SELF=$p\" ] && "
+               "cd \"$D\" && unset XNU_SELF && XNU_FIXTURE=yes \"$p\" \"$F\" --exec-sh \"$F\"; "
+               "rc=$?; rm -rf \"$d\"; exit $rc",
+               dir, runner, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-self-4095");
+        if (rc != 42) printf("INFO\tself-4095 rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && a=aaaaaaaaaa; b=$a$a$a$a$a$a$a$a$a$a; c=/$b$b; "
+               "p=$c$c$c$c$c$c$c$c$c$c; p=$p$p/; "
+               "while [ ${#p} -lt 4096 ]; do p=\"${p}a\"; done; "
+               "[ ${#p} -eq 4096 ] && XNU_SELF=\"$p\" %s %s --print-self", dir, runner, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-self-4096");
+        if (rc != 3) printf("INFO\tself-4096 rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char cmd[1024];
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && cp %s cx-darwin.del && exec 3<cx-darwin.del && rm -f cx-darwin.del && "
+               "XNU_SELF=//proc/self/exe /proc/self/fd/3 %s --print-self", dir, runner, fx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "deleted") && strstr(out, "leaving XNU_SELF unset") &&
+           strstr(out, "XNU_SELF=<unset>"), "e2e-fixture-deleted-runner-noncanon");
+        if (rc != 3) printf("INFO\tdeleted-runner-noncanon rc=%d out=[%s]\n", rc, out);
     }
     {
         char *a[] = {runner, "/etc/hostname", 0};
@@ -150,6 +438,23 @@ static void case_e2e(const char *cx) {
             if (rc != 0) printf("INFO\t%s rc=%d out=[%s]\n", name, rc, out);
         }
     }
+    {
+        char mfile[256], mfx[256], cmd[512];
+        cx_fmt(mfile, sizeof mfile, "%s/missing.c", dir);
+        cx_fmt(mfx, sizeof mfx, "%s/missing.osx", dir);
+        char *b[] = {(char *)cx, "build", "-b", (char *)osx_target(), mfile, "-o", mfx, 0};
+        ok(run_cap(b, out, sizeof out) == 0, "e2e-build-missing-osx");
+        cx_fmt(cmd, sizeof cmd, "%s %s", runner, mfx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 125 && strstr(out, "xnu-missing-before") &&
+           strstr(out, "cx-darwin: unimplemented libSystem!cx_missing_probe"), "e2e-missing-names-function");
+        if (rc != 125) printf("INFO\tmissing rc=%d out=[%s]\n", rc, out);
+        cx_fmt(cmd, sizeof cmd, "%s %s other", runner, mfx);
+        char *other[] = {"/bin/sh", "-c", cmd, 0};
+        ok(run_cap(other, out, sizeof out) == 125 &&
+           strstr(out, "cx-darwin: unimplemented libSystem!cx_missing_other"), "e2e-missing-other");
+    }
     /* libSystem sigaction and raise on osx/arm64 under the software CPU */
     {
         char app[256], ts[256];
@@ -162,6 +467,40 @@ static void case_e2e(const char *cx) {
         ok(rc == 0, "e2e-arm64-check-sigaction");
         if (rc != 0) printf("INFO\te2e-arm64-check-sigaction rc=%d out=[%s]\n", rc, out);
     }
+    {
+        char ifile[256], ifx[256], cmd[1024];
+        cx_fmt(ifile, sizeof ifile, "%s/imports.c", dir);
+        cx_fmt(ifx, sizeof ifx, "%s/imports.osx", dir);
+        cx_fmt(cmd, sizeof cmd, "cp pkgs/vm/fixtures/xnu-imports.c.txt %s/imports.c", dir);
+        char *cp[] = {"sh", "-c", cmd, 0};
+        ok(run_cap(cp, out, sizeof out) == 0, "e2e-copy-imports");
+        char *b[] = {(char *)cx, "build", "-b", (char *)osx_target(), ifile, "-o", ifx, 0};
+        ok(run_cap(b, out, sizeof out) == 0, "e2e-build-imports-osx");
+        cx_fmt(cmd, sizeof cmd, "cd %s && %s %s", dir, runner, ifx);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 0 && strstr(out, "XNU_IMPORTS ok"), "e2e-libsystem-imports");
+        ok(rc == 0 && strstr(out, "XNU_FMT stdout 7") &&
+           strstr(out, "XNU_FMT stderr (null)"), "e2e-libsystem-formatted-output");
+        ok(rc == 0 && strstr(out, "XNU_FPUTS stdout") &&
+           strstr(out, "XNU_FPUTS stderr"), "e2e-libsystem-fputs");
+        ok(rc == 0 && strstr(out, "XNU_SYSTEM status=30\n"), "e2e-libsystem-system-status");
+        ok(rc == 0 && strstr(out, "XNU_SYSTEM parent=1792\n"), "e2e-libsystem-system-parent");
+        ok(rc == 0 && strstr(out, "XNU_FORMAT_EDGES ok"), "e2e-libsystem-format-edges");
+        ok(rc == 0 && strstr(out, "XNU_SLEEP ok"), "e2e-libsystem-sleep");
+        ok(rc == 0 && strstr(out, "XNU_FORMAT_WIDE_CHAR ok\n"), "e2e-libsystem-format-wide-char");
+        ok(rc == 0 && strstr(out, "XNU_SYSTEM child=2\n"), "e2e-libsystem-system-child");
+        ok(rc == 0 && strstr(out, "XNU_SYSTEM blocked=0\n"), "e2e-libsystem-system-blocked");
+        ok(rc == 0 && strstr(out, "XNU_SYSTEM child-mask=0\n"), "e2e-libsystem-system-child-mask");
+        ok(rc == 0 && strstr(out, "XNU_SYSTEM restored=1\n"), "e2e-libsystem-system-restored");
+        ok(rc == 0 && strstr(out, "XNU_SLEEP_INTERRUPT ok\n"), "e2e-libsystem-sleep-interrupt");
+        ok(rc == 0 && strstr(out, "XNU_ICACHE ok\n"), "e2e-libsystem-icache-code");
+        ok(rc == 0 && strstr(out, "XNU_PERROR ok\n"), "e2e-libsystem-perror-pipe");
+        if (rc != 0) printf("INFO\timports rc=%d out=[%s]\n", rc, out);
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_ENTROPY=normal %s %s", dir, runner, ifx);
+        ok(run_cap(a, out, sizeof out) == 0 &&
+           strstr(out, "XNU_ENTROPY ok"), "e2e-libsystem-mkstemp-entropy");
+    }
 #if !defined(__aarch64__)
     /* x86_64 hosts: the same fixture built for osx/arm64 runs on the vm.a64 software CPU */
     {
@@ -169,11 +508,198 @@ static void case_e2e(const char *cx) {
         cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
         char *b[] = {(char *)cx, "build", "-b", "osx/arm64", src, "-o", fa, 0};
         ok(run_cap(b, out, sizeof out) == 0, "e2e-build-fixture-osx-arm64");
-        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_FIXTURE=yes %s %s alpha 'b c'", dir, runner, fa);
+        cx_fmt(cmd, sizeof cmd, "cd %s && unset XNU_SELF && XNU_FIXTURE=yes %s %s alpha 'b c'", dir, runner, fa);
         char *a[] = {"sh", "-c", cmd, 0};
         int rc = run_cap(a, out, sizeof out);
         ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-soft-cpu");
         if (rc != 42) printf("INFO\tarm64 fixture rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd, "cd %s && unset XNU_SELF && XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fa, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-exec-sh");
+        if (rc != 42) printf("INFO\tarm64 exec-sh rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=/proc/self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fa, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-exec-sh-proc-self");
+        if (rc != 42) printf("INFO\tarm64 exec-sh-proc-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=/proc/0/exe %s %s --print-self", dir, runner, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-arm64-unreadable-proc-self");
+        if (rc != 3) printf("INFO\tarm64 unreadable-proc-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && cp %s cx-darwin.del && exec 3<cx-darwin.del && rm -f cx-darwin.del && "
+               "unset XNU_SELF && /proc/self/fd/3 %s --print-self", dir, runner, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "deleted") && strstr(out, "leaving XNU_SELF unset") &&
+           strstr(out, "XNU_SELF=<unset>"), "e2e-fixture-arm64-deleted-runner");
+        if (rc != 3) printf("INFO\tarm64 deleted-runner rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=//proc/thread-self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fa, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-exec-sh-thread-self");
+        if (rc != 42) printf("INFO\tarm64 exec-sh-thread-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=//proc/self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fa, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-exec-sh-noncanon-proc");
+        if (rc != 42) printf("INFO\tarm64 exec-sh-noncanon-proc rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=/./proc/self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fa, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-exec-sh-dot-proc");
+        if (rc != 42) printf("INFO\tarm64 exec-sh-dot-proc rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_SELF=//proc/./self/exe XNU_FIXTURE=yes %s %s --exec-sh %s", dir, runner, fa, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-exec-sh-proc-dot-self");
+        if (rc != 42) printf("INFO\tarm64 exec-sh-proc-dot-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && rm -f hop1 hop2 hop3 && ln -s /proc/self/exe hop3 && ln -s hop3 hop2 && "
+               "ln -s %s/hop2 hop1 && XNU_SELF=%s/hop1 XNU_FIXTURE=yes %s %s --exec-sh %s",
+               dir, dir, dir, runner, fa, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-exec-sh-symlink-chain");
+        if (rc != 42) printf("INFO\tarm64 exec-sh-symlink-chain rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && rm -f bad1 bad2 && ln -s /proc/0/exe bad2 && ln -s bad2 bad1 && "
+               "XNU_SELF=%s/bad1 %s %s --print-self", dir, dir, runner, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-arm64-unreadable-symlink-chain");
+        if (rc != 3) printf("INFO\tarm64 unreadable-symlink-chain rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && rm -f loop1 loop2 && ln -s loop2 loop1 && ln -s loop1 loop2 && "
+               "XNU_SELF=%s/loop1 %s %s --print-self", dir, dir, runner, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-arm64-symlink-loop");
+        if (rc != 3) printf("INFO\tarm64 symlink-loop rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && s=aaaaaaaaaa; s=$s$s$s$s$s$s$s$s$s$s; s=$s$s$s$s$s$s$s$s$s$s; "
+               "XNU_SELF=/$s$s$s$s$s %s %s --print-self", dir, runner, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-arm64-oversized-self");
+        if (rc != 3) printf("INFO\tarm64 oversized-self rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[2048];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "D=%s; R=%s; F=%s; d=$(cd \"$D\" && pwd -P)/l4095; rm -rf \"$d\"; "
+               "a=dddddddddd; s=$a$a$a$a$a$a$a$a$a$a; s=$s$s; "
+               "p=\"$d\"; while [ $((4095 - ${#p} - 1)) -gt 201 ]; do p=\"$p/$s\"; done; "
+               "mkdir -p \"$p\"; rem=$((4095 - ${#p} - 1)); f=; "
+               "while [ ${#f} -lt $rem ]; do f=\"${f}x\"; done; p=\"$p/$f\"; "
+               "cp \"$R\" \"$p\" && chmod +x \"$p\" && [ ${#p} -eq 4095 ] && "
+               "o1=$(cd \"$D\" && unset XNU_SELF && \"$p\" \"$F\" --print-self) && [ \"$o1\" = \"XNU_SELF=$p\" ] && "
+               "o2=$(cd \"$D\" && XNU_SELF=\"$p\" \"$p\" \"$F\" --print-self) && [ \"$o2\" = \"XNU_SELF=$p\" ] && "
+               "cd \"$D\" && unset XNU_SELF && XNU_FIXTURE=yes \"$p\" \"$F\" --exec-sh \"$F\"; "
+               "rc=$?; rm -rf \"$d\"; exit $rc",
+               dir, runner, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 42 && strstr(out, "XNU_FIXTURE ok=") && strstr(out, " bad=0"), "e2e-fixture-arm64-self-4095");
+        if (rc != 42) printf("INFO\tarm64 self-4095 rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && a=aaaaaaaaaa; b=$a$a$a$a$a$a$a$a$a$a; c=/$b$b; "
+               "p=$c$c$c$c$c$c$c$c$c$c; p=$p$p/; "
+               "while [ ${#p} -lt 4096 ]; do p=\"${p}a\"; done; "
+               "[ ${#p} -eq 4096 ] && XNU_SELF=\"$p\" %s %s --print-self", dir, runner, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "leaving XNU_SELF unset") && strstr(out, "XNU_SELF=<unset>"),
+           "e2e-fixture-arm64-self-4096");
+        if (rc != 3) printf("INFO\tarm64 self-4096 rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char fa[256], cmd[1024];
+        cx_fmt(fa, sizeof fa, "%s/fixture.arm64", dir);
+        cx_fmt(cmd, sizeof cmd,
+               "cd %s && cp %s cx-darwin.del && exec 3<cx-darwin.del && rm -f cx-darwin.del && "
+               "XNU_SELF=//proc/self/exe /proc/self/fd/3 %s --print-self", dir, runner, fa);
+        char *a[] = {"sh", "-c", cmd, 0};
+        int rc = run_cap(a, out, sizeof out);
+        ok(rc == 3 && strstr(out, "deleted") && strstr(out, "leaving XNU_SELF unset") &&
+           strstr(out, "XNU_SELF=<unset>"), "e2e-fixture-arm64-deleted-runner-noncanon");
+        if (rc != 3) printf("INFO\tarm64 deleted-runner-noncanon rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char mfile[256], mfx[256], cmd[512];
+        cx_fmt(mfile, sizeof mfile, "%s/missing.c", dir);
+        cx_fmt(mfx, sizeof mfx, "%s/missing.arm64", dir);
+        char *bm[] = {(char *)cx, "build", "-b", "osx/arm64", mfile, "-o", mfx, 0};
+        ok(run_cap(bm, out, sizeof out) == 0, "e2e-build-missing-arm64");
+        cx_fmt(cmd, sizeof cmd, "%s %s", runner, mfx);
+        char *am[] = {"sh", "-c", cmd, 0};
+        int rm = run_cap(am, out, sizeof out);
+        ok(rm == 125 && strstr(out, "xnu-missing-before") &&
+           strstr(out, "cx-darwin: unimplemented libSystem!cx_missing_probe"), "e2e-missing-names-function-arm64");
+        if (rm != 125) printf("INFO\tarm64 missing rc=%d out=[%s]\n", rm, out);
+        cx_fmt(cmd, sizeof cmd, "%s %s other", runner, mfx);
+        char *other[] = {"/bin/sh", "-c", cmd, 0};
+        ok(run_cap(other, out, sizeof out) == 125 &&
+           strstr(out, "cx-darwin: unimplemented libSystem!cx_missing_other"), "e2e-missing-other-arm64");
     }
     /* a large program on the same path: SQLite, with its libSystem imports and calls through
        function values (the fixture above is too small to reach either) */
@@ -188,6 +714,37 @@ static void case_e2e(const char *cx) {
         int rc = run_cap(a, out, sizeof out);
         ok(rc == 0 && strstr(out, "SQLITE_AMALG PASS pass=27 fail=0"), "e2e-sqlite-arm64-soft-cpu");
         if (rc != 0) printf("INFO\tarm64 sqlite rc=%d out=[%s]\n", rc, out);
+    }
+    {
+        char ifile[256], ifx[256], cmd[512];
+        cx_fmt(ifile, sizeof ifile, "%s/imports.c", dir);
+        cx_fmt(ifx, sizeof ifx, "%s/imports.arm64", dir);
+        char *bi[] = {(char *)cx, "build", "-b", "osx/arm64", ifile, "-o", ifx, 0};
+        ok(run_cap(bi, out, sizeof out) == 0, "e2e-build-imports-arm64");
+        cx_fmt(cmd, sizeof cmd, "cd %s && %s %s", dir, runner, ifx);
+        char *ai[] = {"sh", "-c", cmd, 0};
+        int ri = run_cap(ai, out, sizeof out);
+        ok(ri == 0 && strstr(out, "XNU_IMPORTS ok"), "e2e-libsystem-imports-arm64");
+        ok(ri == 0 && strstr(out, "XNU_FMT stdout 7") &&
+           strstr(out, "XNU_FMT stderr (null)"), "e2e-libsystem-formatted-output-arm64");
+        ok(ri == 0 && strstr(out, "XNU_FPUTS stdout") &&
+           strstr(out, "XNU_FPUTS stderr"), "e2e-libsystem-fputs-arm64");
+        ok(ri == 0 && strstr(out, "XNU_SYSTEM status=30\n"), "e2e-libsystem-system-status-arm64");
+        ok(ri == 0 && strstr(out, "XNU_SYSTEM parent=1792\n"), "e2e-libsystem-system-parent-arm64");
+        ok(ri == 0 && strstr(out, "XNU_FORMAT_EDGES ok"), "e2e-libsystem-format-edges-arm64");
+        ok(ri == 0 && strstr(out, "XNU_SLEEP ok"), "e2e-libsystem-sleep-arm64");
+        ok(ri == 0 && strstr(out, "XNU_FORMAT_WIDE_CHAR ok\n"), "e2e-libsystem-format-wide-char-arm64");
+        ok(ri == 0 && strstr(out, "XNU_SYSTEM child=2\n"), "e2e-libsystem-system-child-arm64");
+        ok(ri == 0 && strstr(out, "XNU_SYSTEM blocked=0\n"), "e2e-libsystem-system-blocked-arm64");
+        ok(ri == 0 && strstr(out, "XNU_SYSTEM child-mask=0\n"), "e2e-libsystem-system-child-mask-arm64");
+        ok(ri == 0 && strstr(out, "XNU_SYSTEM restored=1\n"), "e2e-libsystem-system-restored-arm64");
+        ok(ri == 0 && strstr(out, "XNU_SLEEP_INTERRUPT ok\n"), "e2e-libsystem-sleep-interrupt-arm64");
+        ok(ri == 0 && strstr(out, "XNU_ICACHE ok\n"), "e2e-libsystem-icache-code-arm64");
+        ok(ri == 0 && strstr(out, "XNU_PERROR ok\n"), "e2e-libsystem-perror-pipe-arm64");
+        if (ri != 0) printf("INFO\tarm64 imports rc=%d out=[%s]\n", ri, out);
+        cx_fmt(cmd, sizeof cmd, "cd %s && XNU_ENTROPY=normal %s %s", dir, runner, ifx);
+        ok(run_cap(ai, out, sizeof out) == 0 &&
+           strstr(out, "XNU_ENTROPY ok"), "e2e-libsystem-mkstemp-entropy-arm64");
     }
 #endif
 }
