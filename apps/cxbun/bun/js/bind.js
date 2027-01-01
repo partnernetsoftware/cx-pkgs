@@ -237,6 +237,6 @@ N.maxHTTPHeader = () => maxHeader;
 N.httpParser = () => parser ??= N.load("http")(N, G);
 file("node_crypto_binding.cpp", { createNodeCryptoBinding: () => { N.cryptoPart(); return N.cryptoBinding; } });
 Object.defineProperty(out, "node_crypto_binding.bind.ts:crypto", { get: () => { N.cryptoPart(); return N.cryptoRest; }, enumerable: true });
-for (const k of ["NativeZlib", "crc32"]) Object.defineProperty(out, "node_zlib_binding.bind.ts:" + k, { get: () => N.zipPart()[k], enumerable: true });
+for (const k of ["NativeZlib", "NativeBrotli", "NativeZstd", "crc32"]) Object.defineProperty(out, "node_zlib_binding.bind.ts:" + k, { get: () => N.zipPart()[k], enumerable: true });
 file("Crypto.bind.ts", { timingSafeEqual: (a, b) => { N.cryptoPart(); return N.timingSafeEqual(a, b); } });
 return out;

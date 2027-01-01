@@ -135,6 +135,159 @@ class NativeZlib {
   }
 }
 
+// ---- the handles of Brotli and Zstandard over bun/jsbrotli.cx and bun/jszstd.cx: the rules of NativeBrotli.rs and
+// NativeZstd.rs. K is the codec: its modes, its kinds of flush, and what init, a write and reset do with the state.
+const BR = N.brotli, ZS = N.zstd;
+const BROTLI = { "-1": "FORMAT_EXUBERANT_NIBBLE", "-2": "FORMAT_RESERVED", "-3": "FORMAT_EXUBERANT_META_NIBBLE", "-4": "FORMAT_SIMPLE_HUFFMAN_ALPHABET", "-5": "FORMAT_SIMPLE_HUFFMAN_SAME",
+  "-6": "FORMAT_CL_SPACE", "-7": "FORMAT_HUFFMAN_SPACE", "-8": "FORMAT_CONTEXT_MAP_REPEAT", "-9": "FORMAT_BLOCK_LENGTH_1", "-10": "FORMAT_BLOCK_LENGTH_2", "-11": "FORMAT_TRANSFORM",
+  "-12": "FORMAT_DICTIONARY", "-13": "FORMAT_WINDOW_BITS", "-14": "FORMAT_PADDING_1", "-15": "FORMAT_PADDING_2", "-16": "FORMAT_DISTANCE", "-17": "FORMAT_BLOCK_SWITCH",
+  "-18": "COMPOUND_DICTIONARY", "-19": "DICTIONARY_NOT_SET", "-22": "ALLOC_TREE_GROUPS", "-25": "ALLOC_CONTEXT_MAP", "-26": "ALLOC_RING_BUFFER_1", "-27": "ALLOC_RING_BUFFER_2", "-31": "UNREACHABLE" };
+const ZSTD = { 1: ["GENERIC", "Error (generic)"], 10: ["prefix_unknown", "Unknown frame descriptor"], 14: ["frameParameter_unsupported", "Unsupported frame parameter"],
+  16: ["frameParameter_windowTooLarge", "Frame requires too much memory for decoding"], 20: ["corruption_detected", "Data corruption detected"],
+  22: ["checksum_wrong", "Restored data doesn't match checksum"], 24: ["literals_headerWrong", "Header of Literals' block doesn't respect format specification"],
+  30: ["dictionary_corrupted", "Dictionary is corrupted"], 32: ["dictionary_wrong", "Dictionary mismatch"], 40: ["parameter_unsupported", "Unsupported parameter"],
+  42: ["parameter_outOfBound", "Parameter is out of bound"], 60: ["stage_wrong", "Operation not authorized at current processing stage"],
+  64: ["memory_allocation", "Allocation error : not enough memory"], 70: ["dstSize_tooSmall", "Destination buffer is too small"], 72: ["srcSize_wrong", "Src size is incorrect"],
+  80: ["noForwardProgress_destFull", "Operation made no progress over multiple calls, due to output buffer being full"],
+  82: ["noForwardProgress_inputEmpty", "Operation made no progress over multiple calls, due to input being empty"] };
+const zfail = rc => rc === 1000 ? fail(-5, "unexpected end of file") : { msg: (ZSTD[rc] ?? ZSTD[1])[1], err: rc, code: "ZSTD_error_" + (ZSTD[rc] ?? ZSTD[1])[0] };
+const u32 = (v, name) => { if (!(v instanceof Uint32Array)) throw E("ERR_INVALID_ARG_TYPE", name, "Uint32Array", v); };
+const fn = (v, name) => { if (typeof v !== "function") throw E("ERR_INVALID_ARG_TYPE", name, "function", v); };
+const dictOf = d => { if (d !== U && !view(d)) throw E("ERR_INVALID_ARG_TYPE", "dictionary", "Buffer, TypedArray, or DataView", d); return d === U || !d.byteLength ? U : bytes(d); };
+const brotli = {
+  lo: 8, hi: 9, flush: 3,
+  make: mode => ({ enc: mode === 9, h: null, ok: false, need: false, bad: 0 }),
+  init(st, [params, result, cb, dict], env) {
+    env.idle();
+    u32(result, "writeResult");
+    if (result.length < 2) throw coded(TE, "ERR_INVALID_ARG_VALUE", "writeResult must be a Uint32Array with at least 2 elements");
+    fn(cb, "writeCallback");
+    u32(params, "params");
+    dict = dictOf(dict);
+    env.set(result, cb);
+    st.h = BR.open(st.enc);
+    st.need = false;
+    if (dict && !BR.dict(st.h, dict)) { st.h = null; env.error({ msg: st.enc ? "Failed to prepare brotli dictionary" : "Failed to attach brotli dictionary", err: -1, code: "ERR_ZLIB_DICTIONARY_LOAD_FAILED" }); return false; }
+    for (let i = 0; i < params.length; i++) if (params[i] !== 4294967295 && !BR.param(st.h, i, params[i])) { env.close(); return false; }
+    return true;
+  },
+  work(st, flush, input, at, n, out, to, cap) {
+    room[0] = cap; room[1] = n;
+    if (st.enc) return st.h && BR.step(st.h, flush, input, at, n, out, to, cap, room) === 1 ? U : { msg: "Compression failed", err: -1, code: "ERR_BROTLI_COMPRESSION_FAILED" };
+    if (st.h) { const rc = BR.step(st.h, flush, input, at, n, out, to, cap, room); st.need = rc === 2; if (rc < 0) st.bad = rc; }
+    if (st.bad) return { msg: "Decompression failed", err: st.bad, code: "ERR__ERROR_" + (BROTLI[st.bad] ?? "UNREACHABLE") };
+    if (flush === 2 && st.need) return fail(-5, "unexpected end of file");
+  },
+  reset(st) { st.h = BR.open(st.enc); st.need = false; },    // as in Node: the dictionary and the parameters are gone
+};
+const zstd = {
+  lo: 10, hi: 11, flush: 2,
+  make: mode => ({ enc: mode === 10, h: null }),
+  init(st, [params, pledged, result, cb, dict], env) {
+    env.idle();
+    u32(result, "writeState");
+    if (result.length < 2) throw coded(TE, "ERR_INVALID_ARG_VALUE", "writeState must be a Uint32Array with at least 2 elements");
+    fn(cb, "processCallback");
+    env.set(result, cb);
+    if (pledged !== U) {
+      if (typeof pledged !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "pledgedSrcSize must be a number");
+      if (!Number.isInteger(pledged) || Math.abs(pledged) > Number.MAX_SAFE_INTEGER) throw coded(RangeError, "ERR_OUT_OF_RANGE", "pledgedSrcSize must be a safe integer");
+      if (pledged < 0) throw coded(RangeError, "ERR_OUT_OF_RANGE", "pledgedSrcSize must be non-negative");
+    }
+    dict = dictOf(dict);
+    const bad = m => { st.h = null; env.close(); throw coded(Error, "ERR_ZLIB_INITIALIZATION_FAILED", m); };
+    st.h = ZS.open(st.enc);
+    if (dict && ZS.dict(st.h, dict)) bad("Failed to load zstd dictionary");
+    if (st.enc && ZS.pledge(st.h, pledged ?? -1)) bad("Could not set pledged src size");
+    u32(params, "initParamsArray");
+    for (let i = 0; i < params.length; i++) if (params[i] !== 4294967295 && ZS.param(st.h, i, params[i])) bad("Setting parameter failed");
+  },
+  work(st, flush, input, at, n, out, to, cap) {
+    room[0] = cap; room[1] = n;
+    const rc = st.h ? ZS.step(st.h, flush, input, at, n, out, to, cap, room) : 0;
+    if (rc) return zfail(rc);
+  },
+  reset(st) {
+    if (st.h && ZS.reset(st.h)) return { msg: "Cannot reset a zstd stream with an incomplete frame; end the frame or discard the output produced so far", err: 60, code: "ERR_ZLIB_INCOMPLETE_FRAME" };
+  },
+};
+const coder = (name, K) => ({ [name]: class {
+  #st; #busy = false; #pending = false; #closed = false; #result; #cb; #ctx; #onerror;
+  constructor(mode) { mode = int(mode, "mode"); if (mode < K.lo || mode > K.hi) throw E("ERR_OUT_OF_RANGE", "mode", `>= ${K.lo} and <= ${K.hi}`, mode); this.#st = K.make(mode); }
+  get onerror() { return this.#onerror; }
+  set onerror(f) { if (typeof f === "function") this.#onerror = f; }
+  #idle() {
+    if (this.#busy) throw coded(Error, "ERR_INVALID_STATE", "Invalid state: Write already in progress");
+    if (this.#closed) throw coded(Error, "ERR_INVALID_STATE", "Invalid state: zlib binding closed");
+    if (this.#pending) throw coded(Error, "ERR_INVALID_STATE", "Invalid state: Pending close");
+  }
+  init(...a) {
+    return K.init(this.#st, a, { idle: () => this.#idle(), set: (result, cb) => { this.#result = result; this.#cb = cb; this.#ctx = N.context(); }, error: e => this.#error(e), close: () => this.close() });
+  }
+  params() {}
+  #check(flush, input, at, n, out, to, cap, now) {
+    if (flush === U) throw coded(TE, "ERR_INVALID_ARG_VALUE", "flush value is required");
+    flush >>>= 0;
+    if (flush > K.flush) throw coded(TE, "ERR_INVALID_ARG_VALUE", "Invalid flush value");
+    if (input === null) at = n = 0;
+    else {
+      if (!view(input)) throw coded(TE, "ERR_INVALID_ARG_TYPE", 'The "in" argument must be a TypedArray or DataView');
+      if (!now && (input.buffer ?? input).resizable) throw coded(TE, "ERR_INVALID_ARG_VALUE", 'The "in" argument must not be backed by a resizable ArrayBuffer');
+      at = Math.max(0, Math.trunc(at) || 0); n = Math.max(0, Math.trunc(n) || 0);
+      if (input.byteLength < at + n) throw coded(RangeError, "ERR_OUT_OF_RANGE", `in_off + in_len (${at + n}) exceeds input buffer length (${input.byteLength})`);
+    }
+    if (!view(out)) throw coded(TE, "ERR_INVALID_ARG_TYPE", 'The "out" argument must be a TypedArray or DataView');
+    to = Math.max(0, Math.trunc(to) || 0); cap = Math.max(0, Math.trunc(cap) || 0);
+    if (cap > 4294967295) throw coded(RangeError, "ERR_OUT_OF_RANGE", "out_len must be <= 4294967295");
+    if (out.byteLength < to + cap) throw coded(RangeError, "ERR_OUT_OF_RANGE", `out_off + out_len (${to + cap}) exceeds output buffer length (${out.byteLength})`);
+    if (!now && (out.buffer ?? out).resizable) throw coded(TE, "ERR_INVALID_ARG_VALUE", 'The "out" argument must not be backed by a resizable ArrayBuffer or a WebAssembly.Memory');
+    if (now && input !== null && n && cap && (input.buffer ?? input) === (out.buffer ?? out)) {
+      const a = (input.byteOffset ?? 0) + at, b = (out.byteOffset ?? 0) + to;
+      if (a < b + cap && b < a + n) throw coded(TE, "ERR_INVALID_ARG_VALUE", 'The "in" and "out" ranges must not overlap');
+    }
+    this.#idle();
+    return [flush, input === null ? new Uint8Array(0) : bytes(input), at, n, bytes(out), to, cap];
+  }
+  #store() { const r = this.#result; if (r && r.length >= 2) { r[0] = room[0]; r[1] = Math.min(room[1], 4294967295); } }
+  #error(e) { const f = this.#onerror; if (f) f.call(this, e.msg, e.err, e.code); if (this.#pending) this.close(); }
+  write(flush, input, at, n, out, to, cap) {
+    const a = this.#check(flush, input, at, n, out, to, cap, false);
+    this.#busy = true;
+    later(() => {
+      let bad;
+      if (!this.#pending) bad = K.work(this.#st, ...a);
+      this.#busy = false;
+      if (this.#pending) { this.close(); return; }
+      if (bad) { this.#error(bad); return; }
+      this.#store();
+      const old = N.context();
+      N.context(this.#ctx);
+      try { this.#cb.call(this); } finally { N.context(old); }
+    });
+  }
+  writeSync(flush, input, at, n, out, to, cap) {
+    const a = this.#check(flush, input, at, n, out, to, cap, true), bad = K.work(this.#st, ...a);
+    if (bad) { this.#error(bad); return; }
+    this.#store();
+    return room[1] > 4294967295 ? room[1] - 4294967295 : U;
+  }
+  writeAll(input, max, cb) { if (typeof cb !== "function") throw E("ERR_INVALID_ARG_TYPE", "callback", "function", cb); this.#idle(); return false; }
+  writeAllSync() { this.#idle(); return U; }
+  reset() {
+    if (this.#closed) return;
+    if (this.#busy) throw new Error("Cannot reset zlib stream while a write is in progress");
+    const bad = K.reset(this.#st);
+    if (bad) this.#error(bad);
+  }
+  close() {
+    if (this.#busy) { this.#pending = true; return; }
+    this.#pending = false;
+    this.#closed = true;
+    this.#st.h = null;
+  }
+} })[name];
+const NativeBrotli = coder("NativeBrotli", brotli), NativeZstd = coder("NativeZstd", zstd);
+
 // ---- Bun.gzipSync, gunzipSync, deflateSync, inflateSync
 const source = v => { if (typeof v === "string") return N.bytesOf(G.Buffer.from(v)); if (!view(v)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "data must be a string, ArrayBuffer or ArrayBufferView"); return bytes(v); };
 const libs = o => { const l = o?.library; if (l !== U && l !== "zlib" && l !== "libdeflate") throw coded(TE, "ERR_INVALID_ARG_TYPE", "Expected library to be one of 'zlib' or 'libdeflate'"); return l; };
@@ -202,4 +355,4 @@ const pair = (name, k) => {
   for (const p of ["readable", "writable"]) N.define(C.prototype, p, { ...Object.getOwnPropertyDescriptor(C.prototype, p), enumerable: true });
   return C;
 };
-return { NativeZlib, crc32, bun, CompressionStream: pair("CompressionStream", 0), DecompressionStream: pair("DecompressionStream", 1) };
+return { NativeZlib, NativeBrotli, NativeZstd, crc32, bun, CompressionStream: pair("CompressionStream", 0), DecompressionStream: pair("DecompressionStream", 1) };
