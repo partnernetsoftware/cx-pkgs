@@ -2,7 +2,8 @@
 const cls = N.cls;
 const isA = Symbol.for("cxbun.asymmetric");
 const own = (o, strict) => N.ownKeys(o).filter(k => Object.prototype.propertyIsEnumerable.call(o, k) && (strict || o[k] !== undefined));
-let loose = false;
+const isNode = v => v !== null && typeof v === "object" && typeof v.nodeType === "number" && typeof v.nodeName === "string" && typeof v.isEqualNode === "function";
+let loose = false, nodes = true;    // nodes: the matchers ask isEqualNode(), Bun.deepEquals and node:assert compare properties
 function equals(a, b, strict, seen = []) {
   if (b !== null && typeof b === "object" && b[isA]) return b[isA](a);
   if (a !== null && typeof a === "object" && a[isA]) return a[isA](b);
@@ -11,6 +12,7 @@ function equals(a, b, strict, seen = []) {
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
   for (let t; (t = N.proxied(a, 0)) !== undefined && cls(t) !== 0;) a = t;
   for (let t; (t = N.proxied(b, 0)) !== undefined && cls(t) !== 0;) b = t;
+  if (nodes) { const n = isNode(a); if (n !== isNode(b)) return false; if (n) return (!strict || a.constructor === b.constructor) && !!a.isEqualNode(b); }
   const c = cls(a);
   if (c !== cls(b) && !(c === 0 || cls(b) === 0 ? false : false)) return false;
   for (const [x, y] of seen) if (x === a && y === b) return true;
@@ -39,6 +41,6 @@ const matches = (a, b, seen = []) => {
   for (const k of own(b, true)) if (!(k in a) || !matches(a[k], b[k], seen)) return false;
   return true;
 };
-N.equals = (a, b, strict, weak) => { const was = loose; loose = !!weak; try { return equals(a, b, strict); } finally { loose = was; } };
+N.equals = (a, b, strict, weak) => { const was = loose, had = nodes; loose = !!weak; nodes = false; try { return equals(a, b, strict); } finally { loose = was; nodes = had; } };
 N.matchObject = matches;
 return { cls, isA, own, equals, matches };

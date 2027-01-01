@@ -68,6 +68,7 @@ function inspect(v, opt, old) {
     if (v === null) { say("null"); return; }
     const c = N.cls(v);
     if (v === G) { say("[Global Object]"); return; }
+    if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
     const f = v[custom];
     if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max - depth, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
     if (c === 2) {
@@ -159,5 +160,35 @@ function inspect(v, opt, old) {
   go(v, true);
   return out;
 }
+// A node of a document in the message of a matcher is one line of markup: its own properties reach the whole document.
+const domKind = v => {
+  if (v === null || typeof v !== "object" || typeof v.nodeType !== "number") return 0;
+  const n = v.constructor?.name, t = v.nodeType;
+  return typeof n !== "string" ? 0 : t === 1 && (/^((HTML|SVG)\w*)?Element$/.test(n) || (typeof v.tagName === "string" && v.tagName.includes("-"))) ? 1 : t === 3 && n === "Text" ? 3 : t === 8 && n === "Comment" ? 8 : t === 11 && n === "DocumentFragment" ? 11 : 0;
+};
+const angle = s => String(s).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const domOne = (v, deep, wide, room) => {
+  const k = domKind(v);
+  if (k === 3) return angle(v.data);
+  if (k === 8) return "<!--" + angle(v.data) + "-->";
+  if (!k) return typeof v === "string" ? angle(v) : String(v);
+  const tag = k === 11 ? "DocumentFragment" : String(v.tagName).toLowerCase();
+  if (deep < 0) return "<" + tag + " \u2026 />";
+  let s = "<" + tag, inner = "", i = 0;
+  if (k === 1) for (const a of Array.from(v.attributes ?? []).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) s += " " + a.name + "=" + (typeof a.value === "string" ? '"' + a.value.replace(/["\\]/g, "\\$&") + '"' : "{" + String(a.value) + "}");
+  for (const c of Array.from(v.childNodes ?? v.children ?? [])) {
+    if (i++ >= wide) { inner += "\u2026"; break; }
+    inner += domOne(c, deep - 1, wide, room);
+    if (inner.length > room) break;
+  }
+  return inner ? s + ">" + inner + "</" + tag + ">" : s + " />";
+};
+const domText = (v, level) => {
+  if (!domKind(v)) return undefined;
+  let t;
+  for (let deep = 10 - level; ; deep >>= 1) { t = domOne(v, deep, Infinity, 10000); if (t.length <= 10000 || deep < 1) break; }
+  for (let wide = 32; t.length > 10000 && wide; wide >>= 1) t = domOne(v, 0, wide, 10000);
+  return t;
+};
 N.define(inspect, "custom", { value: custom });
 return inspect;
