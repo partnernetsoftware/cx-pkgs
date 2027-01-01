@@ -221,5 +221,5 @@ N.cryptoBinding = binding; N.isKeyObject = isKeyObject; N.isCryptoKey = isCrypto
 N.cryptoRest = { pbkdf2, pbkdf2Sync, randomInt, randomUUID, randomUUIDv7: o => (uuidOptions(o), uuid7()), randomBytes, randomFillSync, randomFill, secureHeapUsed: () => ({ total: 0, used: 0, utilization: 0, min: 0 }), getFips: () => 0, setFips() {}, setEngine() {}, scrypt, scryptSync, argon2: missing("argon2"), argon2Sync: missing("argon2Sync") };
 N.timingSafeEqual = timingSafeEqual;
 const noNew = (C, m) => new Proxy(C, { apply() { throw coded(TE, "ERR_ILLEGAL_CONSTRUCTOR", m); } }), web = { CryptoKey: noNew(CryptoKey, "Illegal constructor"), SubtleCrypto: noNew(SubtleCrypto, "Illegal constructor"), Crypto: noNew(Crypto, "Crypto constructor cannot be invoked without 'new'") };
-for (const n in web) N.define(web[n].prototype, "constructor", { value: web[n], writable: true, configurable: true });
+for (const n of Object.keys(web)) N.define(web[n].prototype, "constructor", { value: web[n], writable: true, configurable: true });
 return { crypto: new Crypto(ME), ...web, bun: { ...bunClasses, randomUUIDv7: uuid7 } };

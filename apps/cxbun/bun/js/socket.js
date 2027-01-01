@@ -23,7 +23,7 @@ const secure = () => N.secure ?? N.load("secure")(N, G);
 function handlers(s) {
   if (s === undefined || s === null || typeof s !== "object") throw bad("SocketOptions.socket is required");
   const h = { type: s.binaryType ?? "buffer", live: 0, [CTX]: N.context() };
-  for (const k in calls) { const f = s[k]; if (f === undefined || f === null) continue; if (typeof f !== "function") throw bad("Expected \"" + calls[k] + "\" callback to be a function"); h[k] = f; }
+  for (const k of Object.keys(calls)) { const f = s[k]; if (f === undefined || f === null) continue; if (typeof f !== "function") throw bad("Expected \"" + calls[k] + "\" callback to be a function"); h[k] = f; }
   if (!h.data && !h.drain) throw bad("Expected at least \"data\" or \"drain\" callback");
   h.writeComplete = s.writeComplete;
   return h;
@@ -280,14 +280,14 @@ function attach(o, t, server, more) {
   } else {
     if (h.session) hooks.session = b => say("session", b);
     hooks.resume = () => s.sess && T.saved(s.sess);
-    if (!s.defer && t.reject) hooks.identity = c => misnamed(s, c);
+    if (!s.defer && (t.reject || t.who)) hooks.identity = c => misnamed(s, c);
   }
   if (s.usesPsk) hooks.psk = asks(o, s);
   s.e = new T.Engine(hooks);
 }
 const parts = () => ({ T: (secure(), N.tls) });
 const misnamed = (s, c) => {
-  if (s.t.who) { if (!s.t.reject) return null; if (s.asked) return s.answer; s.asked = true; return s.answer = s.t.who(c); }
+  if (s.t.who) { if (s.asked) return s.answer; s.asked = true; const e = s.t.who(c); return s.answer = s.t.reject ? e : null; }
   const e = secure().identity(c, s.hint ?? ""); return e && { code: e.code, reason: e.message };
 };
 const start = o => { const s = o[S]; if (s.state !== OPEN) return; s.e.start(); deliver(o); };
@@ -351,7 +351,7 @@ function secured(o, ok, error) {
   const s = o[S], h = s.h, e = s.e;
   s.told = true;
   let wrong = null;
-  if (ok && !s.server && !s.defer && e.peer) wrong = error?.code === "ERR_TLS_CERT_ALTNAME_INVALID" ? error : misnamed(s, e.peer[0]);
+  if (ok && !s.server && !s.defer && e.peer) wrong = error?.code === "ERR_TLS_CERT_ALTNAME_INVALID" ? error : error && s.t.who ? null : misnamed(s, e.peer[0]);
   const why = error ?? wrong, yes = ok && !wrong, bad = s.t.reject && !!why && (!s.server || s.t.request);
   s.authorized = yes && !error;
   s.verdict = error === LOST || error?.rc ? s.server ? parts().T.NOCERT : null : why;

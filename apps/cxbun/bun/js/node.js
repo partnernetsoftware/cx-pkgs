@@ -5,11 +5,11 @@ const received = N.received = v => v == null ? String(v) : typeof v === "functio
 const argType = (name, want, v) => coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + name + "\" " + (name.includes(".") ? "property" : "argument") + " must be " + want + ". Received " + received(v));
 const ERR = { EPERM: "operation not permitted", ENOENT: "no such file or directory", ESRCH: "no such process", EINTR: "interrupted system call", EIO: "i/o error", ENXIO: "no such device or address", E2BIG: "argument list too long", ENOEXEC: "exec format error", EBADF: "bad file descriptor", EAGAIN: "resource temporarily unavailable", ENOMEM: "not enough memory", EACCES: "permission denied", EFAULT: "bad address in system call argument", EBUSY: "resource busy or locked", EEXIST: "file already exists", EXDEV: "cross-device link not permitted", ENODEV: "no such device", ENOTDIR: "not a directory", EISDIR: "illegal operation on a directory", EINVAL: "invalid argument", ENFILE: "file table overflow", EMFILE: "too many open files", ENOTTY: "inappropriate ioctl for device", EFBIG: "file too large", ENOSPC: "no space left on device", ESPIPE: "invalid seek", EROFS: "read-only file system", EMLINK: "too many links", EPIPE: "broken pipe", ENAMETOOLONG: "name too long", ENOSYS: "function not implemented", ENOTEMPTY: "directory not empty", ELOOP: "too many symbolic links encountered", ECONNREFUSED: "connection refused", ECONNRESET: "connection reset by peer", EADDRINUSE: "address already in use", ETIMEDOUT: "connection timed out", ENOTSUP: "operation not supported on socket" };
 let byNo;
-const errName = n => { if (!byNo) { byNo = new Map(); for (const k in ERR) byNo.set(Y.errno(k), k); } return byNo.get(Math.abs(n)) ?? "UNKNOWN"; };
+const errName = n => { if (!byNo) { byNo = new Map(); for (const k of Object.keys(ERR)) byNo.set(Y.errno(k), k); } return byNo.get(Math.abs(n)) ?? "UNKNOWN"; };
 N.sysError = (rc, call, p, to) => { const c = errName(rc), e = new Error(c + ": " + (ERR[c] ?? "unknown error") + ", " + call + (p !== undefined ? " '" + p + "'" : "") + (to !== undefined ? " -> '" + to + "'" : "")); e.code = c; if (p !== undefined) e.path = p; if (to !== undefined) e.dest = to; e.syscall = call; e.errno = rc; return e; };
 const SIG = {};
 for (const s of ["HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "SYS"]) { const n = Y.signo("SIG" + s); if (n > 0) SIG["SIG" + s] = n; }
-N.sigName = n => { for (const k in SIG) if (SIG[k] === n) return k; return null; };
+N.sigName = n => { for (const k of Object.keys(SIG)) if (SIG[k] === n) return k; return null; };
 N.sigNo = s => { if (s === undefined || s === null) return SIG.SIGTERM; if (typeof s === "number") return s; const n = SIG[s] ?? SIG["SIG" + s]; if (n === undefined) throw coded(TE, "ERR_UNKNOWN_SIGNAL", "Unknown signal: " + s); return n; };
 N.sigNo.known = s => SIG[s] !== undefined;
 const M = {};
@@ -44,7 +44,7 @@ M.os = () => {
   const [plat, arch, host, cpus] = Y.host(), win = plat === "win32", fs = () => N.builtin("fs"), proc = (f, d) => { try { return fs().readFileSync(f, "utf8"); } catch { return d; } };
   const mem = k => { const m = new RegExp("^" + k + ":\\s+(\\d+)", "m").exec(proc("/proc/meminfo", "")); return m ? +m[1] * 1024 : 0; };
   const env = process.env, signals = { ...SIG }, errno = {};
-  for (const k in ERR) errno[k] = Y.errno(k);
+  for (const k of Object.keys(ERR)) errno[k] = Y.errno(k);
   return {
     EOL: win ? "\r\n" : "\n", devNull: win ? "\\\\.\\nul" : "/dev/null", constants: { signals, errno, priority: { PRIORITY_LOW: 19, PRIORITY_BELOW_NORMAL: 10, PRIORITY_NORMAL: 0, PRIORITY_ABOVE_NORMAL: -7, PRIORITY_HIGH: -14, PRIORITY_HIGHEST: -20 }, UV_UDP_REUSEADDR: 4, dlopen: {} },
     platform: () => plat, arch: () => arch, machine: () => arch === "x64" ? "x86_64" : plat === "darwin" ? "arm64" : "aarch64", type: () => win ? "Windows_NT" : plat === "darwin" ? "Darwin" : "Linux", hostname: () => host, endianness: () => "LE",

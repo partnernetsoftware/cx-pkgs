@@ -133,7 +133,7 @@ N.paths = (from, name) => {
   if (!c) return out;
   const root = c.base ?? c.dir;
   let best = null, star = "";
-  if (c.paths) for (const k in c.paths) { const i = k.indexOf("*"); if (i < 0) { if (k === name) { best = k; star = ""; break; } } else if (name.length >= k.length - 1 && name.startsWith(k.slice(0, i)) && name.endsWith(k.slice(i + 1)) && (best === null || i > best.indexOf("*"))) { best = k; star = name.slice(i, name.length - (k.length - i - 1)); } }
+  if (c.paths) for (const k of Object.keys(c.paths)) { const i = k.indexOf("*"); if (i < 0) { if (k === name) { best = k; star = ""; break; } } else if (name.length >= k.length - 1 && name.startsWith(k.slice(0, i)) && name.endsWith(k.slice(i + 1)) && (best === null || i > best.indexOf("*"))) { best = k; star = name.slice(i, name.length - (k.length - i - 1)); } }
   if (best !== null) for (const t of c.paths[best]) out.push(N.sys.path(0, 4, root, t.replace("*", () => star)));
   if (c.base) out.push(N.sys.path(0, 4, c.base, name));
   return out;

@@ -29,12 +29,12 @@ const ushort = v => { v = Math.trunc(+v); return Number.isFinite(v) ? ((v % 6553
 const withFields = (name, l, more) => {
   const C = { [name]: class extends Event { constructor(type, options_ = undefined) { if (!arguments.length) throw N.coded(TE, "ERR_MISSING_ARGS", "Not enough arguments"); super(type, options_); const t = this.t_, o = t.o; for (const [k, d, f] of l) { const v = o[k]; t["f_" + k] = v === undefined ? typeof d === "object" && d ? Object.freeze([]) : d : f(v); } } } }[name];
   for (const [k] of l) N.define(C.prototype, k, { ...Object.getOwnPropertyDescriptor({ get [k]() { return this.t_["f_" + k]; } }, k), configurable: true });
-  for (const k in more) N.define(C.prototype, k, { value: more[k], writable: true, configurable: true });
+  for (const k of Object.keys(more ?? {})) N.define(C.prototype, k, { value: more[k], writable: true, configurable: true });
   N.define(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   return C;
 };
 const ports = v => { const l = [...v]; l.forEach((x, i) => { if (!(x instanceof G.MessagePort)) throw new TE("MessageEvent constructor: Expected eventInitDict.ports[" + i + "] (" + (typeof x === "string" ? JSON.stringify(x) : '"' + String(x) + '"') + ") to be an instance of MessagePort."); }); return Object.freeze(l); };
-const again = (e, type, b, c, o) => { if (e.t_.now) return; e.initEvent(type, b, c); for (const k in o) e.t_["f_" + k] = o[k]; };
+const again = (e, type, b, c, o) => { if (e.t_.now) return; e.initEvent(type, b, c); for (const k of Object.keys(o ?? {})) e.t_["f_" + k] = o[k]; };
 const CustomEvent = withFields("CustomEvent", [["detail", null, any]], { initCustomEvent(type, bubbles = false, cancelable = false, detail = null) { again(this, type, bubbles, cancelable, { detail }); } });
 const MessageEvent = withFields("MessageEvent", [["origin", "", text], ["lastEventId", "", text], ["source", null, any], ["data", null, any], ["ports", [], ports]], { initMessageEvent(type, bubbles = false, cancelable = false, data = null, origin = "", lastEventId = "", source = null, l = []) { again(this, type, bubbles, cancelable, { data, origin: String(origin), lastEventId: String(lastEventId), source, ports: ports(l) }); } });
 const ErrorEvent = withFields("ErrorEvent", [["message", "", text], ["filename", "", text], ["lineno", 0, ulong], ["colno", 0, ulong], ["error", null, any]]);

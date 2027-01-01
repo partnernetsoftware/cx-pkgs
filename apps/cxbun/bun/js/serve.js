@@ -320,14 +320,16 @@ class Conn {
     this.srv.pending--;
     this.list.shift();
     if (!x.keep || this.srv.stopping) { this.shut(); return; }
+    if (this.wrong && !this.list.length) { this.refuse(); return; }
     this.sock.timeout(this.srv.idle);
     if (this.early) { const e = this.early; this.early = null; if (!this.list.length) queueMicrotask(() => this.read(e)); }
     if (this.list.length) { const y = this.list[0]; queueMicrotask(() => { if (!this.gone) this.start(y); }); } else this.srv.calm();
   }
   only(line) { if (this.gone) return; for (const x of this.list) { x.state = 2; x.taken = true; } this.send("HTTP/1.1 " + line + "\r\nDate: " + now() + "\r\nConnection: close\r\n\r\n"); this.shut(); }
-  refuse() { this.send("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"); this.shut(); }
+  // what was asked in full before the fault is answered first
+  refuse() { if (this.list.length && this.list.every(x => x.ended)) { this.wrong = true; return; } this.send("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"); this.shut(); }
   read(d) {
-    if (this.closing || this.gone) return;
+    if (this.closing || this.gone || this.wrong) return;
     if (this.list.at(-1)?.ups) { this.early = this.early ? Buffer.concat([this.early, d]) : Buffer.from(d); return; }    // behind the head of a request that may become a WebSocket
     const e = this.parser.execute(d);
     if (this.gone) { const p = this.sock.data; if (p !== this && e < d.length) p.behind(Buffer.from(d.subarray(e))); return; }

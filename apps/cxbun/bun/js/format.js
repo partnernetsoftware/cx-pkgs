@@ -306,7 +306,7 @@ const markdown = {
   html(s, o) {
     let f = 7;
     if (o) {
-      for (const k in MD) if (o[k] !== undefined) f = o[k] ? f | MD[k] : f & ~MD[k];
+      for (const k of Object.keys(MD)) if (o[k] !== undefined) f = o[k] ? f | MD[k] : f & ~MD[k];
       const a = o.autolinks, h = o.headings;
       if (a === true) f |= 56; else if (a) f |= (a.url ? 8 : 0) | (a.www ? 16 : 0) | (a.email ? 32 : 0);
       if (h === true) f |= 192; else if (h) f |= (h.ids ? 64 : 0) | (h.autolink ? 192 : 0);

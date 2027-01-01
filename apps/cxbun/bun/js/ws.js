@@ -419,7 +419,11 @@ const upgrade = (hub, x, o) => {
   const w = hub.ws, d = (w.pack || w.unpack !== null) && !old ? settle(H.get("sec-websocket-extensions") ?? "", w.pack ? w.pack[0] : 0, w.unpack) : null;
   if (d) s += "Sec-WebSocket-Extensions: " + d[0] + "\r\n";
   s += "Date: " + N.httpDate() + "\r\n";
-  const sock = x.c.sock, early = x.c.leave(x), p = new Peer(hub, sock, x, d?.[1]);
+  const head = Buffer.from(s + "\r\n", "latin1"), sock = x.c.sock;
+  // an answer too long to wait is written before the connection changes hands
+  let sent = 0;
+  if (head.length > 131072) { sent = sock.write(head); if (sent < 0 || x.c.gone) return false; }
+  const early = x.c.leave(x), p = new Peer(hub, sock, x, d?.[1]);
   new ServerWebSocket(KEYED, p, data);
   sock.data = p;
   if (hub.idle) sock.unref();
@@ -429,7 +433,7 @@ const upgrade = (hub, x, o) => {
   sock.resume();
   sock.timeout(w.rest);
   p.cork(() => {
-    p.put(Buffer.from(s + "\r\n", "latin1"));
+    if (sent < head.length) p.put(head.subarray(sent));
     const f = w.open;
     if (!f) return;
     try { f.call(U, p.me); } catch (e) {
@@ -655,9 +659,10 @@ class State {
   async dial(r, t) {
     const w = this, { Line, unreachable, Refused, proxyText } = C(), X = r.tls || r.proxy?.tls || t.safe || r.p?.protocol === "https:" ? N.secure ?? N.load("secure")(N, G) : null, p = r.p;
     const H1 = { protocols: new Uint8Array(Buffer.from("\x08http/1.1")) }, K = () => N.keys;
-    const who = (base, host, f) => O.assign(X.aimed(base, host, f && (c => { const e = f(base.name ?? host, K().legacy(c)); if (!e) return null; this.own = true; return { own: e, code: e.code ?? "", reason: String(e.message ?? e) }; })), H1);
+    const who = (base, host, f) => O.assign(X.aimed(base, host, f && (c => { const e = f(base.name ?? host, K().legacy(c)); if (!e) return null; this.own = base.reject; return { own: e, code: e.code ?? "", reason: String(e.message ?? e) }; })), H1);
     const at = t.sock ? { unix: t.sock } : p ? { hostname: hostOf(p.hostname), port: +(p.port || (p.protocol === "https:" ? 443 : 80)) } : { hostname: hostOf(t.host), port: t.port };
     const tls = t.safe ? who(r.tls ?? X.settings({}, false), hostOf(t.host), r.check) : U, first = p ? p.protocol === "https:" ? who(r.proxy.tls ?? O.assign(O.create(O.getPrototypeOf(r.tls ?? {})), r.tls ?? X.settings({}, false), { name: U }), at.hostname, r.proxy.check) : U : tls;
+    this.straight = !p;
     let l = this.line = new Line("");
     if (!this.o.ws) { const n = process.env.BUN_CONFIG_WS_HANDSHAKE_TIMEOUT; this.timer = setTimeout(() => this.broken("timeout"), (n ? +n || 0 : 120) * 1000 || 2147483647); this.timer.unref(); }
     const refused = e => {
@@ -744,7 +749,7 @@ class State {
     clearTimeout(this.timer);
     if (d) this.extensions = naming(d);
     const l = this.line, t = this.talk = new Talk(this, over(l), this.o, d);
-    l.job = { read: x => this.early ? this.early = Buffer.concat([this.early, x]) : t.read(x), cut: () => { this.feed(); t.finish(); }, drained: () => t.drained() };
+    l.job = { read: x => this.early ? this.early = Buffer.concat([this.early, x]) : t.read(x), cut: () => { this.feed(); this.spoilt = this.straight && l.fail?.code === "EPROTO"; t.finish(); }, drained: () => t.drained() };
     if (this.paused) l.pause();
     if (rest.length) this.early = Buffer.from(rest);
     this.at = 1;
@@ -807,7 +812,7 @@ class State {
   say(e) { if (this.o.ws) this.call("error", e, !!this.proxied); else this.tell(new G.ErrorEvent("error", { message: e.message, error: e })); }
   erred(k, detail) { if (this.at === 3) return; this.at = 2; this.say(this.errorOf(k, "", detail)); }
   failed(k, code, detail, left) { this.end(1006, "", false, left, this.errorOf(k, code, detail)); }
-  finished(code, why, clean, left) { this.end(code, why, clean, left, null); }
+  finished(code, why, clean, left) { this.end(code, why, clean, left, this.spoilt ? this.errorOf("tls", "", "") : null); }
   end(code, why, clean, left, e) {
     this.talk = null;
     if (this.at === 3) return;
