@@ -829,8 +829,8 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 
 `apps/cx-win32/fixtures/native-pass.txt` lists the checks that pass on the win/x86_64 job of the CI run
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
-(the tree at `C:\w`, four at a time, 60 s each, 180 s for the two named in `wc_limit_ms`), and prints `CHECK path rc=N` per check, then
-`WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
+(the tree at `C:\w`, four at a time, 60 s by default, with per-check limits in `wc_limit_ms`), and prints
+`CHECK path rc=N` per check, then `WIN32_CHECK total=T pass=P known=K not_for_lane=N`, the log tails of the ones that did not pass and the
 unimplemented calls they hit. With cx 0.5.149 the 203 checks take under a minute and a half, builds
 included (202 pass on a host with an IPv6 loopback; the marked one refuses to run outside a GitHub
 Windows runner). The list is the first run's 188 plus the 15 that the native cell of a later pull request
@@ -845,7 +845,8 @@ A line of the list may carry a mark after a tab:
 - `known: REASON`: passes on Windows, known not to pass here yet. The run fails when such a
   check starts to pass, until the mark is removed, so the list cannot go stale.
 - `host: REASON`: the result depends on the Linux host (for example IPv6 loopback). Reported,
-  not judged.
+  not judged. For `check-time-win-offset`, exit 13 with its refusal diagnostic is reported
+  as `not for this lane` with this reason. Other outcomes are judged like an unmarked check.
 
 Any other check that does not pass fails the run. `pkgs/vm/check-win32.cx` is the small
 self-test of the layer (fixture built for win/x86_64, both drive layouts, the unimplemented rule).
