@@ -279,8 +279,9 @@ What it rests on: `hdr_safe` and `hdr_result` (the result is at most `n`, or the
 and the contract of `mm_same` (corpus/mm0.pf, an axiom, the one the theorem depends on): it reads `n` bytes of each
 range, so `n` must be at most both readable lengths; its answer is any number.
 
-New in the translator for this: string literals as arguments (`S`, the length is the number of bytes, the bytes
-are not modelled; an escape is refused), pure calls (shape `~...`: the call is the term itself and its conditions
+New in the translator for this: string literals passed by length only (`L`, the length is the number of bytes;
+an escape is refused; a literal as data, shape `S`, is refused because its bytes are not modelled), pure calls
+(shape `~...`: the call is the term itself and its conditions
 sit where the call stands, so a call after `||` is only required when it is reached), a callee's own named
 constants (`{NAME}`), a pointer local that is another name of an array parameter (`const char *s = (const char *)buf;`,
 never set again), `{ if (c) return a; return b; }`, a local declared without a value and set later, and the
@@ -331,6 +332,9 @@ When a translated piece reads one array parameter and writes another, its genera
 safety and invariant statements for that piece require `(Eq Nat H_disjoint one)`: the caller
 must establish that no written byte range overlaps a read byte range. This is a premise of the
 model and supplies no runtime pointer check. Read-only and write-only pieces have no such binder.
+A function whose returned value uses a read array element after an array write is refused,
+because overlap is not modelled. A constant char table element is refused when used as data
+rather than as the value stored by an array write; memcpy, memmove and memset on arrays are refused.
 
 First use: `cs_hex_encode` of crypto/b64 with the invariant `i <= n`, proved in `corpus/hex.pf` for every
 length, with no axiom. No index, no multiplication or addition leaves its range. A length whose output does
@@ -376,10 +380,15 @@ The value theorems are read with 1 <= B. `check-proof-b64val.cx` has the kernel 
 translates `b64.cx` again and compares the result with the definitions proved about, and holds the compiled
 functions against the alphabets written out, over all 256 bytes.
 
-Constant tables: `ctrans` bounds every index of a `static const` `char` table, but does not read the contents; a
-theorem holds for any contents. A theorem that uses the size of an element (`t[a] + 1` stays in `int`) therefore
-needs the assumption that the elements are bytes. For a table that is a property of the file, not of the caller,
-so the statement has to name it until the contents are read as a definition of their own.
+Constant tables: `ctrans` bounds every index of a `static const` `unsigned char` table with a brace list, but
+does not read the contents; a theorem holds for any contents. A theorem that uses the size of an element
+(`t[a] + 1` stays in `int`) therefore needs the assumption that the elements are bytes; for a table that is a
+property of the file, not of the caller, the statement has to name it until the contents are read as a
+definition of their own. Plain `char` tables and tables initialized from a C string literal are refused because
+C string bytes are not modelled; `cfront` likewise refuses a char table element used as data (not as the value
+written to an array), string literals as data, and memcpy/memmove/memset on arrays. Both translators refuse a
+function that reads one array, writes another, and whose returned value uses the read array: overlap is not
+modelled.
 
 Bit operations: `ctrans` reads `&`, `|` and `^` on operands that are not negative (anything else is refused).
 The model gives `a & b` as a sum over the bits and derives the other two from it (`corpus/cint.pf`). `check-proof-int`
