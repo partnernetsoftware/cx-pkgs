@@ -70,7 +70,7 @@ class Env {
 
 // ---- the text of a script from a template and its values
 const KEYWORD = new Set(["if", "else", "elif", "then", "fi"]);
-const nulError = (what, s) => N.coded(TE, "ERR_INVALID_ARG_VALUE", "The shell " + what + " must be a string without null bytes. Received " + JSON.stringify(s));
+const nulError = (what, s) => N.coded(TE, "ERR_INVALID_ARG_VALUE", "The shell " + what + " must be a string without null bytes. Received " + (what === "argument" ? "\"" + s + "\"" : JSON.stringify(s)));
 const parseScript = (raw, args) => { const b = build(raw, args); return parseText(b.src, b.strs, b.objs); };
 function build(raw, args) {
   let src = "";
@@ -493,6 +493,174 @@ const builtins = {
     }
   },
 };
+// ---- the commands about files. Bun gives each operand to a thread; here they go one after the other.
+const splitFlags = a => { let n = 0; while (n < a.length && a[n].startsWith("-")) n++; return [a.slice(0, n), a.slice(n)]; };
+const taskError = (c, e, p) => c.name + ": " + (p === undefined || p === "" ? "" : p + ": ") + (WORDS[e.code] ?? "unknown error " + Math.abs(e.errno ?? 0)) + "\n";
+const under = (dir, name) => dir.endsWith("/") || win && dir.endsWith("\\") ? dir + name : dir + "/" + name;
+const batch = async (c, list, one) => {
+  let failed = false;
+  for (const x of list) { if (c.it.failed) break; const r = one(x); if (r.err) { failed = true; await put(c.err, r.err); } if (r.out) await put(c.out, r.out); }
+  return failed ? 1 : 0;
+};
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const longLine = (name, s, now) => {
+  const m = s.mode, kind = { 16384: "d", 40960: "l", 24576: "b", 8192: "c", 4096: "p", 49152: "s" }[m & 61440] ?? "-";
+  const three = (r, w, x, sp, ch) => (m & r ? "r" : "-") + (m & w ? "w" : "-") + (m & sp ? m & x ? ch : ch.toUpperCase() : m & x ? "x" : "-");
+  const secs = Math.max(0, Math.floor(s.mtimeMs / 1000)), d = new Date(secs * 1000), two = v => String(v).padStart(2, "0");
+  const recent = secs > Math.max(0, now - 15552000) && secs <= now + 15552000;
+  const when = MONTHS[d.getUTCMonth()] + " " + two(d.getUTCDate()) + (recent ? " " + two(d.getUTCHours()) + ":" + two(d.getUTCMinutes()) : "  " + String(d.getUTCFullYear()).padStart(4, " "));
+  return kind + three(256, 128, 64, 2048, "s") + three(32, 16, 8, 1024, "s") + three(4, 2, 1, 512, "t") + " " + String(s.nlink).padStart(3) + " " + String(s.uid).padStart(5) + " " + String(s.gid).padStart(5) + " " + String(s.size).padStart(8) + " " + when + " " + name + "\n";
+};
+const pathError = (e, p) => { const x = new Error(e.message); x.code = e.code; x.errno = e.errno; x.at = p; return x; };
+Object.assign(builtins, {
+  async ls(c, a) {
+    const [flags, paths] = splitFlags(a);
+    let dots = 0, only = false, long = false, deep = false, failed = false;
+    for (const f of flags) {
+      if (f.length < 2) return badFlag(c, f);
+      for (const ch of f.slice(1)) { if (ch === "a") dots = 2; else if (ch === "A") dots = 1; else if (ch === "d") only = true; else if (ch === "l") long = true; else if (ch === "R") deep = true; else if (!"r1bBcCDfFgGhHiIkLmnNopqQsStTuUvwxXZ".includes(ch)) return badFlag(c, f[1]); }
+    }
+    const now = Math.floor(Date.now() / 1000), queue = paths.length ? paths.map(p => [p, paths.length > 1]) : [[".", false]];
+    const one = (p, head) => {
+      const full = c.env.abs(p);
+      let list;
+      try { list = fs.readdirSync(full, { withFileTypes: true }); } catch (e) {
+        try { if (fs.statSync(full).isDirectory()) return { err: taskError(c, e, p) }; } catch (e2) { if (e2.code !== "ENOENT" && e2.code !== "ELOOP") return { err: taskError(c, e2, p) }; }
+        try { const s = fs.lstatSync(full); return { out: long ? longLine(p, s, now) : p + "\n" }; } catch (e3) { return { err: taskError(c, e3, p) }; }
+      }
+      if (only) return { out: p + "\n" };
+      let out = head ? p + ":\n" : "";
+      const add = name => {
+        if (dots === 0 ? name[0] === "." : dots === 1 && (name === "." || name === "..")) return;
+        if (!long) { out += name + "\n"; return; }
+        try { out += longLine(name, fs.lstatSync(under(full, name)), now); } catch { out += "?????????? ? ? ? ?            ? " + name + "\n"; }
+      };
+      add("."); add("..");
+      for (const d of list) { add(d.name); if (deep && d.isDirectory()) queue.push([under(p, d.name), true]); }
+      return { out };
+    };
+    while (queue.length && !c.it.failed) { const [p, head] = queue.shift(), r = one(p, head); if (r.err) { failed = true; await put(c.err, r.err); } if (r.out) await put(c.out, r.out); }
+    return failed ? 1 : 0;
+  },
+  mkdir(c, a) {
+    const [flags, dirs] = splitFlags(a);
+    let parents = false, verbose = false;
+    for (const f of flags) {
+      if (f === "-") return badFlag(c, f);
+      if (f === "--mode") return badFlag(c, f, true);
+      if (f === "--parents") parents = true; else if (f === "--vebose") verbose = true;
+      else for (let i = 1; i < f.length; i++) { const ch = f[i]; if (ch === "m") return badFlag(c, "-m ", true); if (ch === "p") parents = true; else if (ch === "v") verbose = true; else return badFlag(c, f.slice(i + 1)); }
+    }
+    if (!dirs.length) return finish(c, c.err, "usage: mkdir [-pv] [-m mode] directory_name ...\n", 1);
+    return batch(c, dirs, d => {
+      const full = path.isAbsolute(d) ? d : path.join(c.env.cwd, d), made = [];
+      const deep = p => {
+        try { fs.mkdirSync(p); made.push(p); } catch (e) {
+          if (e.code === "ENOENT") { const up = path.dirname(p); if (up === p) throw e; deep(up); fs.mkdirSync(p); made.push(p); }
+          else if (e.code !== "EEXIST" || !fs.statSync(p).isDirectory()) throw e;
+        }
+      };
+      const out = () => verbose ? made.map(p => p + "\n").join("") : "";
+      try { if (enc(full).length >= 4096) throw sysErr("ENAMETOOLONG", "mkdir"); if (parents) deep(full); else { fs.mkdirSync(full); made.push(full); } } catch (e) { return { err: taskError(c, e, full), out: out() }; }
+      return { out: out() };
+    });
+  },
+  touch(c, a) {
+    const [flags, files] = splitFlags(a);
+    if (flags.length) {
+      const f = flags[0];
+      if (f.length <= 1) return badFlag(c, f);
+      if (f === "--no-create" || f === "--date") return badFlag(c, f, true);
+      if (f === "--reference" || f === "--time") return badFlag(c, "--reference=FILE", true);
+      return "acdhmrt".includes(f[1]) ? badFlag(c, f.slice(0, 2), true) : badFlag(c, f.slice(2));
+    }
+    if (!files.length) return finish(c, c.err, "usage: touch [-A [-][[hh]mm]SS] [-achm] [-r file] [-t [[CC]YY]MMDDhhmm[.SS]]\n       [-d YYYY-MM-DDThh:mm:SS[.frac][tz]] file ...\n", 1);
+    return batch(c, files, f => {
+      const full = path.isAbsolute(f) ? path.join(f) : path.join(c.env.cwd, f), now = Date.now() / 1000;
+      try { fs.utimesSync(full, now, now); } catch (e) {
+        if (e.code !== "ENOENT") return { err: taskError(c, e, full) };
+        try { fs.closeSync(fs.openSync(full, "a", 0o664)); } catch (e2) { return { err: taskError(c, e2, full) }; }
+      }
+      return {};
+    });
+  },
+  rm(c, a) {
+    const [flags, paths] = splitFlags(a);
+    let force = false, ask = false, deep = false, verbose = false, empty = false;
+    for (const f of flags) {
+      if (f === "--preserve-root" || f === "--no-preserve-root") continue;
+      if (f === "--recursive") deep = true; else if (f === "--verbose") verbose = true; else if (f === "--dir") empty = true; else if (f === "--interactive=never") ask = false; else if (f === "--interactive=once" || f === "--interactive=always") ask = true;
+      else if (f[1] === "-") return badFlag(c, "-");
+      else for (const ch of f.slice(1)) { if (ch === "f") { force = true; ask = false; } else if (ch === "r" || ch === "R") deep = true; else if (ch === "v") verbose = true; else if (ch === "d") empty = true; else if (ch === "i" || ch === "I") ask = true; else return badFlag(c, f.slice(1)); }
+    }
+    if (!paths.length) return finish(c, c.err, "usage: rm [-f | -i] [-dIPRrvWx] file ...\n       unlink [--] file\n", 1);
+    if (ask) return fail(c, "\"-i\" is not supported yet");
+    for (const p of paths) { const r = path.isAbsolute(p) ? p : path.join(c.env.cwd, p), whole = path.resolve(r), up = path.dirname(whole); if (up === whole || up.length === 1) return fail(c, "\"" + r + "\" may not be removed\n"); }
+    return batch(c, paths, p => {
+      let out = "";
+      const said = q => { if (verbose) out += q + "\n"; };
+      const forgive = (e, q) => { if (e.code !== "ENOENT" || !force) throw pathError(e, q); said(q); };
+      const isDir = q => { try { return fs.lstatSync(c.env.abs(q)).isDirectory(); } catch { return false; } };
+      // true when it is gone, false when it is a directory
+      const file = q => { try { fs.unlinkSync(c.env.abs(q)); said(q); } catch (e) { if (e.code === "EISDIR" || e.code === "EPERM" && process.platform !== "linux" && isDir(q)) return false; forgive(e, q); } return true; };
+      const tree = q => {
+        let list;
+        try { list = fs.readdirSync(c.env.abs(q), { withFileTypes: true }); } catch (e) { if (e.code === "ENOTDIR") file(q); else forgive(e, q); return; }
+        for (const d of list) { const k = under(q, d.name); if (d.isDirectory() || !file(k)) tree(k); }
+        try { fs.rmdirSync(c.env.abs(q)); said(q); } catch (e) { if (e.code === "ENOENT") forgive(e, q); else throw pathError(e, q); }
+      };
+      try {
+        if (!file(p)) {
+          if (deep) tree(p);
+          else if (!empty) throw pathError({ code: "EISDIR" }, p);
+          else try { fs.rmdirSync(c.env.abs(p)); said(p); } catch (e) { if (e.code === "ENOTDIR") file(p); else forgive(e, p); }
+        }
+      } catch (e) { if (e.at === undefined) throw e; return { err: taskError(c, e, e.at), out }; }
+      return { out };
+    });
+  },
+  mv(c, a) {
+    const [flags, ops] = splitFlags(a);
+    let keep = false;
+    for (const f of flags) for (const ch of f.slice(1)) { if (ch === "n") keep = true; else if (ch === "f") keep = false; else if (!"hiv".includes(ch)) return badFlag(c, "-"); }
+    if (ops.length < 2) return finish(c, c.err, "usage: mv [-f | -i | -n] [-hv] source target\n       mv [-f | -i | -n] [-v] source ... directory\n", 1);
+    const target = ops[ops.length - 1], sources = ops.slice(0, -1), T = c.env.abs(target);
+    let dir = false;
+    try { dir = fs.statSync(T).isDirectory(); } catch (e) {
+      if (e.code !== "ENOENT" && e.code !== "ENOTDIR") return fail(c, target + ": " + words(e) + "\n");
+      if (e.code === "ENOENT" && sources.length > 1) return fail(c, target + ": No such file or directory\n");
+    }
+    if (!dir && sources.length > 1) return fail(c, target + " is not a directory\n");
+    const across = (from, to) => {
+      const s = fs.lstatSync(from);
+      if (s.isSymbolicLink()) { const l = fs.readlinkSync(from); try { fs.unlinkSync(to); } catch {} fs.symlinkSync(l, to); fs.unlinkSync(from); return; }
+      if (s.isDirectory()) {
+        if ((to + path.sep).startsWith(from + path.sep)) throw sysErr("EINVAL", "rename");
+        try { fs.mkdirSync(to, s.mode & 0o7777 | 0o700); } catch (e) { if (e.code !== "EEXIST") throw e; fs.rmdirSync(to); fs.mkdirSync(to, s.mode & 0o7777 | 0o700); }
+        for (const name of fs.readdirSync(from)) across(under(from, name), under(to, name));
+        try { fs.chmodSync(to, s.mode & 0o7777); } catch {}
+        fs.rmdirSync(from);
+        return;
+      }
+      if (!s.isFile()) throw sysErr("ENOTSUP", "rename");
+      try { fs.unlinkSync(to); } catch {}
+      fs.copyFileSync(from, to);
+      try { fs.chmodSync(to, s.mode & 0o7777); } catch {}
+      fs.unlinkSync(from);
+    };
+    const rename = (src, from, to) => {
+      if (keep) { let there = true; try { fs.lstatSync(to); } catch { there = false; } if (there) { try { fs.lstatSync(from); } catch (e) { throw pathError(e, src); } return; } }
+      try { fs.renameSync(from, to); } catch (e) { if (e.code !== "EXDEV") throw e; try { across(from, to); } catch (e2) { throw e2.at === undefined ? pathError(e2, src) : e2; } }
+    };
+    for (const src of sources) {
+      let e;
+      if (dir) { const base = path.basename(src); try { rename(src, c.env.abs(src), base === "" || base === "." || base === ".." ? T : under(T, base)); } catch (x) { e = pathError(x, path.join(target, base)); } }
+      else try { rename(src, c.env.abs(src), T); } catch (x) { e = x.at !== undefined ? x : pathError(x, x.code === "ENOTDIR" ? target : src); }
+      if (e) return finish(c, c.err, taskError(c, e, e.at), Math.abs(e.errno ?? Y.errno(e.code)) || 1);
+    }
+    return 0;
+  },
+});
 // a number as Rust prints an f32: the shortest text that reads back to it
 const f32 = x => { if (Number.isInteger(x) && Math.abs(x) < 1e16) return String(x); for (let p = 1; p < 10; p++) { const s = x.toPrecision(p); if (Math.fround(Number(s)) === x) return String(Number(s)); } return String(x); };
 
