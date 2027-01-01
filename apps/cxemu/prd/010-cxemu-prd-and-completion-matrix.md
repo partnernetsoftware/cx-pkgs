@@ -1,5 +1,9 @@
 # cxemu PRD and completion matrix
 
+> **For internal development and research only.** `cxemu` is made for our own use, as a parallel replacement for
+> GitHub-hosted CI runners. It is not a mature product: it has known gaps, and its interfaces, file formats and
+> snapshots can change without notice. We advise others not to build a product or a commercial service on it.
+
 cxemu is a UTM-class virtual machine written in cx: the agents' headless "work computer"
 (computer-use over MCP) and the six-target CI runner host. It incubates here (`pkgs/vm`,
 `pkgs/rfb`, `pkgs/win`, `pkgs/os/objc`, `apps/cxemu`, `apps/cxq-runner`) and later moves to its
