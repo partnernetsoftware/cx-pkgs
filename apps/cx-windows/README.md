@@ -62,7 +62,7 @@ Without `--root`, drive C: is the host's root directory: quick, but the program 
 (`/bin/sh` exists).
 
 Without it there are no program files under `System32`, so the built-in programs (`cmd`, `where`,
-`ping`, `schtasks`, `taskkill`, `sc`, `sort`) start by their bare name only.
+`ping`, `schtasks`, `taskkill`, `sc`, `sort`, `whoami`, `icacls`) start by their bare name only.
 
 With `--root DIR`, C: is `DIR`, an environment that holds only what a Windows system would:
 `C:\Windows\System32`, `C:\Users\cx` with its temp directory, `C:\cx\bin` for tools. Host
@@ -151,6 +151,21 @@ called).
 or `/PID n` ends processes that another process of the same environment started; the program given to
 `cx-windows` itself is not in its reach. These four arguments are split as `CommandLineToArgvW` splits them.
 A built-in program can also be the program `cx-windows` is given, by its path in `System32`.
+
+`whoami.exe` and `icacls.exe` of `System32` are built in too. `whoami` prints `<domain>\<user>` in
+lower case from `USERDOMAIN`/`COMPUTERNAME` (default `CX`) and `USERNAME` (default `cx`); `whoami /user`
+prints the user name and the host-derived user SID (`S-1-5-21-3353-2026-1222-(1000+uid)`) in table,
+`/fo list` or `/fo csv` form (with `/nh`). As on a standalone machine, `/upn` and `/fqdn` fail with
+exit 1; options that need token groups, privileges or logon sessions (`/groups`, `/priv`, `/all`,
+`/logonid`, `/claims`, `/si`) end the run by name with status 125. `icacls FILE` prints the file's
+DACL; `/grant`, `/grant:r`, `/deny`, `/remove`, `/remove:g`, `/remove:d` and `/inheritance:e|d|r`
+(with `/t`, `/c`, `/q`) store the Windows DACL in the host extended attribute `user.cx.acl` and mirror
+effective allow/deny access into the file's POSIX mode bits so opens enforce it; `/reset` removes
+`user.cx.acl` and restores default mode bits (`0644` for files, `0755` for directories).
+`GetFileSecurity`, `GetSecurityInfo` and `GetNamedSecurityInfoW` read `user.cx.acl` when present.
+Operations not modelled here (`/save`, `/restore`, `/setowner`, `/findsid`, `/verify`, `/substitute`,
+`/setintegritylevel`, `/l`, wildcards, or a host file system without extended attributes) end the run
+by name with status 125.
 
 Alternate data streams (`file:name`, `file:name:$DATA`) are kept in the host file's extended
 attribute `user.cx.ads.<name>`: a stream follows its file through a rename, goes with it, is
