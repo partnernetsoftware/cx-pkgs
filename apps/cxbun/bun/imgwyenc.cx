@@ -1,3 +1,1055 @@
+/* The lossy WebP encoder: 8-bit RGBA to a VP8 key frame (RFC 6386), the payload of a "VP8 " chunk.  After Bun's
+ * src/webp/lossy/encoder and its kernels in highway_webp_encoder.cpp, which decide as libwebp does with method 4; the output
+ * is the same byte for byte.  Macroblocks are sorted into segments by how well they take being quantized; each is then
+ * tried with all ways of predicting it, and the coefficients are kept as tokens until their probabilities are known. */
 #pragma cx module imgwyenc
 #pragma cx use imgkern
-int wy_encode(const unsigned char *px, int w, int h, int quality, unsigned char **out, long *len) { return IM_UNSUPPORTED; }
+#pragma cx use imgwptab
+
+enum { WY_DC, WY_TM, WY_V, WY_H, WY_NODES = 4 * 8 * 3 * 11, WY_MAXMAG = 67, WY_SEGMENTS = 4, WY_FLAT = 140,
+       WY_NODC = 0, WY_Y2 = 1, WY_CHROMA = 2, WY_LUMA = 3 };
+static const unsigned char wy_zigzag[16] = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 };
+static const unsigned char wy_band[17] = { 0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0 };
+/* the extra bits of the categories 3 to 6, each with a 0 behind it */
+static const unsigned char wy_extra[4][12] = { { 173, 148, 140 }, { 176, 155, 140, 135 }, { 180, 157, 141, 134, 130 }, { 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129 } };
+/* the way through the tree of modes of a subblock: how many bits, the bits, the highest first, and the nodes */
+static const unsigned char wy_way[10][9] = { { 1, 0, 0 }, { 2, 2, 0, 1 }, { 3, 6, 0, 1, 2 }, { 5, 28, 0, 1, 2, 3, 4 }, { 6, 58, 0, 1, 2, 3, 4, 5 },
+    { 6, 59, 0, 1, 2, 3, 4, 5 }, { 5, 30, 0, 1, 2, 3, 6 }, { 6, 62, 0, 1, 2, 3, 6, 7 }, { 7, 126, 0, 1, 2, 3, 6, 7, 8 }, { 7, 127, 0, 1, 2, 3, 6, 7, 8 } };
+static const unsigned short wy_lumacost[4] = { 663, 919, 872, 919 }, wy_chromacost[4] = { 302, 984, 439, 642 };
+
+/* what needs to be worked out only once */
+static unsigned short wy_modecost[1000];    /* of the mode of a subblock, by those above and to the left */
+static unsigned short wy_fixed[2048];       /* of the sign and the extra bits of each level, whose probabilities are fixed */
+static int wy_mincost, wy_ready;
+
+static int wy_bitcost(int bit, int probability) { return wt_entropy()[bit ? 255 - probability : probability]; }
+static int wy_log2(unsigned v) { return 31 - __builtin_clz(v); }
+static void wy_init(void) {
+    const unsigned char *p = wt_modes(), *e;
+    int i, m, k, v, n, min = 65535;
+    if (wy_ready) return;
+    for (i = 0; i < 100; i++, p += 9) for (m = 0; m < 10; m++) {
+        for (v = k = 0; k < wy_way[m][0]; k++) v += wy_bitcost(wy_way[m][1] >> (wy_way[m][0] - 1 - k) & 1, p[wy_way[m][2 + k]]);
+        wy_modecost[i * 10 + m] = (unsigned short)v;
+        if (v < min) min = v;
+    }
+    wy_mincost = min;
+    for (i = 1; i < 2048; i++) {
+        v = 256;
+        if (i == 5 || i == 6) v += wy_bitcost(i == 6, 159);
+        else if (i == 7 || i == 8) v += wy_bitcost(0, 165) + wy_bitcost(i == 8, 145);
+        else if (i == 9 || i == 10) v += 384;
+        else if (i > 10) {
+            m = wy_log2(i - 3) - 3;
+            if (m > 3) m = 3;
+            e = wy_extra[m];
+            for (n = 0; e[n]; n++);
+            for (k = 0; k < n; k++) v += wy_bitcost((i - 3 - (8 << m)) >> (n - 1 - k) & 1, e[k]);
+        }
+        wy_fixed[i] = (unsigned short)v;
+    }
+    wy_ready = 1;
+}
+
+/* ---- the arithmetic encoder, section 7 */
+
+typedef struct { unsigned char *p; long n, cap; uint64_t value; int range, pending, failed; } wy_bool;
+static void wy_append(wy_bool *b, int carry, uint64_t v, int n) {
+    long i;
+    if (carry) for (i = b->n - 1; i >= 0; i--) if (++b->p[i]) break;
+    if (b->n + n > b->cap) {
+        unsigned char *q = realloc(b->p, b->cap * 2 + 4096);
+        if (!q) { b->failed = 1; return; }
+        b->p = q;
+        b->cap = b->cap * 2 + 4096;
+    }
+    for (i = n - 1; i >= 0; i--) b->p[b->n++] = (unsigned char)(v >> i * 8);
+}
+/* `probability` out of 256 is that of 0 */
+static int wy_bit(wy_bool *b, int bit, int probability) {
+    int split = b->range * probability >> 8, range = split, shift;
+    if (bit) { b->value += split + 1; range = b->range - split - 1; }
+    if (range < 127) {
+        shift = __builtin_clz((unsigned)range + 1) - 24;
+        range = ((range + 1) << shift) - 1;
+        b->value <<= shift;
+        b->pending += shift;
+        if (b->pending > 40) {
+            uint64_t v;
+            b->pending -= 32;
+            v = b->value >> (8 + b->pending);
+            b->value &= (1ull << (8 + b->pending)) - 1;
+            wy_append(b, (int)(v >> 32 & 255), v & 0xffffffffull, 4);
+        }
+    }
+    b->range = range;
+    return bit;
+}
+static void wy_bits(wy_bool *b, int v, int n) { while (n--) wy_bit(b, v >> n & 1, 128); }
+static void wy_signed(wy_bool *b, int v, int n) {
+    if (wy_bit(b, v != 0, 128)) { wy_bits(b, v < 0 ? -v : v, n); wy_bit(b, v < 0, 128); }
+}
+static void wy_end(wy_bool *b) {
+    uint64_t v = b->value << (48 - b->pending);
+    int n = (b->pending + 7) / 8;
+    n = (n ? n : 1) + 2;
+    wy_append(b, (int)(v >> 56), (v & 0xffffffffffffffull) >> (56 - n * 8), n);
+}
+
+/* ---- RGBA to YUV 4:2:0, cut into macroblocks */
+
+typedef struct { unsigned char y[16][16], c[8][16]; } wy_mb;        /* blocks of 4x4 by row: luma, U and V */
+static unsigned char *wy_sample(unsigned char (*blocks)[16], int per, int x, int y) { return blocks[y / 4 * per + x / 4] + y % 4 * 4 + x % 4; }
+/* only so many columns and rows of a square of `per` blocks are in the image, the last of which are repeated */
+static void wy_repeat(unsigned char (*blocks)[16], int per, int columns, int rows) {
+    int x, y;
+    for (x = 0; x < per * 4; x++) for (y = x < columns ? rows : 0; y < per * 4; y++)
+        *wy_sample(blocks, per, x, y) = *wy_sample(blocks, per, x < columns ? x : columns - 1, y < rows ? y : rows - 1);
+}
+/* What cannot be seen is made cheap to store.  `runs` has, for the upper and the lower half, the Y, U and V of the
+ * transparent squares of 8x8 to the left, or -1. */
+static void wy_flatten(wy_mb *m, const unsigned char *px, int columns, int rows, int (*runs)[3]) {
+    int qx, qy, x, y, k;
+    for (qy = 0; qy < 2; qy++) for (qx = 0; qx < 2; qx++) {
+        unsigned sum = 0, count = 0;
+        unsigned char *s;
+        for (y = qy * 8; y < qy * 8 + 8; y++) for (x = qx * 8; x < qx * 8 + 8; x++)
+            if (x < columns && y < rows && px[(y * 16 + x) * 4 + 3]) { sum += *wy_sample(m->y, 4, x, y); count++; }
+        if (count) {
+            runs[qy][0] = -1;
+            for (y = qy * 8; y < qy * 8 + 8; y++) for (x = qx * 8; x < qx * 8 + 8; x++)
+                if (!(x < columns && y < rows && px[(y * 16 + x) * 4 + 3])) *wy_sample(m->y, 4, x, y) = (unsigned char)(sum / count);
+        } else if (qx * 8 + 8 <= columns && qy * 8 + 8 <= rows) {
+            if (runs[qy][0] < 0) {
+                runs[qy][0] = *wy_sample(m->y, 4, qx * 8, qy * 8);
+                for (k = 0; k < 2; k++) runs[qy][1 + k] = m->c[k * 4 + qy * 2 + qx][0];
+            }
+            for (y = 0; y < 2; y++) for (x = 0; x < 2; x++) { s = m->y[(qy * 2 + y) * 4 + qx * 2 + x]; memset(s, runs[qy][0], 16); }
+            for (k = 0; k < 2; k++) memset(m->c[k * 4 + qy * 2 + qx], runs[qy][1 + k], 16);
+        }
+    }
+}
+static int wy_gamma(const unsigned char *g, unsigned sum) { return 4 * g[sum >> 9] + (int)((g[32 + (sum >> 9)] * (sum & 511) + 64) >> 7); }
+static void wy_convert(const unsigned char *rgba, int w, int h, int clear, wy_mb *m) {
+    const unsigned short *linear = wt_linear();
+    const unsigned char *g = wt_gamma();
+    unsigned char px[1024];
+    int bx, by, x, y, k, i;
+    for (by = 0; by < h; by += 16) {
+        int rows = h - by < 16 ? h - by : 16, runs[2][3];
+        runs[0][0] = runs[1][0] = -1;
+        for (bx = 0; bx < w; bx += 16, m++) {
+            int columns = w - bx < 16 ? w - bx : 16, translucent = 0;
+            for (y = 0; y < 16; y++) {
+                memcpy(px + y * 64, rgba + ((long)(by + (y < rows ? y : rows - 1)) * w + bx) * 4, columns * 4);
+                for (x = columns; x < 16; x++) memcpy(px + y * 64 + x * 4, px + y * 64 + columns * 4 - 4, 4);
+            }
+            if (clear) for (i = 3; i < 1024 && !translucent; i += 4) translucent = px[i] != 255;
+            for (k = 0; k < 16; k++) for (i = 0; i < 16; i++) {
+                const unsigned char *p = px + ((k / 4 * 4 + i / 4) * 16 + k % 4 * 4 + i % 4) * 4;
+                m->y[k][i] = (unsigned char)((16839 * p[0] + 33059 * p[1] + 6420 * p[2] + (16 << 16) + (1 << 15)) >> 16);
+            }
+            for (y = 0; y < 8; y++) for (x = 0; x < 8; x++) {
+                const unsigned char *a = px + (y * 32 + x * 2) * 4, *b = a + 4, *c = a + 64, *d = a + 68;
+                unsigned alpha = translucent ? a[3] + b[3] + c[3] + d[3] : 0, v;
+                int rgb[3];
+                for (k = 0; k < 3; k++) {
+                    /* the more opaque pixels count more */
+                    if (alpha == 0 || alpha == 1020) v = linear[a[k]] + linear[b[k]] + linear[c[k]] + linear[d[k]];
+                    else v = ((unsigned)linear[a[k]] * a[3] + (unsigned)linear[b[k]] * b[3] + (unsigned)linear[c[k]] * c[3] + (unsigned)linear[d[k]] * d[3]) * ((1u << 19) / alpha) >> 17;
+                    rgb[k] = wy_gamma(g, v);
+                }
+                *wy_sample(m->c, 2, x, y) = (unsigned char)((-9719 * rgb[0] - 19081 * rgb[1] + 28800 * rgb[2] + (128 << 18) + (1 << 17)) >> 18);
+                *wy_sample(m->c + 4, 2, x, y) = (unsigned char)((28800 * rgb[0] - 24116 * rgb[1] - 4684 * rgb[2] + (128 << 18) + (1 << 17)) >> 18);
+            }
+            if (translucent) wy_flatten(m, px, columns, rows, runs);
+            else runs[0][0] = runs[1][0] = -1;
+            if (columns < 16 || rows < 16) {
+                wy_repeat(m->y, 4, columns, rows);
+                wy_repeat(m->c, 2, (columns + 1) / 2, (rows + 1) / 2);
+                wy_repeat(m->c + 4, 2, (columns + 1) / 2, (rows + 1) / 2);
+            }
+        }
+    }
+}
+
+/* ---- prediction and transforms */
+
+/* the samples around `n` by `n` others, as section 12.2 has them where there are none */
+typedef struct { unsigned char above[16], left[16]; int corner, dc; } wy_edges;
+static void wy_around(wy_edges *e, const unsigned char *above, const unsigned char *left, int corner, int n) {
+    const unsigned char *a = above ? above : left, *b = left ? left : above;
+    int i, sum = n;
+    for (i = 0; i < n; i++) sum += a ? a[i] + b[i] : 256;
+    e->dc = sum >> (n == 16 ? 5 : 4);
+    if (above) memcpy(e->above, above, n); else memset(e->above, 127, n);
+    if (left) memcpy(e->left, left, n); else memset(e->left, 129, n);
+    e->corner = !above ? 127 : !left ? 129 : corner;
+}
+static int wy_clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+/* the block whose first sample is at x, y */
+static void wy_whole(const wy_edges *e, int mode, int x, int y, unsigned char *o) {
+    int i, k;
+    if (mode == WY_DC) { memset(o, e->dc, 16); return; }
+    for (i = 0; i < 4; i++, o += 4) {
+        if (mode == WY_V) memcpy(o, e->above + x, 4);
+        else if (mode == WY_H) memset(o, e->left[y + i], 4);
+        else for (k = 0; k < 4; k++) o[k] = (unsigned char)wy_clip(e->left[y + i] - e->corner + e->above[x + k]);
+    }
+}
+static void wy_dct(const unsigned char *s, const unsigned char *p, int *o) {
+    int t[16], i, a0, a1, a2, a3;
+    for (i = 0; i < 16; i += 4) {
+        int d0 = s[i] - p[i], d1 = s[i + 1] - p[i + 1], d2 = s[i + 2] - p[i + 2], d3 = s[i + 3] - p[i + 3];
+        a0 = d0 + d3; a1 = d1 + d2; a2 = d1 - d2; a3 = d0 - d3;
+        t[i] = (a0 + a1) * 8;
+        t[i + 1] = (a2 * 2217 + a3 * 5352 + 1812) >> 9;
+        t[i + 2] = (a0 - a1) * 8;
+        t[i + 3] = (a3 * 2217 - a2 * 5352 + 937) >> 9;
+    }
+    for (i = 0; i < 4; i++) {
+        a0 = t[i] + t[12 + i]; a1 = t[4 + i] + t[8 + i]; a2 = t[4 + i] - t[8 + i]; a3 = t[i] - t[12 + i];
+        o[i] = (a0 + a1 + 7) >> 4;
+        o[4 + i] = ((a2 * 2217 + a3 * 5352 + 12000) >> 16) + (a3 != 0);
+        o[8 + i] = (a0 - a1 + 7) >> 4;
+        o[12 + i] = (a3 * 2217 - a2 * 5352 + 51000) >> 16;
+    }
+}
+static int wy_cos(int v) { return v + (v * 20091 >> 16); }
+static int wy_sin(int v) { return v * 35468 >> 16; }
+/* adds what the coefficients stand for to the prediction */
+static void wy_idct(const int *in, const unsigned char *p, unsigned char *o) {
+    int t[16], i, a, b, c, d;
+    for (i = 0; i < 4; i++) {
+        a = in[i] + in[8 + i]; b = in[i] - in[8 + i];
+        c = wy_sin(in[4 + i]) - wy_cos(in[12 + i]); d = wy_cos(in[4 + i]) + wy_sin(in[12 + i]);
+        t[i * 4] = a + d; t[i * 4 + 1] = b + c; t[i * 4 + 2] = b - c; t[i * 4 + 3] = a - d;
+    }
+    for (i = 0; i < 4; i++, o += 4, p += 4) {
+        /* t[4 * x + y] is column x of row y, and here y is i */
+        a = t[i] + t[8 + i]; b = t[i] - t[8 + i];
+        c = wy_sin(t[4 + i]) - wy_cos(t[12 + i]); d = wy_cos(t[4 + i]) + wy_sin(t[12 + i]);
+        o[0] = (unsigned char)wy_clip(p[0] + ((a + d + 4) >> 3));
+        o[1] = (unsigned char)wy_clip(p[1] + ((b + c + 4) >> 3));
+        o[2] = (unsigned char)wy_clip(p[2] + ((b - c + 4) >> 3));
+        o[3] = (unsigned char)wy_clip(p[3] + ((a - d + 4) >> 3));
+    }
+}
+static void wy_wht(const int *in, int *o) {
+    int t[16], i, a0, a1, a2, a3;
+    for (i = 0; i < 16; i += 4) {
+        a0 = in[i] + in[i + 2]; a1 = in[i + 1] + in[i + 3]; a2 = in[i + 1] - in[i + 3]; a3 = in[i] - in[i + 2];
+        t[i] = a0 + a1; t[i + 1] = a3 + a2; t[i + 2] = a3 - a2; t[i + 3] = a0 - a1;
+    }
+    for (i = 0; i < 4; i++) {
+        a0 = t[i] + t[8 + i]; a1 = t[4 + i] + t[12 + i]; a2 = t[4 + i] - t[12 + i]; a3 = t[i] - t[8 + i];
+        o[i] = (a0 + a1) >> 1; o[4 + i] = (a3 + a2) >> 1; o[8 + i] = (a3 - a2) >> 1; o[12 + i] = (a0 - a1) >> 1;
+    }
+}
+static void wy_iwht(const int *in, int *o) {
+    int t[16], i, a0, a1, a2, a3;
+    for (i = 0; i < 4; i++) {
+        a0 = in[i] + in[12 + i]; a1 = in[4 + i] + in[8 + i]; a2 = in[4 + i] - in[8 + i]; a3 = in[i] - in[12 + i];
+        t[i] = a0 + a1; t[4 + i] = a3 + a2; t[8 + i] = a0 - a1; t[12 + i] = a3 - a2;
+    }
+    for (i = 0; i < 16; i += 4) {
+        int dc = t[i] + 3;
+        a0 = dc + t[i + 3]; a1 = t[i + 1] + t[i + 2]; a2 = t[i + 1] - t[i + 2]; a3 = dc - t[i + 3];
+        o[i] = (a0 + a1) >> 3; o[i + 1] = (a3 + a2) >> 3; o[i + 2] = (a0 - a1) >> 3; o[i + 3] = (a3 - a2) >> 3;
+    }
+}
+static int wy_abs(int v) { return v < 0 ? -v : v; }
+/* the weighted sum of a block's spectrum, from the Hadamard transform */
+static int wy_texture(const unsigned char *s) {
+    static const unsigned char weight[16] = { 38, 32, 20, 9, 32, 28, 17, 7, 20, 17, 10, 4, 9, 7, 4, 2 };
+    int t[16], i, sum = 0, a0, a1, a2, a3;
+    for (i = 0; i < 16; i += 4) {
+        a0 = s[i] + s[i + 2]; a1 = s[i + 1] + s[i + 3]; a2 = s[i + 1] - s[i + 3]; a3 = s[i] - s[i + 2];
+        t[i] = a0 + a1; t[i + 1] = a3 + a2; t[i + 2] = a3 - a2; t[i + 3] = a0 - a1;
+    }
+    for (i = 0; i < 4; i++) {
+        a0 = t[i] + t[8 + i]; a1 = t[4 + i] + t[12 + i]; a2 = t[4 + i] - t[12 + i]; a3 = t[i] - t[8 + i];
+        sum += wy_abs(a0 + a1) * weight[i] + wy_abs(a3 + a2) * weight[4 + i] + wy_abs(a3 - a2) * weight[8 + i] + wy_abs(a0 - a1) * weight[12 + i];
+    }
+    return sum;
+}
+static int wy_error(const unsigned char *a, const unsigned char *b) {
+    int i, sum = 0, d;
+    for (i = 0; i < 16; i++) { d = a[i] - b[i]; sum += d * d; }
+    return sum;
+}
+
+/* ---- segments: how coarsely macroblocks are quantized, and how much they are filtered afterwards */
+
+typedef struct { int step[2], reciprocal[2], bias[2], sharpening[16]; } wy_quantizer;   /* for the first coefficient and the others */
+/* what the choice of modes for a macroblock goes by */
+typedef struct {
+    wy_quantizer luma, nodc, y2, chroma;
+    int sublambda, texturelambda;
+    int64_t lumalambda, chromalambda, modelambda, mindistortion;
+} wy_coding;
+typedef struct { int susceptibility, filtered, q, level; } wy_segment;      /* how much it takes of each, and what comes of it */
+typedef struct {
+    wy_segment s[WY_SEGMENTS];
+    int count, hasmap, map[3], chromaac, quality;       /* map: the probabilities for storing it */
+    uint64_t mapcost;
+} wy_segments;
+
+static int wy_y2ac(int q) { int v = wt_acq()[q] * 155 / 100; return v < 8 ? 8 : v; }
+static int wy_mean(const int *step) { return (step[0] + 15 * step[1] + 8) >> 4; }
+static void wy_newquantizer(wy_quantizer *k, int dc, int ac, int dcbias, int acbias, int sharpens) {
+    static const unsigned char sharpening[16] = { 0, 30, 60, 90, 30, 60, 90, 90, 60, 90, 90, 90, 90, 90, 90, 90 };
+    int i;
+    k->step[0] = dc;
+    k->step[1] = ac;
+    k->bias[0] = dcbias << 9;
+    k->bias[1] = acbias << 9;
+    for (i = 0; i < 2; i++) {
+        int v = (1 << 17) / (k->step[i] < 4 ? 4 : k->step[i]);
+        k->reciprocal[i] = v > 0x7fff ? 0x7fff : v;
+    }
+    for (i = 0; i < 16; i++) k->sharpening[i] = sharpens ? sharpening[i] * ac >> 11 : 0;
+}
+static void wy_newcoding(wy_coding *c, int q, int chromaac) {
+    int dcq = q < 2 ? 0 : q - 2 > 117 ? 117 : q - 2, acq = q + chromaac < 0 ? 0 : q + chromaac > 127 ? 127 : q + chromaac;
+    int luma, y2, chroma;
+    wy_newquantizer(&c->luma, wt_dcq()[q], wt_acq()[q], 96, 110, 1);
+    c->nodc = c->luma;
+    c->nodc.reciprocal[0] = 0;
+    wy_newquantizer(&c->y2, wt_dcq()[q] * 2, wy_y2ac(q), 96, 108, 0);
+    wy_newquantizer(&c->chroma, wt_dcq()[dcq], wt_acq()[acq], 110, 115, 0);
+    luma = wy_mean(c->luma.step);
+    y2 = wy_mean(c->y2.step);
+    chroma = wy_mean(c->chroma.step);
+    c->sublambda = 3 * luma * luma >> 7;
+    if (c->sublambda < 1) c->sublambda = 1;
+    c->lumalambda = 3 * y2 * y2;
+    c->chromalambda = 3 * chroma * chroma >> 6;
+    if (c->chromalambda < 1) c->chromalambda = 1;
+    c->modelambda = luma * luma >> 7;
+    if (c->modelambda < 1) c->modelambda = 1;
+    c->texturelambda = 50 * luma >> 5;
+    c->mindistortion = 20 * wt_dcq()[q];
+}
+static void wy_startpass(wy_segments *g, unsigned char *map, long n) {
+    double quality = g->quality / 100.0, linear = quality < 0.75 ? quality * (2.0 / 3.0) : 2.0 * quality - 1.0;
+    double compression = pow(linear, 1.0 / 3.0);
+    wy_segment old[WY_SEGMENTS];
+    unsigned char merged[WY_SEGMENTS];
+    unsigned c[WY_SEGMENTS];
+    int i, k, count = 0;
+    long at;
+    for (i = 0; i < WY_SEGMENTS; i++) {
+        wy_segment *s = g->s + i;
+        int level;
+        if (i < g->count) s->q = (int)(127.0 * (1.0 - pow(compression, 1.0 - 0.9 * 50.0 / 100.0 / 128.0 * (double)s->susceptibility)));
+        else s->q = g->s[0].q;
+        level = wt_acq()[s->q] >> 2;
+        if (level > 63) level = 63;
+        level = level * 300 / (256 + s->filtered);
+        s->level = level < 2 ? 0 : level > 63 ? 63 : level;
+    }
+    /* those that are equal become one */
+    memcpy(old, g->s, sizeof old);
+    for (i = 0; i < g->count; i++) {
+        for (k = 0; k < count; k++) if (g->s[k].q == old[i].q && g->s[k].level == old[i].level) break;
+        merged[i] = (unsigned char)k;
+        if (k == count) g->s[count++] = old[i];
+    }
+    if (count < g->count) {
+        for (at = 0; at < n; at++) map[at] = merged[map[at]];
+        for (i = count; i < WY_SEGMENTS; i++) g->s[i] = g->s[count - 1];
+        g->count = count;
+    }
+    if (g->count == 1) return;
+    memset(c, 0, sizeof c);
+    for (at = 0; at < n; at++) c[map[at]]++;
+    g->mapcost = 0;
+    g->hasmap = 0;
+    for (i = 0; i < 3; i++) {
+        unsigned zeros = i == 0 ? c[0] + c[1] : i == 1 ? c[0] : c[2], ones = i == 0 ? c[2] + c[3] : i == 1 ? c[1] : c[3];
+        g->map[i] = zeros + ones ? (int)((255 * zeros + (zeros + ones) / 2) / (zeros + ones)) : 255;
+        g->mapcost += zeros * (unsigned)wy_bitcost(0, g->map[i]) + ones * (unsigned)wy_bitcost(1, g->map[i]);
+        if (g->map[i] != 255) g->hasmap = 1;
+    }
+    if (!g->hasmap) memset(map, 0, n);
+}
+
+/* ---- analysis: how well each macroblock takes being quantized, and four segments of them by that */
+
+static void wy_bottom(const wy_mb *m, unsigned char *y, unsigned char *c) {
+    int i;
+    for (i = 0; i < 4; i++) memcpy(y + i * 4, m->y[12 + i] + 12, 4);
+    for (i = 0; i < 2; i++) { memcpy(c + i * 4, m->c[2 + i] + 12, 4); memcpy(c + 8 + i * 4, m->c[6 + i] + 12, 4); }
+}
+static void wy_right(const wy_mb *m, unsigned char *y, unsigned char *c) {
+    int i;
+    for (i = 0; i < 16; i++) y[i] = m->y[i / 4 * 4 + 3][i % 4 * 4 + 3];
+    for (i = 0; i < 8; i++) { c[i] = m->c[i / 4 * 2 + 1][i % 4 * 4 + 3]; c[8 + i] = m->c[4 + i / 4 * 2 + 1][i % 4 * 4 + 3]; }
+}
+static void wy_spread(int *bins, const unsigned char *s, const wy_edges *e, int mode, int x, int y) {
+    unsigned char p[16];
+    int c[16], i, v;
+    wy_whole(e, mode, x, y, p);
+    wy_dct(s, p, c);
+    for (i = 0; i < 16; i++) { v = wy_abs(c[i]) >> 3; bins[v > 31 ? 31 : v]++; }
+}
+static int wy_susceptibility(const int *bins) {
+    int i, last = 0, highest = 0;
+    for (i = 0; i < 32; i++) { if (bins[i]) last = i; if (bins[i] > highest) highest = bins[i]; }
+    return 510 * last / (highest ? highest : 1);
+}
+/* k-means: the centers, which of them is the nearest to each value, and their weighted average */
+static int wy_cluster(const int *histogram, int *centers, unsigned char *nearest) {
+    int min = 0, max = 255, average = 0, i, n, round;
+    while (min < 255 && !histogram[min]) min++;
+    while (max > 0 && !histogram[max]) max--;
+    for (i = 0; i < 4; i++) centers[i] = min + (2 * i + 1) * (max - min) / 8;
+    memset(nearest, 0, 256);
+    for (round = 0; round < 6; round++) {
+        int sum[4], weight[4], displaced = 0, total = 0, all = 0;
+        memset(sum, 0, sizeof sum);
+        memset(weight, 0, sizeof weight);
+        for (n = i = 0; i < 256; i++) {
+            if (!histogram[i]) continue;
+            while (n < 3 && wy_abs(i - centers[n + 1]) < wy_abs(i - centers[n])) n++;
+            nearest[i] = (unsigned char)n;
+            sum[n] += i * histogram[i];
+            weight[n] += histogram[i];
+        }
+        for (i = 0; i < 4; i++) {
+            if (!weight[i]) continue;
+            n = (sum[i] + weight[i] / 2) / weight[i];
+            displaced += wy_abs(centers[i] - n);
+            centers[i] = n;
+            total += n * weight[i];
+            all += weight[i];
+        }
+        average = (total + all / 2) / (all ? all : 1);
+        if (displaced < 5) break;
+    }
+    return average;
+}
+static int wy_analyse(const wy_mb *m, int mw, int mh, unsigned char *map, wy_segments *g) {
+    int histogram[256], centers[4], x, y, i, mode, average, min = 255, max = 0, range;
+    unsigned char nearest[256], up[33], left[33], above[32], corner[3];
+    wy_edges e;
+    uint64_t sum = 0;
+    long n = (long)mw * mh, at;
+    memset(histogram, 0, sizeof histogram);
+    for (y = 0; y < mh; y++) for (x = 0; x < mw; x++) {
+        const wy_mb *s = m + (long)y * mw + x;
+        int luma = 0, chroma = 0, v, bins[32];
+        if (y) wy_bottom(s - mw, above, above + 16);
+        /* the corners are the last samples above the macroblock before */
+        corner[0] = x ? up[15] : 0;
+        corner[1] = x ? up[23] : 0;
+        corner[2] = x ? up[31] : 0;
+        if (x) wy_right(s - 1, left, left + 16);
+        for (mode = 0; mode < 2; mode++) {
+            memset(bins, 0, sizeof bins);
+            wy_around(&e, y ? above : 0, x ? left : 0, corner[0], 16);
+            for (i = 0; i < 16; i++) wy_spread(bins, s->y[i], &e, mode, i % 4 * 4, i / 4 * 4);
+            v = wy_susceptibility(bins);
+            if (v > luma) luma = v;
+            memset(bins, 0, sizeof bins);
+            for (i = 0; i < 8; i++) {
+                if (i % 4 == 0) wy_around(&e, y ? above + 16 + i * 2 : 0, x ? left + 16 + i * 2 : 0, corner[1 + i / 4], 8);
+                wy_spread(bins, s->c[i], &e, mode, i % 2 * 4, i % 4 / 2 * 4);
+            }
+            v = wy_susceptibility(bins);
+            if (v > chroma) chroma = v;
+        }
+        if (y) memcpy(up, above, 32);
+        v = (3 * luma + chroma + 2) >> 2;
+        v = v > 255 ? 0 : 255 - v;
+        histogram[v]++;
+        map[(long)y * mw + x] = (unsigned char)v;
+        sum += chroma;
+    }
+    average = wy_cluster(histogram, centers, nearest);
+    for (at = 0; at < n; at++) map[at] = nearest[map[at]];
+    for (i = 0; i < 4; i++) { if (centers[i] < min) min = centers[i]; if (centers[i] > max) max = centers[i]; }
+    range = max - min < 1 ? 1 : max - min;
+    memset(g, 0, sizeof *g);
+    for (i = 0; i < 4; i++) {
+        int v = 255 * (centers[i] - average) / range;
+        g->s[i].susceptibility = v < -127 ? -127 : v > 127 ? 127 : v;
+        g->s[i].filtered = 255 * (centers[i] - min) / range;
+    }
+    g->count = 4;
+    g->chromaac = ((int)(sum / (uint64_t)n) - 64) * 10 / 70 / 2;
+    if (g->chromaac > 6) g->chromaac = 6;
+    return IM_OK;
+}
+
+/* ---- what the levels cost */
+
+/* of one type of block: by band and symbol, which is a magnitude up to WY_MAXMAG above the context it is coded in, and of the
+ * end of a block by band and context */
+typedef struct { int symbol[8][3 * (WY_MAXMAG + 1)], end[8][3]; } wy_costs;
+static void wy_levelcosts(int *c, int notend, const unsigned char *p) {
+    static const unsigned char len[11] = { 1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 1 };
+    int v[11], i, k, level = 0;
+    int notzero = notend + wy_bitcost(1, p[1]), notone = notzero + wy_bitcost(1, p[2]), tofour = notone + wy_bitcost(0, p[3]);
+    int threeorfour = tofour + wy_bitcost(1, p[4]), fromfive = notone + wy_bitcost(1, p[3]), toten = fromfive + wy_bitcost(0, p[6]);
+    int fromeleven = fromfive + wy_bitcost(1, p[6]), to34 = fromeleven + wy_bitcost(0, p[8]), from35 = fromeleven + wy_bitcost(1, p[8]);
+    v[0] = notend + wy_bitcost(0, p[1]);
+    v[1] = notzero + wy_bitcost(0, p[2]);
+    v[2] = tofour + wy_bitcost(0, p[4]);
+    v[3] = threeorfour + wy_bitcost(0, p[5]);
+    v[4] = threeorfour + wy_bitcost(1, p[5]);
+    v[5] = toten + wy_bitcost(0, p[7]);
+    v[6] = toten + wy_bitcost(1, p[7]);
+    v[7] = to34 + wy_bitcost(0, p[9]);
+    v[8] = to34 + wy_bitcost(1, p[9]);
+    v[9] = from35 + wy_bitcost(0, p[10]);
+    v[10] = from35 + wy_bitcost(1, p[10]);
+    for (i = 0; i < 11; i++) for (k = 0; k < len[i]; k++, level++) c[level] = wy_fixed[level] + v[i];
+}
+/* `adapted` takes the last probabilities that were not the default ones, which count for everything but the first and the last
+ * decision about the end of a block */
+static void wy_newcosts(wy_costs *c, unsigned char *adapted, const unsigned char *current) {
+    int t, b, x;
+    if (memcmp(current, wt_coef(), WY_NODES)) memcpy(adapted, current, WY_NODES);
+    for (t = 0; t < 4; t++) for (b = 0; b < 8; b++) for (x = 0; x < 3; x++) {
+        int at = ((t * 8 + b) * 3 + x) * 11, notend = 0;
+        if (x) notend = wy_bitcost(1, adapted[at]);
+        else if (b == (t == WY_NODC)) notend = wy_bitcost(1, current[at]);      /* behind a zero a block does not end */
+        wy_levelcosts(c[t].symbol[b] + x * (WY_MAXMAG + 1), notend, adapted + at);
+        c[t].end[b][x] = wy_bitcost(0, current[at]);
+    }
+}
+
+/* ---- a block, quantized */
+
+/* levels by row, magnitudes up to WY_MAXMAG in the order they are stored in, and the position behind the last that is not 0 */
+typedef struct { short level[16]; unsigned char mag[16], end, context, high; } wy_block;
+/* `o` takes what a decoder makes of the levels.  Returns how many behind the first are not 0. */
+static int wy_quantize(const int *c, const wy_quantizer *q, wy_block *k, int *o) {
+    int n, count = 0;
+    k->end = 0;
+    k->high = 0;
+    for (n = 0; n < 16; n++) {
+        int i = wy_zigzag[n], m = (wy_abs(c[i]) + q->sharpening[i]) * q->reciprocal[n > 0], l;
+        l = (m + q->bias[n > 0]) >> 17;
+        k->mag[n] = (unsigned char)(l < WY_MAXMAG ? l : WY_MAXMAG);
+        if (l) {
+            k->end = (unsigned char)(n + 1);
+            count += n > 0;
+            if (l > WY_MAXMAG) k->high = 1;
+            if (c[i] < 0) l = -l;
+        }
+        k->level[i] = (short)l;
+        o[i] = l * q->step[n > 0];
+    }
+    return count;
+}
+static int wy_blockcost(const wy_block *k, const wy_costs *c, int first, int context) {
+    int n, v = 0, i;
+    for (n = first; n < k->end; n++) {
+        v += c->symbol[wy_band[n]][context * (WY_MAXMAG + 1) + k->mag[n]];
+        context = k->mag[n] < 2 ? k->mag[n] : 2;
+    }
+    if (n < 16) v += c->end[wy_band[n]][context];
+    if (k->high) for (i = 0; i < 16; i++) if (wy_abs(k->level[i]) > WY_MAXMAG) v += wy_fixed[wy_abs(k->level[i])] - wy_fixed[WY_MAXMAG];
+    return v;
+}
+
+/* ---- choosing the modes of a macroblock */
+
+/* what a macroblock leaves to the one below it, or to the one on its right, from the left and from above */
+typedef struct { int is; unsigned char s[16], mode[4], nonzero[4]; int y2; } wy_lumaside;
+typedef struct { int is; unsigned char s[16], nonzero[4]; short error[4]; } wy_chromaside;       /* U, then V; error: for each half of both */
+typedef struct { wy_lumaside above, left; int corner; unsigned char right[4]; } wy_lumaaround;
+typedef struct { wy_chromaside above, left; int corner[2]; } wy_chromaaround;
+typedef struct { int subblocks, cost, edge; unsigned char mode[16]; wy_block y2, k[16]; wy_lumaside below, beside; } wy_luma;
+typedef struct { int mode, cost; wy_block k[8]; wy_chromaside below, beside; } wy_chroma;
+typedef struct { wy_block y2, k[16]; unsigned char s[16][16]; int error, texture, ac; } wy_try;
+typedef struct { wy_try t[4]; int texture[16]; } wy_room;
+
+/* the mode of the macroblock as a whole, and the score that subblocks have to beat */
+static int wy_bestwhole(const wy_mb *m, const wy_lumaaround *a, const wy_edges *e, const wy_coding *c, const wy_costs *costs,
+                        wy_room *room, int64_t *score, int *edge) {
+    int mode, b, i, best = 0, flat = 1;
+    int64_t least = INT64_MAX, besterror = 0;
+    for (b = 0; b < 16; b++) room->texture[b] = wy_texture(m->y[b]);
+    for (b = 0; b < 16 && flat; b++) for (i = 0; i < 16; i++) if (m->y[b][i] != m->y[0][0]) flat = 0;
+    for (mode = 0; mode < 4; mode++) {
+        wy_try *t = room->t + mode;
+        int dc[16], coded[16][16], o[16], rate = wy_lumacost[mode], factor, texture;
+        int64_t error, distortion, v;
+        unsigned char p[16][16];
+        t->error = t->texture = t->ac = 0;
+        for (b = 0; b < 16; b++) {
+            wy_whole(e, mode, b % 4 * 4, b / 4 * 4, p[b]);
+            wy_dct(m->y[b], p[b], o);
+            dc[b] = o[0];
+            wy_quantize(o, &c->nodc, t->k + b, coded[b]);
+            t->k[b].context = (unsigned char)((b < 4 ? a->above.nonzero[b] : t->k[b - 4].end > 0) + (b % 4 ? t->k[b - 1].end > 0 : a->left.nonzero[b / 4]));
+            if (t->k[b].end) t->ac = 1;
+            rate += wy_blockcost(t->k + b, costs + WY_NODC, 1, t->k[b].context);
+        }
+        wy_wht(dc, o);
+        wy_quantize(o, &c->y2, &t->y2, dc);
+        t->y2.context = (unsigned char)(a->above.y2 + a->left.y2);
+        rate += wy_blockcost(&t->y2, costs + WY_Y2, 0, t->y2.context);
+        wy_iwht(dc, o);
+        for (b = 0; b < 16; b++) {
+            if (o[b] || t->k[b].end) { coded[b][0] = o[b]; wy_idct(coded[b], p[b], t->s[b]); }
+            else memcpy(t->s[b], p[b], 16);
+            t->error += wy_error(t->s[b], m->y[b]);
+            t->texture += wy_abs(wy_texture(t->s[b]) - room->texture[b]) >> 5;
+        }
+        flat = flat && !t->ac;
+        factor = flat ? 2 : 1;
+        error = factor * t->error;
+        texture = (c->texturelambda * t->texture + 128) >> 8;
+        distortion = 256 * (error + factor * texture);
+        v = rate * c->lumalambda + distortion;
+        if (v < least) { least = v; best = mode; *score = rate * c->modelambda + distortion; besterror = error; }
+    }
+    *edge = 0;
+    if (besterror > c->mindistortion && !room->t[best].ac) {
+        const short *l = room->t[best].y2.level;
+        *edge = wy_abs(l[1]);
+        if (wy_abs(l[4]) > *edge) *edge = wy_abs(l[4]);
+        if (wy_abs(l[5]) > *edge) *edge = wy_abs(l[5]);
+    }
+    return best;
+}
+/* A mode for each subblock.  Returns whether that is better than `beat`. */
+static int wy_subblocks(const wy_mb *m, const wy_lumaaround *a, const wy_edges *e, const wy_coding *c, const wy_costs *costs,
+                        const int *texture, int64_t beat, int maxcost, wy_luma *out) {
+    const unsigned char *from = wt_from();
+    unsigned char s[21 * 17], *o;       /* the samples with those around them, 21 in a row */
+    int lambda = c->sublambda, modescost = 16 * wy_mincost, b, i, x, y, k, mode;
+    int64_t score = (int64_t)(wy_bitcost(0, 145) + modescost) * c->modelambda;
+    s[0] = (unsigned char)e->corner;
+    memcpy(s + 1, e->above, 16);
+    for (y = 0; y < 4; y++) memcpy(s + (y * 4) * 21 + 17, a->right, 4);
+    for (y = 0; y < 16; y++) s[(y + 1) * 21] = e->left[y];
+    for (b = 0; b < 16; b++) {
+        unsigned char n[15], t[32], p[16], d[16], best[16];
+        int above = b < 4 ? a->above.mode[b] : out->mode[b - 4], left = b % 4 ? out->mode[b - 1] : a->left.mode[b / 4];
+        int context = (b < 4 ? a->above.nonzero[b] : out->k[b - 4].end > 0) + (b % 4 ? out->k[b - 1].end > 0 : a->left.nonzero[b / 4]);
+        const unsigned short *modecost = wy_modecost + (above * 10 + left) * 10;
+        int least = 0, bestmode = 0, bestrate = 0, lowest = 65535, last = 4;
+        if (score >= beat || modescost > maxcost) return 0;
+        o = s + (b / 4 * 4 + 1) * 21 + b % 4 * 4 + 1;
+        for (i = 0; i < 4; i++) n[4 - i] = o[i * 21 - 1];
+        n[0] = n[1];
+        memcpy(n + 5, o - 22, 9);
+        n[14] = n[13];
+        for (i = 0; i < 13; i++) { t[i] = (unsigned char)((n[i] + 2 * n[i + 1] + n[i + 2] + 2) >> 2); t[16 + i] = (unsigned char)((n[i] + n[i + 1] + 1) >> 1); }
+        t[15] = (unsigned char)((n[1] + n[2] + n[3] + n[4] + n[6] + n[7] + n[8] + n[9] + 4) >> 3);
+        for (mode = 4; mode < 10; mode++) if (modecost[mode] < lowest) lowest = modecost[mode];
+        for (mode = 0; mode < last; mode++) {
+            wy_block q;
+            int coef[16], coded[16], rate = modecost[mode], ac, v, distortion;
+            if (mode == WY_TM) for (i = 0; i < 16; i++) p[i] = (unsigned char)wy_clip(n[6 + i % 4] + n[4 - i / 4] - n[5]);
+            else for (i = 0; i < 16; i++) p[i] = t[from[mode * 16 + i]];
+            wy_dct(m->y[b], p, coef);
+            ac = wy_quantize(coef, &c->luma, &q, coded);
+            if (q.end) wy_idct(coded, p, d); else memcpy(d, p, 16);
+            q.context = (unsigned char)context;
+            rate += wy_blockcost(&q, costs, 0, context);
+            if (mode && ac <= 3) rate += WY_FLAT;
+            distortion = 256 * wy_error(d, m->y[b]) + ((c->texturelambda * (wy_abs(wy_texture(d) - texture[b]) >> 5) + 128) & -256);
+            v = rate * lambda + distortion;
+            if (!mode || v < least) {
+                least = v;
+                bestmode = mode;
+                bestrate = rate;
+                out->k[b] = q;
+                memcpy(best, d, 16);
+            }
+            /* what is not flat costs more than the penalty for the signs alone */
+            if (mode == 3 && least > (lowest + WY_FLAT) * lambda) last = 10;
+        }
+        score += least - bestrate * lambda;
+        score += (int64_t)(bestrate - wy_mincost) * c->modelambda;
+        modescost += modecost[bestmode] - wy_mincost;
+        out->mode[b] = (unsigned char)bestmode;
+        for (k = 0; k < 4; k++) memcpy(o + k * 21, best + k * 4, 4);
+    }
+    out->cost = modescost + wy_bitcost(0, 145);
+    for (x = 0; x < 16; x++) { out->below.s[x] = s[16 * 21 + 1 + x]; out->beside.s[x] = s[(x + 1) * 21 + 16]; }
+    return score < beat && modescost <= maxcost;
+}
+static void wy_chooseluma(const wy_mb *m, const wy_lumaaround *a, const wy_coding *c, const wy_costs *costs, int maxcost, wy_room *room, wy_luma *out) {
+    wy_edges e;
+    int64_t score = 0;
+    int mode, i;
+    wy_around(&e, a->above.is ? a->above.s : 0, a->left.is ? a->left.s : 0, a->corner, 16);
+    mode = wy_bestwhole(m, a, &e, c, costs, room, &score, &out->edge);
+    out->subblocks = wy_subblocks(m, a, &e, c, costs + WY_LUMA, room->texture, score, maxcost, out);
+    if (out->subblocks) { out->below.y2 = a->above.y2; out->beside.y2 = a->left.y2; }
+    else {
+        const wy_try *t = room->t + mode;
+        memset(out->mode, mode, 16);
+        out->cost = wy_lumacost[mode];
+        out->y2 = t->y2;
+        memcpy(out->k, t->k, sizeof out->k);
+        for (i = 0; i < 16; i++) { out->below.s[i] = t->s[12 + i / 4][12 + i % 4]; out->beside.s[i] = t->s[i / 4 * 4 + 3][i % 4 * 4 + 3]; }
+        out->below.y2 = out->beside.y2 = t->y2.end > 0;
+    }
+    out->below.is = out->beside.is = 1;
+    for (i = 0; i < 4; i++) {
+        out->below.mode[i] = out->mode[12 + i];
+        out->beside.mode[i] = out->mode[i * 4 + 3];
+        out->below.nonzero[i] = out->k[12 + i].end > 0;
+        out->beside.nonzero[i] = out->k[i * 4 + 3].end > 0;
+    }
+}
+/* quantizes a DC, and returns half of the error that makes */
+static int wy_diffuse(int *dc, int above, int left, const wy_quantizer *q) {
+    int v = *dc + left + (above * 7 >> 3), l = (wy_abs(v) * q->reciprocal[0] + q->bias[0]) >> 17;
+    *dc = (v < 0 ? -l : l) * q->step[0];
+    return (v - *dc) >> 1;
+}
+static void wy_choosechroma(const wy_mb *m, const wy_chromaaround *a, const wy_coding *c, const wy_costs *costs, int diffuses, wy_chroma *out) {
+    wy_edges e[2];
+    int64_t least = INT64_MAX;
+    int k, mode, b, i;
+    for (k = 0; k < 2; k++) wy_around(e + k, a->above.is ? a->above.s + k * 8 : 0, a->left.is ? a->left.s + k * 8 : 0, a->corner[k], 8);
+    for (mode = 0; mode < 4; mode++) {
+        wy_block q[8];
+        unsigned char p[8][16], s[8][16];
+        int coef[8][16], coded[16], error[8], rate = wy_chromacost[mode], ac = 0, distortion = 0;
+        int64_t v;
+        memset(error, 0, sizeof error);
+        for (b = 0; b < 8; b++) {
+            wy_whole(e + b / 4, mode, b % 2 * 4, b % 4 / 2 * 4, p[b]);
+            wy_dct(m->c[b], p[b], coef[b]);
+            /* errors of quantizing the DC are passed on to the right and down.  They are kept for both planes by column or row. */
+            if (diffuses) error[b] = wy_diffuse(coef[b], b % 4 < 2 ? a->above.error[b / 4 + b % 2 * 2] : error[b - 2],
+                                                b % 2 ? error[b - 1] : a->left.error[b / 4 + b % 4 / 2 * 2], &c->chroma);
+        }
+        for (b = 0; b < 8; b++) {
+            ac += wy_quantize(coef[b], &c->chroma, q + b, coded);
+            if (q[b].end) wy_idct(coded, p[b], s[b]); else memcpy(s[b], p[b], 16);
+            distortion += wy_error(s[b], m->c[b]);
+            q[b].context = (unsigned char)((b % 4 < 2 ? a->above.nonzero[b / 4 * 2 + b % 2] : q[b - 2].end > 0)
+                + (b % 2 ? q[b - 1].end > 0 : a->left.nonzero[b / 4 * 2 + b % 4 / 2]));
+            rate += wy_blockcost(q + b, costs + WY_CHROMA, 0, q[b].context);
+        }
+        if (mode && ac <= 2) rate += 8 * WY_FLAT;
+        v = rate * c->chromalambda + 256 * (int64_t)distortion;
+        if (v >= least) continue;
+        least = v;
+        out->mode = mode;
+        out->cost = wy_chromacost[mode];
+        memcpy(out->k, q, sizeof q);
+        out->below.is = out->beside.is = 1;
+        for (k = 0; k < 2; k++) {
+            int right = 3 * error[k * 4 + 3] >> 2;
+            for (i = 0; i < 8; i++) {
+                out->below.s[k * 8 + i] = s[k * 4 + 2 + i / 4][12 + i % 4];
+                out->beside.s[k * 8 + i] = s[k * 4 + 1 + i / 4 * 2][i % 4 * 4 + 3];
+            }
+            for (i = 0; i < 2; i++) {
+                out->below.nonzero[k * 2 + i] = q[k * 4 + 2 + i].end > 0;
+                out->beside.nonzero[k * 2 + i] = q[k * 4 + 1 + i * 2].end > 0;
+            }
+            out->below.error[k] = (short)error[k * 4 + 2];
+            out->below.error[2 + k] = (short)(error[k * 4 + 3] - right);
+            out->beside.error[k] = (short)error[k * 4 + 1];
+            out->beside.error[2 + k] = (short)right;
+        }
+    }
+}
+
+/* ---- tokens: the coefficients as bits whose probabilities are only known once all of them have been seen */
+
+/* twice the number of a node plus the bit.  Behind the nodes there is one for each fixed probability. */
+typedef struct { unsigned short *p; long n, cap, counted; unsigned count[2048]; } wy_tokens;
+static unsigned short *wy_extrabits(unsigned short *o, int v, int n, const unsigned char *p) {
+    for (; n--; p++) *o++ = (unsigned short)((WY_NODES + *p) << 1 | (v >> n & 1));
+    return o;
+}
+static int wy_record(wy_tokens *t, const wy_block *k, int type) {
+    int first = type == WY_NODC, n, context = k->context, base, l, m;
+    unsigned short *o;
+    if (t->n + 512 > t->cap) {
+        o = realloc(t->p, (t->cap * 2 + 32768) * sizeof *o);
+        if (!o) return IM_MEMORY;
+        t->p = o;
+        t->cap = t->cap * 2 + 32768;
+    }
+    o = t->p + t->n;
+    for (n = first; n < k->end; n++) {
+        base = ((type * 8 + wy_band[n]) * 3 + context) * 11;
+        if (context || n == first) *o++ = (unsigned short)(base << 1 | 1);
+        l = k->level[wy_zigzag[n]];
+        m = wy_abs(l);
+        context = m < 2 ? m : 2;
+        *o++ = (unsigned short)((base + 1) << 1 | (m != 0));
+        if (!m) continue;
+        *o++ = (unsigned short)((base + 2) << 1 | (m > 1));
+        if (m > 1) {
+            *o++ = (unsigned short)((base + 3) << 1 | (m > 4));
+            if (m <= 4) {
+                *o++ = (unsigned short)((base + 4) << 1 | (m != 2));
+                if (m != 2) *o++ = (unsigned short)((base + 5) << 1 | (m == 4));
+            } else {
+                *o++ = (unsigned short)((base + 6) << 1 | (m > 10));
+                if (m <= 10) {
+                    *o++ = (unsigned short)((base + 7) << 1 | (m > 6));
+                    if (m <= 6) *o++ = (unsigned short)((WY_NODES + 159) << 1 | (m == 6));
+                    else { *o++ = (unsigned short)((WY_NODES + 165) << 1 | (m >= 9)); *o++ = (unsigned short)((WY_NODES + 145) << 1 | !(m & 1)); }
+                } else {
+                    int category = m >= WY_MAXMAG ? 3 : wy_log2(m - 3) - 3;
+                    *o++ = (unsigned short)((base + 8) << 1 | (category >= 2));
+                    *o++ = (unsigned short)((base + 9 + (category >= 2)) << 1 | (category & 1));
+                    o = wy_extrabits(o, m - 3 - (8 << category), category == 3 ? 11 : 3 + category, wy_extra[category]);
+                }
+            }
+        }
+        *o++ = (unsigned short)((WY_NODES + 128) << 1 | (l < 0));
+    }
+    if (n < 16) *o++ = (unsigned short)((((type * 8 + wy_band[n]) * 3 + context) * 11) << 1);
+    t->n = o - t->p;
+    return IM_OK;
+}
+/* the probabilities that suit the tokens so far, where they are worth storing */
+static void wy_probabilities(wy_tokens *t, unsigned char *p) {
+    const unsigned char *update = wt_update();
+    int i;
+    /* for each node, how often it was visited in the upper half and how often with a 1 in the lower */
+    for (; t->counted < t->n; t->counted++) {
+        unsigned *c = t->count + (t->p[t->counted] >> 1);
+        if (*c >= 0xfffe0000u) *c = ((*c + 1) >> 1) & 0x7fff7fffu;
+        *c += 0x10000u + (t->p[t->counted] & 1);
+    }
+    memcpy(p, wt_coef(), WY_NODES);
+    for (i = 0; i < WY_NODES; i++) {
+        unsigned ones = t->count[i] & 0xffff, all = t->count[i] >> 16, old, cost;
+        int now = 255 - (all ? (int)(ones * 255 / all) : 0);
+        old = ones * (unsigned)wy_bitcost(1, p[i]) + (all - ones) * (unsigned)wy_bitcost(0, p[i]) + (unsigned)wy_bitcost(0, update[i]);
+        cost = ones * (unsigned)wy_bitcost(1, now) + (all - ones) * (unsigned)wy_bitcost(0, now) + (unsigned)wy_bitcost(1, update[i]) + 8 * 256;
+        if (old > cost) p[i] = (unsigned char)now;
+    }
+}
+
+/* ---- the frame */
+
+typedef struct { unsigned char subblocks, luma[16], chroma; } wy_modes;
+typedef struct {
+    int w, h, mw, mh;
+    long n;                     /* macroblocks */
+    wy_mb *mb;
+    unsigned char *map, adapted[WY_NODES], probability[WY_NODES];
+    wy_modes *modes;
+    wy_lumaside *lumarow;
+    wy_chromaside *chromarow;
+    wy_segments g;
+    wy_coding coding[WY_SEGMENTS];
+    wy_costs costs[4];
+    wy_tokens t;
+    wy_room room;
+    uint64_t modescost;
+    int edge[WY_SEGMENTS];
+    /* where a picture is flat, or repeats itself, the last outcome of each segment is that of the next macroblock */
+    wy_lumaaround lumaaround[WY_SEGMENTS];
+    wy_chromaaround chromaaround[WY_SEGMENTS];
+    const wy_mb *lumaof[WY_SEGMENTS], *chromaof[WY_SEGMENTS];
+    wy_luma luma[WY_SEGMENTS];
+    wy_chroma chroma[WY_SEGMENTS];
+} wy_enc;
+
+/* goes through all macroblocks */
+static int wy_pass(wy_enc *d, int maxcost) {
+    long interval = d->n / 8 > 96 ? d->n / 8 : 96, left = interval, at = 0;
+    int x, y, i, rc = IM_OK;
+    wy_lumaaround la;
+    wy_chromaaround ca;
+    memset(d->lumarow, 0, d->mw * sizeof *d->lumarow);
+    memset(d->chromarow, 0, d->mw * sizeof *d->chromarow);
+    memset(d->edge, 0, sizeof d->edge);
+    memset(d->lumaof, 0, sizeof d->lumaof);
+    memset(d->chromaof, 0, sizeof d->chromaof);
+    d->modescost = d->g.mapcost;
+    for (y = 0; y < d->mh; y++) {
+        memset(&la, 0, sizeof la);
+        memset(&ca, 0, sizeof ca);
+        for (x = 0; x < d->mw; x++, at++) {
+            const wy_mb *m = d->mb + at;
+            int s = d->map[at];
+            wy_luma *l = d->luma + s;
+            wy_chroma *c = d->chroma + s;
+            wy_modes *o = d->modes + at;
+            if (!left) {
+                wy_probabilities(&d->t, d->probability);
+                wy_newcosts(d->costs, d->adapted, d->probability);
+                memset(d->lumaof, 0, sizeof d->lumaof);
+                memset(d->chromaof, 0, sizeof d->chromaof);
+                left = interval;
+            } else left--;
+            la.above = d->lumarow[x];
+            ca.above = d->chromarow[x];
+            if (x + 1 < d->mw && y) memcpy(la.right, d->lumarow[x + 1].s, 4);
+            else memset(la.right, y ? la.above.s[15] : 127, 4);
+            if (!d->lumaof[s] || memcmp(d->lumaof[s]->y, m->y, sizeof m->y) || memcmp(d->lumaaround + s, &la, sizeof la)) {
+                d->lumaof[s] = m;
+                memcpy(d->lumaaround + s, &la, sizeof la);
+                wy_chooseluma(m, &la, d->coding + s, d->costs, maxcost, &d->room, l);
+            }
+            if (!d->chromaof[s] || memcmp(d->chromaof[s]->c, m->c, sizeof m->c) || memcmp(d->chromaaround + s, &ca, sizeof ca)) {
+                d->chromaof[s] = m;
+                memcpy(d->chromaaround + s, &ca, sizeof ca);
+                wy_choosechroma(m, &ca, d->coding + s, d->costs, d->g.quality <= 98, c);
+            }
+            la.corner = la.above.s[15];
+            ca.corner[0] = ca.above.s[7];
+            ca.corner[1] = ca.above.s[15];
+            d->lumarow[x] = l->below;
+            d->chromarow[x] = c->below;
+            la.left = l->beside;
+            ca.left = c->beside;
+            o->subblocks = (unsigned char)l->subblocks;
+            memcpy(o->luma, l->mode, 16);
+            o->chroma = (unsigned char)c->mode;
+            d->modescost += l->cost + c->cost;
+            if (l->edge > d->edge[s]) d->edge[s] = l->edge;
+            if (!l->subblocks) rc |= wy_record(&d->t, &l->y2, WY_Y2);
+            for (i = 0; i < 16; i++) rc |= wy_record(&d->t, l->k + i, l->subblocks ? WY_LUMA : WY_NODC);
+            for (i = 0; i < 8; i++) rc |= wy_record(&d->t, c->k + i, WY_CHROMA);
+            if (rc) return IM_MEMORY;
+        }
+    }
+    return IM_OK;
+}
+/* the frame header and the modes of the macroblocks, sections 9, 11 and 19 */
+static void wy_parameters(wy_enc *d, wy_bool *b) {
+    const unsigned char *update = wt_update(), *coef = wt_coef();
+    wy_segments *g = &d->g;
+    int i, filter = 0;
+    /* the filter has to smooth out the steps between blocks */
+    for (i = 0; i < WY_SEGMENTS; i++) {
+        int v = d->edge[i] * wy_y2ac(g->s[i].q) >> 3;
+        if (v > 63) v = 63;
+        if (v > g->s[i].level) g->s[i].level = v;
+        if (g->s[i].level > filter) filter = g->s[i].level;
+    }
+    wy_bits(b, 0, 2);
+    if (wy_bit(b, g->count > 1, 128)) {
+        wy_bit(b, g->hasmap, 128);
+        wy_bits(b, 3, 2);
+        for (i = 0; i < 4; i++) wy_signed(b, g->s[i].q, 7);
+        for (i = 0; i < 4; i++) wy_signed(b, g->s[i].level, 6);
+        if (g->hasmap) for (i = 0; i < 3; i++) if (wy_bit(b, g->map[i] != 255, 128)) wy_bits(b, g->map[i], 8);
+    }
+    /* the normal filter, no sharpness, no deltas to the level, one token partition */
+    wy_bit(b, 0, 128);
+    wy_bits(b, filter, 6);
+    wy_bits(b, 0, 6);
+    wy_bits(b, g->s[0].q, 7);
+    for (i = 0; i < 3; i++) wy_signed(b, 0, 4);
+    wy_signed(b, -2, 4);
+    wy_signed(b, g->chromaac, 4);
+    wy_bit(b, 0, 128);
+    for (i = 0; i < WY_NODES; i++) if (wy_bit(b, d->probability[i] != coef[i], update[i])) wy_bits(b, d->probability[i], 8);
+    wy_bit(b, 0, 128);
+}
+static void wy_writemodes(wy_enc *d, wy_bool *b) {
+    const unsigned char *tree = wt_modes();
+    long at;
+    int i, k;
+    for (at = 0; at < d->n; at++) {
+        const wy_modes *m = d->modes + at;
+        int x = (int)(at % d->mw), s = d->map[at];
+        if (d->g.count > 1 && d->g.hasmap) { wy_bit(b, s >= 2, d->g.map[0]); wy_bit(b, s & 1, d->g.map[s >= 2 ? 2 : 1]); }
+        if (!m->subblocks) {
+            wy_bit(b, 1, 145);
+            if (wy_bit(b, m->luma[0] == WY_TM || m->luma[0] == WY_H, 156)) wy_bit(b, m->luma[0] == WY_TM, 128);
+            else wy_bit(b, m->luma[0] == WY_V, 163);
+        } else {
+            wy_bit(b, 0, 145);
+            for (i = 0; i < 16; i++) {
+                int above = i > 3 ? m->luma[i - 4] : at >= d->mw ? m[-d->mw].luma[12 + i] : 0, left = i & 3 ? m->luma[i - 1] : x ? m[-1].luma[i + 3] : 0;
+                const unsigned char *p = tree + (above * 10 + left) * 9, *way = wy_way[m->luma[i]];
+                for (k = 0; k < way[0]; k++) wy_bit(b, way[1] >> (way[0] - 1 - k) & 1, p[way[2 + k]]);
+            }
+        }
+        if (wy_bit(b, m->chroma != WY_DC, 142) && wy_bit(b, m->chroma != WY_V, 114)) wy_bit(b, m->chroma != WY_H, 183);
+    }
+}
+static void wy_open(wy_bool *b) { b->value = 0; b->range = 254; b->pending = 0; }
+/* the payload of a "VP8 " chunk, padded to an even length */
+int wy_encode(const unsigned char *px, int w, int h, int quality, unsigned char **out, long *len) {
+    static const unsigned char start[6] = { 0, 0, 0, 0x9d, 1, 0x2a };
+    wy_enc *d = calloc(1, sizeof *d);
+    wy_bool b;
+    int rc = IM_MEMORY, i, maxcost = 256 * 16 * 16, clear = 0, symbol, any;
+    long at, first;
+    memset(&b, 0, sizeof b);
+    if (!d) return IM_MEMORY;
+    wy_init();
+    d->w = w;
+    d->h = h;
+    d->mw = (w + 15) / 16;
+    d->mh = (h + 15) / 16;
+    d->n = (long)d->mw * d->mh;
+    d->mb = malloc(d->n * sizeof *d->mb);
+    d->map = malloc(d->n);
+    d->modes = malloc(d->n * sizeof *d->modes);
+    d->lumarow = malloc(d->mw * sizeof *d->lumarow);
+    d->chromarow = malloc(d->mw * sizeof *d->chromarow);
+    if (!d->mb || !d->map || !d->modes || !d->lumarow || !d->chromarow) goto end;
+    for (at = 0; at < (long)w * h && !clear; at++) clear = px[at * 4 + 3] != 255;
+    wy_convert(px, w, h, clear, d->mb);
+    wy_analyse(d->mb, d->mw, d->mh, d->map, &d->g);
+    d->g.quality = quality;
+    memcpy(d->adapted, wt_coef(), WY_NODES);
+    wy_newcosts(d->costs, d->adapted, wt_coef());
+    for (;; maxcost /= 2) {
+        wy_startpass(&d->g, d->map, d->n);
+        for (i = 0; i < WY_SEGMENTS; i++) wy_newcoding(d->coding + i, d->g.s[i].q, d->g.chromaac);
+        d->t.n = d->t.counted = 0;
+        memset(d->t.count, 0, sizeof d->t.count);
+        rc = wy_pass(d, maxcost);
+        if (rc) goto end;
+        if (maxcost > 0 && d->modescost > (uint64_t)((1 << 19) - 2048) << 11) continue;
+        wy_probabilities(&d->t, d->probability);
+        b.n = 0;
+        wy_open(&b);
+        wy_append(&b, 0, 0, 8);
+        wy_append(&b, 0, 0, 2);
+        wy_parameters(d, &b);
+        wy_writemodes(d, &b);
+        wy_end(&b);
+        rc = IM_MEMORY;
+        if (b.failed) goto end;
+        first = b.n - 10;
+        if (first <= (1 << 19) - 1) break;
+        for (any = 0, at = 0; at < d->n && !any; at++) any = d->modes[at].subblocks;
+        rc = IM_ENCODE;
+        if (maxcost <= 0 || !any) goto end;
+    }
+    memcpy(b.p, start, 6);
+    for (i = 0; i < 3; i++) b.p[i] = (unsigned char)((1 << 4 | first << 5) >> i * 8);
+    b.p[6] = (unsigned char)w;
+    b.p[7] = (unsigned char)(w >> 8);
+    b.p[8] = (unsigned char)h;
+    b.p[9] = (unsigned char)(h >> 8);
+    wy_open(&b);
+    for (at = 0; at < d->t.n; at++) {
+        symbol = d->t.p[at];
+        wy_bit(&b, symbol & 1, symbol >> 1 < WY_NODES ? d->probability[symbol >> 1] : (symbol >> 1) - WY_NODES);
+    }
+    wy_end(&b);
+    if (b.n & 1) wy_append(&b, 0, 0, 1);
+    rc = b.failed ? IM_MEMORY : IM_OK;
+end:
+    if (rc) free(b.p);
+    else { *out = b.p; *len = b.n; }
+    free(d->mb);
+    free(d->map);
+    free(d->modes);
+    free(d->lumarow);
+    free(d->chromarow);
+    free(d->t.p);
+    free(d);
+    return rc;
+}
