@@ -105,7 +105,15 @@ const tarTools = {
   readTar(data, o = {}) { return N.tar.log(data, (o.macos ? 16 : o.windows ? 32 : 0) + (o.npm ? 8 : 0) + (o.stream ? 4 : 0) + ["none", "all", "odd", "otherThanFiles"].indexOf(o.skip ?? "none"), o.pieceSize ?? 0, !!o.lateEnd); },
   writeTar(files, names, contents, o = {}) { const b = N.tar.writeRaw(files.flatMap(f => [f.size, f.given, f.perm, f.mtime]), names, contents, !!o.windows, o.writeSize ?? 8192, o.finish ?? true, o.gzipLevel === undefined); return o.gzipLevel === undefined ? b : N.bytesOf(G.Bun.gzipSync(new Uint8Array(b), { level: o.gzipLevel })).slice().buffer; },
 };
-M["bun:internal-for-testing"] = () => ({ ...tarTools, setSyntheticAllocationLimitForTesting(n) { const was = N.synthetic(); N.synthetic = () => n; return was; }, up: N.up, isASANEnabled: () => false, timerInternals: { timerClockMs: () => Math.floor(N.mono()), monotonicNowMs: () => N.mono(), setNextTimerId() {} }, setSocketOptions: (s, k, n) => { s = s._socket ?? s; N.socketOptions(s[N.up("internal/http").kHandle] ?? s._handle ?? s[Symbol.for("::bunternal::")] ?? s, k, n); }, socketFaultInjection: { available: () => false }, decodeURIComponentSIMD: v => N.cookies().decode(v), lowercaseHeaderNameSIMD: s => { s = String(s); return /[A-Z]/.test(s) ? s.replace(/[A-Z]+/g, x => x.toLowerCase()) : s; }, xxHash3ForTesting: (v, s) => G.Bun.hash.xxHash3(v, s) });
+// "cpu" and "os" of a package.json: names, of which "!" takes one away
+const fits = (known, own) => list => {
+  let all = false, odd = false;
+  const on = new Set, off = new Set;
+  for (const s of list) { const no = s[0] === "!", n = no ? s.slice(1) : s; if (!no && n === "any") all = true; else if (!known.includes(n)) { if (n) odd = true; } else (no ? off : on).add(n); }
+  if (!all && !on.size) { if (odd && !off.size) return false; all = true; }
+  return (all || on.has(own)) && !off.has(own);
+};
+M["bun:internal-for-testing"] = () => ({ ...tarTools, semverIntersects: (a, b) => N.bun.intersects(String(a), String(b)), isArchitectureMatch: fits(["arm", "arm64", "ia32", "mips", "mipsel", "ppc", "ppc64", "s390", "s390x", "x32", "x64"], process.arch), isOperatingSystemMatch: fits(["aix", "darwin", "freebsd", "linux", "openbsd", "sunos", "win32", "android"], process.platform), setSyntheticAllocationLimitForTesting(n) { const was = N.synthetic(); N.synthetic = () => n; return was; }, up: N.up, isASANEnabled: () => false, timerInternals: { timerClockMs: () => Math.floor(N.mono()), monotonicNowMs: () => N.mono(), setNextTimerId() {} }, setSocketOptions: (s, k, n) => { s = s._socket ?? s; N.socketOptions(s[N.up("internal/http").kHandle] ?? s._handle ?? s[Symbol.for("::bunternal::")] ?? s, k, n); }, socketFaultInjection: { available: () => false }, decodeURIComponentSIMD: v => N.cookies().decode(v), lowercaseHeaderNameSIMD: s => { s = String(s); return /[A-Z]/.test(s) ? s.replace(/[A-Z]+/g, x => x.toLowerCase()) : s; }, xxHash3ForTesting: (v, s) => G.Bun.hash.xxHash3(v, s) });
 M.child_process = () => N.load("child")(N, G);
 M.url = () => { const u = N.load("url")(N, G); N.define(u, "URLPattern", { get: () => G.URLPattern, set(v) { N.define(u, "URLPattern", { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true }); return u; };
 // the longest text, which tests make shorter

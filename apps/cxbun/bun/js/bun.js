@@ -175,7 +175,7 @@ const Bun = {
   file, write, spawn, spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: (c, o) => N.which(String(c), o ?? {}),
   sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: () => N.sys.gc(), shrink() {}, generateHeapSnapshot(format, encoding) { N.builtin("bun:jsc"); return N.heapSnapshot(format, encoding); },
   deepEquals: (a, b, strict) => N.equals(a, b, !!strict), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),
-  semver: { satisfies: (v, r) => native.satisfies(String(v), String(r)), order(a, b) { const r = native.order(String(a), String(b)); if (typeof r !== "number") throw new Error("Invalid SemVer: " + (r === "left" ? a : b) + "\n"); return r; } },
+  semver: { satisfies: (v, r) => native.satisfies(`${v}`, `${r}`), order(a, b) { const r = native.order(a = `${a}`, b = `${b}`); if (typeof r !== "number") throw new Error("Invalid SemVer: " + (r === "left" ? a : b) + "\n"); return r; } },
   resolveSync: (s, from) => N.resolve(from instanceof String ? String(from) : from, s), resolve: async (s, from) => N.resolve(from instanceof String ? String(from) : from, s), peek: Object.assign(p => { const s = N.promiseState(p); return s === undefined || s[0] === 0 ? p : s[1]; }, { status: p => ["pending", "fulfilled", "rejected"][N.promiseState(p)?.[0] ?? 1] }),
   concatArrayBuffers(a, max = Infinity, u8) { const b = join(a.map(N.bytesOf)).slice(0, max); return u8 ? b : b.buffer; }, allocUnsafe: n => new U8(n), indexOfLine(b, at = 0) { return N.bytesOf(b).indexOf(10, at); }, unsafe: { gcAggressionLevel: () => 0, arrayBufferToString: b => textOf(N.bytesOf(b)), mimallocDump() {} },
   readableStreamToText: async s => textOf(await whole(s)), readableStreamToBytes: whole, readableStreamToArrayBuffer: async s => (await whole(s)).buffer, readableStreamToJSON: async s => JSON.parse(textOf(await whole(s))), readableStreamToBlob: async s => new Blob([await whole(s)]), readableStreamToArray: async s => { const a = []; for await (const b of s) a.push(b); return a; },
@@ -183,6 +183,7 @@ const Bun = {
 };
 const t0 = N.mono();
 let formats;
+let small; for (const k of ["ArrayBufferSink"]) N.define(Bun, k, { get: () => (small ??= N.load("small")(N, G))[k], enumerable: true, configurable: true });
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi", "sliceAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
 if (!Bun.dns) {
   const dns = { async lookup(h, o) { return N.socketPart().bunLookup(h, o); } };

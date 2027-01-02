@@ -25,7 +25,7 @@ function inspect(v, opt, old) {
   let quoted = false;
   // with colors: what a value, a name and a comma look like
   const C = !!opt?.colors, R = "\x1b[0m", tint = (c, s) => C ? R + "\x1b[" + c + "m" + s + R : s, hue = (c, s) => C ? "\x1b[" + c + "m" + s + R : s, colon = C ? "\x1b[2m:\x1b[0m " : ": ", sayIn = (c, s) => { est += s.length; w(tint(c, s)); };
-  let out = "", est = 0, ind = 0, depth = 0;
+  let out = "", est = opt?.carry ?? 0, ind = 0, depth = 0;
   const w = s => { out += s; }, tab = () => { out += "  ".repeat(ind); }, say = s => { out += s; est += s.length; };
   const good = () => { if (est > 80) { est = ind * 2; return true; } return false; };
   const comma = () => { out += tint(2, ","); est++; }, space = () => { out += " "; est++; };
@@ -73,7 +73,7 @@ function inspect(v, opt, old) {
     if (v === N.cacheProxy && v) v = Object.fromEntries(Object.keys(v).map(k => [k, v[k]]));
     for (let t; typeof v === "object" && v !== null && (t = N.proxied(v, 0)) !== undefined;) v = t;
     switch (typeof v) {
-      case "string": if (top && opt?.raw) { w(v); return; } est += v.length; w(tint(32, quote(v))); return;
+      case "string": if (top && opt?.raw) { w(v); return; } est += N.size(v); w(tint(32, quote(v))); return;
       case "number": sayIn(33, Object.is(v, -0) ? "-0" : String(v)); return;
       case "undefined": sayIn(2, "undefined"); return;
       case "boolean": sayIn(33, String(v)); return;
@@ -170,7 +170,7 @@ function inspect(v, opt, old) {
     if (c === 1) props(v, n);
     ind--;
     depth--;
-    if (!single && (nice)) { est = ind * 2; w("\n"); tab(); w("]"); est = ind * 2 + 1; } else say(" ]");
+    if (!single && (nice)) { est = ind * 2; w("\n"); tab(); w("]"); est = ind * 2 + 1; } else { good(); say(" ]"); }
   };
   const error = e => {
     if (N.unfound.has(e)) { w("error: " + N.unfound.get(e)); return; }
@@ -184,6 +184,7 @@ function inspect(v, opt, old) {
     if (e.cause !== undefined) { w("\n\n"); go(e.cause); }
   };
   go(v, true);
+  if (opt?.carry !== undefined) opt.carry = est;
   return out;
 }
 // A node of a document in the message of a matcher is one line of markup: its own properties reach the whole document.
