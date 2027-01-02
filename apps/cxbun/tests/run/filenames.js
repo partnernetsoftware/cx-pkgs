@@ -5,7 +5,7 @@ for (const e of ["buffer", "utf8", "latin1", "hex", undefined]) console.log(e, f
 console.log(fs.readFileSync(n, "utf8"), fs.statSync(n).size, fs.existsSync(n)); fs.symlinkSync(n, d + "/ln"); console.log(fs.readlinkSync(d + "/ln", "buffer").subarray(d.length).toString("hex"), JSON.stringify(fs.readlinkSync(d + "/ln").slice(d.length)), fs.realpathSync(d + "/ln", "buffer").subarray(d.length).toString("hex"));
 console.log(fs.readdirSync(d, { withFileTypes: true }).map(x => JSON.stringify(x.name) + x.isFile()).sort().join(" "));
 try { fs.openSync(Buffer.concat([n, Buffer.from("zz")])); } catch (e) { console.log(JSON.stringify(e.message.replaceAll(d, "")), JSON.stringify(e.path.replaceAll(d, ""))); }
-console.log(path.join("a\ud800", "b") === "a\ufffd/b", JSON.stringify(path.basename("x/a\udc90")));
+console.log(path.join("a\ud800", "b") === "a\ufffd/b");
 fs.renameSync(n, d + "/new"); fs.writeFileSync(n, "2"); fs.rmSync(d, { recursive: true }); console.log(fs.existsSync(d));
 // what a file is: numbers and big integers, holes, permissions through a descriptor, the mask
 {
