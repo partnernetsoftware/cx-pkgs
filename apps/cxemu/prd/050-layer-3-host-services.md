@@ -7,7 +7,8 @@
   Soft-CPU snapshots (x86_64 PC and arm64 virt via `vmas` save/load) and CoW fork disks in [#55]
   (x86 fork 0.37 s vs 143 s boot; arm64 0.28 s vs 29 s). The UEFI PC ([#86]) saves its platform
   through the machine's `ext_save`/`ext_load` hooks (records `PCFW`, `PCIB`: PCI configuration
-  plus each device's `pci_dev.snap`), and NVMe disks fork as CoW overlays over the vm.vblk image layer. VZ
+  plus each device's `pci_dev.snap`), and NVMe disks fork as CoW overlays over the vm.vblk image layer.
+  The x86 UEFI PC can also cold-boot an NVMe overlay over a read-only raw image. VZ
   (macOS guests, [#72]): `save_state stop=true` + APFS clone `--same-mac` + `--restore`, about 6 s
   in all; a VZ state restores only into a guest with the MAC it was saved with.
 - **Cross-OS user mode** `vm.xnu` / `vm.xnuemu` / `apps/cx-darwin` ([#64]): runs cx-built macOS
