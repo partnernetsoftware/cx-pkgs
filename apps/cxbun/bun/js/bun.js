@@ -67,6 +67,14 @@ const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "n
 const write = async (to, v, o) => {
   const f = to instanceof BunFile ? to.where_() : to instanceof URL ? fileURLToPath(to) : to;
   if (v === undefined || v === null) throw new TE("Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write");
+  if (v instanceof ReadableStream) {    // its chunks as they come; it is locked from now on
+    if (v.locked || N.streamState(v).dist) throw N.coded(TE, "ERR_BODY_ALREADY_USED", "Body already used");
+    const r = v.getReader();
+    let fd = typeof f === "number" ? f : -1, all = 0;
+    const open = () => { if (fd >= 0) return; const go = () => fs().openSync(f, "w", o?.mode); try { fd = go(); } catch (e) { if (e.code !== "ENOENT" || o?.createPath === false) throw e; fs().mkdirSync(path.dirname(f), { recursive: true }); fd = go(); } };
+    try { for (;;) { const { value, done } = await r.read(); open(); if (done) return all; const b = partBytes(value); for (let at = 0; at < b.length;) at += fs().writeSync(fd, b, at); all += b.length; } }
+    catch (e) { r.cancel(e).catch(() => {}); throw e; } finally { if (fd >= 0 && typeof f !== "number") fs().closeSync(fd); }
+  }
   const packed = Object.prototype.toString.call(v) === "[object Archive]" ? await N.archives().bytesOf(v) : undefined;
   const b = packed ?? (v instanceof Blob ? v[stored]() : typeof v?.arrayBuffer === "function" ? new U8(await v.arrayBuffer()) : Array.isArray(v) ? join(v.map(partBytes)) : partBytes(v));
   if (typeof f === "number") { let at = 0; while (at < b.length) at += fs().writeSync(f, b, at); return b.length; }

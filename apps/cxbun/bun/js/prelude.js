@@ -257,9 +257,6 @@ give(Set.prototype, {
   isSupersetOf(o) { for (const x of wrap(o.keys())) if (!this.has(x)) return false; return true; },
   isDisjointFrom(o) { for (const x of this) if (o.has(x)) return false; return true; },
 });
-class WeakRef { #v; constructor(v) { this.#v = v; } deref() { return this.#v; } }
-class FinalizationRegistry { register() {} unregister() {} }
-N.define(WeakRef.prototype, Symbol.toStringTag, { value: "WeakRef", configurable: true });
 
 const Reflect = give({}, {
   apply(f, self, a) { fnCheck(f, "Reflect.apply target"); return N.apply.call(f, self, a); },
@@ -384,7 +381,7 @@ const dec = keep => s => {
   }
   return o;
 };
-give(G, { Iterator, AggregateError, WeakRef, FinalizationRegistry, Reflect, Date, encodeURIComponent: enc(AN), encodeURI: enc(AN + RES), decodeURIComponent: dec(""), decodeURI: dec(RES) });
+give(G, { Iterator, AggregateError, Reflect, Date, encodeURIComponent: enc(AN), encodeURI: enc(AN + RES), decodeURIComponent: dec(""), decodeURI: dec(RES) });
 G.global = G;
 hide(G);
 

@@ -37,7 +37,7 @@ function inspect(v, opt, old) {
   const each = (o, f) => {
     const had = new Set();
     for (let p = o; p; p = Object.getPrototypeOf(p)) {
-      if (p !== o) { const q = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (builtinProtos.has(p) || typeof q === "function" && !N.isCode(q) && !N.shown.has(q)) break; }
+      if (p !== o) { const q = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (builtinProtos.has(p) || typeof q === "function" && !N.isCode(q) && !N.shown.has(q) && q !== WeakRef && q !== FinalizationRegistry) break; }
       let ks = N.ownKeys(p);
       if (sorted) ks = ks.slice().sort((a, b) => String(a) < String(b) ? -1 : 1);
       for (const k of ks) {

@@ -82,6 +82,8 @@ const thrown = (e, want) => {
   if (want instanceof Error) return m === want.message;
   return matches(e, want);
 };
+// what F throws, or what the promise that it returns is rejected with
+const thrownBy = f => { try { const r = f(); if (r && typeof r.then === "function" && cls(r) === 11) N.wait(r); } catch (e) { return { e }; } return null; };
 const matchers = {
   toBe: (a, b) => [Object.is(a, b), b], toEqual: (a, b) => [equals(a, b), b], toStrictEqual: (a, b) => [equals(a, b, true), b],
   toBeUndefined: a => [a === undefined], toBeDefined: a => [a !== undefined], toBeNull: a => [a === null], toBeTruthy: a => [!!a], toBeFalsy: a => [!a], toBeNaN: a => [a !== a], toBeNil: a => [a == null],
@@ -97,13 +99,13 @@ const matchers = {
   toContainValue: (a, v) => [Object.values(a).some(x => equals(x, v)), v], toContainValues: (a, v) => [v.every(y => Object.values(a).some(x => equals(x, y))), v], toContainAllValues: (a, v) => [Object.values(a).length === v.length && v.every(y => Object.values(a).some(x => equals(x, y))), v], toContainAnyValues: (a, v) => [v.some(y => Object.values(a).some(x => equals(x, y))), v],
   toHaveLength: (a, n) => [a.length === n, n], toMatch: (a, r) => [typeof r === "string" ? a.includes(r) : r.test(a), r], toMatchObject: (a, b) => [matches(a, b), b],
   toHaveProperty: (a, p, ...v) => { let o = a; const ks = Array.isArray(p) ? p : String(p).replace(/\[(\w+)\]/g, ".$1").split(".").filter(x => x !== ""); for (const k of ks) { if (o == null || !(k in Object(o))) return [false, p]; o = o[k]; } return [!v.length || equals(o, v[0]), v.length ? v[0] : p]; },
-  toThrow: (a, want) => { let e, did = false; if (typeof a === "function") { try { const r = a(); if (r && typeof r.then === "function" && cls(r) === 11) { try { N.wait(r); } catch (x) { e = x; did = true; } } } catch (x) { e = x; did = true; } } else if (a instanceof Error) { e = a; did = true; } return [did && thrown(e, want), want, did ? e : undefined]; },
+  toThrow: (a, want) => { let e, did = false; if (typeof a === "function") { const t = thrownBy(a); if (t) { e = t.e; did = true; } } else if (a instanceof Error) { e = a; did = true; } return [did && thrown(e, want), want, did ? e : undefined]; },
   toHaveBeenCalled: f => [f.mock.calls.length > 0], toHaveBeenCalledTimes: (f, n) => [f.mock.calls.length === n, n], toHaveBeenCalledOnce: f => [f.mock.calls.length === 1], toHaveBeenCalledWith: (f, ...a) => [f.mock.calls.some(c => equals(c, a)), a], toHaveBeenLastCalledWith: (f, ...a) => [equals(f.mock.calls.at(-1), a), a], toHaveBeenNthCalledWith: (f, n, ...a) => [equals(f.mock.calls[n - 1], a), a],
   toHaveReturned: f => [f.mock.results.some(r => r.type === "return")], toHaveReturnedWith: (f, v) => [f.mock.results.some(r => r.type === "return" && equals(r.value, v)), v], toHaveReturnedTimes: (f, n) => [f.mock.results.filter(r => r.type === "return").length === n, n],
   toMatchInlineSnapshot: (a, p, s) => { if (typeof p === "string") s = p; if (s === undefined) return [true]; const t = strip(s), g = pretty(a); return [g === t || g.trim() === t.trim(), t]; },
   toMatchSnapshot: (a, hint) => { const n = typeof hint === "string" ? name(now) + ": " + hint : name(now), k = (snapCount.get(n) ?? 0) + 1; snapCount.set(n, k); const s = snapshot()?.[n + " " + k]; if (s === undefined) return [true]; const t = strip(s), g = pretty(a); return [g === t || g.trim() === t.trim(), t]; },
-  toThrowErrorMatchingInlineSnapshot: (f, s) => { try { f(); } catch (e) { return s === undefined ? [true] : [pretty(e.message).trim() === strip(s).trim() || "[" + e.name + ": " + e.message + "]" === strip(s).trim(), s]; } return [false]; },
-  toThrowErrorMatchingSnapshot: f => { try { f(); } catch { return [true]; } return [false]; },
+  toThrowErrorMatchingInlineSnapshot: (f, s) => { const t = thrownBy(f); if (t) { const { e } = t; return s === undefined ? [true] : [pretty(e.message).trim() === strip(s).trim() || "[" + e.name + ": " + e.message + "]" === strip(s).trim(), s]; } return [false]; },
+  toThrowErrorMatchingSnapshot: f => [!!thrownBy(f)],
   pass: () => [true], fail: (a, m) => [false, m],
 };
 matchers.toThrowError = matchers.toThrow; matchers.toBeCalled = matchers.toHaveBeenCalled; matchers.toBeCalledTimes = matchers.toHaveBeenCalledTimes; matchers.toBeCalledWith = matchers.toHaveBeenCalledWith; matchers.lastCalledWith = matchers.toHaveBeenLastCalledWith;
@@ -154,14 +156,23 @@ mock.clearAllMocks = () => { for (const s of spies) s.mockClear(); };
 mock.module = () => { throw new Error("mock.module is not in cxbun yet"); };
 
 // ---- running
+// An error that nobody took, or the rejection of a promise that nobody heard: the test that runs fails with it at once. Between two tests it is counted.
+let hurt = null;
+const stray = e => { if (hurt) { hurt(e); return true; } result.errors = (result.errors ?? 0) + 1; N.write(2, "\n# Unhandled error between tests\n-------------------------------\n" + N.inspect(e, { raw: true }).trimEnd() + "\n-------------------------------\n\n"); return true; };
 const dim = s => s;
 const run1 = async (f, ms, self) => {
   if (!f) return;
+  const c = Promise.withResolvers();
+  c.promise.catch(() => {});
+  hurt = c.reject;
   let r;
+  try {
   if (f.length > 0 && self !== "hookless") r = new Promise((ok, bad) => { const d = e => e ? bad(e) : ok(); const q = N.within(f, ms, d); if (q && typeof q.then === "function") q.then(undefined, bad); });
   else r = N.within(f, ms);
-  if (r && typeof r.then === "function") { let t; try { await Promise.race([r, new Promise((_, bad) => { t = setTimeout(() => bad(new Failure("timed out after " + ms + "ms")), ms); })]); } finally { clearTimeout(t); N.within(); } }
+  if (r && typeof r.then === "function") { let t; try { await Promise.race([r, c.promise, new Promise((_, bad) => { t = setTimeout(() => bad(new Failure("timed out after " + ms + "ms")), ms); })]); } finally { clearTimeout(t); N.within(); } }
   N.within();
+  await Promise.race([c.promise, new Promise(ok => { N.due.push(ok); })]);    // a rejection is unheard when no job is left
+  } finally { hurt = null; }
 };
 const mode = t => { for (let q = t; q; q = q.up) if (q.mode === "skip" || q.mode === "todo") return q.mode; return t.mode; };
 const isOnly = t => { for (let q = t; q; q = q.up) if (q.mode === "only") return true; return false; };
@@ -202,11 +213,12 @@ const runGroup = async g => {
 };
 snapCount = new Map();
 N.runTests = async () => {
+  N.stray = stray;
   await runGroup(root);
   const r = result, n = r.pass + r.fail + r.skip + r.todo;
   if (filter && !n) { N.write(2, "error: regex " + JSON.stringify(N.testFilter) + " matched 0 tests. Searched 1 file (skipping " + left + " test" + (left === 1 ? "" : "s") + ")\n"); return 1; }
-  N.write(2, "\n " + r.pass + " pass\n" + (r.skip ? " " + r.skip + " skip\n" : left ? " " + left + " filtered out\n" : "") + (r.todo ? " " + r.todo + " todo\n" : "") + " " + r.fail + " fail\n" + (r.expects ? " " + r.expects + " expect() calls\n" : "") + "Ran " + n + " test" + (n === 1 ? "" : "s") + " across 1 file.\n");
-  return r.fail ? 1 : 0;
+  N.write(2, "\n " + r.pass + " pass\n" + (r.skip ? " " + r.skip + " skip\n" : left ? " " + left + " filtered out\n" : "") + (r.todo ? " " + r.todo + " todo\n" : "") + " " + r.fail + " fail\n" + (r.errors ? " " + r.errors + " error" + (r.errors === 1 ? "" : "s") + "\n" : "") + (r.expects ? " " + r.expects + " expect() calls\n" : "") + "Ran " + n + " test" + (n === 1 ? "" : "s") + " across 1 file.\n");
+  return r.fail || r.errors ? 1 : 0;
 };
 const jest = { fn: mock, spyOn, restoreAllMocks: mock.restore, clearAllMocks: mock.clearAllMocks, setTimeout(ms) { defaultTimeout = ms; }, useFakeTimers() { throw new Error("fake timers are not in cxbun yet"); }, useRealTimers() {} };
 const exports = { test, it: test, describe, expect, mock, spyOn, jest, vi: jest, beforeAll: hook("before"), afterAll: hook("after"), beforeEach: hook("beforeEach"), afterEach: hook("afterEach"), onTestFinished(f) { finished.push(f); }, setDefaultTimeout(ms) { defaultTimeout = ms; }, xit: test.skip, xtest: test.skip, xdescribe: describe.skip, expectTypeOf: () => new Proxy(() => {}, {}) };

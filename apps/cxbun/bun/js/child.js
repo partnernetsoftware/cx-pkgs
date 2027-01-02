@@ -41,10 +41,11 @@ class Source {
     if (n > 0) {
       this.q.push(b); this.size += n; this.total += n;
       this.onData?.(this.total);
-      if (this.eager && this.id) this.more();
+      if (this.eager && this.id && !this.full()) this.more();
     } else { if (n < 0 && n !== -Y.errno("EIO") && n !== -Y.errno("ECONNRESET")) this.error = N.sysError(n, "read"); this.close(); }
     this.tell();
   }
+  full() { return this.asked && this.size >= 65536; }    // once somebody has the stream, no more than this is read ahead of him
   close() { if (this.id) { N.conn.delete(this.id); X.close(this.id, 0); this.id = 0; } this.ended = true; this.hold(); }
   hold() { const on = this.wait !== null && this.refd && !this.ended; if (on !== this.held) { this.held = on; N.held.n += on ? 1 : -1; } }
   tell() { if (this.wait && (this.size || this.ended)) { const w = this.wait; this.wait = null; this.hold(); w(); } }
@@ -52,14 +53,16 @@ class Source {
   take(max = Infinity) {
     if (!this.size) return null;
     let b;
-    if (max === Infinity) { b = this.q.length === 1 ? this.q[0] : Buffer.concat(this.q); this.q = []; this.size = 0; return b; }
+    if (max === Infinity) { b = this.q.length === 1 ? this.q[0] : Buffer.concat(this.q); this.q = []; this.size = 0; if (this.eager) this.more(); return b; }
     b = this.q[0];
     if (b.length > max) { this.q[0] = b.subarray(max); b = b.subarray(0, max); } else this.q.shift();
     this.size -= b.length;
+    if (this.eager && !this.full()) this.more();
     return b;
   }
   next() { if (this.size || this.ended) return undefined; if (!this.eager) this.more(); return new Promise(ok => { this.wait = ok; this.hold(); }); }
   stream() {
+    this.asked = true;
     const s = new ReadableStream({
       pull: c => { const give = () => { const b = this.take(); if (b) c.enqueue(new Uint8Array(b.buffer, b.byteOffset, b.length)); if (this.ended) { if (this.error) c.error(this.error); else c.close(); } }, p = this.next(); return p ? p.then(give) : give(); },
       cancel: () => { this.q = []; this.size = 0; this.close(); },
@@ -117,7 +120,7 @@ class Pipe {
     if (!b.length) return 0;
     if (this.queued) { this.later.push(Buffer.from(b)); return this.promise(b.length); }
     const k = X.send(this.id, b, 0, b.length);
-    if (k < 0) { this.close(); return 0; }
+    if (k < 0) { this.close(k); return 0; }
     this.since += b.length;
     if (k === b.length) return k;
     X.queue(this.id, b, k, b.length - k);
@@ -127,7 +130,7 @@ class Pipe {
   promise(n) { this.sent += n; return (this.wait ??= Promise.withResolvers()).promise; }
   wrote(n) {
     this.queued = false;
-    if (n < 0) return this.close();
+    if (n < 0) return this.close(n);
     if (this.later.length) { const b = this.later.length === 1 ? this.later[0] : Buffer.concat(this.later); this.later = []; this.queued = true; X.queue(this.id, b, 0, b.length); return; }
     this.hold();
     this.settle();
@@ -136,7 +139,7 @@ class Pipe {
   settle() { const w = this.wait, n = this.sent; this.wait = null; this.sent = this.since = 0; w?.resolve(n); }
   flush() { if (this.wait) return this.wait.promise; const n = this.since; this.since = 0; return n; }
   end() { if (this.done) return 0; const n = this.flush(); if (this.queued) this.ending = true; else this.close(); return n; }
-  close() { if (this.done) return; this.done = true; N.conn.delete(this.id); X.close(this.id, 0); this.id = 0; this.queued = false; this.hold(); this.later = []; this.settle(); }
+  close(k) { if (this.done) return; this.done = true; const f = this.onEnd; this.onEnd = null; N.conn.delete(this.id); X.close(this.id, 0); this.id = 0; this.queued = false; this.hold(); this.later = []; this.settle(); f?.(k < 0 ? N.sysError(k, "write") : undefined); }
 }
 class FileSink {
   constructor(p) { N.define(this, SINK, { value: p }); }
@@ -155,13 +158,30 @@ N.define(FileSink.prototype, "sinkId", { value: 2, enumerable: true });
 N.define(FileSink.prototype, Symbol.toStringTag, { value: "FileSink", configurable: true });
 N.shown.add(FileSink);
 N.FileSink = FileSink; N.Pipe = Pipe;
-// a stream of the program, read for the child as it can take it
-const pump = async (s, p) => {
-  const r = s.getReader();
-  p.onEnd = () => { r.cancel().catch(() => {}); };
-  try { for (;;) { const { value, done } = await r.read(); if (done || p.done) break; const k = p.write(typeof value === "string" ? Buffer.from(value) : N.bytesOf(value)); if (typeof k === "object") await k; } } catch (e) { p.end(); p.onEnd = null; if (e !== undefined) throw e; return; }
+// A stream of the program, read for the child as it can take it. What is wrong with it from the start, or with what it holds then, the
+// program hears of; an error that comes later only ends the input of the child.
+const pump = async (s, p, mild) => {
+  const t = N.streamState(s), r = s.getReader();
+  let first = t.s === "errored" ? 1 : t.c?.q?.length ?? 0;
+  p.onEnd = e => { r.cancel(e).catch(() => {}); };
+  try { for (;;) { const { value, done } = await r.read(); if (done || p.done) break; const k = p.write(given(value)); first--; if (typeof k === "object") await k; } } catch (e) { if (!p.done) { p.onEnd = null; p.end(); r.cancel(e).catch(() => {}); } if (first > 0 && !mild) throw e; return; }
   p.onEnd = null;
   p.end();
+};
+// a stream of `type: "direct"`: its pull() writes into the input of the child, and is called before spawn() returns
+const direct = (s, p) => {
+  const t = N.streamState(s), { src } = t.direct, c = {};
+  s.getReader();
+  t.direct.begun = true;
+  let over = false;
+  const open = () => { if (over) throw new Error("This FileSink has already been closed. A \"direct\" ReadableStream terminates its underlying socket once `async pull()` returns."); };
+  const end = () => { if (over) return 0; over = true; p.onEnd = null; const n = p.end(); try { t.c.close(); } catch {} return n; };
+  const face = { write(v) { open(); return p.write(given(v)); }, flush() { open(); return p.flush(); }, end() { open(); return end(); }, close() { end(); }, start() {}, sinkId: 2 };
+  for (const k in face) N.define(c, k, { value: face[k], writable: true, configurable: true });
+  p.onEnd = () => { const f = src.cancel; if (typeof f === "function") { const q = f.call(src, undefined); if (typeof q?.then === "function") q.then(undefined, () => {}); } };
+  let q;
+  try { q = src.pull(c); } catch (e) { end(); throw e; }
+  if (typeof q?.then === "function") q.then(end, end);
 };
 
 // ---- stdio. One of them: {t: "pipe" | "inherit" | "ignore" | "fd" | "path" | "bytes" | "stream" | "ipc" | "socket", ...}
@@ -204,6 +224,8 @@ const way = (v, i, sync) => {
     return v.body ? way(v.body, i, sync) : { t: "ignore" };
   }
   if (N.viewInfo(v, 0) !== undefined || N.bufInfo(v, 0) !== undefined) { if (i === 1 || i === 2) throw bad("ArrayBufferView cannot be used for stdout/stderr yet"); return bytes(N.bytesOf(v)); }
+  const s = i < 3 ? N.streamOf(v) : undefined;    // what an async generator gives; its errors only end the input
+  if (s) { const w = way(s, i, sync); w.mild = true; return w; }
   throw bad("stdio must be an array of 'inherit', 'ignore', or null");
 };
 const bytes = b => b.length ? { t: "bytes", b: Buffer.from(b) } : { t: "ignore" };
@@ -376,6 +398,16 @@ const output = (k, i) => { if (k.r.term) return null; const s = k.src[i]; if (s)
 const stop = (k, n) => { if (k.over) return; if (k.gone) return; const rc = Y.kill(k.pid, n); if (rc < 0 && rc !== -Y.errno("ESRCH")) throw N.sysError(rc, "kill"); };
 // a child that is stopped for its time, its output or its signal: nobody waits for what others may still write into its pipes
 const halt = k => { if (k.over || k.gone) return; k.halted = true; stop(k, k.r.sig); };
+// a child whose spawn() throws after all: it is ended, and nothing of it stays
+const drop = k => {
+  k.ref = false; hold(k);
+  if (k.timer) clearTimeout(k.timer);
+  if (k.stop) k.r.signal.removeEventListener("abort", k.stop);
+  for (const s of k.src) s?.close();
+  Y.kill(k.pid, 9);
+  for (let i = 0; kids.has(k.h) && i < 2000; i++) { reap(); if (kids.has(k.h)) N.sleep(1); }
+  ended.delete(k); k.over = true;
+};
 function spawn(a, b) {
   const r = options(a, b, false);
   let c;
@@ -387,26 +419,30 @@ function spawn(a, b) {
   if (e[0] >= 0) {
     const q = k.pipe = new Pipe(e[0]);
     if (io[0].t === "pipe") k.sink = new FileSink(q);
-    else if (io[0].t === "bytes") { q.write(io[0].b); q.end(); } else pump(io[0].s, q);
+    else if (io[0].t === "bytes") { q.write(io[0].b); q.end(); } else k.sink = io[0].s;
   }
   io.forEach((w, i) => { if (i > 2 && w.t === "bytes") { const q = new Pipe(e[i]); q.write(w.b); q.end(); e[i] = undefined; } });
   if (r.term) r.term.started(p);
   if (r.timeout > 0) { k.timer = setTimeout(() => halt(k), Math.min(r.timeout, 2147483647)); k.timer.unref(); }
   if (r.signal) { k.stop = () => halt(k); r.signal.addEventListener("abort", k.stop, { once: true }); }
   if (r.ipc) k.chan = N.ipc().open(r.chan, r.advanced, { target: p, message: (m, h) => within(k.ctx, r.ipc, m, p, h), closed: () => { if (r.onDisconnect) within(k.ctx, r.onDisconnect, true); } });
+  if (k.pipe && io[0].t === "stream") if (N.streamState(io[0].s).direct?.begun === false) try { direct(io[0].s, k.pipe); } catch (e) { drop(k); throw e; } else pump(io[0].s, k.pipe, io[0].mild);
   return p;
 }
 // the children that have ended: one of them is told when all that it wrote has been read. 1: told, 0: none waits, -1: some wait
 const ended = new Set();
 N.children = looked => {
   if (looked) { if (!X.pending()) for (const k of ended) k.idle++; return 0; }
-  const l = kids.size ? Y.reap() : undefined;
-  if (l) for (const q of l) { const k = kids.get(q[0]); if (k) { k.gone = q; k.idle = k.turns = 0; kids.delete(q[0]); ended.add(k); } }
+  reap();
   if (!ended.size) return 0;
   let young = false;
   for (const k of ended) { if (k.idle >= 2 || ++k.turns > 5000) { ended.delete(k); finish(k); return 1; } if (k.turns < 5) young = true; }
   return young ? -2 : -1;
 };
+function reap() {
+  const l = kids.size ? Y.reap() : undefined;
+  if (l) for (const q of l) { const k = kids.get(q[0]); if (k) { k.gone = q; k.idle = k.turns = 0; kids.delete(q[0]); ended.add(k); } }
+}
 function finish(k) {
   const q = k.gone, r = k.r;
   k.over = true;
@@ -415,7 +451,7 @@ function finish(k) {
   if (k.timer) clearTimeout(k.timer);
   if (k.stop) r.signal.removeEventListener("abort", k.stop);
   if (k.halted) for (const s of k.src) if (s && !s.ended) { s.close(); s.tell(); }
-  if (k.pipe && !k.pipe.done) { k.pipe.onEnd?.(); k.pipe.close(); }
+  if (k.pipe && !k.pipe.done) k.pipe.close();
   r.term?.ended(k.p);
   k.end?.resolve(k.code ?? 128 + k.signo);
   N.due.unshift(() => { if (r.onExit) within(k.ctx, r.onExit, k.p, k.code, k.sig, undefined); k.chan?.finish(); });    // who waits for `exited` goes on before
