@@ -79,7 +79,8 @@ const zone = function setTimeZone(z) {
   if (typeof z !== "string") throw new TE("setTimeZone requires a timezone string");
   let real;
   try { real = new Intl.DateTimeFormat("en", { timeZone: z }).resolvedOptions().timeZone; } catch { }
-  if (real === undefined && !(z === "UTC" || /^[A-Za-z_]+(\/[A-Za-z_+\-0-9]+)+$/.test(z) && N.builtin("fs").existsSync("/usr/share/zoneinfo/" + z))) throw new TE("Invalid timezone: " + JSON.stringify(z));
+  if (real === undefined && !(z === "UTC" || z === "GMT" || /^[A-Za-z_]+(\/[A-Za-z_+\-0-9]+)+$/.test(z) && N.builtin("fs").existsSync("/usr/share/zoneinfo/" + z))) throw new TE("Invalid timezone: " + JSON.stringify(z));
+  z = { UTC: "Etc/UTC", GMT: "Etc/GMT" }[z] ?? z;
   N.timeZone(z);
   return z;
 };
@@ -88,7 +89,7 @@ const named = o => { const r = {}; for (const k of Object.keys(o)) r[k] = k === 
 return named({
   bytecodeOrderStats() {},
   callerSourceOrigin() { for (const l of String(new Error().stack).split("\n").slice(1)) { const m = /\(?(\/[^()]*?):\d+:\d+\)?$/.exec(l); if (m) return N.fileURL(m[1]); } return ""; },
-  jscDescribe, jscDescribeArray: v => Array.isArray(v) ? "<Butterfly: " + address(v) + "; public length: " + v.length + "; vector length: " + v.length + ">" : "<not array>",
+  jscDescribe, jscDescribeArray: v => Array.isArray(v) ? "<Butterfly: " + address(v) + "; public length: " + v.length + "; vector length: " + v.length + ">" : v !== null && typeof v === "object" ? "<Butterfly: (nil); public length: 0; vector length: 0>" : "<not object>",
   drainMicrotasks: () => N.drainMicrotasks?.(), edenGC: () => N.sys.gc(), fullGC: () => N.sys.gc(), gcAndSweep: () => N.sys.gc(),
   getRandomSeed: () => N.seed(), heapSize: used, heapStats, startSamplingProfiler() {}, samplingProfilerStackTraces: () => ({ interval: 0.001, traces: [] }),
   noInline() {}, isRope: v => N.sys.rope(v), memoryUsage: memory, noFTL() {}, noOSRExitFuzzing() {}, numberOfDFGCompiles: () => 0, optimizeNextInvocation() {}, releaseWeakRefs() {}, reoptimizationRetryCount: () => 0,

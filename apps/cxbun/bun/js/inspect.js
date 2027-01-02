@@ -1,6 +1,6 @@
 // What console.log and Bun.inspect print. The layout is that of Bun's src/jsc/ConsoleObject.rs: one pass, and a guess of
 // the length of the line (est) that says when to break it.
-const ident = /^[A-Za-z_$\u00aa-\u00ff][A-Za-z0-9_$\u00aa-\u00ff]*$/, custom = Symbol.for("nodejs.util.inspect.custom");
+const ident = /^[A-Za-z_$][A-Za-z0-9_$]*$/, custom = Symbol.for("nodejs.util.inspect.custom");
 const quote = s => JSON.stringify(s);
 const nameOf = o => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const d = Object.getOwnPropertyDescriptor(p, "constructor"); if (d) { if (typeof d.value === "function" && d.value.name) return d.value.name; if (d.value !== undefined) break; } } const t = o[Symbol.toStringTag]; return typeof t === "string" && t ? t : "Object"; };
 const className = o => { const t = o[Symbol.toStringTag], n = nameOf(o); return n === "Object" && typeof t === "string" && t ? t : n; };

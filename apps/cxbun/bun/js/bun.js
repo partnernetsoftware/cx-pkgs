@@ -34,7 +34,7 @@ const MIME = { txt: "text/plain;charset=utf-8", html: "text/html;charset=utf-8",
 class BunFile extends Blob {
   #p; #a; #b;
   constructor(p, type, a = 0, b) { super([], { type }); this.#p = p; this.#a = a; this.#b = b; }
-  where_() { return this.#p; }
+  where_() { return this.#p; } range_() { return [this.#a, this.#b ?? Infinity]; }
   [stored]() { const p = this.#p, b = N.bytesOf(fs().readFileSync(p)); return this.#a || this.#b !== undefined ? b.subarray(this.#a, this.#b) : b; }
   get size() { try { const s = (typeof this.#p === "number" ? fs().fstatSync(this.#p) : fs().statSync(this.#p)).size; return Math.max(0, Math.min(s, this.#b ?? s) - this.#a); } catch { return 0; } }
   get name() { return typeof this.#p === "string" ? this.#p : undefined; } get lastModified() { try { return Math.trunc(fs().statSync(this.#p).mtimeMs); } catch { return 0; } }
@@ -64,9 +64,11 @@ const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "n
 const write = async (to, v, o) => {
   const f = to instanceof BunFile ? to.where_() : to instanceof URL ? fileURLToPath(to) : to;
   if (v === undefined || v === null) throw new TE("Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write");
-  const b = (Object.prototype.toString.call(v) === "[object Archive]" ? N.archives().bytesOf(v) : undefined) ?? (v instanceof Blob ? v[stored]() : typeof v?.arrayBuffer === "function" ? new U8(await v.arrayBuffer()) : Array.isArray(v) ? join(v.map(partBytes)) : partBytes(v));
+  const packed = Object.prototype.toString.call(v) === "[object Archive]" ? await N.archives().bytesOf(v) : undefined;
+  const b = packed ?? (v instanceof Blob ? v[stored]() : typeof v?.arrayBuffer === "function" ? new U8(await v.arrayBuffer()) : Array.isArray(v) ? join(v.map(partBytes)) : partBytes(v));
   if (typeof f === "number") { let at = 0; while (at < b.length) at += fs().writeSync(f, b, at); return b.length; }
   try { fs().writeFileSync(f, b, { mode: o?.mode }); } catch (e) { if (e.code !== "ENOENT" || o?.createPath === false) throw e; fs().mkdirSync(path.dirname(f), { recursive: true }); fs().writeFileSync(f, b, { mode: o?.mode }); }
+  if (packed && o?.mode !== undefined && process.platform !== "win32") fs().chmodSync(f, o.mode);
   return b.length;
 };
 

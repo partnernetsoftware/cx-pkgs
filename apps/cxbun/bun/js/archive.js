@@ -53,7 +53,7 @@ const gzipAround = (r, format, before) => {
 };
 
 // ---- what an archive is made of: {data, format, gzip} of one that exists, {files, gzip} of files that are read later
-const wrap = (data, r, format = r.format) => ({ data, format, gzip: gzipAround(r, format), reading: r });
+const wrap = (data, r, format = r.format) => ({ data, format, gzip: gzipAround(r, format), reading: r, once: {} });
 const contentsOf = (v, r, expected) => {
   if (isBlob(v)) return wrap(v, r);
   if (isBuffer(v)) return wrap(new G.Blob([N.bytesOf(v)]), r);
@@ -68,6 +68,7 @@ const contentsOf = (v, r, expected) => {
 const modeOf = m => { if (typeof m !== "number" || !Number.isInteger(m) || m < 0 || m > 0xffff) throw bad("Archive: mode must be an integer between 0 and 0o177777"); return m & 0o777; };
 const isPlain = v => {
   const t = N.builtin("util").types;
+  for (let p; v !== null && typeof v === "object" && (p = N.proxied(v, 0)) !== U;) { if (p === null) return false; v = p; }
   return !(typeof v === "function" || Array.isArray(v) || v instanceof Error || t.isMap(v) || t.isSet(v) || t.isWeakMap(v) || t.isWeakSet(v) || t.isPromise(v) || t.isDate(v) || t.isRegExp(v) || t.isBoxedPrimitive(v) || t.isGeneratorObject(v)
     || ["Response", "Request", "Headers", "FormData", "URLSearchParams", "ReadableStream", "WritableStream", "TransformStream", "URL"].some(k => v instanceof G[k]) || v instanceof Archive);
 };
@@ -98,8 +99,40 @@ const filesOf = (o, gzip, how) => {
   }
   return later ? { files, gzip, format: "tar" } : { data: new G.Blob([pack(files)]), gzip, format: "tar" };
 };
-const taken = ({ data, mode, now }) => {
-  if (!(data instanceof U8)) { const at = data.where_(), s = typeof at === "number" ? fs.fstatSync(at) : fs.statSync(at); data = N.bytesOf(data[stored]()); mode ??= WIN ? 0o644 & s.mode : 0o777 & s.mode; now = s.mtimeMs; }
+// what a Bun.file() covers, and the stat of the file. Only a regular one: anything else could make everybody wait.
+const readPart = (b, name) => {
+  const p = b.where_(), [from, to] = b.range_(), own = typeof p !== "number", C = fs.constants, no = (n, call) => { const e = N.sysError(n, call); if (own) e.path = p; return e; };
+  const fd = own ? fs.openSync(p, C.O_RDONLY | (C.O_NONBLOCK ?? 0)) : p;
+  try {
+    const s = fs.fstatSync(fd);
+    if (!s.isFile()) throw no(-Y.errno(s.isDirectory() ? "EISDIR" : "ENODEV"), "read");
+    const size = Math.max(0, Math.min(s.size, to) - from), get = (d, at) => { try { return fs.readSync(fd, d, 0, d.length, at); } catch (e) { if (own) e.path = p; throw e; } };
+    if (s.size) {
+      const d = new U8(size);
+      for (let at = 0, n; at < size; at += n) if ((n = get(d.subarray(at), from + at)) === 0) throw new Error(name === U ? "The archive became shorter while it was being read" : `The file for ${quote(name)} became shorter while it was being read`);
+      return [d, s];
+    }
+    // what is in /proc and /sys has no size until it is read, and some of it has no end to speak of
+    const parts = [];
+    for (let all = 0, n; ; all += n) {
+      if (all > 64 * MIB) throw no(-Y.errno("EFBIG"), "read");
+      const d = new U8(Math.min(to - from - all, Math.min(Math.max(all, 4096), 8 * MIB)));
+      if (!d.length || (n = get(d, from + all)) === 0) break;
+      parts.push(d.subarray(0, n));
+    }
+    return [N.bytesOf(new G.Blob(parts)[stored]()), s];
+  } finally { if (own) fs.closeSync(fd); }
+};
+const streamed = b => { const p = b.where_(), s = typeof p === "number" ? fs.fstatSync(p) : fs.statSync(p); return !s.isFile() && !s.isDirectory(); };
+const dataOf = c => {
+  if (!onDisk(c.data)) return c.data[stored]();
+  if (!streamed(c.data)) return readPart(c.data)[0];
+  if (c.once.done) throw N.coded(Error, "ERR_INVALID_STATE", "Archive: what is not a regular file can be read only once. Pass its bytes() to use it more often");
+  c.once.done = true;
+  return c.data[stored]();
+};
+const taken = ({ name, data, mode, now }) => {
+  if (!(data instanceof U8)) { let s; [data, s] = readPart(data, name); mode ??= WIN ? 0o644 & s.mode : 0o777 & s.mode; now = s.mtimeMs; }
   return { data, mode: mode ?? 0o644, ms: now };
 };
 const pack = files => {
@@ -112,7 +145,7 @@ const withOptions = (c, r) => {
   if (c.how) return { ...c, how: zipOf(r, c.how) };
   return { ...c, format: c.format ?? r.format, gzip: c.files ? gzipOf(r) ?? c.gzip : gzipAround(r, c.format ?? r.format, c.gzip) };
 };
-const raw = (c, want) => c.how ? zip().pack(want ? c.files.filter(f => { const to = placeOf(f.name); return to === "" || f.name.endsWith("/") || want(to) === YES; }) : c.files, { name: "store" }) : c.files ? pack(want ? c.files.filter(f => /[^\x01-\x7f]/.test(f.name) || placeOf(f.name) !== f.name || want(f.name) === YES) : c.files) : c.data[stored]();
+const raw = (c, want) => c.how ? zip().pack(want ? c.files.filter(f => { const to = placeOf(f.name); return to === "" || f.name.endsWith("/") || want(to) === YES; }) : c.files, { name: "store" }) : c.files ? pack(want ? c.files.filter(f => /[^\x01-\x7f]/.test(f.name) || placeOf(f.name) !== f.name || want(f.name) === YES) : c.files) : dataOf(c);
 
 // ---- which entries
 const NO = 0, YES = 1, NEVER = 2;
@@ -167,7 +200,8 @@ class Disk {
   }
   at(rel) { return rel === "" ? this.root : this.root + "/" + rel; }
   // the folder rel without symlinks; what is not there is made when made is given, and made hears of it
-  real(rel, made) {
+  // `loose`: names that are not there are taken as they are
+  real(rel, made, loose) {
     const left = rel === "" ? [] : rel.split("/").map(name => [name, true]), here = [];
     let links = 0, looked = 0, given = "";
     while (left.length) {
@@ -179,6 +213,7 @@ class Disk {
       const p = this.at([...here, name].join("/"));
       let s = fs.lstatSync(p, { throwIfNoEntry: false });
       if (!s) {
+        if (loose) { here.push(name); continue; }
         if (!made || !own) throw "ENOENT";
         const e = code(() => fs.mkdirSync(p));
         if (e && e.code !== "EEXIST") throw e;
@@ -190,7 +225,7 @@ class Disk {
         if (path.isAbsolute(to)) throw "EXDEV";
         if (++links > 40) throw "ELOOP";
         left.unshift(...to.split("/").map(n => [n, false]));
-      } else if (s.isDirectory()) here.push(name);
+      } else if (s.isDirectory() || loose && !left.some(([n]) => n !== "")) here.push(name);
       else throw "ENOTDIR";
     }
     return here.join("/");
@@ -233,7 +268,7 @@ const idOf = s => s.dev + ":" + s.ino;
 // ---- symlinks are made last, so that no entry goes through one of the same archive
 const climbs = p => p === ".." || p.startsWith("../");
 const safeLink = (at, to) => {
-  if (to === "" || to[0] === "/") return false;
+  if (to === "" || to[0] === "/" || to.split("/").length > 256) return false;
   let named = false;
   for (const p of to.split("/")) if (p === "" || p === ".") continue; else if (p === "..") { if (named) return false; } else named = true;
   const r = path.posix.join(path.posix.dirname(at), to);
@@ -248,7 +283,8 @@ const mayLead = (want, at, to) => {
   return (a === YES || b === YES) && a !== NEVER && b !== NEVER;
 };
 const makeLinks = (disk, links, kept, want) => {
-  let count = 0;
+  let count = 0, room = 128 * MIB;
+  for (const [rel, to] of links) if ((room -= rel.length + to.length + 18) < 0) throw new Error("The archive has too many symlinks");
   const done = (f, rel) => {
     try { f(); return true; } catch (e) {
       const c = typeof e === "string" ? e : e?.code;
@@ -330,7 +366,7 @@ const extractAll = (b, root, want, times) => using(b, t => {
     const folder = kind === FOLDER ? rel : disk.split(rel)[0];
     if (folder !== lastFolder) {
       lastFolder = folder; lastReal = U;
-      if (folder !== "") try { const r = disk.real(folder); if (r !== folder) lastReal = [r]; } catch (e) { const c = typeof e === "string" ? e : e.code; if (c === U) throw e; if (c !== "ENOENT") lastReal = [U, e]; }
+      if (folder !== "") try { const r = disk.real(folder, U, true); if (r !== folder) lastReal = [r]; } catch (e) { const c = typeof e === "string" ? e : e.code; if (c === U) throw e; if (c !== "ENOENT") lastReal = [U, e]; }
       followed ||= lastReal !== U;
     }
     if (!want || !lastReal) return false;
@@ -405,7 +441,7 @@ class Archive {
   #c;
   constructor(data, options) { const r = optionsOf(options); this.#c = contentsOf(data, r, "an object, Blob, TypedArray, or ArrayBuffer"); }
   static [get](a) { return a.#c; }
-  blob() { const c = this.#c; return settle(() => c.data && c.gzip === U && onDisk(c.data) ? (made(c), c.data) : new G.Blob([made(c)])); }
+  blob() { const c = this.#c; return settle(() => new G.Blob([made(c)])); }
   bytes() { const c = this.#c; return settle(() => N.builtin("buffer").Buffer.from(made(c))); }
   extract(to, options) {
     const c = this.#c;
@@ -447,4 +483,4 @@ N.define(Archive.write, "length", { value: 2, configurable: true });
 N.define(Archive.prototype.files, "length", { value: 0, configurable: true });
 for (const k of ["blob", "bytes", "extract", "files"]) N.define(Archive.prototype, k, { enumerable: true });
 N.define(Archive.prototype, Symbol.toStringTag, { value: "Archive", configurable: true });
-return { Archive, bytesOf: a => a instanceof Archive ? made(Archive[get](a)) : U };
+return { Archive, bytesOf: a => { try { return a instanceof Archive ? made(Archive[get](a)) : U; } catch (e) { throw e instanceof TarError ? new Error(e.text) : e; } } };

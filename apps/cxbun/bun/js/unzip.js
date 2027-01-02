@@ -4,9 +4,9 @@ const H = N.disk, U = undefined, U8 = Uint8Array, F = N.zipFile, fs = N.builtin(
 const TO = 0, KIND = 1, PERM = 2, METHOD = 3, CRC = 4, CIPHER = 5, CHECK = 6, SIZE = 7, PACKED = 8, AT = 9, TIME = 10, LOCAL = 11, INDEX = 12;
 const A_FILE = 0, A_FOLDER = 1, A_LINK = 2, MIB = 2 ** 20;
 const KINDS = { A: ["ERR_ZIP_INVALID_ARCHIVE", "invalid ZIP archive"], U: ["ERR_ZIP_UNSUPPORTED_FEATURE", "unsupported ZIP feature"], M: ["ERR_ZIP_MISSING_PASSWORD", "missing ZIP password"], W: ["ERR_ZIP_INVALID_PASSWORD", "invalid ZIP password"], C: ["ERR_ZIP_ENTRY_CORRUPT", "ZIP entry is corrupt"], T: ["ERR_ZIP_ENTRY_TOO_LARGE", "ZIP entry exceeds the allowed size"] };
-const problem = (kind, text) => N.coded(Error, KINDS[kind][0], KINDS[kind][1] + ": " + text);
+const problem = (kind, text) => N.coded(kind === "T" ? RangeError : Error, KINDS[kind][0], KINDS[kind][1] + ": " + text);
 const ofEntry = (e, kind, text) => problem(kind, `entry ${F.label(e[INDEX])} ${text}`);
-const told = line => { const [, code, text] = line.split("\t"); return N.coded(Error, code, JSON.parse(text)); };
+const told = line => { const [, code, text] = line.split("\t"); return N.coded(code.endsWith("TOO_LARGE") ? RangeError : code.startsWith("ERR_ENC") ? TypeError : Error, code, JSON.parse(text)); };
 
 // ---- the encodings of names: those of TextDecoder in which ASCII is itself, and the code pages of MS-DOS
 const PAGES = {
@@ -127,7 +127,7 @@ const extract = (bytes, root, want, times, r) => {
       let real = seen.get(folder);
       if (real === U) {
         real = null;
-        try { const p = disk.real(folder); if (p !== folder) real = [p]; } catch (x) { const c = typeof x === "string" ? x : x.code; if (c === U) throw x; if (c !== "ENOENT") real = [U, x]; }
+        try { const p = disk.real(folder, U, true); if (p !== folder) real = [p]; } catch (x) { const c = typeof x === "string" ? x : x.code; if (c === U) throw x; if (c !== "ENOENT") real = [U, x]; }
         seen.set(folder, real);
       }
       if (!real) continue;
@@ -146,7 +146,7 @@ const extract = (bytes, root, want, times, r) => {
     if (e[KIND] !== A_LINK || e[SIZE] >= 4096) continue;
     const to = F.target(e[INDEX], read(bytes, e, r.password), H.WIN);
     if (to === null) throw ofEntry(e, "A", "has more than one type");
-    if (!H.WIN && Y.nameBytes(to).byteLength < 4096 && H.safeLink(e[TO], to) && !to.includes("\0") && H.mayLead(want, e[TO], to)) links.push([e[TO], to, stamp(e)]);
+    if (!H.WIN && Y.nameBytes(to).byteLength < 4096 && to.split("/").length <= 256 && H.safeLink(e[TO], to) && !to.includes("\0") && H.mayLead(want, e[TO], to)) links.push([e[TO], to, stamp(e)]);
   }
   // the directories that are not selected get their permissions when something is put in them
   if (!H.WIN && over.length) {
@@ -181,14 +181,9 @@ const nameOf = (key, no) => {
   return n;
 };
 const clash = names => {
-  const taken = new Set(), all = new Set(names);
-  for (const n of names) {
-    let twice = taken.has(n);
-    taken.add(n);
-    if (!twice && !n.endsWith("/")) twice = all.has(n + "/");
-    if (twice) return n;
-    for (let d = dirOf(n.endsWith("/") ? n.slice(0, -1) : n); d !== ""; d = dirOf(d)) if (all.has(d)) return d;
-  }
+  // what a directory has in it comes right behind a file of that name
+  const l = names.map(n => n.toWellFormed()).sort((a, b) => { a = a.replaceAll("/", "\0"); b = b.replaceAll("/", "\0"); return a < b ? -1 : a > b ? 1 : 0; });
+  for (let i = 1; i < l.length; i++) { const a = l[i - 1], b = l[i]; if (a === b || b.startsWith(a) && b[a.length] === "/" && !a.endsWith("/")) return a; }
 };
 const packed = (d, how) => {
   if (how.name === "store" || !d.length) return [0, d];
