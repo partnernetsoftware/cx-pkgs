@@ -213,11 +213,29 @@ const handleClass = () => class FileHandle extends N.builtin("events") {
   readableWebStream() { const me = this; return new ReadableStream({ type: "bytes", async pull(c) { const b = new Uint8Array(65536), { bytesRead: k } = await me.read(b, 0, b.length); if (k) c.enqueue(b.subarray(0, k)); else { c.close(); c.byobRequest?.respond(0); } } }); } async [Symbol.asyncDispose]() { await this.close(); }
   async read(b, at, n, pos) { if (b === undefined || N.viewInfo(b, 0) === undefined) { const o = b ?? {}; b = o.buffer ?? Buffer.alloc(16384); at = o.offset; n = o.length; pos = o.position; } return { bytesRead: fs.readSync(this.#fd, b, at, n, pos), buffer: b }; }
   async write(b, at, n, pos) { return { bytesWritten: fs.writeSync(this.#fd, b, at, n, pos), buffer: b }; }
-  async readFile(o) { return fs.readFileSync(this.#fd, o); } async writeFile(v, o) { fs.writeFileSync(this.#fd, v, o); } async appendFile(v, o) { fs.writeFileSync(this.#fd, v, o); }
+  async readFile(o) { return fs.readFileSync(this.#fd, o); } async writeFile(v, o) { return promises.writeFile(this.#fd, v, o); } async appendFile(v, o) { fs.writeFileSync(this.#fd, v, o); }
   async stat(o) { return fs.fstatSync(this.#fd, o); } async truncate(n) { fs.ftruncateSync(this.#fd, n); } async sync() { fs.fsyncSync(this.#fd); } async datasync() { fs.fsyncSync(this.#fd); } async chmod(m) { fs.fchmodSync(this.#fd, m); } async chown() {}
   async readv(bs, p) { return { bytesRead: fs.readvSync(this.#fd, bs, p), buffers: bs }; } async writev(bs, p) { return { bytesWritten: fs.writevSync(this.#fd, bs, p), buffers: bs }; }
 };
-const promises = { constants, async open(p, f, m) { return makeHandle(fs.openSync(p, f, m)); }, async exists(p) { return fs.existsSync(p); } };
+const promises = { constants, async open(p, f, m) { return makeHandle(fs.openSync(p, f, m)); }, async exists(p) { return fs.existsSync(p); },
+  async writeFile(p, v, o) {
+    const signal = typeof o === "object" ? o?.signal : undefined, check = () => { if (signal?.aborted) { const e = new Error("The operation was aborted", { cause: signal.reason }); e.name = "AbortError"; e.code = "ABORT_ERR"; throw e; } };
+    if (v === null || typeof v !== "object" || N.viewInfo(v, 0) !== undefined || typeof (v[Symbol.asyncIterator] ?? v[Symbol.iterator]) !== "function") { check(); return fs.writeFileSync(p, v, o); }
+    check();
+    const e = encOf(o) ?? "utf8", own = typeof p !== "number", fd = own ? fs.openSync(p, o?.flag || "w", o?.mode ?? 0o666) : p;
+    try {
+      const w = Bun.file(fd).writer();
+      try {
+        for await (let c of v) {
+          check();
+          if (typeof c === "string") c = Buffer.from(c, e);
+          else if (c == null) throw N.coded(TypeError, "ERR_INVALID_ARG_TYPE", `The "chunk" argument must be of type string or an instance of ArrayBufferView or ArrayBuffer. Received ${c}`);
+          const r = w.write(c);
+          if (r instanceof Promise) await r;
+        }
+      } finally { await w.end(); }
+    } finally { if (own) fs.closeSync(fd); check(); }
+  } };
 for (const k of Object.keys(fs)) {
   if (!k.endsWith("Sync")) continue;
   const f = fs[k], n = k.slice(0, -4);
@@ -232,6 +250,7 @@ for (const k of Object.keys(fs)) {
   } }[n];
 }
 fs.realpath.native = fs.realpath;
+for (const n of ["readFile", "writeFile", "appendFile"]) { const f = promises[n]; promises[n] = { async [n](p, ...a) { return f(handles !== undefined && p instanceof handles ? p.fd : p, ...a); } }[n]; }
 fs.promises = promises;
 N.define(promises, "$data", { value: { kRef, kUnref, kFd, get FileHandle() { return handles ??= handleClass(); } } });
 // the streams over files are Bun's own text; they come when they are asked for

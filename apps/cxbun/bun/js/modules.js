@@ -122,7 +122,11 @@ N.holds = N.listens = () => false;
 // One event, or else one timer and a look at what came. What an event brings about at once is told after the timers, as in Bun,
 // whose setImmediate() runs before the next look; under a load of events they have a turn after each 64.
 N.flushes = new Set();    // connections with something to send when the program has had its turn
+N.outs = new Set();       // writers of files that hold something back until the turn is over
+const lastWords = () => { for (const o of N.outs) o.soon(); };
+N.lastWords = lastWords;
 N.tick = () => {
+  if (N.outs.size) lastWords();
   if (N.flushes.size) { const l = [...N.flushes]; N.flushes.clear(); for (const c of l) { c.queued = false; c.flushes(); } return 0; }
   if (N.calls) N.calls();
   if (N.due.length) { N.due.shift()(); return 0; }
@@ -161,7 +165,7 @@ N.finish = code => { const p = processNow(); if (p.get || !p.value?.emit) return
 // what an error that nobody caught prints, and the last line of a program that had one
 N.report = e => { if (N.cls(e) === 3 || e instanceof Error) return N.inspect(e); const o = e !== null && (typeof e === "object" || typeof e === "function"); return (o ? "error" : "error: " + String(e)) + "\n" + (typeof e === "string" ? e : N.inspect(e, { thrown: true })) + "\n"; };
 N.footer = () => "\nBun v" + Bun.version + " (" + ({ linux: "Linux", darwin: "macOS", win32: "Windows" }[process.platform] ?? process.platform) + " " + (process.arch === "arm64" && process.platform === "darwin" ? "Silicon" : process.arch) + ")\n";
-N.ending = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode = code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
+N.ending = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode = code; p.value.emit("exit", +(p.value.exitCode ?? code)); lastWords(); return +(p.value.exitCode ?? code); };
 
 // ---- "paths" and "baseUrl" of the tsconfig.json above a file: where a name could be
 const configs = new Map();

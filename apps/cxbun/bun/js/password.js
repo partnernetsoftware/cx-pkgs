@@ -1,5 +1,5 @@
 // Bun.password: the forms of the hashes and the checks of src/runtime/crypto/PasswordObject.rs and pwhash.rs. The
-// functions themselves are bun/jspass.cx.
+// functions themselves are bun/jshash.cx.
 const { argon2, bcrypt, random } = N.hash, B = G.Buffer, TE = TypeError, U = undefined;
 const wrong = m => N.coded(TE, "ERR_INVALID_ARG_TYPE", m), BAD = "InvalidEncoding", WEAK = "WeakParameters";
 const KINDS = ["argon2d", "argon2i", "argon2id", "bcrypt"];

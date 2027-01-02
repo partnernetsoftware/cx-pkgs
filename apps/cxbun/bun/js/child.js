@@ -84,10 +84,11 @@ class Input extends Source {
     if (typeof s !== "number" && (s[2] & 0o170000) !== 0o100000) { N.awaits.set(this.fd, look); if (X.watch(this.fd) >= 0) return; N.awaits.delete(this.fd); }
     N.due.push(look);    // a file, which the loop does not watch
   }
-  look() { const k = Y.read(this.fd, room, 0, room.length, -1); if (k === -Y.errno("EAGAIN") || k === -Y.errno("EINTR")) { this.reading = false; this.more(); } else this.came(k, k > 0 ? Buffer.from(room.subarray(0, k)) : undefined); }
+  drop() { if (this.own) { this.own = false; Y.close(this.fd); } }    // a file opened for this
+  look() { const k = Y.read(this.fd, room, 0, room.length, -1); if (k === -Y.errno("EAGAIN") || k === -Y.errno("EINTR")) { this.reading = false; this.more(); } else this.came(k, k > 0 ? Buffer.from(room.subarray(0, k)) : undefined); if (this.ended) this.drop(); }
   still() { if (this.reading) { this.reading = false; N.awaits.delete(this.fd); } }
   flow(on) { if (on !== this.paused) return; this.paused = !on; if (!on) this.still(); else if (this.wait) this.more(); this.hold(); }
-  close() { this.still(); this.ended = true; this.hold(); }
+  close() { this.still(); this.ended = true; this.hold(); this.drop(); }
   hold() { const on = this.wait !== null && this.refd && !this.ended && !this.paused; if (on !== this.held) { this.held = on; N.held.n += on ? 1 : -1; } }
   stream() {
     const s = super.stream(), q = this, get = s.getReader;
@@ -97,6 +98,8 @@ class Input extends Source {
   }
 }
 let input;    // that of the program is one stream for all who ask
+// a named pipe: it is opened without waiting for who writes
+N.pipeOf = path => { const fd = N.builtin("fs").openSync(path, 2048), q = new Input(fd, false); q.own = true; return q.stream(); };
 N.inputOf = fd => fd === 0 ? input ??= new Input(0, false).stream() : new Input(fd, false).stream();
 // the handle that internal/streams/native-readable of Bun's text reads from; undefined when the stream has been used
 N.nativeOf = s => {
@@ -141,19 +144,109 @@ class Pipe {
   end() { if (this.done) return 0; const n = this.flush(); if (this.queued) this.ending = true; else this.close(); return n; }
   close(k) { if (this.done) return; this.done = true; const f = this.onEnd; this.onEnd = null; N.conn.delete(this.id); X.close(this.id, 0); this.id = 0; this.queued = false; this.hold(); this.later = []; this.settle(); f?.(k < 0 ? N.sysError(k, "write") : undefined); }
 }
-class FileSink {
-  constructor(p) { N.define(this, SINK, { value: p }); }
-  close() { this[SINK].end(); }
-  flush() { const s = this[SINK]; return s.done ? true : s.flush(); }
+// Bun.file().writer(): what is small waits for more, until the turn is over or 4096 bytes are there. A pipe or a socket that is full is
+// written on when the loop says so, and the one promise of it is for all that was written since.
+class Out {
+  q = []; size = 0; wait = null; sent = 0; done = false; ending = false; refd = true; held = false; written = 0;
+  constructor(at) { this.open(at); N.sinks = (N.sinks ?? 0) + 1; }
+  open(at) {
+    let fd;
+    if (typeof at === "number") { fd = Y.dup(at); if (fd < 0) throw N.sysError(fd, "fcntl"); }
+    else fd = N.builtin("fs").openSync(at, process.platform === "win32" ? "r+" : N.builtin("fs").constants.O_WRONLY | N.builtin("fs").constants.O_CREAT | N.builtin("fs").constants.O_NONBLOCK, 0o664);
+    const s = Y.stat(fd), kind = typeof s === "number" ? 0 : s[2] & 0o170000;
+    if (this.fd !== undefined) this.shutFd();
+    this.fd = fd;
+    this.polls = kind === 0o010000 || kind === 0o140000;
+    this.tty = kind === 0o020000 && N.builtin("tty").isatty(fd);
+    if (this.polls) Y.nonblock(fd, 1);
+  }
+  shutFd() { if (this.fd >= 0) { N.awaits.delete(this.fd); Y.close(this.fd); this.fd = -1; } }
+  hold() { const on = this.wait !== null && !this.done && this.refd; if (on !== this.held) { this.held = on; N.held.n += on ? 1 : -1; } }
+  // writes what it can: an error, or undefined
+  drain() {
+    while (this.q.length) {
+      const b = this.q[0], k = Y.write(this.fd, b, 0, b.length, -1);
+      if (k === -Y.errno("EINTR")) continue;
+      if (k === -Y.errno("EAGAIN")) { if (this.polls) return undefined; Bun.sleepSync(1); continue; }
+      if (k < 0) return N.sysError(k, "write");
+      this.size -= k; this.written += k;
+      if (k === b.length) this.q.shift(); else this.q[0] = b.subarray(k);
+    }
+  }
+  watch() { N.awaits.set(this.fd, () => this.more()); X.watch(this.fd, 1); }
+  more() {
+    const e = this.drain();
+    if (e) { this.fail(e); return; }
+    if (this.size) { this.watch(); return; }
+    this.settle();
+    if (this.ending) this.close();
+  }
+  settle(e) { const w = this.wait, n = this.sent; this.wait = null; this.sent = 0; this.hold(); if (w) { if (e) w.reject(e); else w.resolve(n); } }
+  fail(e) { this.close(); this.settle(e); }
+  close() { if (this.done) return; this.done = true; N.sinks--; N.outs.delete(this); this.q = []; this.size = 0; this.shutFd(); this.hold(); }
+  promise(n) { this.sent += n; if (!this.wait) { this.wait = Promise.withResolvers(); this.hold(); this.watch(); } return this.wait.promise; }
+  write(b) {
+    const n = b.length;
+    if (!n) return 0;
+    if (this.wait) {    // there may be room since
+      const { promise } = this.wait, e = this.drain();
+      if (e) { this.fail(e); return promise; }
+      if (!this.size) this.settle();
+      else { this.q.push(Buffer.from(b)); this.size += n; return this.promise(n); }
+    }
+    if (this.size + n < 4096 && !this.tty) { this.q.push(Buffer.from(b)); this.size += n; N.outs.add(this); return n; }
+    this.q.push(b); this.size += n;
+    const e = this.drain();
+    if (e) { this.q.pop(); this.size = this.q.reduce((k, b) => k + b.length, 0); return Promise.reject(e); }    // what was held back before stays
+    if (!this.size) return n;
+    const last = this.q.length - 1;
+    this.q[last] = Buffer.from(this.q[last]);    // the program may change its bytes now
+    return this.promise(n);
+  }
+  soon() { N.outs.delete(this); if (this.done || this.wait || !this.size) return; if (this.drain()) this.close(); else if (this.size) this.promise(0); }
+  flush() {
+    if (this.wait) return this.wait.promise;
+    const k = this.size, e = this.drain();
+    if (e) throw e;
+    return this.size ? this.promise(k) : k;
+  }
+  end() {
+    if (this.done) return 0;
+    if (this.wait) {
+      const { promise } = this.wait, e = this.drain();
+      if (e) this.fail(e); else if (this.size) this.ending = true; else { this.close(); this.settle(); }
+      return promise;
+    }
+    let r;
+    try { r = this.flush(); } catch (e) { this.close(); throw e; }
+    if (typeof r === "number") this.close(); else this.ending = true;
+    return r;
+  }
+  start(path, fd) { if (this.done) return; if (typeof path === "string" || typeof fd === "number") this.open(typeof path === "string" ? path : fd); }
+}
+const wants = o => {
+  const { path, fd } = o;
+  if (path !== undefined && path !== null && typeof path !== "string") throw N.sysError(-Y.errno("EINVAL"), "write");
+  if (fd !== undefined && fd !== null && typeof fd !== "number") throw N.sysError(-Y.errno("EBADF"), "write");
+  return [path, fd];
+};
+N.writerWants = wants;
+N.fileWriter = at => new FileSink(new Out(at));
+const unshut = s => { if (s.shut) throw new Error("This FileSink has already been closed. A \"direct\" ReadableStream terminates its underlying socket once `async pull()` returns."); };
+function FileSink(p) { if (!new.target || !(p instanceof Out || p instanceof Pipe)) throw N.coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor"); N.define(this, SINK, { value: p }); }
+FileSink.prototype = (class {
+  close() { const s = this[SINK]; if (s.shut) return; s.shut = true; s.end(); }
+  flush() { const s = this[SINK]; unshut(s); return s.done ? true : s.flush(); }
   end(e) { return this[SINK].end(); }
-  start(o) {}
-  write(v) { const b = given(v), s = this[SINK]; return s.done || s.ending ? true : s.write(b); }
+  start(o) { const s = this[SINK]; if (o !== undefined && typeof o === "object" && o !== null && s.start) { const [path, fd] = wants(o); unshut(s); s.start(path, fd); } }
+  write(v) { const s = this[SINK]; unshut(s); if (!arguments.length) throw N.coded(TypeError, "ERR_MISSING_ARGS", 'The "chunk" argument must be specified'); if (v === null) throw N.coded(TypeError, "ERR_STREAM_NULL_VALUES", "write() expects a string, ArrayBufferView, or ArrayBuffer"); const b = given(v); return s.done || s.ending ? true : s.write(b); }
   ref() { const s = this[SINK]; s.refd = true; s.hold(); } unref() { const s = this[SINK]; s.refd = false; s.hold(); }
   _getFd() { const s = this[SINK]; return s.done ? -1 : s.fd; }
-}
+}).prototype;
+N.define(FileSink.prototype, "constructor", { value: FileSink, writable: true, configurable: true });
 O.defineProperty(FileSink, "length", { value: 0 });
 N.hide(FileSink.prototype);
-for (const k of ["close", "flush", "end", "start", "write", "ref", "unref", "_getFd"]) { const d = O.getOwnPropertyDescriptor(FileSink.prototype, k); delete FileSink.prototype[k]; d.enumerable = true; if (k === "end") d.value = N.named("end", function () { return this[SINK].end(); }); if (k === "start" || k === "flush") O.defineProperty(d.value, "length", { value: 1 }); N.define(FileSink.prototype, k, d); }
+for (const k of ["close", "flush", "end", "start", "write", "ref", "unref", "_getFd"]) { const d = O.getOwnPropertyDescriptor(FileSink.prototype, k); delete FileSink.prototype[k]; d.enumerable = true; if (k === "end") d.value = N.named("end", function () { const s = this[SINK]; unshut(s); return s.end(); }); if (k === "start" || k === "flush") O.defineProperty(d.value, "length", { value: 1 }); N.define(FileSink.prototype, k, d); }
 N.define(FileSink.prototype, "sinkId", { value: 2, enumerable: true });
 N.define(FileSink.prototype, Symbol.toStringTag, { value: "FileSink", configurable: true });
 N.shown.add(FileSink);
