@@ -52,30 +52,64 @@ class FormData {
   [custom](d, o) { const j = this.toJSON(), k = O.keys(j), one = v => typeof v === "string" ? JSON.stringify(v) : N.inspect(v).replace(/\n/g, "\n  "); return k.length ? "FormData {\n" + k.map(n => "  " + JSON.stringify(n) + ": " + (Array.isArray(j[n]) ? "[ " + j[n].map(one).join(", ") + " ]" : one(j[n])) + ",\n").join("") + "}" : "FormData {}"; }
 }
 N.define(FormData.prototype, Symbol.iterator, { value: FormData.prototype.entries, writable: true, configurable: true });
+const ends = s => s.replace(/\r\n|\r|\n/g, "\r\n"), escFile = s => s.replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/"/g, "%22");
 const esc = s => s.replace(/\r\n|\r|\n/g, "%0D%0A").replace(/"/g, "%22");
 const encodeParts = f => {
   const b = "----WebKitFormBoundary" + Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(""), out = [];
-  for (const [k, v] of f) { let h = "--" + b + "\r\nContent-Disposition: form-data; name=\"" + esc(k) + "\""; if (typeof v === "string") out.push(B.from(h + "\r\n\r\n" + v)); else { h += "; filename=\"" + esc(v.name ?? "") + "\"\r\nContent-Type: " + (/^(?:text\/[a-z]+|application\/json)$/.test(v.type) ? v.type + ";charset=utf-8" : v.type || "application/octet-stream") + "\r\n\r\n"; out.push(B.from(h), N.bytesOf(v[N.stored]())); } out.push(B.from("\r\n")); }
+  for (const [k, v] of f) { let h = "--" + b + "\r\nContent-Disposition: form-data; name=\"" + esc(k) + "\""; if (typeof v === "string") out.push(B.from(h + "\r\n\r\n" + ends(v))); else { h += "; filename=\"" + escFile(v.name ?? "") + "\"\r\nContent-Type: " + (/^(?:text\/[a-z]+|application\/json)$/.test(v.type) ? v.type + ";charset=utf-8" : v.type || "application/octet-stream") + "\r\n\r\n"; out.push(B.from(h), N.bytesOf(v[N.stored]())); } out.push(B.from("\r\n")); }
   out.push(B.from("--" + b + "--\r\n"));
   return [N.join(out), "multipart/form-data; boundary=" + b];
 };
 const wrong = () => { return N.coded(TE, "ERR_FORMDATA_PARSE_ERROR", "Can't decode form data from body because of incorrect MIME type/boundary"); };
 const decodeUrl = s => { const f = new FormData; for (const [k, v] of new URLSearchParams(s)) f.append(k, v); return f; };
+// the parser of Bun: what ends the form is looked for first, from the end; a part without a name is left out
 const decodeParts = (d, b) => {
-  const f = new FormData, sep = B.from("--" + b);
-  let i = d.indexOf(sep);
-  if (i < 0) throw wrong();
-  for (;;) {
+  const f = new FormData, fail = t => N.coded(TE, "ERR_FORMDATA_PARSE_ERROR", "FormData parse error " + t), l1 = s => B.from(s, "latin1"), trim = (s, c) => { let i = 0, n = s.length; while (i < n && c.includes(s[i])) i++; while (n > i && c.includes(s[n - 1])) n--; return s.slice(i, n); };
+  if (B.byteLength(b) + 4 > 76) throw fail("boundary is too long");
+  const end = d.lastIndexOf("--" + b + "--"), sep = B.from("--" + b + "\r\n"), gap = l1("\r\n\r\n");
+  if (end < 0) throw fail("missing final boundary");
+  d = d.subarray(0, end);
+  for (let i = d.indexOf(sep), n; i >= 0; i = n) {
     i += sep.length;
-    if (d[i] === 45 && d[i + 1] === 45) return f;
-    if (d[i] === 13) i++; if (d[i] === 10) i++;
-    const h = d.indexOf("\r\n\r\n", i), n = d.indexOf(B.from("\r\n--" + b), i - 2);
-    if (h < 0 || n < 0) throw wrong();
-    const head = d.toString("utf8", i, h), body = d.subarray(h + 4, Math.max(h + 4, n)), un = s => s.replace(/%22/g, "\"").replace(/%0D/gi, "\r").replace(/%0A/gi, "\n");
-    const line = /^content-disposition:\s*form-data(.*)$/im.exec(head)?.[1] ?? "", name = /;\s*name=(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(line), file = /;\s*filename=(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(line);
-    if (name) { const k = un(name[1] ?? name[2]); if (file) f.append(k, new File([body], un(file[1] ?? file[2]), { type: /^content-type:\s*(.*?)\s*$/im.exec(head)?.[1] ?? "application/octet-stream" })); else f.append(k, body.toString()); }
-    i = n + 2;
+    n = d.indexOf(sep, i);
+    const part = d.subarray(i, n < 0 ? d.length : n), h = part.indexOf(gap);
+    if (h < 0) throw fail("is missing header end");
+    let name = "", file, type = "";
+    for (const line of part.latin1Slice(0, h).split("\r\n")) {
+      const c = line.indexOf(":");
+      if (c < 0) throw fail("is missing header colon separator");
+      const key = line.slice(0, c).toLowerCase();
+      let v = line.slice(c + 1);
+      if (key === "content-disposition") {
+        v = trim(v, " \t");
+        if (/^form-data;/i.test(v)) v = trim(v.slice(10), " \t");
+        for (let q; (q = v.indexOf("=")) >= 0;) {
+          const k = trim(v.slice(0, q), " \t;").toLowerCase();
+          v = v.slice(q + 1);
+          if (v[0] === "\"") v = v.slice(1);
+          let j = 0;
+          while (j < v.length && v[j] !== "\"") j += v[j] === "\\" && v[j + 1] === "\"" ? 2 : 1;
+          const x = v.slice(0, j);
+          v = v.slice(j + 1);
+          if (k === "name") name = x; else if (k === "filename") file = x;
+          if (name && file !== U || (q = v.indexOf(";")) < 0) break;
+          v = v.slice(q + 1);
+        }
+      } else if (key === "content-type" && v && !type) { const t = trim(v, "; \t"); if (/^[\t\x20-\x7e]*$/.test(t)) type = t; }
+    }
+    if (!name) continue;
+    let body = part.subarray(h + 4);
+    if (body.length > 1 && body[body.length - 2] === 13 && body[body.length - 1] === 10) body = body.subarray(0, -2);
+    const k = l1(name).toString();
+    if (file !== U) {
+      const n = l1(file).toString();
+      if (!type && n) { type = Bun.file(n).type; if (type === "application/octet-stream") type = ""; }
+      const x = new File([body], n, { type });
+      if (!n) N.define(x, "name", { value: U, writable: true, configurable: true });
+      f.append(k, x);
+    } else f.append(k, body.toString());
   }
+  return f;
 };
 
 // ---- a body: nothing, bytes or a stream
@@ -83,7 +117,7 @@ const S = Symbol(), TEXT = "text/plain;charset=utf-8";
 const body = (v, how) => {
   if (v === U || v === null) return { b: null };
   if (typeof v === "string") return { b: B.from(v), type: TEXT, text: true };
-  if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { throw N.coded(TE, v.locked ? "ERR_STREAM_LOCKED" : "ERR_BODY_ALREADY_USED", v.locked ? "ReadableStream is locked" : "Body already used"); } return { s: v }; }
+  if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { throw new TE("Body object should not be disturbed or locked"); } return { s: v }; }
   if (v instanceof Blob) return { blob: v, type: WITH.includes(v.type) ? v.type + ";charset=utf-8" : v.type || U, kind: v.where_ ? U : v.type || U };
   if (v instanceof FormData) { const [b, type] = encodeParts(v); return { b, type, form: true }; }
   if (v instanceof URLSearchParams) return { b: B.from(String(v)), type: "application/x-www-form-urlencoded;charset=UTF-8", form: true };
@@ -103,7 +137,7 @@ const json = b => { const s = str(b); if (s === "") throw new SyntaxError("Unexp
 const mine = (o, n) => { const x = o?.[S]; if (!x) { throw N.coded(TE, "ERR_INVALID_THIS", "Expected this to be instanceof " + n); } return x; };
 const mixin = C => {
   const P = {
-    get body() { const x = mine(this, C.name); if (x.b === null) return null; if (x.lazy && !x.used) { x.s = x.lazy.stream(); x.lazy = U; } if (!x.s && x.blob?.where_ && !x.used) { x.s = x.blob.stream(); x.b = x.blob = U; } if (!x.s) { const d = bytes(x), was = x.used; x.s = new ReadableStream({ type: "bytes", pull(c) { if (d.length) c.enqueue(own(d)); c.close(); c.byobRequest?.respond(0); } }); x.b = x.blob = U; if (was) x.s.getReader().cancel(); } return x.s; },
+    get body() { const x = mine(this, C.name); if (x.b === null) return null; if (x.lazy && !x.used) { x.s = x.lazy.stream(); x.lazy = U; } if (!x.s && x.blob?.where_ && !x.used) { const was = { blob: x.blob }; x.s = x.blob.stream(); N.streamState(x.s).kept = was; x.b = x.blob = U; } if (!x.s) { const d = bytes(x), was = x.used; x.s = new ReadableStream({ type: "bytes", pull(c) { if (d.length) c.enqueue(own(d)); c.close(); c.byobRequest?.respond(0); } }); N.streamState(x.s).kept = { b: d, text: x.text, type: x.type }; x.b = x.blob = U; if (was) x.s.getReader().cancel(); } return x.s; },
     get bodyUsed() { return isUsed(mine(this, C.name)); },
     textStream() { const b = mine(this, C.name); if (isUsed(b) || b.s?.locked) throw used(); return (this.body ?? new ReadableStream({ start(c) { c.close(); } })).pipeThrough(new TextDecoderStream()); },
     async text() { return str(await read(mine(this, C.name))); }, async json() { return json(await read(mine(this, C.name))); }, async arrayBuffer() { return own(await read(mine(this, C.name))).buffer; }, async bytes() { return own(await read(mine(this, C.name))); },
@@ -112,7 +146,7 @@ const mixin = C => {
   };
   for (const k of O.keys(P)) { const d = O.getOwnPropertyDescriptor(P, k), f = d.value; if (f) d.value = { [k]() { mine(this, C.name); return f.call(this); } }[k]; N.define(C.prototype, k, { ...d, enumerable: true }); }
 };
-const copy = x => { if (isUsed(x) || x.s?.locked) throw N.coded(TE, "ERR_BODY_ALREADY_USED", "Body is disturbed or locked"); if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; } if (x.s) { const [a, b] = x.s.tee(); x.s = a; return { ...x, s: b }; } return { ...x }; };
+const copy = x => { if (isUsed(x) || x.s?.locked) throw N.coded(TE, "ERR_BODY_ALREADY_USED", "Body is disturbed or locked"); if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; } if (x.s) { const k = N.streamState(x.s).kept, [a, b] = x.s.tee(); x.s = a; if (k) N.streamState(a).kept = N.streamState(b).kept = k; return { ...x, s: b }; } return { ...x }; };
 const size = x => x.b ? x.b.length : x.blob ? x.blob.size : x.from && !x.from.err && !x.used ? x.from.expected ?? 0 : 0;
 const WITH = ["text/plain", "text/html", "text/css", "text/javascript", "application/json"];
 const sized = x => x.blob?.where_ && typeof x.blob.where_() === "string" && !N.builtin("fs").existsSync(x.blob.where_()) ? "" : " (" + N.human(size(x)) + ")";

@@ -136,11 +136,13 @@ const matches = (parts, at) => {
   return parts.length === at.length ? got : null;
 };
 // an answer that is always the same: its bytes are taken once
+// the bytes of a body of which only the stream was asked for
+const solid = x => { const t = x.s && !x.s.locked && N.streamState(x.s); return t?.kept && !t.dist ? { ...x, s: U, ...t.kept } : x; };
 const isFile = b => typeof b.exists === "function";
 class Still {
   constructor(r) {
-    const x = N.bodyOf(r);
-    if (r.bodyUsed || x.s || x.lazy) throw bad("Response body has already been used or is a stream, which a static route cannot serve");
+    const x = solid(N.bodyOf(r));
+    if (r.bodyUsed || x.s || x.lazy) throw bad("Body must be fully buffered before it can be used in a static route. Consider calling new Response(await response.blob()) to buffer the body.");
     this.status = r.status; this.headers = new Headers(r.headers); this.blob = x.blob && isFile(x.blob) ? x.blob : null;
     this.bytes = this.blob || x.b === null ? null : x.b ? N.bytesOf(x.b) : N.bytesOf(x.blob[N.stored]());
     if (x.type && !this.headers.has("content-type")) this.headers.set("content-type", x.type);
@@ -229,19 +231,21 @@ class Exchange {
   }
   async answer(r) {
     if (this.state || this.c.gone) return;
-    const x = N.bodyOf(r), H = r.headers, status = r.status;
+    let x = N.bodyOf(r), soft = false;
+    const H = r.headers, status = r.status;
     if (!status) return this.failed(new Error("Cannot send a Response" + STATUS0));
     const only = this.method === "HEAD", spent = r.bodyUsed;
     if (spent && !only) return this.failed(N.coded(TypeError, "ERR_BODY_ALREADY_USED", x.s ? "Body already used" : "Response body already used. A Response body can only be sent once; create a new Response for each request."));
     if (x.s?.locked && !only) return this.failed(N.coded(Error, "ERR_STREAM_CANNOT_PIPE", "Stream already used, please create a new one"));
     if (nullBody(status)) {
       if (x.s || x.lazy) { x.used = true; (x.s ?? x.lazy.stream()).cancel().catch(() => {}); }
-      if (status === 304 && H.has("content-length")) this.extra = "content-length: " + H.get("content-length") + "\r\n";
+      if (status === 304 && /^\d+$/.test(H.get("content-length") ?? "")) this.extra = "content-length: " + H.get("content-length") + "\r\n";
       this.drop = x.type ?? x.blob?.type;
       return this.whole(status, H, U, null, U, false);
     }
     if (this.method === "HEAD" && x.lazy?.again && !x.failed) { this.c.send(this.head(status, H, x.type, -1)); return this.finish(); }
     x.used = x.b !== null;
+    { const y = solid(x); if (y !== x) { x.s.getReader(); x = y; } }
     const auto = x.type;
     if (x.b === null || only && spent && !x.s && !x.lazy) {
       if (!only) return this.whole(status, H, U, null);
@@ -253,12 +257,12 @@ class Exchange {
     }
     if (x.blob && isFile(x.blob)) return this.file(status, H, x.blob);
     if (x.b || x.blob) { const b = N.bytesOf(x.b ?? x.blob[N.stored]()); return this.whole(status, H, !b.length && x.text ? U : auto ?? (!b.length ? U : x.blob ? "text/plain;charset=utf-8" : "application/octet-stream"), b); }
-    if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; }
+    if (x.lazy) { soft = !!x.lazy.again; x.s = x.lazy.stream(); x.lazy = U; }
     if (this.method === "HEAD") { this.c.send(this.head(status, H, auto, -1)); x.s.cancel().catch(() => {}); return this.finish(); }
-    await this.pour(x.s, status, H, auto);
+    await this.pour(x.s, status, H, auto, soft);
   }
   // what a stream has at once goes with its length, the rest in chunks
-  async pour(s, status, H, auto) {
+  async pour(s, status, H, auto, soft) {
     const rd = s.getReader(), have = [], c = this.c;
     this.stop = e => { rd.cancel(e).catch(() => {}); };
     let open = false;
@@ -274,7 +278,7 @@ class Exchange {
         if (!b.length) continue;
         if (open) { chunk(b); await c.roomy(); } else { have.push(b); if (have.length > 16) { clearImmediate(turn); begin(); } }
       }
-    } catch (e) { clearImmediate(turn); this.stop = U; if (!c.gone) { if (e !== U) late(e); c.kill(); } return; }
+    } catch (e) { clearImmediate(turn); this.stop = U; if (soft && !this.state) return this.failed(e); if (!c.gone) { if (e !== U) late(e); c.kill(); } return; }
     clearImmediate(turn);
     this.stop = U;
     if (!open) return this.whole(status, H, auto, Buffer.concat(have));
@@ -344,8 +348,10 @@ class Conn {
       if (minor === 1 && !H.has("host")) { me.refuse(); return 0; }
       x = new Exchange(me, typeof method === "string" ? method : N.httpParser().allMethods[method], url, H, keep, minor);
       const n = H.get("content-length"), body = H.has("transfer-encoding") || n !== null && +n > 0;
-      if (+n > srv.limit) { x.keep = false; me.list.push(x); me.only("413 Request Entity Too Large"); return 0; }
-      if (body) { x.body = new Incoming(x); x.cell = x.body.cell = { lazy: x.body }; x.expects = /100-continue/i.test(H.get("expect") ?? ""); if (x.expects) x.promise(); } else x.read = true;
+      const idle = +n > srv.limit && (x.method === "GET" || x.method === "HEAD") && /100-continue/i.test(H.get("expect") ?? "");    // a body that will not come
+      if (idle) { x.keep = false; x.read = true; }
+      if (+n > srv.limit && !idle) { x.keep = false; me.list.push(x); me.only("413 Request Entity Too Large"); return 0; }
+      if (body && !idle) { x.body = new Incoming(x); x.cell = x.body.cell = { lazy: x.body }; x.expects = /100-continue/i.test(H.get("expect") ?? ""); if (x.expects) x.promise(); } else x.read = true;
       // a proxy may have dropped `Connection`, so `Upgrade` alone will do
       x.ups = srv.hub !== null && (upgrade || !body && /(^|,)[ \t]*websocket[ \t]*(,|$)/i.test(H.get("upgrade") ?? ""));
       me.list.push(x);
@@ -466,7 +472,8 @@ class Server {
   get development() { return this[I].dev; }
   fetch(q, o) {
     const s = this[I];
-    if (q === U) return Promise.reject(new TE("fetch() expects a string or Request"));
+    if (q === "") return Promise.reject(new Error("fetch() URL must not be a blank string."));
+    if (typeof q !== "string" && !(q instanceof Request) && !(q instanceof URL)) return Promise.reject(bad("fetch() expects a string, but received " + (q === null ? "Null" : typeof q === "bigint" ? "BigInt" : typeof q === "object" || typeof q === "function" ? "Object" : (typeof q)[0].toUpperCase() + (typeof q).slice(1))));
     if (!(q instanceof Request)) q = new Request(typeof q === "string" && q[0] === "/" ? new URL(q, s.base ?? (s.any ? (s.tls ? "https" : "http") + "://0.0.0.0:" + s.port : this.url)).href : q, o);
     if (!s.o.fetch) return Promise.reject(new TE("fetch() requires the server to have a fetch handler"));
     try { return Promise.resolve(s.o.fetch.call(this, q, this)).then(r => { if (!(r instanceof Response)) throw new TE("fetch() returned an empty value"); return N.located(r, q.url); }); } catch (e) { return Promise.reject(e); }
