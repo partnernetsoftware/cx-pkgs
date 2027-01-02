@@ -73,12 +73,9 @@ class BroadcastChannel extends G.EventTarget {
   close() { if (this.#closed) return; this.#closed = true; rooms.get(this.#name)?.delete(this); G.clearInterval(this.#timer); }
   ref() { this.#timer.ref(); return this; } unref() { this.#timer.unref(); return this; }
 }
-class WebSocket extends G.EventTarget { constructor() { super(); throw new Error("cxbun: WebSocket is not there yet"); } }
-["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach((k, i) => { for (const o of [WebSocket, WebSocket.prototype]) N.define(o, k, { value: i, enumerable: true }); });
-named(WebSocket, "WebSocket");
 class Worker extends G.EventTarget { constructor() { super(); throw new Error("cxbun: Worker is not there yet"); } }
 named(MessagePort, "MessagePort"); named(MessageChannel, "MessageChannel"); named(BroadcastChannel, "BroadcastChannel"); named(Worker, "Worker");
 const take = p => { const s = states.get(p); if (!s) throw N.codeError("ERR_INVALID_ARG_TYPE", "port", "MessagePort", p); const m = s.queue.shift(); return m === undefined ? undefined : { message: m.data }; };
 N.workerBinding = [null, 0, take, new Map(), "", p => { const s = states.get(p); return !!s && !s.closed; }, v => { if (v !== null && typeof v === "object") untransferable.add(v); }, v => v !== null && typeof v === "object" && untransferable.has(v), v => { if (v !== null && typeof v === "object") uncloneable.add(v); }, () => {}, false, () => {}, () => {}, MessagePort, MessageChannel, BroadcastChannel, Worker];
 N.uncloneable = v => uncloneable.has(v);
-return { WebSocket, MessageChannel, MessagePort, BroadcastChannel, Worker };
+return { MessageChannel, MessagePort, BroadcastChannel, Worker };

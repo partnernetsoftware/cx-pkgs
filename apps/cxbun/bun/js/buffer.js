@@ -1,7 +1,7 @@
 // node:buffer. A Buffer is a Uint8Array with Node's methods.
 const O = Object, TE = TypeError, RE = RangeError, U8 = G.Uint8Array;
 const coded = N.coded;
-const show = v => v == null ? String(v) : typeof v === "function" ? "function " + v.name : typeof v === "object" ? v.constructor?.name ? "an instance of " + v.constructor.name : N.inspect(v) : "type " + typeof v + " (" + (typeof v === "string" ? "'" + (v.length > 28 ? v.slice(0, 25) + "..." : v) + "'" : String(v)) + ")";
+const show = v => N.received(v);
 const argType = (name, want, v) => coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be " + want + ". Received " + show(v));
 const range = (name, want, v) => coded(RE, "ERR_OUT_OF_RANGE", "The value of \"" + name + "\" is out of range. It must be " + want + ". Received " + String(v));
 const ENC = { utf8: 0, "utf-8": 0, utf16le: 1, "utf-16le": 1, ucs2: 1, "ucs-2": 1, latin1: 2, binary: 2, ascii: 3, hex: 4, base64: 5, base64url: 6 };
@@ -112,7 +112,7 @@ const P = {
     return N.fill(this, v, a, b);
   },
   write(s, a, n, e) {
-    if (typeof s !== "string") throw argType("argument", "of type string", s);
+    if (typeof s !== "string") throw argType("string", "of type string", s);
     if (typeof a === "string") { e = a; a = n = undefined; } else if (typeof n === "string") { e = n; n = undefined; }
     a = a === undefined ? 0 : a;
     if (a < 0 || a > this.length) throw range("offset", ">= 0 && <= " + this.length, a);
@@ -167,4 +167,5 @@ give(Buffer.prototype, P);
 const constants = { MAX_LENGTH: MAX, MAX_STRING_LENGTH: 4294967295 };
 const isUtf8 = b => !N.stream(N.bytesOf(b), 0, false)[2], isAscii = b => N.bytesOf(b).every(x => x < 128);
 const transcode = (b, from, to) => S.from(S.from(b).toString(from), to);
-return { Buffer, SlowBuffer: Buffer, constants, kMaxLength: MAX, kStringMaxLength: constants.MAX_STRING_LENGTH, INSPECT_MAX_BYTES: 50, isUtf8, isAscii, transcode, atob: G.atob, btoa: G.btoa, get Blob() { return G.Blob; }, get File() { return G.File; } };
+const resolveObjectURL = { resolveObjectURL(id) { return G.Bun && N.objectURL.find(id); } }.resolveObjectURL;
+return { resolveObjectURL, Buffer, SlowBuffer: Buffer, constants, kMaxLength: MAX, kStringMaxLength: constants.MAX_STRING_LENGTH, INSPECT_MAX_BYTES: 50, isUtf8, isAscii, transcode, atob: G.atob, btoa: G.btoa, get Blob() { return G.Blob; }, get File() { return G.File; } };

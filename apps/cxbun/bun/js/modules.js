@@ -9,7 +9,7 @@ N.builtin = name => {
   const k = bare(name);
   if (made.has(k)) return made.get(k);
   const f = makers[k];
-  if (!f || only.has(name) || name.startsWith("node:") && k.startsWith("bun")) return undefined;
+  if (!f || only.has(name) || name.startsWith("node:") && (k.startsWith("bun") || k === "ws")) return undefined;
   const m = f();
   made.set(k, m);
   return m;
@@ -27,6 +27,21 @@ late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorE
 late(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController", "ReadableByteStreamController", "ReadableStreamBYOBRequest", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream"], () => N.load("streams")(N, G));
 late(["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming", "PerformanceServerTiming", "PerformanceTiming", "PerformanceObserver", "PerformanceObserverEntryList"], () => N.load("perf")(N, G));
 late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G));
+// what Bun answers when one of its classes is called without `new`: [classes of the web], [its own]
+const WEB = new Set("AbortController BroadcastChannel ByteLengthQueuingStrategy CloseEvent CompressionStream CountQueuingStrategy CustomEvent DOMException DecompressionStream ErrorEvent Event EventTarget FormData Headers MessageEvent ReadableStream ReadableStreamBYOBReader ReadableStreamDefaultReader TextDecoderStream TextEncoder TextEncoderStream TransformStream URL URLPattern URLSearchParams WebSocket WritableStream WritableStreamDefaultWriter Worker".split(" "));
+const OURS = new Set("Blob BlockList Crypto CryptoHasher FileSystemRouter Glob HTMLRewriter RedisClient Request Response S3Client SocketAddress Terminal TextDecoder Transpiler".split(" ")), SHUT = new Set("AbortSignal CryptoKey Performance PerformanceEntry SubtleCrypto".split(" "));
+N.needsNew = f => { const n = f.name, t = WEB.has(n) ? "Use `new " + n + "(...)` instead of `" + n + "(...)`" : OURS.has(n) ? n + " constructor cannot be invoked without 'new'" : SHUT.has(n) ? "Illegal constructor" : ""; if (t) throw N.coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", t); if (n === "MessageChannel") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_REQUIRED", "Use `new MessageChannel(...)` instead of `MessageChannel(...)`"); if (n === "MessagePort") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"); if (n === "File" || n === "Script") throw new TypeError("Class constructor " + n + " cannot be invoked without 'new'"); };
+// options as they were given: what somebody has put on Object.prototype is not among them
+N.given = o => {
+  if (o === null || typeof o !== "object" || !Object.keys(Object.prototype).length) return o;
+  const r = { __proto__: null };
+  for (let p = o; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) if (!(k in r)) Object.defineProperty(r, k, { get: () => o[k], enumerable: true });
+  return r;
+};
+N.fileURL = p => N.builtin("url").pathToFileURL(p).href;
+const first = N.sys.env().find(e => e.startsWith("TZ="))?.slice(3), known = z => z === "" || z === "UTC" || /^[\w+\-]+(\/[\w+\-]+)*$/.test(z) && N.builtin("fs").existsSync("/usr/share/zoneinfo/" + z);
+N.timeZone = z => N.sys.zone(z === "" ? undefined : known(z) ? z : first);    // a zone nobody knows is no change
+N.exits = [];    // what is done before the process ends
 let cjs;
 N.unfound = new WeakMap();    // what is printed of an error of a name that is not found
 N.cjs = () => cjs ??= N.load("cjs")(N, G);
@@ -41,12 +56,20 @@ N.client = () => client ??= N.load("client")(N, G);
 late(["fetch"], () => N.client());
 let cryptoAll;
 let zipAll;
-late(["WebSocket", "MessageChannel", "MessagePort", "BroadcastChannel", "Worker"], () => N.load("ports")(N, G));
+let wsAll;
+N.wsPart = () => wsAll ??= N.load("ws")(N, G);
+late(["WebSocket"], () => N.wsPart());
+late(["MessageChannel", "MessagePort", "BroadcastChannel", "Worker"], () => N.load("ports")(N, G));
 N.zipPart = () => zipAll ??= N.load("zip")(N, G);
 late(["CompressionStream", "DecompressionStream"], () => N.zipPart());
 N.cryptoPart = () => cryptoAll ??= N.load("crypto")(N, G);
 late(["crypto", "Crypto", "SubtleCrypto", "CryptoKey"], () => N.cryptoPart());
 late(["URL", "URLSearchParams"], () => N.builtin("url"));
+let rewriterAll;
+late(["HTMLRewriter"], () => rewriterAll ??= N.load("rewriter")(N, G));
+let patternAll;
+late(["alert", "confirm", "prompt"], () => N.load("small")(N, G));
+late(["URLPattern"], () => patternAll ??= N.load("urlpattern")(N, G));
 const bun = () => N.load("bun")(N, G);
 let bunAll;
 late(["Bun", "Blob", "File"], () => bunAll ??= bun());
@@ -68,6 +91,8 @@ N.matchObject = (...a) => { equality(); return N.matchObject(...a); };
 
 // ---- the loop. A watcher: {ref, fds(), ready(fd), check(), over()}
 const watchers = new Set(), timer = N.tick, L = N.net;
+let looks; N.watchPart = () => looks ??= N.load("watch")(N, G);
+let udp; N.udpPart = () => udp ??= N.load("udp")(N, G);
 let sockets, turns = 0;     // how many of the events that came with the last look are still to be told
 let serving, plugins;
 N.pluginPart = () => plugins ??= N.load("plugin")(N, G);
@@ -106,7 +131,10 @@ N.shown = new Set();    // classes of the library whose methods are printed, as 
 N.rejected = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
 // the program has come to its end: the exit code
 N.finish = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
-N.ending = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode ??= code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
+// what an error that nobody caught prints, and the last line of a program that had one
+N.report = e => { if (N.cls(e) === 3 || e instanceof Error) return N.inspect(e); const o = e !== null && (typeof e === "object" || typeof e === "function"); return (o ? "error" : "error: " + String(e)) + "\n" + (typeof e === "string" ? e : N.inspect(e)) + "\n"; };
+N.footer = () => "\nBun v" + Bun.version + " (" + ({ linux: "Linux", darwin: "macOS", win32: "Windows" }[process.platform] ?? process.platform) + " " + (process.arch === "arm64" && process.platform === "darwin" ? "Silicon" : process.arch) + ")\n";
+N.ending = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode = code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
 
 // ---- "paths" and "baseUrl" of the tsconfig.json above a file: where a name could be
 const configs = new Map();
@@ -145,7 +173,7 @@ N.paths = (from, name) => {
   if (!c) return out;
   const root = c.base ?? c.dir;
   let best = null, star = "";
-  if (c.paths) for (const k in c.paths) { const i = k.indexOf("*"); if (i < 0) { if (k === name) { best = k; star = ""; break; } } else if (name.length >= k.length - 1 && name.startsWith(k.slice(0, i)) && name.endsWith(k.slice(i + 1)) && (best === null || i > best.indexOf("*"))) { best = k; star = name.slice(i, name.length - (k.length - i - 1)); } }
+  if (c.paths) for (const k of Object.keys(c.paths)) { const i = k.indexOf("*"); if (i < 0) { if (k === name) { best = k; star = ""; break; } } else if (name.length >= k.length - 1 && name.startsWith(k.slice(0, i)) && name.endsWith(k.slice(i + 1)) && (best === null || i > best.indexOf("*"))) { best = k; star = name.slice(i, name.length - (k.length - i - 1)); } }
   if (best !== null) for (const t of c.paths[best]) out.push(N.sys.path(0, 4, root, t.replace("*", () => star)));
   if (c.base) out.push(N.sys.path(0, 4, c.base, name));
   return out;
@@ -155,6 +183,8 @@ N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = 
 // the code of -e and -p names the modules without asking for them
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
 let more, jar, rare;
+let archives;
+N.archives = () => archives ??= N.load("archive")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
 let wrapped;
 N.wrap = () => wrapped ??= N.load("wrap")(N, G);    // the helpers of lowered decorators

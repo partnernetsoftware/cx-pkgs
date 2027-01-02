@@ -110,6 +110,7 @@ give(TP, {
 });
 def(TP, "toString", { value: Array.prototype.toString, writable: true, configurable: true });
 def(TP, Symbol.iterator, { value: TP.values, writable: true, configurable: true });
+N.typedIs(TP.values, Object.getOwnPropertyDescriptor(TP, "length").get);
 def(TypedArray, Symbol.species, { get() { return this; }, configurable: true });
 give(TypedArray, {
   from(src, f, self) { if (!N.ctor(this)) throw new TE("TypedArray.from requires |this| to be a constructor"); if (f !== undefined) fn(f); const a = src[Symbol.iterator] ? [...src] : Array.from(src), r = new this(a.length); for (let i = 0; i < a.length; i++) r[i] = f ? f.call(self, a[i], i) : a[i]; return r; },

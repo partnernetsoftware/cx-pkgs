@@ -13,7 +13,7 @@ class ResolveMessage extends Error {
     const file = /^[./]|^[a-z]:[\\/]/i.test(spec), req = kind !== "import-statement";
     super(req ? "Cannot find module '" + spec + "'\nRequire stack:\n- " + from : "Cannot find " + (file ? "module" : "package") + " '" + spec + "' imported from " + from);
     const own = { name: "ResolveMessage", code: req ? "MODULE_NOT_FOUND" : "ERR_MODULE_NOT_FOUND", specifier: spec, referrer: from, importKind: kind, level: "error", requireStack: req ? [from] : undefined };
-    for (const n in own) N.define(this, n, { value: own[n], writable: true, configurable: true, enumerable: false });
+    for (const n of Object.keys(own)) N.define(this, n, { value: own[n], writable: true, configurable: true, enumerable: false });
     N.unfound.set(this, "Cannot find " + (file ? "module" : "package") + " '" + spec + "' from '" + from + "'");
   }
   get [Symbol.toStringTag]() { return "ResolveMessage"; }

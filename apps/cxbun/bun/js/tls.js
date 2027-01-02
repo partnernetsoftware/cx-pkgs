@@ -29,7 +29,7 @@ for (const [id, kx, k, mac, name, std] of [
   [0x002f, "rsa", 16, SHA1, "AES128-SHA", "RSA_WITH_AES_128_CBC_SHA"], [0x0035, "rsa", 32, SHA1, "AES256-SHA", "RSA_WITH_AES_256_CBC_SHA"],
   [0x008c, "psk", 16, SHA1, "PSK-AES128-CBC-SHA", "PSK_WITH_AES_128_CBC_SHA"], [0x008d, "psk", 32, SHA1, "PSK-AES256-CBC-SHA", "PSK_WITH_AES_256_CBC_SHA"],
 ]) SUITES[id] = { v: V12, h: id === 0x009d ? 6 : 5, k, alg: mac ? 2 : id === 0xccac ? 1 : 0, mac, ec: kx === "ec", psk: /psk/.test(kx), kx: kx === "rsa" || kx === "psk" ? kx : "", old: true, name, full: "TLS_" + std };
-for (const k in SUITES) { const s = SUITES[k]; s.id = +k; s.kx ??= ""; s.std = s.full ?? s.v === V13 ? s.name : "TLS_ECDHE_" + (s.ec ? "ECDSA" : "RSA") + "_WITH_" + (s.alg ? "CHACHA20_POLY1305_SHA256" : s.k === 16 ? "AES_128_GCM_SHA256" : "AES_256_GCM_SHA384"); }
+for (const k of Object.keys(SUITES)) { const s = SUITES[k]; s.id = +k; s.kx ??= ""; s.std = s.full ?? s.v === V13 ? s.name : "TLS_ECDHE_" + (s.ec ? "ECDSA" : "RSA") + "_WITH_" + (s.alg ? "CHACHA20_POLY1305_SHA256" : s.k === 16 ? "AES_128_GCM_SHA256" : "AES_256_GCM_SHA384"); }
 const OLD12 = [0xccac, 0xc009, 0xc013, 0xc023, 0xc027, 0xc035, 0xc00a, 0xc014, 0xc036, 0x009c, 0x009d, 0x002f, 0x008c, 0x0035, 0x008d], NEW13 = [0x1301, 0x1302, 0x1303];
 const GROUPS = { 29: "X25519", 23: "prime256v1", 24: "secp384r1", 25: "secp521r1", 4588: "X25519MLKEM768", 514: "MLKEM1024" }, GROUPIDS = { X25519MLKEM768: 4588, MLKEM1024: 514, X25519: 29, x25519: 29, "P-256": 23, prime256v1: 23, "P-384": 24, secp384r1: 24, "P-521": 25, secp521r1: 25 };
 // signatures: [key, digest, PSS, name]
@@ -221,6 +221,7 @@ class Engine {
   // sni(name), alpn(names), serverName, protocols (as on the wire), resume, request, reject
   constructor(o) {
     this.o = o; this.server = !!o.server; this.ctx = o.ctx; this.rd = this.wr = this.nextRd = null; this.raw = []; this.rawSize = 0; this.hs = K.NONE; this.tr = []; this.out = []; this.open = this.dead = this.sentEnd = this.gotEnd = this.held = false;
+    this.re = null;     // while a server of TLS 1.2 renegotiates: what was before, and what the program writes meanwhile
     this.version = 0; this.suite = null; this.group = 0; this.peer = null; this.error = null; this.reused = false; this.protocol = null; this.frag = MAX; this.random = random(32); this.name = o.serverName || U; this.maxFrag = MAX; this.warned = 0;
   }
   start() { this.gen = this.server ? this.serve() : this.call(); this.drive(() => this.gen.next()); }
@@ -254,6 +255,7 @@ class Engine {
     if (this.busy) return;
     this.busy = true;
     try { this.drive(() => { while (!this.dead && !this.waiting && !this.gotEnd && this.one()) { } }); } finally { this.busy = false; }
+    if (this.roomy) { this.roomy = false; if (!this.dead) this.o.room?.(); }    // after what came in with the end of the new handshake
   }
   one() {
     if (this.rawSize < 5) { if (!this.rd && !this.seen && this.rawSize) this.first(this.raw[0]); return false; }
@@ -267,7 +269,7 @@ class Engine {
     const all = this.raw[0], head = all.subarray(0, 5), b = all.subarray(5, 5 + n);
     if (all.length === 5 + n) this.raw.shift(); else this.raw[0] = all.subarray(5 + n);
     this.rawSize -= 5 + n;
-    if (type === 20) {
+    if (type === 20 && !this.re) {
       if (n !== 1 || b[0] !== 1) stop(47, "UNEXPECTED_MESSAGE");
       if (this.version !== V12) { if (this.open || ++this.warned > 32) stop(10, "UNEXPECTED_RECORD"); return true; }
       if (!this.nextRd || this.hs.length) stop(10, "UNEXPECTED_RECORD");
@@ -282,6 +284,7 @@ class Engine {
       [t, d] = r;
       if (d.length > MAX) stop(22, "ENCRYPTED_LENGTH_TOO_LONG");
     }
+    if (t === 20 && this.re) { if (d.length !== 1 || d[0] !== 1 || !this.nextRd || this.hs.length) stop(10, "UNEXPECTED_RECORD"); this.rd = this.nextRd; this.nextRd = null; return true; }
     if (t === 22) this.messages(d); else if (this.hs.length) stop(10, "UNEXPECTED_RECORD");
     else if (t === 21) this.alert(d);
     else if (t === 23) { if (!this.open) stop(10, "UNEXPECTED_RECORD"); if (d.length) this.o.data(d); }
@@ -310,7 +313,7 @@ class Engine {
       if (this.hs.length < 4 + n) return;
       const m = this.hs.slice(0, 4 + n);
       this.hs = this.hs.subarray(4 + n);
-      if (this.open) this.after(m); else this.gen.next(m);
+      if (this.open && !this.re) this.after(m); else this.gen.next(m);
     }
   }
   // for a handshake that waits for an answer of the program
@@ -330,7 +333,7 @@ class Engine {
   *next(...types) { const m = yield; if (!types.includes(m[0])) stop(10, "UNEXPECTED_MESSAGE"); return m; }
   newKeys(rd, wr) { if (rd && this.hs.length) stop(10, "UNEXPECTED_RECORD"); if (rd) this.rd = rd; if (wr) this.wr = wr; }
   finished(secret) { return hmac(this.suite.h, label(this.suite.h, secret, "finished", K.NONE, K.size(this.suite.h)), this.hash()); }
-  done() { if (this.server && !this.peer) this.error = NOCERT; this.open = true; this.gen = null; this.tr = []; if (this.server) this.held = true; else this.flush(); this.o.secure(true, this.error); if (this.fresh && !this.reused) this.o.session?.(this.latest); }
+  done() { if (this.re) { const r = this.re; this.re = null; this.gen = null; this.tr = []; this.ctx = r.ctx; for (const b of r.held) this.record(23, b); if (r.end) this.end(); this.roomy = r.held.length > 0; return; } if (this.server && !this.peer) this.error = NOCERT; this.open = true; this.gen = null; this.tr = []; if (this.server) this.held = true; else this.flush(); this.o.secure(true, this.error); if (this.fresh && !this.reused) this.o.session?.(this.latest); }
   // what a server sends at the end of its handshake waits until the program has seen it
   release(drop) { if (!this.held) return; this.held = false; if (drop) { this.out = []; if (this.version === V13) this.wr.seq = this.mark; else this.sentEnd = true; } else this.flush(); }
 
@@ -356,6 +359,7 @@ class Engine {
     return out;
   }
   judge() {     // of this.peer
+    if (this.re) { if (!this.re.peer || !same(this.re.peer[0].raw, this.peer[0].raw)) stop(47, "SERVER_CERT_CHANGED"); return; }    // the first verdict stands
     const c = this.ctx, code = check(this.peer, c.trust(), this.server ? "1.3.6.1.5.5.7.3.2" : "1.3.6.1.5.5.7.3.1", { partial: c.partial, crls: c.crls });
     this.error = code && { code, reason: TEXTS[code] ?? code };
     if (!this.error && !this.server && this.o.identity) this.error = this.o.identity(this.peer[0]);
@@ -373,7 +377,7 @@ class Engine {
     const c = this.ctx, { min, max } = c, l = [];
     if (this.name && !N.builtin("net").isIP(this.name)) l.push(ext(0, pre2([0], pre2(utf(this.name)))));
     const older = min <= V12;
-    if (older) l.push(ext(23), ext(0xff01, [0]));
+    if (older) l.push(ext(23), ext(0xff01, pre1(this.re ? this.re.own : K.NONE)));
     l.push(ext(10, pre2(...groups.filter(g => max >= V13 || !lattice(g)).map(u16))));
     if (older) l.push(ext(11, [1, 0]), ext(35, this.past && !this.past.v13 ? this.past.ticket : K.NONE));
     if (this.o.protocols?.length) l.push(ext(16, pre2(this.o.protocols)));
@@ -390,7 +394,7 @@ class Engine {
     return m;
   }
   *call() {
-    const c = this.ctx, past = this.o.resume?.(), now = Date.now();
+    const c = this.ctx, past = this.re ? null : this.o.resume?.(), now = Date.now();
     if (past && past.until > now && past.version >= c.min && past.version <= c.max && (past.v13 ? c.suites13 : c.suites12).includes(past.suite)) this.past = past;
     this.sid = c.max >= V13 || this.past ? random(32) : K.NONE;
     let share = c.max >= V13 ? (lattice(c.groups[0]) ? [c.groups[0], ...c.groups.filter(g => !lattice(g)).slice(0, 1)] : [c.groups[0]]).map(g => agree.start(g)) : [], m = this.hello(c.groups, share);
@@ -469,7 +473,9 @@ class Engine {
   alpnFrom(e) { const a = e.get(16); if (!a) return; const l = protocols(new In(a).list(2)); if (l?.length !== 1 || !this.o.protocols || !protocols(this.o.protocols)?.some(p => same(p, l[0]))) stop(47, "INVALID_ALPN_PROTOCOL"); this.protocol = l[0].slice(); }
   *call12(r) {
     const s = this.suite, ems = r.ext.has(23);
-    if (r.ext.has(0xff01) && r.ext.get(0xff01).length !== 1) stop(40, "DECODE_ERROR");
+    const bound = r.ext.get(0xff01);
+    if (this.re ? !bound || !same(bound, pre1(join([this.re.own, this.re.their]))) : bound && bound.length !== 1) stop(40, "RENEGOTIATION_MISMATCH");
+    this.bound = !!bound;
     this.alpnFrom(r.ext);
     const ticketed = r.ext.has(35);
     if (this.past && !this.past.v13 && this.theirSid.length && same(this.theirSid, this.sid) && s.id === this.past.suite) {
@@ -738,7 +744,7 @@ class Engine {
 
   // ---- once it is open
   after(m) {
-    if (this.version === V12) { if (m[0] === 0 && !this.server) { this.record(21, [1, 100]); return; } stop(this.server ? 100 : 10, this.server ? "NO_RENEGOTIATION" : "UNEXPECTED_MESSAGE"); }
+    if (this.version === V12) { if (m[0] === 0 && !this.server) { if (m.length !== 4) stop(50, "DECODE_ERROR"); this.redo(); return; } stop(this.server ? 100 : 10, this.server ? "NO_RENEGOTIATION" : "UNEXPECTED_MESSAGE"); }
     if (m[0] === 4 && !this.server) {
       const r = new In(m, 4), life = r.n(4), add = r.n(4), non = r.list(1), t = r.list(2).slice(), h = this.suite.h;
       if (life) { this.latest = save(this, { v13: true, ticket: t, add, secret: label(h, this.resumption, "resumption", non, K.size(h)), until: Date.now() + Math.min(life, 604800, this.ctx.cap ?? life) * 1000 }); this.o.session?.(this.latest); }
@@ -753,8 +759,17 @@ class Engine {
     }
     stop(10, "UNEXPECTED_MESSAGE");
   }
-  write(b) { if (!this.open || this.dead || this.sentEnd) return false; this.held = false; if (b.length) this.record(23, b); this.flush(); return true; }
-  end() { if (this.sentEnd || this.dead || !this.wr && !this.server && !this.open) return; this.held = false; this.sentEnd = true; this.record(21, [1, 0]); this.flush(); }
+  // the server of TLS 1.2 asked for a new handshake inside the connection (RFC 5746)
+  redo() {
+    if (!this.bound) stop(40, "NO_RENEGOTIATION");
+    const c = this.ctx;
+    this.re = { own: this.ownFinished, their: this.theirFinished, peer: this.peer, ctx: c, held: [], end: false };
+    this.ctx = O.assign(new Context(), c, { min: V12, max: V12 });
+    this.random = random(32); this.past = null; this.reused = false; this.tr = [];
+    this.gen = this.call(); this.gen.next();
+  }
+  write(b) { if (!this.open || this.dead || this.sentEnd) return false; if (this.re) { if (b.length) this.re.held.push(b.slice()); return true; } this.held = false; if (b.length) this.record(23, b); this.flush(); return true; }
+  end() { if (this.re) { this.re.end = true; return; } if (this.sentEnd || this.dead || !this.wr && !this.server && !this.open) return; this.held = false; this.sentEnd = true; this.record(21, [1, 0]); this.flush(); }
   renew() { if (this.version === V13 && this.open) { this.record(22, message(24, [0])); this.wr = keys13(this.suite, derive(this.suite.h, this.wr.secret, "traffic upd", K.NONE)); this.flush(); } }
   exported(n, name, context) { const h = this.suite.h; if (this.version === V13) return label(h, derive(h, this.exporter, name, digest(h)), "exporter", digest(h, context ?? K.NONE), n); const r = this.server ? [this.peerRandom, this.random] : [this.random, this.peerRandom]; return prf(h, this.master12, name, join(context ? [...r, pre2(context)] : r), n); }
 }
