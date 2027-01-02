@@ -88,8 +88,19 @@ const puny = s => {
   return o;
 };
 const dot1 = s => s === "." || /^%2e$/i.test(s), dot2 = s => /^(\.|%2e)(\.|%2e)$/i.test(s), drive = s => /^[a-z][:|]$/i.test(s);
+// most URLs are written as they are kept: http, a plain host, no dots to follow in the path and nothing to escape
+const PLAIN = /^(https?:)\/\/([a-z\d-]+(?:\.[a-z\d-]+)*)(?::(\d{1,5}))?(\/[\w~!$&'()*+,;=:@.\/-]*)?(?:\?([^"#<>'\0-\x20\x7f-\uffff]*))?(?:#([^ "<>`\0-\x1f\x7f-\uffff]*))?$/, V4 = /^(?:(?:\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])(?:\.(?!$)|$)){4}$/;
+const quick = s => {
+  const m = PLAIN.exec(s);
+  if (!m) return null;
+  const c = m[2].charCodeAt(m[2].lastIndexOf(".") + 1), p = m[4] ?? "/", n = m[3] === undefined ? "" : String(+m[3]);
+  if (c < 58 && c !== 45 && !V4.test(m[2]) || n !== "" && +n > 65535 || p.includes("/.")) return null;
+  return { protocol: m[1], username: "", password: "", host: m[2], port: n === SPECIAL[m[1]] ? "" : n, path: p === "/" ? [""] : p.slice(1).split("/"), opaque: null, query: m[5] ?? null, hash: m[6] ?? null };
+};
 // the record of a text, null when it is no URL
 const parse = (s, base) => {
+  const plain = quick(s);
+  if (plain) return plain;
   s = s.replace(/^[\0-\x20]+|[\0-\x20]+$/g, "").replace(/[\t\n\r]/g, "");
   const u = { protocol: "", username: "", password: "", host: null, port: "", path: [], opaque: null, query: null, hash: null };
   let i = s.indexOf("#");

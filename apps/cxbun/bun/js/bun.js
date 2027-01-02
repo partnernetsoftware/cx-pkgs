@@ -60,7 +60,7 @@ N.inlined = s => {
   const B = N.builtin("buffer").Buffer, raw = B.from(m[3].replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/[^\0-\xff]+/g, x => B.from(x).toString("latin1")), "latin1");
   return [s, /^application\/json\b/i.test(m[1]) ? "json" : "ts", (m[2] ? B.from(raw.toString("latin1"), "base64") : raw).toString()];
 };
-const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "number") return new BunFile(p, o?.type ?? "application/octet-stream"); if (p instanceof URL) p = fileURLToPath(p); else if (p instanceof String) p = String(p); else if (typeof p !== "string") { if (N.viewInfo(p, 0) !== undefined || N.bufInfo(p, 0) !== undefined) p = textOf(N.bytesOf(p)); else throw new TE("Expected file path string or file descriptor"); } if (p.startsWith("file://")) p = fileURLToPath(p); const e = /\.([a-z\d]+)$/i.exec(p); return new BunFile(p, o?.type ?? MIME[e?.[1].toLowerCase()] ?? "application/octet-stream"); };
+const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "number") return new BunFile(p, o?.type ?? "application/octet-stream"); if (p instanceof URL) p = fileURLToPath(p); else if (p instanceof String) p = String(p); else if (typeof p !== "string") { if (N.viewInfo(p, 0) !== undefined || N.bufInfo(p, 0) !== undefined) p = textOf(N.bytesOf(p)); else throw new TE("Expected file path string or file descriptor"); } if (p.includes("\0")) throw N.coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received " + N.inspect(p)); if (p.startsWith("file://")) p = fileURLToPath(p); const e = /\.([a-z\d]+)$/i.exec(p); return new BunFile(p, o?.type ?? MIME[e?.[1].toLowerCase()] ?? "application/octet-stream"); };
 const write = async (to, v, o) => {
   const f = to instanceof BunFile ? to.where_() : to instanceof URL ? fileURLToPath(to) : to;
   if (v === undefined || v === null) throw new TE("Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write");
@@ -183,7 +183,7 @@ const Bun = {
 };
 const t0 = N.mono();
 let formats;
-let small; for (const k of ["ArrayBufferSink"]) N.define(Bun, k, { get: () => (small ??= N.load("small")(N, G))[k], enumerable: true, configurable: true });
+let small; for (const k of ["ArrayBufferSink", "mmap"]) N.define(Bun, k, { get: () => (small ??= N.load("small")(N, G))[k], enumerable: true, configurable: true });
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi", "sliceAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
 if (!Bun.dns) {
   const dns = { async lookup(h, o) { return N.socketPart().bunLookup(h, o); } };

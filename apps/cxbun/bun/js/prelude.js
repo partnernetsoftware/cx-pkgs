@@ -104,6 +104,8 @@ N.define(N.IterProto, Symbol.toStringTag, { value: "Iterator", configurable: tru
 const RP = RegExp.prototype, SP = String.prototype, isRx = x => N.cls(x) === 15;
 const advance = (s, i, u) => u && i + 1 < s.length && s.codePointAt(i) > 65535 ? i + 2 : i + 1;
 const builtinExec = (r, s) => {
+  const q = N.rxFind(r, s, false);
+  if (q !== undefined) return q;
   const g = r.global, y = r.sticky, from = g || y ? int(r.lastIndex, 0) : 0;
   const at = from > s.length ? null : N.exec(r, s, from, y);
   if (!at) { if (g || y) r.lastIndex = 0; return null; }
@@ -122,7 +124,7 @@ const builtinExec = (r, s) => {
 const exec = (r, s) => { const f = r.exec; return f === rexec || typeof f !== "function" ? builtinExec(r, s) : f.call(r, s); };
 give(RP, {
   exec(s) { return builtinExec(this, String(s)); },
-  test(s) { return exec(this, String(s)) !== null; },
+  test(s) { s = String(s); if (this.exec === rexec) { const q = N.rxFind(this, s, true); if (q !== undefined) return q; } return exec(this, s) !== null; },
   toString() { return "/" + this.source + "/" + this.flags; },
   compile() { return this; },
   get flags() { let f = ""; if (this.hasIndices) f += "d"; if (this.global) f += "g"; if (this.ignoreCase) f += "i"; if (this.multiline) f += "m"; if (this.dotAll) f += "s"; if (this.unicode) f += "u"; if (this.unicodeSets) f += "v"; if (this.sticky) f += "y"; return f; },
@@ -132,7 +134,7 @@ give(RP, {
   [Symbol.replace](s, by) {
     s = String(s);
     const fn = typeof by === "function", g = this.global, all = [];
-    if (!fn) by = String(by);
+    if (!fn) { by = String(by); if (this.exec === rexec && !by.includes("$")) { const q = N.rxSwap(this, s, by); if (q !== undefined) return q; } }
     if (g) this.lastIndex = 0;
     for (let m; (m = exec(this, s));) { all.push(m); if (!g) break; if (String(m[0]) === "") this.lastIndex = advance(s, this.lastIndex, this.unicode); }
     let out = "", at = 0;

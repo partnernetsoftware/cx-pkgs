@@ -37,4 +37,28 @@ const P = ArrayBufferSink.prototype;
 for (const k of Object.getOwnPropertyNames(P)) if (k !== "constructor") N.define(P, k, { enumerable: true });
 N.define(P, Symbol.toStringTag, { value: "ArrayBufferSink", configurable: true });
 N.shown.add(ArrayBufferSink);
-return { ArrayBufferSink };
+// ---- Bun.mmap: a file as a Uint8Array. Changes of it are changes of the file, unless it is not shared.
+const mmap = function mmap(path) {
+  const o = arguments[1], bad = m => N.coded(TypeError, "ERR_INVALID_ARG_TYPE", m);
+  if (typeof path !== "string") throw bad("path must be a string");
+  if (o !== undefined && o !== null && typeof o !== "object" && typeof o !== "function") throw bad("MMapOptions must be an object");
+  // what Object.prototype says is not meant for us
+  const of = k => { for (let p = o; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) if (Object.hasOwn(p, k)) return o[k]; };
+  const s = of("shared"), sync = of("sync"), size = of("size"), n = size === undefined ? undefined : Number(size), off = of("offset"), at = off === undefined ? 0 : Number(off);
+  const whole = (v, k) => { v = Math.trunc(v) || 0; if (v < 0) throw bad(k + " must be a non-negative integer"); return v; };
+  if (path.length > 4096) throw bad("Path too long");
+  if (path.includes("\0")) throw N.coded(TypeError, "ERR_INVALID_ARG_VALUE", "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received " + N.inspect(path));
+  const fs = N.builtin("fs"), P = N.builtin("path"), full = P.resolve(path) + (/.[\/]$/.test(path) ? "/" : "");
+  if (Buffer.byteLength(full) >= (process.platform === "linux" ? 4096 : 1024)) throw bad("Path too long");
+  const want = n === undefined ? Infinity : whole(n, "size"), from = whole(at, "offset"), fd = fs.openSync(full, "r+");
+  try {
+    const len = Math.min(fs.fstatSync(fd).size - from, want);
+    if (!(len > 0)) throw N.sysError(-22, "mmap");
+    if (sync) throw N.sysError(-95, "mmap");
+    if (len > 2 ** 32) throw new RangeError("Out of memory");
+    const b = N.sys.mmap(fd, from, len, s === undefined || !!s);
+    if (typeof b === "number") throw N.sysError(b, "mmap");
+    return new Uint8Array(b);
+  } finally { fs.closeSync(fd); }
+};
+return { ArrayBufferSink, mmap };
