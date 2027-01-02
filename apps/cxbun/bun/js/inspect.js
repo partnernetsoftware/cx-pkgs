@@ -158,8 +158,9 @@ function inspect(v, opt, old) {
     if (c === 6) { if (top && opt?.raw) w(N.prim(v)); else { est += N.prim(v).length; w(top && opt?.carry !== undefined ? "[String: " + quote(N.prim(v)) + "]" : tint(32, quote(N.prim(v)))); } return; }
     if (c === 7) { say("[Symbol: " + String(N.prim(v)) + "]"); return; }
     if (c >= 19 && c <= 21) {
+      const VIEWS = ["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float16", "Float32", "Float64", "BigInt64", "BigUint64"];
       const b = c === 20 ? v : N.bytesOf(v), n = b.length;
-      w((c === 21 ? "DataView" : className(v)) + "(" + n + ") ");
+      w((c === 21 ? "DataView" : c === 20 ? VIEWS[N.viewInfo(v, 0)] + "Array" : className(v)) + "(" + n + ") ");
       if (!n) { say("[]"); return; }
       let o = "[ ";
       for (let i = 0; i < n; i++) o += (i ? tint(2, ",") + " " : "") + tint(33, typeof b[i] === "bigint" ? b[i] + "n" : b[i]);

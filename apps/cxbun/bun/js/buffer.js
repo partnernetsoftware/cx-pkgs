@@ -152,6 +152,7 @@ for (const [w, t, n, lo, hi] of [["Int8", 0, 1, -128, 127], ["UInt8", 1, 1, 0, 2
     const r = "read" + w + end, q = "write" + w + end, little = end !== "BE";
     P[r] = { [r](at) { return N.num(this, place(this, at, n), t, little); } }[r];
     P[q] = { [q](v, at) { v = +v; if (lo !== undefined) limits(v, lo, hi); at = place(this, at, n); N.num(this, at, t, little, v); return at + n; } }[q];
+    N.front1(P, r, 5, t | 64 | (little ? 16 : 0)); N.front1(P, q, 5, t | 96 | (little ? 16 : 0));
     if (w.startsWith("UInt")) { P[r.replace("UInt", "Uint")] = P[r]; P[q.replace("UInt", "Uint")] = P[q]; }
   }
 for (const [w, t, lo, hi, shown] of [["BigInt64", 10, -(2n ** 63n), 2n ** 63n - 1n, ">= -(2n ** 63n) and < 2n ** 63n"], ["BigUInt64", 11, 0n, 2n ** 64n - 1n, ">= 0n and < 2n ** 64n"]])
@@ -163,6 +164,7 @@ for (const [w, t, lo, hi, shown] of [["BigInt64", 10, -(2n ** 63n), 2n ** 63n - 
   }
 for (const w of ["UIntLE", "UIntBE"]) for (const r of ["read", "write"]) P[r + w.replace("UInt", "Uint")] = P[r + w];
 for (const [w, k] of O.entries({ utf8: 0, latin1: 2, ascii: 3, hex: 4, base64: 5, base64url: 6, ucs2: 1, utf16le: 1 })) { P[w + "Slice"] = function (a, b) { return N.decode(this, k, int(a, 0), int(b, this.length)); }; P[w + "Write"] = function (s, a, n) { return this.write(s, a, n, w); }; }
+N.front1(P, "slice", 6, 0, Buffer.prototype); N.front1(P, "subarray", 6, 0, Buffer.prototype); N.front1(P, "toString", 6, 1, Buffer.prototype);
 give(Buffer.prototype, P);
 const constants = { MAX_LENGTH: MAX, MAX_STRING_LENGTH: 4294967295 };
 const isUtf8 = b => !N.stream(N.bytesOf(b), 0, false)[2], isAscii = b => N.bytesOf(b).every(x => x < 128);

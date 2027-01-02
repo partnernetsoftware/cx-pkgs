@@ -4,6 +4,9 @@ const give = (to, from) => { for (const k of N.ownKeys(from)) { const d = O.getO
 const int = (v, d = 0) => v === undefined ? d : (v = Math.trunc(+v)) !== v ? 0 : v;
 const clip = (v, n) => v < 0 ? Math.max(0, n + v) : Math.min(v, n);
 const index = (v, what) => { const n = int(v); if (n < 0) throw new RE(what === "byteOffset should be non-negative" || what.includes("cannot be") ? what : "length cannot be negative"); if (n > Number.MAX_SAFE_INTEGER) throw new RE(what); return n; };
+// the engine does the everyday uses of a method itself and calls ours for the rest
+const front = (o, k, which, n, P) => { const d = O.getOwnPropertyDescriptor(o, k), w = d.get ? "get" : "value", f = N.front(d[w], which, n, P); for (const p of ["name", "length"]) def(f, p, O.getOwnPropertyDescriptor(d[w], p)); d[w] = f; def(o, k, d); };
+N.front1 = front;
 const tag = (o, t) => def(o, Symbol.toStringTag, { value: t, configurable: true });
 const isBuf = b => N.bufInfo(b, 0) !== undefined;
 // a buffer that something still writes to (a redirect of Bun.$) is not detached by transfer(): it is copied, as in Bun
@@ -78,7 +81,7 @@ give(TP, {
   at(i) { const n = len(this); i = int(i); return this[i < 0 ? n + i : i]; },
   set(from, at) { len(this, 0); put(this, from, int(at)); },
   subarray(a, b) {
-    const n = len(this, 0), z = kind(this).BYTES_PER_ELEMENT, open = b === undefined && N.viewInfo(this, 5);
+    const n = len(this), z = kind(this).BYTES_PER_ELEMENT, open = b === undefined && N.viewInfo(this, 5);
     a = clip(int(a), n); b = clip(int(b, n), n);
     const C = this.constructor, S = (C === undefined ? undefined : C[Symbol.species]) ?? kind(this), from = N.viewInfo(this, 2) + a * z;
     return open ? new S(this.buffer, from) : new S(this.buffer, from, Math.max(0, b - a));
@@ -111,10 +114,12 @@ give(TP, {
   entries() { len(this); return Array.prototype.entries.call(this); },
   values() { len(this); return Array.prototype.values.call(this); },
 });
+def(TP.set, "length", { value: 1 }); front(TP, "set", 1, 0); front(TP, "subarray", 2, 0); front(TP, "slice", 2, 1); front(TP, "byteLength", 3, 0); front(TP, "byteOffset", 3, 1); front(TP, "length", 3, 2);
 def(TP, "toString", { value: Array.prototype.toString, writable: true, configurable: true });
 def(TP, Symbol.iterator, { value: TP.values, writable: true, configurable: true });
 N.typedIs(TP.values, Object.getOwnPropertyDescriptor(TP, "length").get);
 def(TypedArray, Symbol.species, { get() { return this; }, configurable: true });
+N.speciesIs(O.getOwnPropertyDescriptor(TypedArray, Symbol.species).get);
 give(TypedArray, {
   from(src, f, self) { if (!N.ctor(this)) throw new TE("TypedArray.from requires |this| to be a constructor"); if (f !== undefined) fn(f); const a = src[Symbol.iterator] ? [...src] : Array.from(src), r = new this(a.length); for (let i = 0; i < a.length; i++) r[i] = f ? f.call(self, a[i], i) : a[i]; return r; },
   of(...a) { const r = new this(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i]; return r; },
@@ -122,7 +127,7 @@ give(TypedArray, {
 const made = {};
 [["Int8", 1], ["Uint8", 1], ["Uint8Clamped", 1], ["Int16", 2], ["Uint16", 2], ["Int32", 4], ["Uint32", 4], ["Float16", 2], ["Float32", 4], ["Float64", 8], ["BigInt64", 8], ["BigUint64", 8]].forEach(([w, z], t) => {
   const name = w + "Array";
-  const C = { [name]: function (a, off, n) {
+  const slow = { [name]: function (a, off, n) {
     if (new.target === undefined) throw new TE("calling " + name + " constructor without new is invalid");
     const P = new.target.prototype;
     if (a === null || typeof a !== "object" && typeof a !== "function") { const k = index(a, "length too large"); return N.view(P, N.bufNew(ArrayBuffer.prototype, k * z, -1, false), 0, k * z, t); }
@@ -145,10 +150,11 @@ const made = {};
     const k = N.viewInfo(a, 0) >= 0 ? len(a) : int(a.length), r = N.view(P, N.bufNew(ArrayBuffer.prototype, k * z, -1, false), 0, k * z, t);
     if (N.viewInfo(a, 0) >= 0) put(r, a, 0); else for (let i = 0; i < k; i++) r[i] = a[i];
     return r;
-  } }[name];
+  } }[name], C = N.front(slow, 0, t, slow.prototype);
+  def(C, "name", { value: name, configurable: true });
   O.setPrototypeOf(C, TypedArray);
   def(C, "length", { value: 3, configurable: true });
-  def(C, "prototype", { writable: false, enumerable: false });
+  def(C, "prototype", { value: slow.prototype, writable: false, enumerable: false });
   def(C.prototype, "constructor", { value: C, writable: true, configurable: true });
   O.setPrototypeOf(C.prototype, TP);
   for (const o of [C, C.prototype]) def(o, "BYTES_PER_ELEMENT", { value: z });
@@ -175,8 +181,8 @@ give(made.Uint8Array.prototype, {
   setFromHex(s) { u8(this, "setFromHex"); const f = B8 + "setFromHex"; return wrote(this, fromHex(s, f, this), f + BADHEX); },
 });
 give(made.Uint8Array, {
-  fromHex(s) { const r = fromHex(s, "Uint8Array.fromHex"); if (r[2]) throw new SyntaxError(B8 + "fromHex" + BADHEX); return new made.Uint8Array(r[0]); },
   fromBase64(s) { const f = "Uint8Array.fromBase64", r = from64(s, arguments[1], f); if (r[2]) throw new SyntaxError(f + BAD64); return new made.Uint8Array(r[0]); },
+  fromHex(s) { const r = fromHex(s, "Uint8Array.fromHex"); if (r[2]) throw new SyntaxError(B8 + "fromHex" + BADHEX); return new made.Uint8Array(r[0]); },
 });
 
 // ---- DataView
@@ -203,6 +209,7 @@ give(DataView.prototype, {
   ["get" + w](at, little) { isDV(this); const r = N.num(this, index(at, "byteOffset cannot be negative"), t, !!little); if (r === undefined) throw new RE("Out of bounds access"); return r; },
   ["set" + w](at, v, little) { isDV(this); at = index(at, "byteOffset cannot be negative"); if (N.num(this, at, t, !!little, t > 9 ? BigInt.asIntN(64, v) : +v) === undefined) throw new RE("Out of bounds access"); },
 }));
+[["Int8", 0], ["Uint8", 1], ["Int16", 3], ["Uint16", 4], ["Int32", 5], ["Uint32", 6], ["Float16", 7], ["Float32", 8], ["Float64", 9], ["BigInt64", 10], ["BigUint64", 11]].forEach(([w, t]) => { def(DataView.prototype["get" + w], "length", { value: 1 }); def(DataView.prototype["set" + w], "length", { value: 2 }); front(DataView.prototype, "get" + w, 5, t); front(DataView.prototype, "set" + w, 5, t | 32); });
 tag(DataView.prototype, "DataView");
 
 // ---- Atomics: there is one thread, so each of these is the plain operation
@@ -220,8 +227,9 @@ const U8 = made.Uint8Array;
 const bytesOf = v => { if (v === undefined) return new U8(0); if (isBuf(v)) return N.bufInfo(v, 3) ? new U8(0) : new U8(v); if (N.viewInfo(v, 0) !== undefined) return N.viewInfo(v, 6) ? new U8(0) : new U8(N.viewInfo(v, 1), N.viewInfo(v, 2), N.viewInfo(v, 3)); throw new TE("Expected an ArrayBuffer or a view of one"); };
 class TextEncoder {
   get encoding() { return "utf-8"; }
-  encode(s) { return new U8(N.encode(s === undefined ? "" : `${s}`, 0)); }
-  encodeInto(s, to) { if (arguments.length < 2) throw N.coded(TE, "ERR_MISSING_ARGS", "Not enough arguments"); s = `${s}`; if (N.viewInfo(to, 0) === undefined) throw new TE("Expected Uint8Array"); const [read, written] = N.encodeInto(s, to); return { read, written }; }
+  #mine;
+  encode(s) { if (this === undefined || this === null || !(#mine in O(this))) throw new TE("Can only call TextEncoder.encode on instances of TextEncoder"); return new U8(N.encode(s === undefined ? "" : `${s}`, 0)); }
+  encodeInto(s, to) { if (arguments.length < 2) throw N.coded(TE, "ERR_MISSING_ARGS", "Not enough arguments"); s = `${s}`; if (N.viewInfo(to, 0) === undefined) throw new TE("Expected Uint8Array"); return N.encodeInto(s, to); }
 }
 const LABELS = { __proto__: null, "utf-8": "utf-8", utf8: "utf-8", "utf-16le": "utf-16le", latin1: "windows-1252" };
 let old;    // js/enctab.js: every label, and the indexes of the old encodings
@@ -237,6 +245,7 @@ class TextDecoder {
   constructor() { let [label = "utf-8", o] = arguments; label = `${label}`; dictionary(o); const l = String(label).replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, ""), e = /^[\x21-\x7e]+$/.test(l) ? named(l.toLowerCase()) : undefined; if (!e || e === "replacement") throw N.coded(RE, "ERR_ENCODING_NOT_SUPPORTED", "Unsupported encoding label \"" + label + "\""); this.#enc = e; this.#fatal = !!o?.fatal; this.#keep = !!o?.ignoreBOM; }
   decode() {
     const v = arguments[0];
+    if (this.#enc === "utf-8" && arguments.length === 1 && !this.#rest && !this.#begun) { const s = N.plain(v, this.#keep, this.#fatal); if (s !== undefined) return s; }
     if (v !== undefined && !isBuf(v) && N.viewInfo(v, 0) === undefined) throw N.coded(TE, "ERR_INVALID_ARG_TYPE", "TextDecoder.decode expects an ArrayBuffer or TypedArray");
     const o = dictionary(arguments[1]), stream = !!o?.stream;
     let b = bytesOf(v);
@@ -260,7 +269,7 @@ class TextDecoder {
   get fatal() { return this.#fatal; }
   get ignoreBOM() { return this.#keep; }
 }
-N.hide(TextEncoder.prototype); N.shown.add(TextDecoder); for (const k of Object.getOwnPropertyNames(TextDecoder.prototype)) if (k !== "constructor") N.define(TextDecoder.prototype, k, { enumerable: true });
+front(TextEncoder.prototype, "encode", 4, 0, TextEncoder.prototype); N.hide(TextEncoder.prototype); N.shown.add(TextDecoder); for (const k of Object.getOwnPropertyNames(TextDecoder.prototype)) if (k !== "constructor") N.define(TextDecoder.prototype, k, { enumerable: true });
 tag(TextEncoder.prototype, "TextEncoder"); tag(TextDecoder.prototype, "TextDecoder");
 const notLatin = () => { const C = G.DOMException, m = "The string contains invalid characters."; return C ? new C(m, "InvalidCharacterError") : new Error(m); };
 const btoa = s => { s = String(s); if (/[^\x00-\xff]/.test(s)) throw notLatin(); const b = new U8(N.encode(s, 2)); return N.decode(b, 5, 0, b.length); };
