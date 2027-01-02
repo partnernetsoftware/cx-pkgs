@@ -22,7 +22,7 @@ class Blob {
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } const all = this[stored](), r = new Blob([all.slice(a, b)], { type: t }), n = Math.trunc(a) || 0; r.#from = this.#from + Math.min(all.length, n < 0 ? Math.max(0, all.length + n) : n); return r; }
-  stream(n) { return new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
+  stream(n) { const s = new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); (N.fileOf ??= new WeakMap).set(s, this); return s; }
   [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (this instanceof File && this.name !== undefined) l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this.#from) l.push(offsetOf(this.#from)); if (this instanceof File && this.lastModified) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
 }
 N.hide(Blob.prototype);
@@ -157,6 +157,7 @@ for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync", "zstdCo
 N.define(Bun, "Transpiler", { get: () => N.pilePart().Transpiler, enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7", "randomUUIDv5"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
 N.define(Bun, "Terminal", { get: () => N.terminals().Terminal, enumerable: true, configurable: true });
+N.define(Bun, "$", { get: () => N.shellPart().$, enumerable: true, configurable: true });
 N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configurable: true });
 N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });

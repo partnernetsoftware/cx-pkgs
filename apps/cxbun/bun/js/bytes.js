@@ -6,6 +6,9 @@ const clip = (v, n) => v < 0 ? Math.max(0, n + v) : Math.min(v, n);
 const index = (v, what) => { const n = int(v); if (n < 0) throw new RE(what === "byteOffset should be non-negative" || what.includes("cannot be") ? what : "length cannot be negative"); if (n > Number.MAX_SAFE_INTEGER) throw new RE(what); return n; };
 const tag = (o, t) => def(o, Symbol.toStringTag, { value: t, configurable: true });
 const isBuf = b => N.bufInfo(b, 0) !== undefined;
+// a buffer that something still writes to (a redirect of Bun.$) is not detached by transfer(): it is copied, as in Bun
+let pins;
+N.pin = (b, by) => { pins ??= new WeakMap(); const n = (pins.get(b) ?? 0) + by; if (n > 0) pins.set(b, n); else pins.delete(b); };
 
 function bufferClass(name, shared) {
   const get = (b, k) => { if (N.bufInfo(b, 2) !== shared) throw new TE("Receiver must be " + name); return N.bufInfo(b, k); };
@@ -33,7 +36,7 @@ function bufferClass(name, shared) {
     transfer(n) { return transfer(this, n, get(this, 1)); },
     transferToFixedLength(n) { return transfer(this, n, -1); },
   });
-  const transfer = (b, n, max) => { if (get(b, 3)) throw new TE("Receiver is detached"); n = n === undefined ? get(b, 0) : index(n, "length"); const r = N.bufNew(P, n, max, false); N.move(r, 0, b, 0, n); N.bufDetach(b); return r; };
+  const transfer = (b, n, max) => { if (get(b, 3)) throw new TE("Receiver is detached"); n = n === undefined ? get(b, 0) : index(n, "length"); const r = N.bufNew(P, n, max, false); N.move(r, 0, b, 0, n); if (!pins?.has(b)) N.bufDetach(b); return r; };
   def(C, Symbol.species, { get() { return this; }, configurable: true });
   tag(P, name);
   return C;
