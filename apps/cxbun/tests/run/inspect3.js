@@ -1,0 +1,28 @@
+const vm=require("vm"),p=(n,f)=>{let s;try{s=Bun.inspect(...[].concat(f()))}catch(e){s="threw "+e.name+" "+e.message}console.log("--",n);console.log(s.replace(/^ *\d+ \|.*\n/gm,"").replace(/^ +\^$/gm,"  ^").replace(/\(?\/.*\/(\w+\.js):\d+:\d+\)?/g,"$1").replace(/^ +at .*\n/gm,m=>m.includes("inspect3.js")?"  at\n":""))};
+const E=(m,o)=>new Error(m,o),chain=n=>{let e=E("leaf");for(let i=0;i<n;i++)e=E("r"+i,{cause:e});return e},agg=n=>{let e=E("leaf");for(let i=0;i<n;i++)e=new AggregateError([e],"L"+i);return e};
+for(const d of [0,1,2,3,Infinity])p("chain"+d,()=>[chain(5),{depth:d}]);
+for(const d of [0,1,2,Infinity])p("agg"+d,()=>[agg(5),{depth:d}]);
+p("agg empty",()=>[new AggregateError([],"none")]);p("agg flat",()=>[new AggregateError([E("a"),E("b")],"two")]);p("agg values",()=>[new AggregateError([1,"x",{a:1},E("b")],"mix")]);p("agg cause",()=>[new AggregateError([E("a")],"c",{cause:E("why")})]);p("agg nomsg",()=>[new AggregateError([E("a")])]);
+p("in object",()=>[{a:E("x")}]);p("in array",()=>[[E("x",{cause:E("y")})]]);p("agg in object",()=>[{a:new AggregateError([E("m")],"agg")}]);
+p("props",()=>{const e=E("outer");e.details={inner:E("inner",{cause:E("deep")})};e.list=[E("listed",{cause:E("deep2")})];e.n=1;return[e]});
+p("props2",()=>{const e=E("outer");e.details={inner:{deep:{er:{x:1}}}};return[e]});
+p("cause value",()=>[E("x",{cause:{a:1}})]);p("cause str",()=>[E("x",{cause:"s"})]);
+p("self",()=>{const e=E("x");e.cause=e;return[e]});
+p("depth err",()=>[{a:{b:{c:{d:E("x")}}}}]);p("depth err0",()=>[{a:E("x")},{depth:0}]);p("depth err1",()=>[[[E("x")]],{depth:0}]);
+p("blob2",()=>{const b=new Blob(["a"]);b.name="q";return[b]});
+p("anon",()=>[{$$typeof:Symbol.for("react.element"),type:()=>{},props:{},key:null}]);p("anon2",()=>{const Foo=()=>{};return[{$$typeof:Symbol.for("react.element"),type:Foo,props:{}}]});p("anon3",()=>[{$$typeof:Symbol.for("react.element"),type:{name:"Q"},props:{}}]);p("anon4",()=>{function F(){}F.displayName="D";return[{$$typeof:Symbol.for("react.element"),type:F,props:{}}]});p("anon5",()=>[{$$typeof:Symbol.for("react.element"),type:class Z{},props:{}}]);
+p("set size",()=>{const s=new Set();Object.defineProperty(s,"size",{value:Set});return[s]});p("set size2",()=>{const s=new Set([1]);Object.defineProperty(s,"size",{value:7});return[s]});
+p("holes",()=>[new Array(4294967294)]);p("holes2",()=>{const a=new Array(4294967292);a.push("x");return[a]});p("holes3",()=>{const a=[1,2,3];a.length=4294967294;return[a]});
+for(const[n,mk]of[["usp",()=>new URLSearchParams("a=1")],["hd",()=>new Headers({a:"1"})],["fd",()=>{const f=new FormData();f.append("a","1");return f}]]){p(n,()=>{const x=mk();x.toJSON=()=>{throw new Error("from toJSON")};return[x]});p(n+2,()=>{const x=mk();x.toJSON=()=>({z:1});return[x]});p(n+3,()=>{const x=mk();x.q=5;return[x]})}
+p("trap",()=>[Object.create(new Proxy({a:1,b:2,c:3},{get(t,k,r){if(k==="b")throw new Error("g");return Reflect.get(t,k,r)}}))]);p("trap2",()=>[Object.create(new Proxy({a:1,get b(){throw new Error("g")},c:3},{}))]);p("trap3",()=>[Object.create(new Proxy({a:1,get b(){return 4},c:3},{}))]);
+p("iter",()=>[{x:new Map([["a",1]]).entries(),y:new Set([1]).values()},{depth:0}]);p("gen",()=>[{x:(function*(){})(),y:[1][Symbol.iterator]()},{depth:0}]);
+const M=(C,k,n)=>{let m=new C(k==="data"?"message":"error",{[k]:1});for(let i=0;i<n;i++)m=new C(k==="data"?"message":"error",{[k]:m});return m};
+for(const d of[0,1,2])p("me"+d,()=>[M(MessageEvent,"data",5),{depth:d}]),p("ee"+d,()=>[M(ErrorEvent,"error",5),{depth:d}]);p("me in",()=>[{a:M(MessageEvent,"data",1)},{depth:0}]);
+p("sym",()=>{const o=Object.defineProperty(Object.defineProperty({},Symbol("impl"),{value:1}),"h",{value:1});o[Symbol("e")]=3;o.v=4;return[o]});p("sym2",()=>[{[Symbol("a")]:1,b:2,[Symbol("c")]:3,d:4}]);p("sym3",()=>{const o={};o.a=1;o[Symbol("s")]=2;o.c=3;o[1]=4;return[o]});
+p("lost",()=>{const o={};for(let i=0;i<100;i++)o["k"+i]=i;for(let i=0;i<100;i++)delete o["k"+i];o.first=0;o[Symbol("s")]=1;o.after=2;return[o]});
+p("shadow",()=>[Object.defineProperty(Object.create({a:"i",b:2}),"a",{value:1})]);p("shadow2",()=>{class F{get a(){return 1}get b(){return 2}}return[Object.defineProperty(new F(),"a",{value:1})]});
+p("win",()=>[vm.runInNewContext("Object.setPrototypeOf(this,(class Window{m(){}}).prototype);this.a=1;this")]);p("win2",()=>[Object.create(vm.runInContext("this",vm.createContext({a:1})))]);
+const f=()=>{};
+p("fn props",()=>[Object.assign(()=>{},{a:1})]);p("circ jsx",()=>{const e={$$typeof:Symbol.for("react.element"),type:"div",props:{}};e.props.children=e;return[e]});p("circ jsx2",()=>{const e={$$typeof:Symbol.for("react.element"),type:"div",props:{}};e.props.a=e;return[e]});
+p("resp2",()=>[new Response(Bun.file("/nonexistent"))]);p("resp3",()=>[new Response("abc")]);
+p("json",()=>[JSON.parse('["\u4e2d","'+"x".repeat(40)+'","o"]')]);p("json2",()=>[JSON.parse('["\u00e9","'+"x".repeat(40)+'","o"]')]);p("json3",()=>[JSON.parse('{"\u4e2d":["'+"x".repeat(40)+'","o"]}')]);

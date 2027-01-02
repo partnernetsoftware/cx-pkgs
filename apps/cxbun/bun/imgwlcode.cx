@@ -1,0 +1,1755 @@
+/* The coding half of the lossless WebP encoder: pixels to copies, cache hits and literals, those to prefix codes, and the
+ * tiles that share a code.  After Bun's src/webp/lossless/encoder (matches, copies, cheapest, groups, histogram, huffman,
+ * entropy, image), which decides as libwebp does; the output is the same byte for byte.  imgwlenc.cx has the transforms. */
+#pragma cx module imgwlcode
+#pragma cx use imgkern
+#pragma cx use imgwptab
+
+/* ---- memory: everything an encoding takes hangs on one list, so that one call gives it back on every way out */
+
+typedef struct wc_block { struct wc_block *prev, *next; long size, pad; } wc_block;
+typedef struct { wc_block *first; } wc_pool;
+void *wc_get(wc_pool *o, long size) {
+    wc_block *b = malloc(sizeof(wc_block) + (size > 0 ? size : 1));
+    if (!b) return 0;
+    b->prev = 0;
+    b->next = o->first;
+    b->size = size;
+    if (o->first) o->first->prev = b;
+    o->first = b;
+    return b + 1;
+}
+void *wc_zeros(wc_pool *o, long size) {
+    void *p = wc_get(o, size);
+    if (p) memset(p, 0, size);
+    return p;
+}
+void wc_drop(wc_pool *o, void *p) {
+    wc_block *b = (wc_block *)p - 1;
+    if (!p) return;
+    if (b->prev) b->prev->next = b->next; else o->first = b->next;
+    if (b->next) b->next->prev = b->prev;
+    free(b);
+}
+void wc_end(wc_pool *o) { while (o->first) wc_drop(o, o->first + 1); }
+/* `p` with room for twice as much, which `p` is given up for */
+static void *wc_twice(wc_pool *o, void *p, long least) {
+    long had = p ? ((wc_block *)p - 1)->size : 0;
+    void *q = wc_get(o, had * 2 > least ? had * 2 : least);
+    if (!q) return 0;
+    if (p) memcpy(q, p, had);
+    wc_drop(o, p);
+    return q;
+}
+
+/* ---- bits, the lowest of a byte first */
+
+typedef struct { wc_pool *o; unsigned char *p; long n, cap; uint64_t pending; int have, failed; } wc_bits;
+void wc_put(wc_bits *b, uint64_t v, int len) {
+    int i;
+    if (b->n + 8 > b->cap) {
+        unsigned char *q = b->failed ? 0 : wc_twice(b->o, b->p, 4096);
+        if (!q) { b->failed = 1; return; }
+        b->p = q;
+        b->cap = ((wc_block *)q - 1)->size;
+    }
+    b->pending |= v << b->have;
+    b->have += len;
+    for (i = 0; b->have >= 8; i++) {
+        b->p[b->n++] = (unsigned char)b->pending;
+        b->pending >>= 8;
+        b->have -= 8;
+    }
+}
+long wc_length(const wc_bits *b, long more) { return b->n + (b->have + more + 7) / 8; }
+/* the bytes, in memory of the caller's */
+int wc_finish(wc_bits *b, unsigned char **out, long *len) {
+    long n = wc_length(b, 0);
+    unsigned char *p;
+    if (b->have) wc_put(b, 0, 8 - b->have);
+    if (b->failed) return IM_MEMORY;
+    p = malloc(n + 1);
+    if (!p) return IM_MEMORY;
+    memcpy(p, b->p, n);
+    *out = p;
+    *len = n;
+    return IM_OK;
+}
+
+/* ---- estimates of how many bits symbols take that occur so and so often, in units of 1 / WC_ONE bit */
+
+enum { WC_ONE = 1 << 23, WC_TABLE = 4096, WC_LN2 = 12102203 };
+static unsigned wc_logs[256];
+static uint64_t wc_xlogs[WC_TABLE];
+static unsigned char wc_near[8][16];
+static uint64_t wc_path[32];            /* see wc_needed() */
+static int wc_ready;
+
+static int wc_top(uint64_t x) { return 63 - __builtin_clzll(x); }
+/* m * m / 2^62 */
+static uint64_t wc_square(uint64_t m) {
+    uint64_t a = m >> 32, b = m & 0xffffffffull, mid = a * b << 1, lo = b * b, hi = a * a + (mid >> 32), add = mid << 32;
+    lo += add;
+    if (lo < add) hi++;
+    return hi << 2 | lo >> 62;
+}
+/* factor * log2(x), rounded */
+static uint64_t wc_exactly(unsigned x, unsigned factor) {
+    uint64_t log = (uint64_t)wc_top(x), m = ((uint64_t)x << 62 - wc_top(x)), low;
+    int i;
+    for (i = 0; i < 56; i++) {
+        m = wc_square(m);
+        log <<= 1;
+        if (m >> 63) { log |= 1; m >>= 1; }
+    }
+    low = log & ((1ull << 33) - 1);
+    return (log >> 33) * factor + ((low * factor + (1ull << 32)) >> 33);
+}
+static unsigned wc_highlog(unsigned x, uint64_t *correction) {
+    int shift = wc_top(x | 256) - 7;
+    *correction = (uint64_t)WC_LN2 * (x & ((1u << shift) - 1));
+    return wc_logs[x >> shift & 255] + ((unsigned)shift << 23);
+}
+void wc_init(void) {
+    const signed char *near = wt_near();
+    int i, child;
+    uint64_t c;
+    if (wc_ready) return;
+    for (i = 1; i < 256; i++) wc_logs[i] = (unsigned)wc_exactly(i, 1);
+    for (i = 1; i < WC_TABLE; i++) {
+        if (i < 256) { wc_xlogs[i] = wc_exactly(i, i); continue; }
+        wc_xlogs[i] = (uint64_t)i * wc_highlog(i, &c);
+        wc_xlogs[i] += c;
+    }
+    for (i = 0; i < 120; i++) wc_near[near[i * 2 + 1]][near[i * 2] + 7] = (unsigned char)(i + 1);
+    for (i = 0; i < 32; i++) {
+        uint64_t nodes = 0, turns = 0;
+        for (child = 32 | i; child > 1; child /= 2) {
+            nodes |= 1ull << child / 2;
+            turns |= (uint64_t)(child % 2) << child / 2;
+        }
+        wc_path[i] = nodes << 32 | turns;
+    }
+    wc_ready = 1;
+}
+uint64_t wc_round(uint64_t a, uint64_t b) { return (a + b / 2) / b; }
+unsigned wc_log(unsigned x) {
+    uint64_t c;
+    unsigned high;
+    if (x < 256) return wc_logs[x];
+    if (x >= 65536) return (unsigned)(8388608.0 * 1.44269504088896340736 * log((double)x) + 0.5);
+    high = wc_highlog(x, &c);
+    return x < 4096 ? high : high + (unsigned)wc_round(c, x);
+}
+uint64_t wc_xlog(unsigned x) {
+    uint64_t c;
+    unsigned high;
+    if (x < WC_TABLE) return wc_xlogs[x];
+    if (x >= 65536) return (uint64_t)(8388608.0 * 1.44269504088896340736 * (double)x * log((double)x) + 0.5);
+    high = wc_highlog(x, &c);
+    return (uint64_t)x * high + c;
+}
+
+/* of the counts that are not zero */
+typedef struct { uint64_t xlogs; unsigned symbols, sum, max; } wc_people;
+static uint64_t wc_entropy(const wc_people *p) {
+    uint64_t all = wc_xlog(p->sum);
+    return all > p->xlogs ? all - p->xlogs : 0;
+}
+/* the entropy, or more where a prefix code cannot get near it */
+static uint64_t wc_cost(const wc_people *p) {
+    uint64_t entropy, limit, v;
+    int mix;
+    if (p->symbols <= 1) return 0;
+    entropy = wc_entropy(p);
+    if (p->symbols == 2) return wc_round(99ull * p->sum * WC_ONE + entropy, 100);
+    mix = p->symbols == 3 ? 950 : p->symbols == 4 ? 700 : 627;
+    limit = (2ull * p->sum - p->max) * WC_ONE;
+    v = wc_round(mix * limit + (1000 - mix) * entropy, 1000);
+    return entropy > v ? entropy : v;
+}
+/* what the cost of a sum of two histograms is at least, is the sum of these */
+static uint64_t wc_least(const wc_people *p) {
+    uint64_t about = p->symbols < p->sum / 256 ? p->symbols : p->sum / 256, error = 3 * about * WC_ONE / 2 + 8ull * WC_ONE;
+    uint64_t entropy = wc_entropy(p);
+    return entropy > error ? entropy - error : 0;
+}
+static void wc_join(wc_people *p, unsigned a, unsigned b) {
+    if (a + b > p->max) p->max = a + b;
+    p->xlogs = p->xlogs + wc_xlog(a + b) - wc_xlog(a) - wc_xlog(b);
+}
+static void wc_count(wc_people *p, unsigned n) {
+    p->sum += n;
+    if (n > p->max) p->max = n;
+    p->xlogs += wc_xlog(n);
+}
+uint64_t wc_symbols(const unsigned *counts) {
+    wc_people p;
+    int i;
+    memset(&p, 0, sizeof p);
+    for (i = 0; i < 256; i++) if (counts[i]) { p.symbols++; wc_count(&p, counts[i]); }
+    return wc_cost(&p);
+}
+
+/* what 64 symbols add to the cost of storing the code, in 1024ths of a bit, less what as many isolated zeros would.  `nonzero`
+ * and `repeats` tell which occur and which have the same count as the one before, `before` is the `repeats` of the block
+ * before.  Runs of more than 3 are cheap. */
+enum { WC_ISOLATED = 1840 };
+static int wc_runs(uint64_t fourth, uint64_t late, uint64_t of, int run, int saved) {
+    int runs = __builtin_popcountll(fourth & of), n = __builtin_popcountll(late & of);
+    return runs * run - (3 * runs + n) * saved;
+}
+static int wc_codecost(uint64_t nonzero, uint64_t repeats, uint64_t before) {
+    uint64_t late = repeats & (repeats << 1 | before >> 63) & (repeats << 2 | before >> 62), fourth;
+    int v = (3360 - WC_ISOLATED) * __builtin_popcountll(nonzero);
+    if (!late) return v;
+    fourth = late & ~(late << 1 | (uint64_t)(before >> 61 == 7));
+    return v + wc_runs(fourth, late, ~nonzero, 1600, WC_ISOLATED - 240) + wc_runs(fourth, late, nonzero, 2640, 3360 - 720);
+}
+static uint64_t wc_lengthcode(void) { return 57ull * WC_ONE - wc_round(91ull * WC_ONE, 10); }
+/* if each of the stretches without a zero and each gap between them was a long run */
+static uint64_t wc_leastcode(int len, unsigned symbols, unsigned stretches) {
+    return wc_lengthcode() + (240ull * len + 480ull * symbols + 4240ull * stretches - 1600) * (WC_ONE / 1024);
+}
+/* the symbols of a block that can repeat the one before, if it starts at `start` in an alphabet of `len` */
+static uint64_t wc_canrepeat(int start, int len) {
+    uint64_t v = len - start >= 64 ? ~0ull : (1ull << (len - start)) - 1;
+    return start ? v : v & ~1ull;
+}
+
+/* ---- histograms of the five alphabets */
+
+/* where each alphabet starts.  None is at 0, so that all symbols have a neighbor on either side, and the one whose size
+ * varies is last. */
+enum { WC_RED = 64, WC_BLUE = 320, WC_ALPHA = 576, WC_DISTANCE = 832, WC_GREEN = 896, WC_LENGTH = 1152, WC_CACHE = 1176,
+       WC_BLOCKS = 35, WC_ALL = WC_BLOCKS * 64, WC_CACHEBITS = 10, WC_MAXLEN = 4095, WC_MAXALPHABET = 280 + 1024 };
+typedef struct { int start, len, block, end; } wc_alphabet;
+static void wc_alphabets(wc_alphabet *a, int cachebits) {
+    static const int start[5] = { WC_GREEN, WC_RED, WC_BLUE, WC_ALPHA, WC_DISTANCE };
+    int i;
+    for (i = 0; i < 5; i++) {
+        a[i].start = start[i];
+        a[i].len = i == 0 ? 280 + (cachebits ? 1 << cachebits : 0) : i == 4 ? 40 : 256;
+        a[i].block = start[i] / 64;
+        a[i].end = (start[i] + a[i].len + 63) / 64;
+    }
+}
+static int wc_key(unsigned argb, int bits) { return (int)(argb * 0x1e35a7bdu >> (32 - bits)); }
+/* a number as a symbol for its highest bits, and the bits below them as they are */
+static int wc_prefix(unsigned number, int *extralen, unsigned *extra) {
+    unsigned n = number ? number - 1 : 0;
+    int l = wc_top(n | 2) - 1;
+    *extralen = l;
+    *extra = n & ((1u << l) - 1);
+    return 2 * l + (int)(n >> l);
+}
+static int wc_symbol(unsigned number) { int l; unsigned e; return wc_prefix(number, &l, &e); }
+static unsigned wc_distancecode(long distance, long width) {
+    if (distance <= 7 * width + 8) {
+        long up = distance / width, left = distance - up * width, right = width - left;
+        if (left <= 8 && up <= 7) return wc_near[up][7 + left];
+        if (right <= 7 && up < 7) return wc_near[up + 1][7 - right];
+    }
+    return (unsigned)(distance + 120);
+}
+static void wc_literal(unsigned *h, unsigned v) {
+    h[WC_GREEN + (v >> 8 & 255)]++;
+    h[WC_RED + (v >> 16 & 255)]++;
+    h[WC_BLUE + (v & 255)]++;
+    h[WC_ALPHA + (v >> 24)]++;
+}
+static void wc_copied(unsigned *h, int len, unsigned distance) {
+    h[WC_LENGTH + wc_symbol(len)]++;
+    h[WC_DISTANCE + wc_symbol(distance)]++;
+}
+static uint64_t wc_extrabits(const unsigned *h) {
+    uint64_t v = 0;
+    int i;
+    for (i = 4; i < 24; i++) v += (uint64_t)h[WC_LENGTH + i] * (i / 2 - 1);
+    for (i = 4; i < 40; i++) v += (uint64_t)h[WC_DISTANCE + i] * (i / 2 - 1);
+    return v;
+}
+/* what it takes to tell what the symbols of an alphabet and their code cost: who there is, and the cost of the code */
+static int wc_estimate(const unsigned *h, const wc_alphabet *a, wc_people *p) {
+    uint64_t before = 0, beforenonzero = 0;
+    unsigned last = 0;
+    int b, i, code = 0;
+    memset(p, 0, sizeof *p);
+    for (b = a->block; b < a->end; b++) {
+        const unsigned *c = h + b * 64;
+        uint64_t nonzero = 0, repeats = 0, follows;
+        for (i = 0; i < 64; i++) {
+            unsigned n = c[i];
+            if (!n) continue;
+            nonzero |= 1ull << i;
+            if (n == last) repeats |= 1ull << i;
+            last = n;
+            wc_count(p, n);
+        }
+        follows = nonzero << 1 | beforenonzero >> 63;
+        repeats = ((repeats & follows) | ~(nonzero | follows)) & wc_canrepeat((b - a->block) * 64, a->len);
+        code += wc_codecost(nonzero, repeats, before);
+        p->symbols += __builtin_popcountll(nonzero);
+        before = repeats;
+        beforenonzero = nonzero;
+    }
+    return code;
+}
+static uint64_t wc_partcost(const wc_people *p, int code, int len) {
+    return wc_cost(p) + wc_lengthcode() + (uint64_t)(WC_ISOLATED * len + code) * (WC_ONE / 1024);
+}
+static uint64_t wc_histcost(const unsigned *h, int cachebits) {
+    wc_alphabet a[5];
+    wc_people p;
+    uint64_t v = wc_extrabits(h) * WC_ONE;
+    int i, code;
+    wc_alphabets(a, cachebits);
+    for (i = 0; i < 5; i++) { code = wc_estimate(h, a + i, &p); v += wc_partcost(&p, code, a[i].len); }
+    return v;
+}
+
+/* ---- prefix codes: how they are made from a histogram, and how they are stored */
+
+typedef struct {
+    unsigned short symbol[WC_MAXALPHABET], leafparent[WC_MAXALPHABET], parent[WC_MAXALPHABET];
+    unsigned count[WC_MAXALPHABET];
+    unsigned char len[WC_MAXALPHABET], token[WC_MAXALPHABET], extra[WC_MAXALPHABET];
+    uint64_t bycount[WC_MAXALPHABET], room[WC_MAXALPHABET];     /* the count, above the index of the leaf with its bits inverted */
+    int n, ntokens;
+} wc_tree;
+
+/* numbers that differ */
+static void wc_sort(uint64_t *v, uint64_t *room, int n) {
+    int i, j, k, step;
+    for (i = 0; i < n; i += 8) {
+        int end = i + 8 < n ? i + 8 : n;
+        for (j = i + 1; j < end; j++) {
+            uint64_t x = v[j];
+            for (k = j; k > i && v[k - 1] > x; k--) v[k] = v[k - 1];
+            v[k] = x;
+        }
+    }
+    for (step = 8; step < n; step *= 2) {
+        for (i = 0; i + step < n; i += 2 * step) {
+            int mid = i + step, end = mid + step < n ? mid + step : n, a = 0, b = mid, to = i;
+            if (v[mid - 1] < v[mid]) continue;
+            memcpy(room, v + i, step * sizeof *v);
+            while (a < step && b < end) v[to++] = room[a] < v[b] ? room[a++] : v[b++];
+            while (a < step) v[to++] = room[a++];
+        }
+    }
+}
+static void wc_leaf(wc_tree *t, int symbol, unsigned count) {
+    t->bycount[t->n] = (uint64_t)count << 16 | (~t->n & 0xffff);
+    t->symbol[t->n] = (unsigned short)symbol;
+    t->len[t->n++] = 0;
+}
+static unsigned wc_average(unsigned sum, int len) { return (sum + (unsigned)len / 2) / (len ? (unsigned)len : 1); }
+static void wc_evened(wc_tree *t, const unsigned *c, int start, int end, unsigned sum) {
+    int i;
+    unsigned v;
+    if (!sum) return;
+    if (end - start >= 4) {
+        v = wc_average(sum, end - start);
+        for (i = start; i < end; i++) wc_leaf(t, i, v ? v : 1);
+        return;
+    }
+    for (i = start; i < end; i++) if (c[i]) wc_leaf(t, i, c[i]);
+}
+/* a leaf for each symbol, after making counts that are close to each other equal, so that more code lengths repeat */
+static void wc_leaves(wc_tree *t, const unsigned *c, int n) {
+    int start = 0, at = 0, follows = 0, i;
+    unsigned sum = 0, typical = c[0];
+    t->n = 0;
+    while (n && !c[n - 1]) n--;
+    while (at < n) {
+        unsigned count = c[at];
+        int run = 1;
+        while (at + run < n && c[at + run] == count) run++;
+        if (run >= (count ? 7 : 5)) {
+            wc_evened(t, c, start, at, sum);
+            start = at;
+            sum = count * (unsigned)run;
+            at += run;
+            follows = 1;
+            continue;
+        }
+        for (i = 0; i < run; i++) {
+            if (follows || (count > typical ? count - typical : typical - count) >= 4) {
+                wc_evened(t, c, start, at, sum);
+                start = at;
+                sum = 0;
+                typical = at + 4 <= n ? wc_average(c[at] + c[at + 1] + c[at + 2] + c[at + 3], 4) : count;
+                follows = 0;
+            }
+            at++;
+            sum += count;
+            if (at - start >= 4) typical = wc_average(sum, at - start);
+        }
+    }
+    wc_evened(t, c, start, at, sum);
+}
+/* Joins the two rarest nodes over and over.  Among equals leaves go first, then the older inner nodes.  Returns the depth of
+ * the deepest inner node. */
+static int wc_grow(wc_tree *t) {
+    int parent, i, leaf = 0, orphan = 0, inner = 0;
+    for (parent = 0; parent < t->n - 1; parent++) {
+        unsigned count = 0;
+        for (i = 0; i < 2; i++) {
+            if (orphan < inner && (leaf >= t->n || (unsigned)(t->bycount[leaf] >> 16) > t->count[orphan])) {
+                count += t->count[orphan];
+                t->parent[orphan++] = (unsigned short)parent;
+            } else {
+                count += (unsigned)(t->bycount[leaf] >> 16);
+                t->leafparent[leaf++] = (unsigned short)parent;
+            }
+        }
+        t->count[inner] = count;
+        t->parent[inner++] = 0;
+    }
+    while (leaf < t->n) t->leafparent[leaf++] = 0;
+    for (i = orphan - 1; i >= 0; i--) t->parent[i] = (unsigned short)(t->parent[t->parent[i]] + 1);
+    return inner ? t->parent[0] : 0;
+}
+static void wc_lengths(wc_tree *t, const unsigned *counts, int n, int maxlen) {
+    uint64_t least = 1;
+    int i;
+    wc_leaves(t, counts, n);
+    /* the rarest symbols are taken to be less and less rare until the tree is flat enough */
+    for (;;) {
+        wc_sort(t->bycount, t->room, t->n);
+        if (wc_grow(t) < maxlen) break;
+        least *= 2;
+        for (i = 0; i < t->n; i++) {
+            uint64_t v = least << 16 | (t->bycount[i] & 0xffff);
+            if (v > t->bycount[i]) t->bycount[i] = v;
+        }
+    }
+    for (i = 0; i < t->n; i++)
+        t->len[~t->bycount[i] & 0xffff] = (unsigned char)((t->n > 1 ? t->parent[t->leafparent[i]] : 0) + 1);
+}
+/* Replaces the counts by the codes: the length above 16 bits of code, the first one lowest.  Returns how many bits the symbols
+ * take.  One that is alone takes none at all. */
+static uint64_t wc_words(wc_tree *t, unsigned *counts, int n) {
+    unsigned next[16], first = 0, v;
+    uint64_t total = 0;
+    int i, l, k;
+    if (t->n <= 1) { memset(counts, 0, n * sizeof *counts); return 0; }
+    memset(next, 0, sizeof next);
+    for (i = 0; i < t->n; i++) next[t->len[i]]++;
+    for (l = 1; l < 16; l++) { first *= 2; v = next[l]; next[l] = first & 0xffff; first += v; }
+    for (i = 0; i < t->n; i++) {
+        l = t->len[i];
+        for (v = 0, k = 0; k < l; k++) v |= (next[l] >> k & 1) << (l - 1 - k);
+        next[l]++;
+        total += (uint64_t)counts[t->symbol[i]] * l;
+        counts[t->symbol[i]] = (unsigned)l << 16 | v;
+    }
+    return total;
+}
+static void wc_token(wc_tree *t, int symbol, int extra) {
+    t->token[t->ntokens] = (unsigned char)symbol;
+    t->extra[t->ntokens++] = (unsigned char)extra;
+}
+static int wc_extralen(int token) { return token == 16 ? 2 : token == 17 ? 3 : token == 18 ? 7 : 0; }
+static void wc_run(wc_tree *t, int len, int left, int *previous) {
+    if (len && len != *previous) { wc_token(t, len, 0); *previous = len; left--; }
+    while (left > 0) {
+        int symbol = 16, min = 3, max = 6, n;
+        if (left < 3) { symbol = len; min = max = 1; }
+        else if (!len && left < 11) { symbol = 17; max = 10; }
+        else if (!len) { symbol = 18; min = 11; max = 138; }
+        n = left < max ? left : max;
+        wc_token(t, symbol, n - min);
+        left -= n;
+    }
+}
+static void wc_normal(wc_tree *t, int n, wc_bits *b) {
+    static const unsigned char order[19] = { 17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    unsigned words[19];
+    unsigned char lengths[19];
+    int i, j, end = 0, previous = 8, stored = 0, bits = 0;
+    t->ntokens = 0;
+    for (i = 0; i < t->n; i = j) {
+        for (j = i + 1; j < t->n && t->symbol[j] == t->symbol[j - 1] + 1 && t->len[j] == t->len[i]; j++);
+        wc_run(t, 0, t->symbol[i] - end, &previous);
+        wc_run(t, t->len[i], j - i, &previous);
+        end = t->symbol[i] + (j - i);
+    }
+    wc_run(t, 0, n - end, &previous);
+    memset(words, 0, sizeof words);
+    memset(lengths, 0, sizeof lengths);
+    for (i = 0; i < t->ntokens; i++) words[t->token[i]]++;
+    wc_lengths(t, words, 19, 7);
+    for (i = 0; i < t->n; i++) lengths[t->symbol[i]] = t->len[i];
+    for (i = 0; i < 19; i++) if (lengths[order[i]]) stored = i + 1;
+    if (stored < 4) stored = 4;
+    wc_put(b, 0, 1);
+    wc_put(b, stored - 4, 4);
+    for (i = 0; i < stored; i++) wc_put(b, lengths[order[i]], 3);
+    wc_words(t, words, 19);
+    for (i = t->ntokens; i > 0; i--) {
+        int s = t->token[i - 1];
+        if (s && s != 17 && s != 18) break;
+        bits += (int)(words[s] >> 16) + wc_extralen(s);
+    }
+    wc_put(b, bits > 12, 1);
+    if (bits > 12) {
+        int kept = i > 2 ? i - 2 : 0, pairs = wc_top(kept | 1) / 2;
+        wc_put(b, pairs, 3);
+        wc_put(b, kept, 2 + 2 * pairs);
+        t->ntokens = i;
+    }
+    for (i = 0; i < t->ntokens; i++) {
+        unsigned w = words[t->token[i]];
+        wc_put(b, (uint64_t)t->extra[i] << (w >> 16) | (w & 0xffff), (int)(w >> 16) + wc_extralen(t->token[i]));
+    }
+}
+/* makes the code for `n` symbols and stores it, with the codes in the place of the counts */
+static uint64_t wc_writecode(wc_tree *t, unsigned *counts, int n, wc_bits *b) {
+    uint64_t bits;
+    wc_lengths(t, counts, n, 15);
+    bits = wc_words(t, counts, n);
+    if (t->n == 0 || (t->n <= 2 && t->symbol[t->n - 1] < 256)) {
+        int first = t->n ? t->symbol[0] : 0;
+        wc_put(b, 1, 1);
+        wc_put(b, t->n == 2, 1);
+        wc_put(b, first > 1, 1);
+        wc_put(b, first, first > 1 ? 8 : 1);
+        if (t->n == 2) wc_put(b, t->symbol[1], 8);
+    } else wc_normal(t, n, b);
+    return bits;
+}
+
+/* ---- for each pixel, from where before it the longest run of pixels can be copied */
+
+/* a match is the distance above 12 bits of length, 0 for none */
+enum { WC_LENBITS = 12, WC_MINLEN = 4, WC_LONGENOUGH = 256, WC_HASHBITS = 18 };
+static unsigned wc_match(long distance, long len) { return (unsigned)distance << WC_LENBITS | (unsigned)len; }
+static long wc_common(const unsigned *a, const unsigned *b, long n) {
+    long i = 0;
+    while (i < n && a[i] == b[i]) i++;
+    return i;
+}
+static unsigned wc_hash(unsigned first, unsigned second) { return (first * 0x5bd1e996u + second * 0xc6a4a793u) >> (32 - WC_HASHBITS); }
+/* for each position, one more than the last position before it with the same hash, or 0 */
+static int wc_links(wc_pool *o, const unsigned *px, long n, unsigned *links) {
+    unsigned *last = wc_zeros(o, sizeof(unsigned) << WC_HASHBITS);
+    long at = 0, run, left;
+    unsigned h;
+    if (!last) return IM_MEMORY;
+    while (at + 1 < n) {
+        if (px[at] != px[at + 1] || at + 2 >= n || px[at + 2] != px[at]) {
+            h = wc_hash(px[at], px[at + 1]);
+            links[at] = last[h];
+            last[h] = (unsigned)++at;
+            continue;
+        }
+        /* in a run all pairs are the same, so how much of it is left takes the place of the second pixel */
+        for (run = 1; at + 2 + run < n && px[at + 2 + run] == px[at]; run++);
+        if (run > WC_MAXLEN) at += run - WC_MAXLEN;
+        for (left = run < WC_MAXLEN ? run : WC_MAXLEN; left > 0; left--) {
+            h = wc_hash(px[at], (unsigned)left);
+            links[at] = last[h];
+            last[h] = (unsigned)++at;
+        }
+    }
+    wc_drop(o, last);
+    return IM_OK;
+}
+/* `quality` is 20 for a palette, 32 for an alpha channel and 70 for a picture */
+static int wc_matches(wc_pool *o, const unsigned *px, long n, long width, int quality, unsigned **out) {
+    unsigned *m = wc_zeros(o, n * sizeof *m);
+    long at, far = (quality == 20 ? 16 : quality == 32 ? 64 : 256) * width;
+    int most = 8 + quality * quality / 128;
+    *out = m;
+    if (!m || wc_links(o, px, n, m)) return IM_MEMORY;
+    if (far > (1 << 20) - 120) far = (1 << 20) - 120;
+    /* from the back, where the links are not needed any more, they make way for the matches */
+    for (at = n - 2; at > 0;) {
+        const unsigned *here = px + at;
+        long most_len = n - 1 - at < WC_MAXLEN ? n - 1 - at : WC_MAXLEN, earliest = at > far ? at - far : 0;
+        long distance = 0, len = 0, l, start;
+        int tries = most - 2;
+        if (at >= width) {
+            tries--;
+            if (here[-width] == here[0]) { distance = width; len = wc_common(here - width, here, most_len); }
+        }
+        if (here[-1] == here[0]) {
+            l = wc_common(here - 1, here, most_len);
+            if (l > len) { distance = 1; len = l; }
+        }
+        if (len < WC_MAXLEN) {
+            long link = m[at], from;
+            unsigned next = here[len];
+            while (link > earliest && tries > 0) {
+                tries--;
+                from = link - 1;
+                link = m[from];
+                if (px[from + len] != next) continue;
+                l = wc_common(px + from, here, most_len);
+                if (l > len) {
+                    distance = at - from;
+                    len = l;
+                    next = here[len];
+                    if (len >= (most_len < WC_LONGENOUGH ? most_len : WC_LONGENOUGH)) break;
+                }
+            }
+        }
+        if (!distance || at - distance < 1 || here[-distance - 1] != here[-1]) {
+            m[at--] = wc_match(distance, len);
+            continue;
+        }
+        /* The pixels before may match at the same distance.  Once that has been as long as a match gets for a while, there
+         * may be one as long that is nearer. */
+        l = distance == 1 ? at : 2 * WC_MAXLEN - len;
+        if (l > at - distance) l = at - distance;
+        for (start = at; at - start < l && px[start - 1] == px[start - 1 - distance]; start--);
+        for (l = at; l >= start; l--, len++) m[l] = wc_match(distance, len < WC_MAXLEN ? len : WC_MAXLEN);
+        at = start - 1;
+    }
+    return IM_OK;
+}
+
+/* Replaces the matches by those from so near that the distance is cheap to store, for pixels that differ in green only. */
+typedef struct { long distance, reach; int isnew; } wc_neighbor;
+static int wc_same(const unsigned *px, long n, long at, long d) { return at < n && at >= d && px[at] == px[at - d]; }
+static void wc_keepnear(unsigned *m, const unsigned *px, long n, long width) {
+    const signed char *near = wt_near();
+    wc_neighbor all[32];
+    long bycode[32], at, i, j, count = 0;
+    unsigned previous = 0;
+    memset(bycode, 0, sizeof bycode);
+    for (i = 0; i < 32; i++) {
+        long d = near[i * 2 + 1] * width + near[i * 2], c;
+        if (d < 1) continue;
+        c = (long)wc_distancecode(d, width) - 1;
+        if (c >= 0 && c < 32) bycode[c] = d;
+    }
+    for (i = 0; i < 32; i++) {
+        if (!bycode[i]) continue;
+        all[count].distance = bycode[i];
+        all[count].reach = 0;
+        all[count].isnew = 1;
+        for (j = 0; j < 32; j++) if (bycode[i] > 1 && bycode[j] == bycode[i] - 1) all[count].isnew = 0;
+        count++;
+    }
+    for (at = 0; at < n; at++) {
+        unsigned found = m[at];
+        long end = n < at + WC_MAXLEN ? n : at + WC_MAXLEN, bestlen = 0, bestdistance = 0;
+        int goeson = (previous & WC_MAXLEN) != 0 && (previous & WC_MAXLEN) != WC_MAXLEN;
+        if ((found & WC_MAXLEN) == WC_MAXLEN) {
+            int keep = found == previous;
+            for (i = 0; i < count && !keep; i++) keep = all[i].distance == found >> WC_LENBITS;
+            if (keep) { previous = found; continue; }
+        }
+        if (goeson) { bestdistance = previous >> WC_LENBITS; bestlen = (previous & WC_MAXLEN) - 1; }
+        for (i = 0; i < count; i++) {
+            wc_neighbor *e = all + i;
+            long d = e->distance, start;
+            if (goeson && (!e->isnew || (at > 0 && wc_same(px, n, at - 1, d)))) continue;
+            /* what is no longer than the best one, or ends before the fifth pixel, does not count */
+            if (!wc_same(px, n, at, d) || !wc_same(px, n, at + 1, d) || !wc_same(px, n, at + 2, d)
+                || !wc_same(px, n, at + 3, d) || !wc_same(px, n, at + 4, d) || !wc_same(px, n, at + bestlen, d)) continue;
+            start = e->reach > at ? e->reach : at;
+            e->reach = start + wc_common(px + start - d, px + start, end - start);
+            if (e->reach - at > bestlen) {
+                bestlen = e->reach - at;
+                bestdistance = d;
+                if (bestlen == WC_MAXLEN) break;
+            }
+        }
+        previous = m[at] = bestlen > WC_MINLEN ? wc_match(bestdistance, bestlen) : 0;
+    }
+}
+
+/* ---- which pixels are copied from earlier ones.  All others are literals, or looked up in the color cache. */
+
+typedef struct { unsigned to, from; } wc_copy;
+typedef struct { wc_copy *p; long n, cap; } wc_copies;
+typedef struct { const unsigned *px; const unsigned char *needed; long n, width; } wc_pixels;
+typedef struct { wc_copies copies; int cachebits; uint64_t cost; } wc_coding;
+
+static int wc_push(wc_pool *o, wc_copies *c, long to, unsigned from) {
+    if (c->n == c->cap) {
+        wc_copy *p = wc_twice(o, c->p, 64 * sizeof *p);
+        if (!p) return IM_MEMORY;
+        c->p = p;
+        c->cap = ((wc_block *)p - 1)->size / (long)sizeof *p;
+    }
+    c->p[c->n].to = (unsigned)to;
+    c->p[c->n++].from = from;
+    return IM_OK;
+}
+static long wc_reach(unsigned m) { return (m & WC_MAXLEN) >= WC_MINLEN ? m & WC_MAXLEN : 1; }
+/* cuts each match where the one that follows gets farthest */
+static int wc_greedy(wc_pool *o, const unsigned *m, long n, wc_copies *c) {
+    long at = 0;
+    memset(c, 0, sizeof *c);
+    while (at < n) {
+        long found = m[at] & WC_MAXLEN, after = n - at - 1, len = 1, best = 0, cut, v;
+        if (found >= WC_MINLEN && !(after && wc_reach(m[at + 1]) >= after)) {
+            for (cut = 1; cut <= found && cut <= after; cut++) {
+                v = cut + wc_reach(m[at + cut]);
+                if (v > best) { best = v; len = cut; }
+            }
+            if (len > 1 && wc_push(o, c, at, (m[at] & ~(unsigned)WC_MAXLEN) | (unsigned)len)) return IM_MEMORY;
+        }
+        at += len;
+    }
+    return IM_OK;
+}
+/* only from the pixel to the left and from the row above */
+static int wc_rle(wc_pool *o, const unsigned *px, long n, long width, wc_copies *c) {
+    long at = 1;
+    memset(c, 0, sizeof *c);
+    while (at < n) {
+        long most = n - at < WC_MAXLEN ? n - at : WC_MAXLEN;
+        long left = wc_common(px + at - 1, px + at, most), above = at >= width ? wc_common(px + at - width, px + at, most) : 0;
+        long len = left >= above ? left : above;
+        if (len >= WC_MINLEN) {
+            if (wc_push(o, c, at, wc_match(left >= above ? 1 : width, len))) return IM_MEMORY;
+            at += len;
+        } else at++;
+    }
+    return IM_OK;
+}
+static void wc_addpixels(unsigned *h, const wc_pixels *p, long at, long end, int cachebits) {
+    for (; at < end; at++) {
+        if (p->needed[at] <= cachebits) h[WC_CACHE + wc_key(p->px[at], cachebits)]++;
+        else wc_literal(h, p->px[at]);
+    }
+}
+static void wc_addcopies(unsigned *h, const wc_copies *c) {
+    long i;
+    for (i = 0; i < c->n; i++) wc_copied(h, c->p[i].from & WC_MAXLEN, c->p[i].from >> WC_LENBITS);
+}
+/* sets `h`, which gets the distances in pixels, not their codes */
+static void wc_newcoding(const wc_pixels *p, const wc_copies *c, int cachebits, unsigned *h, wc_coding *k) {
+    long i, at = 0;
+    memset(h, 0, WC_ALL * sizeof *h);
+    wc_addcopies(h, c);
+    for (i = 0; i <= c->n; i++) {
+        long end = i < c->n ? c->p[i].to : p->n;
+        wc_addpixels(h, p, at, end, cachebits);
+        if (i < c->n) at = end + (c->p[i].from & WC_MAXLEN);
+    }
+    k->copies = *c;
+    k->cachebits = cachebits;
+    k->cost = wc_histcost(h, cachebits);
+}
+static int wc_bestcache(wc_pool *o, const wc_pixels *p, const wc_copies *c, int max, unsigned *best, wc_coding *k) {
+    unsigned *need, *h, *to, *hits = 0;
+    long i, at = 0;
+    int b, s, j, run;
+    uint64_t cost;
+    if (!max) { wc_newcoding(p, c, 0, best, k); return IM_OK; }
+    /* by the number of bits needed, each pixel both as a literal and by its key in the largest cache */
+    need = wc_zeros(o, (max + 1) * WC_ALL * sizeof *need);
+    if (!need) return IM_MEMORY;
+    h = need + max * WC_ALL;
+    for (i = 0; i <= c->n; i++) {
+        long end = i < c->n ? c->p[i].to : p->n;
+        for (; at < end; at++) {
+            to = need + (p->needed[at] - 1) * WC_ALL;
+            wc_literal(to, p->px[at]);
+            to[WC_CACHE + wc_key(p->px[at], max)]++;
+        }
+        if (i < c->n) at = end + (c->p[i].from & WC_MAXLEN);
+    }
+    memset(h + WC_CACHE, 0, sizeof *h << max);
+    wc_addcopies(h, c);
+    for (b = 0; b < max; b++) for (s = 0; s < WC_CACHE; s++) h[s] += need[b * WC_ALL + s];
+    memcpy(best, h, WC_ALL * sizeof *h);
+    k->copies = *c;
+    k->cachebits = 0;
+    k->cost = wc_histcost(h, 0);
+    for (b = 1; b <= max; b++) {
+        to = need + (b - 1) * WC_ALL;
+        for (s = 0; s < WC_CACHE; s++) h[s] -= to[s];
+        to += WC_CACHE;
+        if (hits) for (s = 0; s < 1 << max; s++) to[s] += hits[s];
+        hits = to;
+        run = 1 << (max - b);
+        for (s = 0; s < 1 << b; s++) {
+            unsigned sum = 0;
+            for (j = 0; j < run; j++) sum += hits[s * run + j];
+            h[WC_CACHE + s] = sum;
+        }
+        cost = wc_histcost(h, b);
+        if (cost < k->cost) { k->cachebits = b; k->cost = cost; memcpy(best, h, WC_ALL * sizeof *h); }
+    }
+    wc_drop(o, need);
+    return IM_OK;
+}
+
+/* For each pixel, the fewest bits with which it is in the cache, or max + 1.  Every pixel goes through the cache however it
+ * is stored.  A smaller cache has what the largest has if nothing whose key starts the same has come since.  That is kept in
+ * binary trees with a leaf for each half of a key, and a bit for each other node that tells which child was last gone
+ * through: the root is bit 1, the children of bit i are 2i and 2i + 1. */
+static int wc_goto(unsigned *tree, int leaf) {
+    unsigned changed = (*tree ^ (unsigned)wc_path[leaf]) & (unsigned)(wc_path[leaf] >> 32);
+    *tree ^= changed;
+    return (int)changed;
+}
+static unsigned char *wc_needed(wc_pool *o, const unsigned *px, long n, int max) {
+    unsigned char *needed = wc_get(o, n), bynode[64];
+    unsigned *largest, high = 0, low[32], previous = 0;
+    long i;
+    int k, v;
+    if (!needed) return 0;
+    memset(needed, 1, n);
+    if (!max) return needed;
+    largest = wc_zeros(o, sizeof *largest << WC_CACHEBITS);
+    if (!largest) return 0;
+    memset(low, 0, sizeof low);
+    for (k = 0; k < 64; k++) {
+        v = wc_top(k % 32 ? k % 32 : 1) + k / 32 * 5 + 1;
+        bynode[k] = (unsigned char)(v < max + 1 ? v : max + 1);
+    }
+    for (i = 0; i < n; i++) {
+        uint64_t changed;
+        if (px[i] == previous) continue;
+        previous = px[i];
+        k = wc_key(previous, WC_CACHEBITS);
+        changed = (uint64_t)(unsigned)wc_goto(low + (k >> 5), k & 31) << 32;
+        changed |= (unsigned)wc_goto(&high, k >> 5);
+        needed[i] = largest[k] == previous ? bynode[wc_top(changed | 1)] : (unsigned char)(max + 1);
+        largest[k] = previous;
+    }
+    wc_drop(o, largest);
+    return needed;
+}
+
+/* ---- the copies that make for the fewest bits, going by what each symbol costs in a first attempt */
+
+enum { WC_MAXINTERVALS = 500, WC_MANYLEN = 10 };
+#define WC_NEVER 0xffffffffffffffffull
+/* positions that the copy to `origin` can end with, at the same cost */
+typedef struct { uint64_t cost; long origin, start, end; } wc_interval;
+typedef struct {
+    uint64_t *costs;            /* the cheapest way found so far up to each pixel, as far ahead as a copy gets: a ring */
+    unsigned short *lens;       /* of its last step */
+    long mask;
+    uint64_t shortcost[WC_MANYLEN - 1];
+    wc_interval lencost[24], *pending, *passed;     /* offers yet to be made, the earliest last in the one, first in the other */
+    int nlen, npending, npassed;
+} wc_search;
+static uint64_t wc_prefixcost(const unsigned *c, int alphabet, unsigned number) {
+    int l;
+    unsigned e;
+    int s = wc_prefix(number, &l, &e);
+    return c[alphabet + s] + (uint64_t)l * WC_ONE;
+}
+static void wc_offer(wc_search *s, long at, long origin, uint64_t cost) {
+    uint64_t *best = s->costs + (at & s->mask);
+    if (cost < *best) { *best = cost; s->lens[at] = (unsigned short)(at - origin + 1); }
+}
+/* beyond a limit an offer is made right away */
+static int wc_admitted(wc_search *s, const wc_interval *v) {
+    long at;
+    if (s->npending + s->npassed < WC_MAXINTERVALS) return v->start < v->end;
+    for (at = v->start; at < v->end; at++) wc_offer(s, at, v->origin, v->cost);
+    return 0;
+}
+static void wc_insert(wc_search *s, const wc_interval *v) { if (wc_admitted(s, v)) s->passed[s->npassed++] = *v; }
+/* a copy to `origin` of up to `len` pixels, which costs `cost` and its length */
+static void wc_offercopy(wc_search *s, long origin, long len, uint64_t cost) {
+    int i;
+    if (len < WC_MANYLEN) {
+        for (i = 0; i < len; i++) wc_offer(s, origin + i, origin, cost + s->shortcost[i]);
+        return;
+    }
+    for (i = 0; i < s->nlen && s->lencost[i].start < len; i++) {
+        wc_interval v, part;
+        v.cost = cost + s->lencost[i].cost;
+        v.origin = origin;
+        v.start = origin + s->lencost[i].start;
+        v.end = origin + (s->lencost[i].end < len ? s->lencost[i].end : len);
+        while (s->npending) {
+            wc_interval *old = s->pending + s->npending - 1;
+            if (old->start >= v.end) break;
+            if (old->end <= v.start) s->passed[s->npassed++] = s->pending[--s->npending];
+            else if (old->cost <= v.cost) {
+                long end = old->end;
+                part = v;
+                part.end = old->start;
+                wc_insert(s, &part);
+                v.start = end;
+                if (v.start >= v.end) break;
+            } else if (old->start >= v.start) {
+                if (old->end > v.end) { old->start = v.end; break; }
+                s->npending--;
+            } else {
+                part = *old;
+                part.start = v.end;
+                old->end = v.start;
+                s->passed[s->npassed++] = s->pending[--s->npending];
+                if (part.start < part.end) {
+                    if (wc_admitted(s, &part)) s->pending[s->npending++] = part;
+                    break;
+                }
+            }
+        }
+        wc_insert(s, &v);
+    }
+    while (s->npassed) s->pending[s->npending++] = s->passed[--s->npassed];
+}
+/* with the offer that is pending for `at` */
+static uint64_t wc_ahead(wc_search *s, long at) {
+    int i;
+    for (i = s->npending - 1; i >= 0; i--) {
+        if (s->pending[i].end <= at) continue;
+        if (s->pending[i].start <= at) wc_offer(s, at, s->pending[i].origin, s->pending[i].cost);
+        break;
+    }
+    return s->costs[at & s->mask];
+}
+/* `h` is the histogram of `first`, and used up */
+static int wc_cheapest(wc_pool *o, const wc_pixels *p, const unsigned *m, const wc_coding *first, unsigned *h, wc_copies *out) {
+    wc_search *s = wc_zeros(o, sizeof *s);
+    wc_alphabet a[5];
+    uint64_t before = 0, alone, distancecost = 0, v;
+    long n = p->n, i, j, at, reach = 0, ring = 1, start;
+    unsigned previous = 0;
+    int nothingfree = 1, bits = first->cachebits;
+    memset(out, 0, sizeof *out);
+    if (!s) return IM_MEMORY;
+    while (ring < n && ring < 2 * (WC_MAXLEN + 1)) ring *= 2;
+    s->mask = ring - 1;
+    s->costs = wc_get(o, ring * sizeof *s->costs);
+    s->lens = wc_zeros(o, n * sizeof *s->lens);
+    s->pending = wc_get(o, WC_MAXINTERVALS * sizeof *s->pending);
+    s->passed = wc_get(o, WC_MAXINTERVALS * sizeof *s->passed);
+    if (!s->costs || !s->lens || !s->pending || !s->passed) return IM_MEMORY;
+    for (i = 0; i < ring; i++) s->costs[i] = WC_NEVER;
+    /* the costs take the place of the counts */
+    memset(h + WC_DISTANCE, 0, 64 * sizeof *h);
+    for (i = 0; i < first->copies.n; i++) h[WC_DISTANCE + wc_symbol(wc_distancecode(first->copies.p[i].from >> WC_LENBITS, p->width))]++;
+    wc_alphabets(a, bits);
+    for (i = 0; i < 5; i++) {
+        unsigned *c = h + a[i].start, sum = 0, all, l;
+        int used = 0;
+        for (j = 0; j < a[i].len; j++) { sum += c[j]; used += c[j] != 0; }
+        if (used <= 1) { memset(c, 0, a[i].len * sizeof *c); continue; }
+        all = wc_log(sum);
+        for (j = 0; j < a[i].len; j++) { l = wc_log(c[j]); c[j] = all > l ? all - l : 0; }
+    }
+    for (j = 0; j < a[0].len; j++) if (!h[WC_GREEN + j]) nothingfree = 0;
+    /* one less than the length is what gets priced */
+    for (i = 0; i < WC_MANYLEN - 1; i++) s->shortcost[i] = wc_prefixcost(h, WC_LENGTH, (unsigned)i);
+    for (start = 0; start < WC_MAXLEN;) {
+        int l;
+        unsigned e;
+        long end;
+        v = wc_prefixcost(h, WC_LENGTH, (unsigned)start);
+        wc_prefix((unsigned)start, &l, &e);
+        end = (start ? start : 1) + (1L << l);
+        if (s->nlen && s->lencost[s->nlen - 1].cost == v) s->lencost[s->nlen - 1].end = end;
+        else {
+            s->lencost[s->nlen].cost = v;
+            s->lencost[s->nlen].start = start;
+            s->lencost[s->nlen++].end = end;
+        }
+        start = end;
+    }
+    for (at = 0; at < n;) {
+        unsigned argb = p->px[at], found = m[at];
+        long len = found & WC_MAXLEN, distance = found >> WC_LENBITS;
+        if (p->needed[at] <= bits) alone = wc_round((uint64_t)h[WC_CACHE + wc_key(argb, bits)] * 68, 100);
+        else alone = wc_round(((uint64_t)h[WC_GREEN + (argb >> 8 & 255)] + h[WC_RED + (argb >> 16 & 255)] + h[WC_BLUE + (argb & 255)]
+                               + h[WC_ALPHA + (argb >> 24)]) * 82, 100);
+        wc_offer(s, at, at, before + alone);
+        if (len >= 2) {
+            if (distance != previous >> WC_LENBITS) {
+                distancecost = wc_prefixcost(h, WC_DISTANCE, wc_distancecode(distance, p->width));
+                wc_offercopy(s, at, len, before + distancecost);
+                reach = at + len;
+            } else if (at + len > reach) {
+                /* the match goes on for longer than a copy can be.  The next copy starts as late as it can. */
+                long origin = at;
+                while (origin < reach && origin + 1 < n && m[origin + 1] >> WC_LENBITS == distance) origin++;
+                len = m[origin] & WC_MAXLEN;
+                v = origin > at ? wc_ahead(s, origin - 1) : before;
+                wc_ahead(s, origin);
+                wc_offercopy(s, origin, len, v + distancecost);
+                reach = origin + len;
+            }
+        }
+        /* there will be no more offers for `at` */
+        while (s->npending && s->pending[s->npending - 1].start <= at) {
+            wc_interval *e = s->pending + s->npending - 1;
+            if (e->end > at) { wc_offer(s, at, e->origin, e->cost); break; }
+            s->npending--;
+        }
+        before = s->costs[at & s->mask];
+        s->costs[at & s->mask] = WC_NEVER;
+        previous = found;
+        at++;
+        if ((found & WC_MAXLEN) > WC_MANYLEN && nothingfree && s->npending) {
+            /* leaves the positions at which nothing beats the copy that has led here, as any pixel adds to its cost */
+            wc_interval *e = s->pending + s->npending - 1;
+            long slot = at & s->mask;
+            if (e->cost == before && e->start <= at) {
+                for (; at < e->end && at < n && slot < ring; at++, slot++) {
+                    if (m[at] >> WC_LENBITS != distance || at + (long)(m[at] & WC_MAXLEN) > reach || s->costs[slot] <= before) break;
+                    s->costs[slot] = WC_NEVER;
+                    s->lens[at] = (unsigned short)(at - e->origin + 1);
+                }
+            }
+        }
+    }
+    for (at = n; at > 0; at = start) {
+        long len = s->lens[at - 1] ? s->lens[at - 1] : 1;
+        start = at > len ? at - len : 0;
+        if (len > 1 && wc_push(o, out, start, (m[start] & ~(unsigned)WC_MAXLEN) | (unsigned)len)) return IM_MEMORY;
+    }
+    for (i = 0, j = out->n - 1; i < j; i++, j--) { wc_copy c = out->p[i]; out->p[i] = out->p[j]; out->p[j] = c; }
+    wc_drop(o, s->costs);
+    wc_drop(o, s->lens);
+    wc_drop(o, s->pending);
+    wc_drop(o, s->passed);
+    wc_drop(o, s);
+    return IM_OK;
+}
+static int wc_improved(wc_pool *o, const wc_pixels *p, const unsigned *m, unsigned *h, wc_coding *k) {
+    wc_copies c;
+    wc_coding second;
+    if (wc_cheapest(o, p, m, k, h, &c)) return IM_MEMORY;
+    wc_newcoding(p, &c, k->cachebits, h, &second);
+    if (second.cost < k->cost) { wc_drop(o, k->copies.p); *k = second; }
+    else wc_drop(o, c.p);
+    return IM_OK;
+}
+static int wc_bestcoding(wc_pool *o, const wc_pixels *p, const unsigned *m, int max, int quality, unsigned *h, wc_coding *k) {
+    wc_copies c;
+    wc_coding runs;
+    if (wc_rle(o, p->px, p->n, p->width, &c) || wc_bestcache(o, p, &c, max, h, &runs)) return IM_MEMORY;
+    if (wc_greedy(o, m, p->n, &c) || wc_bestcache(o, p, &c, max, h, k)) return IM_MEMORY;
+    if (runs.cost < k->cost) { wc_drop(o, k->copies.p); *k = runs; return IM_OK; }
+    wc_drop(o, runs.copies.p);
+    return quality == 20 ? IM_OK : wc_improved(o, p, m, h, k);
+}
+
+/* ---- pixels that are not copied and copies, each by the tile that it starts in */
+
+typedef struct {
+    const wc_pixels *p;
+    const wc_copies *c;
+    long next, start, end, x, y;
+    int bits;
+    long column, row, from, count;      /* of the piece: pixels from `from` on, or with `from` -1 a copy of `count` pixels */
+    unsigned distance;
+} wc_piece;
+static void wc_pieces(wc_piece *e, const wc_pixels *p, const wc_copies *c, int bits) {
+    memset(e, 0, sizeof *e);
+    e->p = p;
+    e->c = c;
+    e->bits = bits;
+    e->end = c->n ? c->p[0].to : p->n;
+}
+static int wc_nextpiece(wc_piece *e) {
+    long width = e->p->width;
+    e->column = e->x >> e->bits;
+    e->row = e->y >> e->bits;
+    if (e->start < e->end) {
+        long right = (e->column + 1) << e->bits;
+        e->count = (width < right ? width : right) - e->x;
+        if (e->count > e->end - e->start) e->count = e->end - e->start;
+        e->from = e->start;
+        e->start += e->count;
+        e->x += e->count;
+        if (e->x == width) { e->x = 0; e->y++; }
+        return 1;
+    }
+    if (e->next >= e->c->n) return 0;
+    e->from = -1;
+    e->count = e->c->p[e->next].from & WC_MAXLEN;
+    e->distance = wc_distancecode(e->c->p[e->next].from >> WC_LENBITS, width);
+    e->start = e->c->p[e->next].to + e->count;
+    e->next++;
+    e->end = e->next < e->c->n ? e->c->p[e->next].to : e->p->n;
+    e->x += e->count;
+    if (e->x >= width) { e->y += e->x / width; e->x %= width; }
+    return 1;
+}
+static void wc_countpiece(const wc_piece *e, int cachebits, unsigned *h) {
+    if (e->from < 0) wc_copied(h, e->count, e->distance);
+    else wc_addpixels(h, e->p, e->from, e->from + e->count, cachebits);
+}
+static void wc_writepiece(const wc_piece *e, int cachebits, const unsigned *words, wc_bits *b) {
+    long i;
+    int k, l;
+    unsigned w, x;
+    if (e->from < 0) {
+        for (k = 0; k < 2; k++) {
+            int s = wc_prefix(k ? e->distance : (unsigned)e->count, &l, &x);
+            w = words[(k ? WC_DISTANCE : WC_LENGTH) + s];
+            wc_put(b, (uint64_t)x << (w >> 16) | (w & 0xffff), (int)(w >> 16) + l);
+        }
+        return;
+    }
+    for (i = e->from; i < e->from + e->count; i++) {
+        unsigned v = e->p->px[i], r;
+        if (e->p->needed[i] <= cachebits) {
+            w = words[WC_CACHE + wc_key(v, cachebits)];
+            wc_put(b, w & 0xffff, (int)(w >> 16));
+            continue;
+        }
+        w = words[WC_GREEN + (v >> 8 & 255)];
+        r = words[WC_RED + (v >> 16 & 255)];
+        wc_put(b, (uint64_t)(r & 0xffff) << (w >> 16) | (w & 0xffff), (int)((w >> 16) + (r >> 16)));
+        w = words[WC_BLUE + (v & 255)];
+        r = words[WC_ALPHA + (v >> 24)];
+        wc_put(b, (uint64_t)(r & 0xffff) << (w >> 16) | (w & 0xffff), (int)((w >> 16) + (r >> 16)));
+    }
+}
+
+/* ---- which tiles of an image share their five prefix codes */
+
+/* about the symbols of one alphabet */
+typedef struct { wc_people people; uint64_t cost, least; } wc_part;
+typedef struct { wc_part part[5]; uint64_t shared; long start, end; } wc_tile;      /* shared: the one red, blue and alpha */
+typedef struct {
+    wc_part part[5];
+    uint64_t nonzero[WC_BLOCKS], xlogs[WC_BLOCKS];
+    unsigned count[WC_ALL + 1];
+} wc_counts;
+/* the sum of the histograms of some tiles, and what it takes to tell the cost of adding more from what is added */
+typedef struct { int id, codecost[5], codecosts[WC_BLOCKS]; uint64_t repeats[WC_BLOCKS]; wc_counts c; } wc_cluster;
+typedef struct { int low, high; int64_t change; } wc_pair;
+typedef struct {
+    wc_pool *o;
+    wc_alphabet a[5];
+    wc_tile *tiles;
+    int ntiles;
+    unsigned *entries;          /* of all tiles, without the zeros: a symbol above 20 bits of count */
+    long nentries, centries;
+    wc_cluster **cl;
+    int ncl, nids, nmerged, napart;
+    int *merged;                /* the id of each cluster that is gone, and that of the one it went into */
+    unsigned char *apart;       /* for each two ids, whether the clusters are known to cost no less as one */
+    wc_pair *queue;             /* the best pair is first */
+    long nqueue;
+} wc_groups;
+
+static int64_t wc_sumcost(const wc_part *p) { return (int64_t)(p[0].cost + p[1].cost + p[2].cost + p[3].cost + p[4].cost); }
+static void wc_newpart(wc_part *p, const wc_people *people, int code, int len) {
+    p->people = *people;
+    p->cost = wc_partcost(people, code, len);
+    p->least = wc_least(people);
+}
+/* leaves `h` empty */
+static int wc_pushtile(wc_groups *g, unsigned *h) {
+    wc_tile *t = g->tiles + g->ntiles++;
+    wc_people p;
+    uint64_t shared = 0;
+    int i, s, code, all = 1;
+    long k;
+    t->start = g->nentries;
+    for (i = 0; i < 5; i++) {
+        const wc_alphabet *a = g->a + i;
+        long before = g->nentries;
+        if (g->nentries + a->len > g->centries) {
+            unsigned *e = wc_twice(g->o, g->entries, 65536 * sizeof *e);
+            if (!e) return IM_MEMORY;
+            g->entries = e;
+            g->centries = ((wc_block *)e - 1)->size / (long)sizeof *e;
+        }
+        code = wc_estimate(h + 0, a, &p);
+        wc_newpart(t->part + i, &p, code, a->len);
+        if (p.symbols) for (s = a->start; s < a->start + a->len; s++) if (h[s]) g->entries[g->nentries++] = (unsigned)s << 20 | (h[s] & 0xfffff);
+        if (i >= 1 && i <= 3) {
+            if (g->nentries - before == 1) shared = shared << 16 | g->entries[before] >> 20;
+            else all = 0;
+        }
+    }
+    t->shared = all ? shared : 0;
+    t->end = g->nentries;
+    for (k = t->start; k < t->end; k++) h[g->entries[k] >> 20] = 0;
+    return IM_OK;
+}
+static void wc_fillcounts(wc_groups *g, wc_counts *c, const wc_tile *t) {
+    long k;
+    memcpy(c->part, t->part, sizeof c->part);
+    for (k = t->start; k < t->end; k++) {
+        unsigned s = g->entries[k] >> 20, n = g->entries[k] & 0xfffff;
+        c->nonzero[s / 64] |= 1ull << s % 64;
+        c->xlogs[s / 64] += wc_xlog(n);
+        c->count[s] = n;
+    }
+}
+static void wc_clearcounts(wc_groups *g, wc_counts *c, const wc_tile *t) {
+    long k;
+    memset(c->nonzero, 0, sizeof c->nonzero);
+    memset(c->xlogs, 0, sizeof c->xlogs);
+    for (k = t->start; k < t->end; k++) c->count[g->entries[k] >> 20] = 0;
+}
+/* Estimates a part with `b` added, and returns the cost of its code.  With `to`, which starts as a copy of `k`, everything
+ * that is kept about the blocks that change is put there. */
+static int wc_estimatewith(const wc_cluster *k, const wc_counts *b, int part, const wc_alphabet *a, wc_people *p, wc_cluster *to) {
+    const uint64_t ends = 3ull << 62 | 3;
+    const wc_people *x = &k->c.part[part].people, *y = &b->part[part].people;
+    uint64_t addedbefore = 0, repeatsbefore = 0, changedbefore = 0, todo;
+    int index, i, code = k->codecost[part], cost;
+    p->symbols = x->symbols + y->symbols;
+    p->sum = x->sum + y->sum;
+    p->max = x->max > y->max ? x->max : y->max;
+    p->xlogs = x->xlogs + y->xlogs;
+    for (index = a->block; index < a->end; index++) {
+        uint64_t added = b->nonzero[index], oldrepeats = k->repeats[index], follows = addedbefore >> 63;
+        uint64_t old, nonzero, both, third, may, repeats, xlogs = 0;
+        const unsigned *ca, *cb;
+        if (!(added | follows | changedbefore >> 61)) {
+            addedbefore = 0;
+            repeatsbefore = oldrepeats;
+            changedbefore = 0;
+            continue;
+        }
+        old = k->c.nonzero[index];
+        nonzero = old | added;
+        both = old & added;
+        /* whether a count repeats only matters in a run of four */
+        third = nonzero & nonzero << 1 & nonzero << 2;
+        may = (added & (third | third >> 2 | ends)) | follows;
+        ca = k->c.count + index * 64;
+        cb = b->count + index * 64;
+        repeats = oldrepeats & ~(added | added << 1 | follows);
+        if (to) {
+            unsigned max = 0, before = ca[-1] + cb[-1];
+            repeats = 0;
+            for (i = 0; i < 64; i++) {
+                unsigned sum = ca[i] + cb[i];
+                if (sum == before) repeats |= 1ull << i;
+                before = sum;
+                if (!sum) continue;
+                if (sum > max) max = sum;
+                xlogs += wc_xlog(sum);
+            }
+            if (max > p->max) p->max = max;
+            p->xlogs = p->xlogs + xlogs - (k->c.xlogs[index] + b->xlogs[index]);
+        } else {
+            for (todo = both; todo; todo &= todo - 1) { i = __builtin_ctzll(todo); wc_join(p, ca[i], cb[i]); }
+            for (todo = may; todo; todo &= todo - 1) {
+                unsigned v;
+                i = __builtin_ctzll(todo);
+                v = ca[i] + cb[i];
+                if (ca[i - 1] + cb[i - 1] == v) repeats |= 1ull << i;
+                if (ca[i + 1] + cb[i + 1] == v) repeats |= 2ull << i;
+            }
+        }
+        repeats &= wc_canrepeat((index - a->block) * 64, a->len);
+        cost = wc_codecost(nonzero, repeats, repeatsbefore);
+        if (to) { to->repeats[index] = repeats; to->codecosts[index] = cost; to->c.xlogs[index] = xlogs; }
+        code += cost - k->codecosts[index];
+        p->symbols -= __builtin_popcountll(both);
+        addedbefore = added;
+        repeatsbefore = repeats;
+        changedbefore = repeats ^ oldrepeats;
+    }
+    return code;
+}
+/* unless the cost would be `limit` or more.  `to` is room for everything but the counts. */
+static int wc_addto(wc_groups *g, wc_cluster *k, const wc_counts *b, int64_t limit, wc_cluster *to) {
+    wc_people p;
+    int i, j;
+    memcpy(to->codecosts, k->codecosts, sizeof to->codecosts);
+    memcpy(to->repeats, k->repeats, sizeof to->repeats);
+    memcpy(to->c.xlogs, k->c.xlogs, sizeof to->c.xlogs);
+    for (i = 0; i < 5; i++) {
+        to->codecost[i] = wc_estimatewith(k, b, i, g->a + i, &p, to);
+        wc_newpart(to->c.part + i, &p, to->codecost[i], g->a[i].len);
+    }
+    if (wc_sumcost(to->c.part) >= limit) return 0;
+    memcpy(k->codecost, to->codecost, sizeof k->codecost);
+    memcpy(k->codecosts, to->codecosts, sizeof k->codecosts);
+    memcpy(k->repeats, to->repeats, sizeof k->repeats);
+    memcpy(k->c.xlogs, to->c.xlogs, sizeof k->c.xlogs);
+    memcpy(k->c.part, to->c.part, sizeof k->c.part);
+    for (i = 0; i < WC_BLOCKS; i++) {
+        if (!b->nonzero[i]) continue;
+        k->c.nonzero[i] |= b->nonzero[i];
+        for (j = i * 64; j < i * 64 + 64; j++) k->c.count[j] += b->count[j];
+    }
+    return 1;
+}
+static int wc_newcluster(wc_groups *g, const wc_counts *b, wc_cluster *to) {
+    wc_cluster *k = wc_zeros(g->o, sizeof *k);
+    int i, index;
+    if (!k) return IM_MEMORY;
+    k->id = g->nids++;
+    for (i = 0; i < 5; i++) {
+        uint64_t before = 0, repeats;
+        for (index = g->a[i].block; index < g->a[i].end; index++) {
+            repeats = wc_canrepeat((index - g->a[i].block) * 64, g->a[i].len);
+            k->codecosts[index] = wc_codecost(0, repeats, before);
+            k->codecost[i] += k->codecosts[index];
+            k->repeats[index] = before = repeats;
+        }
+    }
+    wc_addto(g, k, b, INT64_MAX, to);
+    g->cl[g->ncl++] = k;
+    return IM_OK;
+}
+/* close to the cost if the symbols are scattered, or -1 if they turn out not to be */
+static int64_t wc_leastwith(const wc_cluster *k, const wc_counts *b, int part, const wc_alphabet *a) {
+    const wc_people *x = &k->c.part[part].people, *y = &b->part[part].people;
+    wc_people p;
+    unsigned stretches = 0;
+    uint64_t before = 0, todo;
+    int index, n;
+    p.symbols = x->symbols + y->symbols;
+    p.sum = x->sum + y->sum;
+    p.max = x->max > y->max ? x->max : y->max;
+    p.xlogs = x->xlogs + y->xlogs;
+    for (index = a->block; index < a->end; index++) {
+        uint64_t old = k->c.nonzero[index], added = b->nonzero[index], nonzero = old | added;
+        stretches += __builtin_popcountll(nonzero & ~(nonzero << 1 | before >> 63));
+        before = nonzero;
+        todo = old & added;
+        if (!todo) continue;
+        n = __builtin_popcountll(todo);
+        if (n > 16) return -1;
+        p.symbols -= n;
+        for (; todo; todo &= todo - 1) { int i = index * 64 + __builtin_ctzll(todo); wc_join(&p, k->c.count[i], b->count[i]); }
+    }
+    return (int64_t)(wc_cost(&p) + wc_leastcode(a->len, p.symbols, stretches));
+}
+/* the cost of both as one, or -1 if that is `limit` or more, for which it pays to take a quick look first if it is likely */
+static int64_t wc_costwith(wc_groups *g, const wc_cluster *k, const wc_counts *b, int64_t limit, int likely) {
+    int more[5], i, index, code;
+    int64_t least[5], total = 0, v;
+    wc_people p;
+    for (i = 0; i < 5; i++) {
+        const wc_part *x = k->c.part + i, *y = b->part + i;
+        more[i] = y->people.symbols != 0;
+        if (more[i] && y->people.symbols == 1 && x->people.symbols == 1) {
+            more[i] = 0;
+            for (index = g->a[i].block; index < g->a[i].end; index++) if (k->c.nonzero[index] & b->nonzero[index]) break;
+            more[i] = index == g->a[i].end;
+        }
+        if (!more[i]) least[i] = (int64_t)x->cost;
+        else least[i] = (int64_t)(x->least + y->least
+            + wc_leastcode(g->a[i].len, x->people.symbols > y->people.symbols ? x->people.symbols : y->people.symbols, 1));
+        total += least[i];
+    }
+    if (likely) for (i = 0; i < 5; i++) {
+        if (!more[i]) continue;
+        v = wc_leastwith(k, b, i, g->a + i);
+        if (v < 0) continue;
+        total += v - least[i];
+        least[i] = v;
+        if (total >= limit) return -1;
+    }
+    for (i = 0; i < 5; i++) {
+        if (more[i]) {
+            code = wc_estimatewith(k, b, i, g->a + i, &p, 0);
+            total += (int64_t)wc_partcost(&p, code, g->a[i].len) - least[i];
+        }
+        if (total >= limit) return -1;
+    }
+    return total;
+}
+static int wc_fillbycost(wc_groups *g, int quality, unsigned short *ids, wc_counts *c, wc_cluster *to) {
+    typedef struct { int cluster, refusals; uint64_t shared; } wc_bin;
+    wc_bin bins[64];
+    uint64_t min[3], max[3];
+    int i, j, lo = 0, hi = g->ntiles - 1, halved, merged = 0;
+    for (i = 0; i < 64; i++) bins[i].cluster = -1;
+    for (j = 0; j < 3; j++) { min[j] = ~0ull; max[j] = 0; }
+    for (i = 0; i < g->ntiles; i++) {
+        if (g->tiles[i].start == g->tiles[i].end) continue;
+        for (j = 0; j < 3; j++) {
+            uint64_t v = g->tiles[i].part[j].cost;
+            if (v < min[j]) min[j] = v;
+            if (v > max[j]) max[j] = v;
+        }
+    }
+    halved = (g->ntiles > 256) + (g->ntiles > 512) + (g->ntiles > 1024) + (quality <= 50);
+    for (;;) {
+        /* the last tile takes the place of one that was merged */
+        int at, bin = 0;
+        wc_tile *t;
+        if (merged) { while (hi >= lo && g->tiles[hi].start == g->tiles[hi].end) hi--; if (hi < lo) break; at = hi--; }
+        else { while (lo <= hi && g->tiles[lo].start == g->tiles[lo].end) lo++; if (hi < lo) break; at = lo++; }
+        t = g->tiles + at;
+        merged = 0;
+        wc_fillcounts(g, c, t);
+        ids[at] = (unsigned short)g->ncl;
+        for (j = 0; j < 3; j++) {
+            uint64_t range = max[j] - min[j] ? max[j] - min[j] : 1;
+            bin = bin * 4 + (int)((4.0 - 1e-6) * (double)(t->part[j].cost - min[j]) / (double)range);
+        }
+        if (bins[bin].cluster >= 0) {
+            wc_cluster *k = g->cl[bins[bin].cluster];
+            int64_t alone = wc_sumcost(t->part);
+            int64_t limit = wc_sumcost(k->c.part) + alone - (int64_t)wc_round((uint64_t)alone * (16 >> halved), 100);
+            if (bins[bin].shared == t->shared || bins[bin].refusals >= 32) merged = wc_addto(g, k, c, limit, to);
+            else if (wc_costwith(g, k, c, limit, 0) >= 0) bins[bin].refusals++;
+            if (merged) ids[at] = (unsigned short)k->id;
+        } else {
+            bins[bin].cluster = g->ncl;
+            bins[bin].shared = t->shared;
+            bins[bin].refusals = 0;
+        }
+        if (!merged && wc_newcluster(g, c, to)) return IM_MEMORY;
+        wc_clearcounts(g, c, t);
+    }
+    return IM_OK;
+}
+/* if merging them changes the total by less than `limit` */
+static int wc_makepair(wc_groups *g, int a, int b, int64_t limit, wc_pair *out) {
+    wc_cluster *x = g->cl[a < b ? a : b], *y = g->cl[a < b ? b : a], *k;
+    unsigned nx = 0, ny = 0;
+    int64_t apart, v;
+    int i;
+    for (i = 0; i < 5; i++) { nx += x->c.part[i].people.symbols; ny += y->c.part[i].people.symbols; }
+    if (nx <= ny) { k = x; x = y; y = k; }
+    apart = wc_sumcost(x->c.part) + wc_sumcost(y->c.part);
+    v = wc_costwith(g, x, &y->c, apart + limit, g->ncl > 128);
+    if (v < 0) return 0;
+    out->low = a < b ? a : b;
+    out->high = a < b ? b : a;
+    out->change = v - apart;
+    return 1;
+}
+static void wc_promote(wc_groups *g, long i) {
+    if (g->queue[i].change < g->queue[0].change) { wc_pair p = g->queue[0]; g->queue[0] = g->queue[i]; g->queue[i] = p; }
+}
+static void wc_replace(wc_pair *p, int old, int now) {
+    int a = p->low == old ? now : p->low, b = p->high == old ? now : p->high;
+    p->low = a < b ? a : b;
+    p->high = a < b ? b : a;
+}
+static void wc_stay(wc_groups *g, int a, int b, int known) {
+    if (!g->apart) return;
+    g->apart[(long)a * g->napart + b] = (unsigned char)known;
+    g->apart[(long)b * g->napart + a] = (unsigned char)known;
+}
+/* into the first of the two */
+static void wc_mergepair(wc_groups *g, const wc_pair *p, wc_cluster *to) {
+    wc_cluster *low = g->cl[p->low], *high = g->cl[p->high];
+    int i;
+    wc_addto(g, low, &high->c, INT64_MAX, to);
+    g->merged[g->nmerged * 2] = high->id;
+    g->merged[g->nmerged++ * 2 + 1] = low->id;
+    for (i = 0; i < g->napart; i++) wc_stay(g, low->id, i, 0);
+}
+/* the last cluster takes its place */
+static void wc_remove(wc_groups *g, int i) {
+    wc_drop(g->o, g->cl[i]);
+    g->cl[i] = g->cl[--g->ncl];
+}
+/* until there are fewer than `goal`, or it seems to lead nowhere */
+static int wc_mergerandom(wc_groups *g, int goal, wc_cluster *to) {
+    uint64_t seed = 1;
+    int rounds = g->ncl, fruitless = 0, round, i, len;
+    wc_pair p, best;
+    long k;
+    g->apart = wc_zeros(g->o, (long)rounds * rounds);
+    g->queue = wc_get(g->o, 16 * sizeof *g->queue);
+    if (!g->apart || !g->queue) return IM_MEMORY;
+    g->napart = rounds;
+    g->nqueue = 0;
+    for (round = 0; round < rounds; round++) {
+        int64_t limit = g->nqueue ? g->queue[0].change : 0;
+        uint64_t others, pick;
+        len = g->ncl;
+        fruitless++;
+        if (len < goal || fruitless >= rounds / 2) break;
+        others = len > 2 ? len - 1 : 1;
+        for (i = 0; i < len / 2; i++) {
+            int a, b, ia, ib;
+            seed = seed * 48271 % 2147483647;
+            pick = seed % (others * len);
+            a = (int)(pick / others);
+            b = (int)(pick % others);
+            if (b >= a) b++;
+            ia = g->cl[a]->id;
+            ib = g->cl[b]->id;
+            if (g->apart[(long)ia * rounds + ib]) continue;
+            if (wc_makepair(g, a, b, limit, &p)) {
+                limit = p.change;
+                g->queue[g->nqueue++] = p;
+                wc_promote(g, g->nqueue - 1);
+                if (g->nqueue == 9) break;
+            } else if (!limit) wc_stay(g, ia, ib, 1);
+        }
+        if (!g->nqueue) continue;
+        best = g->queue[0];
+        wc_mergepair(g, &best, to);
+        for (k = 0; k < g->nqueue;) {
+            wc_pair *e = g->queue + k;
+            int haslow = e->low == best.low || e->high == best.low, hashigh = e->low == best.high || e->high == best.high;
+            int keep = !(haslow && hashigh);
+            if (keep && (haslow || hashigh)) {
+                wc_replace(e, best.high, best.low);
+                keep = wc_makepair(g, e->low, e->high, 0, &p);
+                if (keep) *e = p;
+            }
+            if (!keep) { *e = g->queue[--g->nqueue]; continue; }
+            wc_replace(e, len - 1, best.high);
+            wc_promote(g, k++);
+        }
+        wc_remove(g, best.high);
+        fruitless = 0;
+    }
+    return IM_OK;
+}
+static int wc_mergebest(wc_groups *g, wc_cluster *to) {
+    int a, b, len = g->ncl;
+    wc_pair best;
+    long k;
+    wc_drop(g->o, g->queue);
+    g->queue = wc_get(g->o, ((long)len * len + 1) * sizeof *g->queue);
+    g->nqueue = 0;
+    if (!g->queue) return IM_MEMORY;
+    for (a = 0; a < len; a++) for (b = a + 1; b < len; b++)
+        if (wc_makepair(g, a, b, 0, g->queue + g->nqueue)) wc_promote(g, g->nqueue++);
+    while (g->nqueue) {
+        best = g->queue[0];
+        wc_mergepair(g, &best, to);
+        wc_remove(g, best.high);
+        len = g->ncl;
+        for (k = 0; k < g->nqueue;) {
+            wc_pair *e = g->queue + k;
+            int current = e->low != best.low && e->low != best.high && e->high != best.low && e->high != best.high;
+            if (!current) { *e = g->queue[--g->nqueue]; continue; }
+            wc_replace(e, len, best.high);
+            wc_promote(g, k++);
+        }
+        for (a = 0; a < len; a++)
+            if (a != best.low && wc_makepair(g, best.low, a, 0, g->queue + g->nqueue)) wc_promote(g, g->nqueue++);
+    }
+    return IM_OK;
+}
+/* replaces the id of the cluster that each tile went into by the index of the first of those that it adds the least to */
+static int wc_assign(wc_groups *g, unsigned short *ids, wc_counts *c) {
+    int *indices = wc_zeros(g->o, g->nids * sizeof *indices), i, k, last = 0;
+    if (!indices) return IM_MEMORY;
+    for (i = 0; i < g->ncl; i++) indices[g->cl[i]->id] = i;
+    for (i = g->nmerged - 1; i >= 0; i--) indices[g->merged[i * 2]] = indices[g->merged[i * 2 + 1]];
+    for (i = 0; i < g->ntiles; i++) {
+        wc_tile *t = g->tiles + i;
+        const unsigned char *out = 0;
+        if (t->start < t->end) {
+            /* with a good guess, the others are out sooner */
+            int best = indices[ids[i]], guess = best;
+            wc_cluster *e = g->cl[guess];
+            int64_t alone = wc_sumcost(e->c.part), least, v;
+            wc_fillcounts(g, c, t);
+            least = wc_costwith(g, e, c, alone + INT64_MAX / 2, 0) - alone;
+            /* what stays apart from a cluster of nothing but this tile would get all its cost added */
+            if (t->part[0].people.sum == e->c.part[0].people.sum && least < wc_sumcost(t->part)) out = g->apart + (long)e->id * g->napart;
+            for (k = 0; k < g->ncl; k++) {
+                e = g->cl[k];
+                if (k == guess || (out && out[e->id])) continue;
+                alone = wc_sumcost(e->c.part);
+                v = wc_costwith(g, e, c, alone + least + (k < best), g->ncl > 128);
+                if (v >= 0) { best = k; least = v - alone; }
+            }
+            wc_clearcounts(g, c, t);
+            last = best;
+        }
+        ids[i] = (unsigned short)last;
+    }
+    return IM_OK;
+}
+/* Finds the group of each tile and the histogram of each group. */
+static int wc_findgroups(wc_pool *o, const wc_pixels *p, const wc_coding *k, long height, int bits, int quality,
+                         unsigned short **ofout, unsigned **histout, int *nout) {
+    wc_groups *g = wc_zeros(o, sizeof *g);
+    wc_counts *c = wc_zeros(o, sizeof *c);
+    wc_cluster *to = wc_get(o, sizeof *to);
+    long perrow = (p->width + (1L << bits) - 1) >> bits, rows = (height + (1L << bits) - 1) >> bits, x, j;
+    unsigned *row = wc_zeros(o, perrow * WC_ALL * sizeof *row), *hist;
+    unsigned short *ids;
+    wc_piece e;
+    int i, used = 0, goal, len = 1;
+    if (!g || !c || !to || !row) return IM_MEMORY;
+    g->o = o;
+    wc_alphabets(g->a, k->cachebits);
+    g->tiles = wc_get(o, perrow * rows * sizeof *g->tiles);
+    ids = wc_zeros(o, perrow * rows * sizeof *ids);
+    if (!g->tiles || !ids) return IM_MEMORY;
+    wc_pieces(&e, p, &k->copies, bits);
+    while (wc_nextpiece(&e)) {
+        while (g->ntiles < e.row * perrow) for (x = 0; x < perrow; x++) if (wc_pushtile(g, row + x * WC_ALL)) return IM_MEMORY;
+        wc_countpiece(&e, k->cachebits, row + e.column * WC_ALL);
+    }
+    while (g->ntiles < rows * perrow) for (x = 0; x < perrow; x++) if (wc_pushtile(g, row + x * WC_ALL)) return IM_MEMORY;
+    wc_drop(o, row);
+    g->cl = wc_get(o, g->ntiles * sizeof *g->cl);
+    g->merged = wc_get(o, g->ntiles * 2 * sizeof *g->merged);
+    if (!g->cl || !g->merged) return IM_MEMORY;
+    for (i = 0; i < g->ntiles; i++) used += g->tiles[i].start < g->tiles[i].end;
+    if (used > 128) { if (wc_fillbycost(g, quality, ids, c, to)) return IM_MEMORY; }
+    else for (i = 0; i < g->ntiles; i++) {
+        if (g->tiles[i].start == g->tiles[i].end) continue;
+        ids[i] = (unsigned short)g->ncl;
+        wc_fillcounts(g, c, g->tiles + i);
+        if (wc_newcluster(g, c, to)) return IM_MEMORY;
+        wc_clearcounts(g, c, g->tiles + i);
+    }
+    goal = 1 + (int)wc_round((uint64_t)quality * quality * quality * 99, 1000000);
+    if (wc_mergerandom(g, goal, to)) return IM_MEMORY;
+    if (g->ncl <= goal && wc_mergebest(g, to)) return IM_MEMORY;
+    if (g->ncl > 1) { if (wc_assign(g, ids, c)) return IM_MEMORY; }
+    else memset(ids, 0, g->ntiles * sizeof *ids);
+    for (i = 0; i < g->ncl; i++) wc_drop(o, g->cl[i]);
+    for (i = 0; i < g->ntiles; i++) if (ids[i] >= len) len = ids[i] + 1;
+    hist = wc_zeros(o, (long)len * WC_ALL * sizeof *hist);
+    if (!hist) return IM_MEMORY;
+    for (i = 0; i < g->ntiles; i++)
+        for (j = g->tiles[i].start; j < g->tiles[i].end; j++)
+            hist[(long)ids[i] * WC_ALL + (g->entries[j] >> 20)] += g->entries[j] & 0xfffff;
+    wc_drop(o, g->cl);
+    wc_drop(o, g->merged);
+    wc_drop(o, g->tiles);
+    wc_drop(o, g->entries);
+    wc_drop(o, g->queue);
+    wc_drop(o, g->apart);
+    wc_drop(o, g);
+    wc_drop(o, c);
+    wc_drop(o, to);
+    *ofout = ids;
+    *histout = hist;
+    *nout = len;
+    return IM_OK;
+}
+
+/* ---- whole images */
+
+/* replaces the counts of each histogram by codes, and returns how many bits the pixels are going to take, or -1 */
+static long wc_writecodes(wc_pool *o, unsigned *h, int n, int cachebits, wc_bits *b) {
+    wc_tree *t = wc_get(o, sizeof *t);
+    wc_alphabet a[5];
+    uint64_t bits = 0;
+    int i, j;
+    if (!t) return -1;
+    wc_alphabets(a, cachebits);
+    for (i = 0; i < n; i++, h += WC_ALL) {
+        bits += wc_extrabits(h);
+        for (j = 0; j < 5; j++) bits += wc_writecode(t, h + a[j].start, a[j].len, b);
+    }
+    wc_drop(o, t);
+    return (long)bits;
+}
+/* the parameters of a transform, or the groups of the tiles */
+int wc_subimage(wc_pool *o, const unsigned *px, long n, long width, int quality, wc_bits *b) {
+    wc_pixels p;
+    wc_coding k;
+    wc_piece e;
+    unsigned *m, *h = wc_get(o, WC_ALL * sizeof *h);
+    unsigned char *needed = wc_needed(o, px, n, 0);
+    if (!h || !needed) return IM_MEMORY;
+    p.px = px;
+    p.n = n;
+    p.width = width;
+    p.needed = needed;
+    if (wc_matches(o, px, n, width, quality, &m) || wc_bestcoding(o, &p, m, 0, quality, h, &k)) return IM_MEMORY;
+    memset(h, 0, WC_ALL * sizeof *h);
+    wc_pieces(&e, &p, &k.copies, 32);
+    while (wc_nextpiece(&e)) wc_countpiece(&e, 0, h);
+    wc_put(b, 0, 1);
+    if (wc_writecodes(o, h, 1, 0, b) < 0) return IM_MEMORY;
+    wc_pieces(&e, &p, &k.copies, 32);
+    while (wc_nextpiece(&e)) wc_writepiece(&e, 0, h, b);
+    wc_drop(o, k.copies.p);
+    wc_drop(o, m);
+    wc_drop(o, h);
+    wc_drop(o, needed);
+    return b->failed ? IM_MEMORY : IM_OK;
+}
+
+/* a pixel for each square of 1 << bits pixels */
+typedef struct { int bits; long perrow, n; unsigned *px; } wc_tiles;
+/* makes the tiles as large as they can be without changing what they say */
+void wc_mergetiles(wc_tiles *t) {
+    long rows = t->perrow ? t->n / t->perrow : 0, x, y, side, n = 0;
+    int more = 0, ok;
+    for (;;) {
+        side = 1L << (more + 1);
+        ok = more + 1 <= 9 - t->bits;
+        for (y = 0; y < rows && ok; y++) {
+            const unsigned *row = t->px + y * t->perrow, *first = t->px + (y & ~(side - 1)) * t->perrow;
+            if (row != first) ok = memcmp(row, first, t->perrow * sizeof *row) == 0;
+            else for (x = 1; x < t->perrow && ok; x++) ok = !(x & (side - 1)) || row[x] == row[x - 1];
+        }
+        if (!ok) break;
+        more++;
+    }
+    side = 1L << more;
+    for (y = 0; y < rows; y += side) for (x = 0; x < t->perrow; x += side) t->px[n++] = t->px[y * t->perrow + x];
+    t->n = n;
+    t->bits += more;
+    t->perrow = (t->perrow + side - 1) >> more;
+}
+int wc_writetiles(wc_pool *o, const wc_tiles *t, int quality, wc_bits *b) {
+    wc_put(b, t->bits - 2, 3);
+    return wc_subimage(o, t->px, t->n, t->perrow, quality, b);
+}
+
+/* a stream that has everything but the pixels */
+typedef struct { wc_bits b; long missing; wc_copies copies; int cachebits; unsigned short *of; unsigned *hist; } wc_stream;
+static int wc_start(wc_pool *o, const wc_pixels *p, const wc_coding *k, long height, int quality, int bits, wc_stream *s) {
+    int n, rc;
+    long i;
+    if (wc_findgroups(o, p, k, height, bits, quality, &s->of, &s->hist, &n)) return IM_MEMORY;
+    wc_put(&s->b, k->cachebits > 0, 1);
+    if (k->cachebits) wc_put(&s->b, k->cachebits, 4);
+    wc_put(&s->b, n > 1, 1);
+    if (n > 1) {
+        wc_tiles t;
+        t.bits = bits;
+        t.perrow = (p->width + (1L << bits) - 1) >> bits;
+        t.n = t.perrow * ((height + (1L << bits) - 1) >> bits);
+        t.px = wc_get(o, t.n * sizeof *t.px);
+        if (!t.px) return IM_MEMORY;
+        for (i = 0; i < t.n; i++) t.px[i] = (unsigned)s->of[i] << 8;
+        wc_mergetiles(&t);
+        rc = wc_writetiles(o, &t, quality, &s->b);
+        wc_drop(o, t.px);
+        if (rc) return rc;
+    }
+    s->missing = wc_writecodes(o, s->hist, n, k->cachebits, &s->b);
+    s->copies = k->copies;
+    s->cachebits = k->cachebits;
+    return s->missing < 0 || s->b.failed ? IM_MEMORY : IM_OK;
+}
+/* Adds the image that comes last in a stream.  `bits` is for the tiles that can have their own prefix codes, and `near` tells
+ * whether to see what comes of copying from nearby only. */
+int wc_image(wc_bits *b, const unsigned *px, long width, long height, int quality, int bits, int maxcache, int near,
+             unsigned char **out, long *len) {
+    wc_pool *o = b->o;
+    wc_pixels p;
+    wc_coding k;
+    wc_copies c;
+    wc_stream first, second, *best = &first;
+    wc_piece e;
+    long perrow = (width + (1L << bits) - 1) >> bits;
+    unsigned *m, *h = wc_get(o, WC_ALL * sizeof *h);
+    p.px = px;
+    p.n = width * height;
+    p.width = width;
+    if (!h || wc_matches(o, px, p.n, width, quality, &m) || !(p.needed = wc_needed(o, px, p.n, maxcache))) return IM_MEMORY;
+    if (wc_bestcoding(o, &p, m, maxcache, quality, h, &k)) return IM_MEMORY;
+    first.b = *b;
+    if (near) {
+        /* a copy of what there is, as both go on from it */
+        second.b = *b;
+        second.b.p = wc_get(o, b->cap);
+        if (!second.b.p) return IM_MEMORY;
+        memcpy(second.b.p, b->p, b->n);
+    } else wc_drop(o, m);
+    if (wc_start(o, &p, &k, height, quality, bits, &first)) return IM_MEMORY;
+    if (near) {
+        wc_keepnear(m, px, p.n, width);
+        if (wc_greedy(o, m, p.n, &c) || wc_bestcache(o, &p, &c, maxcache, h, &k) || wc_improved(o, &p, m, h, &k)) return IM_MEMORY;
+        if (wc_start(o, &p, &k, height, quality, bits, &second)) return IM_MEMORY;
+        if (wc_length(&second.b, second.missing) < wc_length(&first.b, first.missing)) best = &second;
+    }
+    wc_pieces(&e, &p, &best->copies, bits);
+    while (wc_nextpiece(&e)) wc_writepiece(&e, best->cachebits, best->hist + (long)best->of[e.row * perrow + e.column] * WC_ALL, &best->b);
+    return wc_finish(&best->b, out, len);
+}

@@ -1,0 +1,600 @@
+/* The event loop and the sockets of the engine, over sys.aio (epoll, kqueue, a completion port).
+ * A callback of the loop never runs a program: it puts an event into a list, which N.tick (js/modules.js) hands out
+ * one at a time, so nextTick and the promises are served after each of them and the loop is never entered twice.
+ * Records and buffers come from malloc and are freed after their last callback.  The collector does not see them:
+ * they hold no values.  The objects of live sockets are in a table of js/socket.js.  Our own work, not a port. */
+#pragma cx module jsnet
+#pragma cx use jsval
+#pragma cx use jsvm
+#pragma cx use jsbytes
+#pragma cx use sys.syscall
+#pragma cx use sys.aio
+#pragma cx use sys.net
+#pragma cx use sys.time
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sysinfo
+
+#define A(i) ((i) < argc ? argv[i] : JX_UNDEF)
+#define OBJ(o) JX_MK(JT_OBJ, o)
+#define INT(i) ((int)jx_dbl(A(i)))
+#define LONG(i) ((long)jx_dbl(A(i)))
+#define RC(e) jx_num((double)(e))
+
+enum { JN_ACCEPT = 1, JN_CONNECT, JN_DATA, JN_WRITTEN, JN_READY, JN_WRITABLE };
+enum { JN_BUF = 65536, JN_SLOTS = 1048576 };
+
+typedef struct {
+    sy_aio_op_t rop, wop;    /* reading, accepting or connecting; writing */
+    unsigned char *rbuf, *wq;
+    long wat, wn, wcap, rn;
+    long long id;
+    int fd, rbusy, wbusy, closed, queued, fresh, pipe;    /* queued: connections accepted and not yet taken; fresh: rbuf holds rn bytes nobody has taken */
+} jn_sock;
+typedef struct { long long id; int kind; long res; } jn_event;
+typedef struct { sy_aio_op_t op; int fd, armed; } jn_watch;
+
+static sy_aio_t *jn_loop;
+static jn_sock **jn_tab;
+static int jn_n, jn_cap;
+static long long jn_gen;
+static jn_event *jn_ev;
+static long jn_evat, jn_evn, jn_evcap;
+static jn_watch **jn_w;
+static int jn_wn;
+static unsigned char *jn_seen;    /* by descriptor: 1 when the loop has been given it, and may remember it */
+static int jn_nseen;
+
+static int jn_start(void) { return jn_loop ? 0 : sy_aio_new(&jn_loop, SY_AIO_BACKEND_AUTO); }
+/* without room for an event the program would wait for ever */
+static void jn_put(long long id, int kind, long res) {
+    if (jn_evat == jn_evn) jn_evat = jn_evn = 0;
+    if (jn_evn == jn_evcap) {
+        long c = jn_evcap ? jn_evcap * 2 : 256;
+        jn_event *p = (jn_event *)realloc(jn_ev, (size_t)c * sizeof *p);
+        if (!p) { fprintf(stderr, "error: Out of memory\n"); exit(1); }
+        jn_ev = p;
+        jn_evcap = c;
+    }
+    jn_ev[jn_evn].id = id;
+    jn_ev[jn_evn].kind = kind;
+    jn_ev[jn_evn++].res = res;
+}
+static jn_sock *jn_new(int fd) {
+    jn_sock *s;
+    int i;
+    for (i = 0; i < jn_n && jn_tab[i]; i++) ;
+    if (i == jn_cap) {
+        int c = jn_cap ? jn_cap * 2 : 64;
+        jn_sock **p = c > JN_SLOTS ? 0 : (jn_sock **)realloc(jn_tab, (size_t)c * sizeof *p);
+        if (!p) return 0;
+        jn_tab = p;
+        jn_cap = c;
+    }
+    s = (jn_sock *)calloc(1, sizeof *s);
+    if (!s) return 0;
+    if (i == jn_n) jn_n++;
+    jn_tab[i] = s;
+    s->fd = fd;
+    s->id = ++jn_gen * JN_SLOTS + i;
+    return s;
+}
+static jn_sock *jn_of(jv v) {
+    long long id = (long long)jx_dbl(v);
+    int i = (int)(id % JN_SLOTS);
+    return id > 0 && i < jn_n && jn_tab[i] && jn_tab[i]->id == id && !jn_tab[i]->closed ? jn_tab[i] : 0;
+}
+static void jn_drop(jn_sock *s) {
+    if (!s->closed || s->rbusy || s->wbusy) return;
+    jn_tab[s->id % JN_SLOTS] = 0;
+    free(s->rbuf);
+    free(s->wq);
+    free(s);
+}
+
+/* ---- what the loop calls ---- */
+static void jn_on_read(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    jn_sock *s = (jn_sock *)ctx;
+    (void)L; (void)op;
+    s->rbusy = 0;
+    if (s->closed) { jn_drop(s); return; }
+    if (res > 0) { s->rn = res; s->fresh = 1; }
+    jn_put(s->id, JN_DATA, res);
+}
+static void jn_on_accept(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    jn_sock *s = (jn_sock *)ctx;
+    (void)op;
+    s->rbusy = 0;
+    if (s->closed) { if (res >= 0) (void)sy_aio_close(L, (int)res); jn_drop(s); return; }
+    jn_put(s->id, JN_ACCEPT, res);
+    /* the queue of the system is emptied even when the program is slow with each of them */
+    if (res >= 0 && ++s->queued < 512) s->rbusy = sy_aio_accept(L, op, s->fd, 0, jn_on_accept, s) == 0;
+}
+static void jn_on_connect(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    jn_sock *s = (jn_sock *)ctx;
+    (void)op;
+    s->rbusy = 0;
+    if (s->closed) { if (res >= 0) (void)sy_aio_close(L, (int)res); jn_drop(s); return; }
+    s->fd = (int)res;
+    jn_put(s->id, JN_CONNECT, res);
+}
+/* macOS: a write at the moment the peer resets the connection fails with EPROTOTYPE */
+static long jn_gone(long r) {
+#ifdef __APPLE__
+    if (r == -EPROTOTYPE) return -ECONNRESET;
+#endif
+    return r;
+}
+static void jn_on_write(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    jn_sock *s = (jn_sock *)ctx;
+    s->wbusy = 0;
+    if (s->closed) { jn_drop(s); return; }
+    if (res >= 0) {
+        s->wat += res;
+        if (s->wat < s->wn) {
+            int rc = sy_aio_write(L, op, s->fd, s->wq + s->wat, s->wn - s->wat, jn_on_write, s);
+            if (rc == 0) { s->wbusy = 1; return; }
+            res = rc;
+        } else res = 0;
+    }
+    s->wat = s->wn = 0;
+    if (s->wcap > 4 * JN_BUF) { free(s->wq); s->wq = 0; s->wcap = 0; }
+    jn_put(s->id, JN_WRITTEN, jn_gone(res));
+}
+static void jn_on_writable(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    jn_sock *s = (jn_sock *)ctx;
+    (void)L; (void)op;
+    s->wbusy = 0;
+    if (s->closed) { jn_drop(s); return; }
+    jn_put(s->id, JN_WRITABLE, res);
+}
+static void jn_on_ready(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    jn_watch *w = (jn_watch *)ctx;
+    (void)L; (void)op;
+    w->armed = 0;
+    if (res != -ECANCELED) jn_put(w->fd, JN_READY, res);
+}
+
+/* ---- natives ---- */
+/* wait for at most so many milliseconds (-1: until something happens) */
+static jv n_step(jv self, int argc, jv *argv, jv newt) {
+    double ms = jx_dbl(A(0));
+    int rc = jn_start();
+    if (rc < 0) return RC(rc);
+    return RC(sy_aio_step(jn_loop, ms < 0 ? -1 : ms > 1e9 ? 1000000000L : (long)ms));
+}
+/* the next event: [kind, id, result, bytes], or undefined */
+static jv n_take(jv self, int argc, jv *argv, jv newt) {
+    while (jn_evat < jn_evn) {
+        jn_event e = jn_ev[jn_evat++];
+        jx_obj *a;
+        jn_sock *s = 0;
+        if (e.kind == JN_READY) { if (e.id < 0) continue; }
+        else {
+            s = jn_of(jx_num((double)e.id));
+            if (!s) { if (e.kind == JN_ACCEPT && e.res >= 0) (void)sy_aio_close(jn_loop, (int)e.res); continue; }
+        }
+        if (e.kind == JN_ACCEPT && e.res >= 0) s->queued--;
+        a = jx_array();
+        jx_push(a, jx_num(e.kind));
+        jx_push(a, jx_num((double)e.id));
+        jx_push(a, jx_num((double)e.res));
+        if (e.kind == JN_DATA && e.res > 0) { jx_push(a, OBJ(jb_buffer(s->rbuf, s->rn))); s->fresh = 0; }
+        return OBJ(a);
+    }
+    return JX_UNDEF;
+}
+static jv n_pending(jv self, int argc, jv *argv, jv newt) { return jx_num(jn_evn - jn_evat); }
+static jv n_watch(jv self, int argc, jv *argv, jv newt) {    /* (fd, 1: written): one event when it can be read */
+    jn_watch *w = 0;
+    int i, fd = INT(0), rc = jn_start();
+    if (rc < 0) return RC(rc);
+    if (fd < 0) return RC(-EBADF);
+    if (fd >= jn_nseen) {
+        unsigned char *p = (unsigned char *)realloc(jn_seen, (size_t)fd + 256);
+        if (!p) return RC(-ENOMEM);
+        memset(p + jn_nseen, 0, (size_t)(fd + 256 - jn_nseen));
+        jn_seen = p;
+        jn_nseen = fd + 256;
+    }
+    for (i = 0; i < jn_wn; i++) { if (jn_w[i]->armed && jn_w[i]->fd == fd) return RC(0); if (!jn_w[i]->armed) w = jn_w[i]; }
+    if (!w) {
+        jn_watch **p = (jn_watch **)realloc(jn_w, (size_t)(jn_wn + 1) * sizeof *p);
+        if (!p) return RC(-ENOMEM);
+        jn_w = p;
+        w = (jn_watch *)calloc(1, sizeof *w);
+        if (!w) return RC(-ENOMEM);
+        jn_w[jn_wn++] = w;
+    }
+    w->fd = fd;
+    rc = sy_aio_watch(jn_loop, &w->op, fd, argc > 1 && INT(1) ? SY_AIO_WRITE : SY_AIO_READ, jn_on_ready, w);
+    w->armed = rc == 0;
+    jn_seen[fd] = 1;
+    return RC(rc);
+}
+static int jn_address(sy_addr_t *a, jv host, int port) {    /* a text with a '/' or a 0 byte in front is a path */
+    char *t = jx_text(host, 0);
+    if (port >= 0) return sy_addr_parse(a, t, port);
+    memset(a, 0, sizeof *a);
+    a->family = SY_AF_UNIX;
+    if (!t[0]) return -EINVAL;
+    if (strlen(t) > 107) return -ENAMETOOLONG;
+    memcpy(a->path, t, strlen(t));
+    return 0;
+}
+static jv n_listen(jv self, int argc, jv *argv, jv newt) {    /* (address or path, port or -1, flags, backlog) */
+    sy_addr_t a;
+    jn_sock *s;
+    int fd, rc = jn_start();
+    if (rc == 0) rc = jn_address(&a, A(0), INT(1));
+    if (rc < 0) return RC(rc);
+    fd = sy_tcp_listen_at(&a, INT(3), INT(2) | (INT(2) & SY_LISTEN_V6ONLY ? 0 : SY_LISTEN_DUAL));
+    if (fd < 0) return RC(fd);
+    s = jn_new(fd);
+    if (!s) { (void)sy_close(fd); return RC(-ENOMEM); }
+    return RC(s->id);
+}
+static jv n_open(jv self, int argc, jv *argv, jv newt) {    /* (fd) of a socket that is connected or listens */
+    jn_sock *s = jn_start() < 0 ? 0 : jn_new(INT(0));
+    return RC(s ? s->id : -ENOMEM);
+}
+static jv n_accept(jv self, int argc, jv *argv, jv newt) {
+    jn_sock *s = jn_of(A(0));
+    int rc;
+    if (!s) return RC(-EBADF);
+    if (s->rbusy) return RC(0);
+    rc = sy_aio_accept(jn_loop, &s->rop, s->fd, 0, jn_on_accept, s);
+    s->rbusy = rc == 0;
+    return RC(rc);
+}
+static jv n_connect(jv self, int argc, jv *argv, jv newt) {    /* (address or path, port or -1, own address, own port) */
+    sy_addr_t to, own;
+    jn_sock *s;
+    int rc = jn_start();
+    if (rc == 0) rc = jn_address(&to, A(0), INT(1));
+    if (rc == 0 && A(2) != JX_UNDEF) rc = sy_addr_parse(&own, jx_text(A(2), 0), INT(3));
+    if (rc < 0) return RC(rc == -ENAMETOOLONG ? -EINVAL : rc);    /* a path that does not fit, as libuv says it */
+    s = jn_new(-1);
+    if (!s) return RC(-ENOMEM);
+    if (A(2) != JX_UNDEF || to.family == SY_AF_UNIX) {    /* sys.net binds, and dials a path, only in the calls that wait */
+        rc = to.family == SY_AF_UNIX ? sy_unix_connect(to.path, 10000) : sy_tcp_connect_from(&own, &to, sy_deadline_in(10000));
+        if (rc >= 0) { s->fd = rc; (void)sy_fd_nonblock(rc, 1); jn_put(s->id, JN_CONNECT, rc); return RC(s->id); }
+        /* what the peer refused is told later, as for every connection; a bind() that failed is told at once */
+        if (to.family != SY_AF_UNIX && rc != -EADDRNOTAVAIL && rc != -EADDRINUSE && rc != -EACCES && rc != -EINVAL) { jn_put(s->id, JN_CONNECT, rc); return RC(s->id); }
+    } else rc = sy_aio_connect(jn_loop, &s->rop, &to, jn_on_connect, s);
+    if (rc < 0) { s->closed = 1; jn_drop(s); return RC(rc); }
+    s->rbusy = 1;
+    return RC(s->id);
+}
+static jv n_read(jv self, int argc, jv *argv, jv newt) {
+    jn_sock *s = jn_of(A(0));
+    int rc;
+    if (!s) return RC(-EBADF);
+    if (s->rbusy || s->fresh) return RC(0);
+    if (!s->rbuf && !(s->rbuf = (unsigned char *)malloc(JN_BUF))) return RC(-ENOMEM);
+    rc = sy_aio_read(jn_loop, &s->rop, s->fd, s->rbuf, JN_BUF, jn_on_read, s);
+    s->rbusy = rc == 0;
+    return RC(rc);
+}
+/* whether R of sy_send says that the end is one of a pipe: Windows knows no such handle among its sockets */
+static int jn_piped(long r) {
+#ifdef _WIN32
+    if (r == -EBADF) return 1;
+#endif
+    return r == -ENOTSOCK;
+}
+/* (id, view, offset, length): what the system takes at once */
+static jv n_send(jv self, int argc, jv *argv, jv newt) {
+    jn_sock *s = jn_of(A(0));
+    long n, at = LONG(2), k = LONG(3), done = 0, r;
+    unsigned char *p = jb_bytes(A(1), &n);
+    if (!s) return RC(-EBADF);
+    if (k > n - at) k = n - at;
+    if (s->wbusy) return RC(0);
+    if (!k && !s->pipe) { r = sy_send(s->fd, p + at, 0); return RC(r == -EAGAIN || r == -EINTR || jn_piped(r) ? 0 : r); }    /* only asks whether the connection still stands */
+    while (done < k) {
+        r = s->pipe ? sy_write(s->fd, p + at + done, k - done) : sy_send(s->fd, p + at + done, k - done);
+        if (!s->pipe && jn_piped(r)) { s->pipe = 1; continue; }    /* the end of a pipe to a child */
+        if (r == -EINTR) continue;
+        if (r == -EAGAIN || r == -EWOULDBLOCK) break;
+        if (r < 0) return RC(done ? done : jn_gone(r));
+        if (r == 0) break;
+        done += r;
+    }
+    return RC(done);
+}
+/* keeps the bytes and writes them when the system takes them; one event when all are gone */
+static jv n_queue(jv self, int argc, jv *argv, jv newt) {
+    jn_sock *s = jn_of(A(0));
+    long n, at = LONG(2), k = LONG(3);
+    unsigned char *p = jb_bytes(A(1), &n);
+    int rc;
+    if (!s) return RC(-EBADF);
+    if (k > n - at) k = n - at;
+    if (s->wbusy) return RC(-EBUSY);    /* the loop reads from wq: js/socket.js keeps what comes meanwhile */
+    if (k > s->wcap) {
+        unsigned char *q = (unsigned char *)malloc((size_t)k);
+        if (!q) return RC(-ENOMEM);
+        free(s->wq);
+        s->wq = q;
+        s->wcap = k;
+    }
+    memcpy(s->wq, p + at, (size_t)k);
+    s->wat = 0;
+    s->wn = k;
+    rc = sy_aio_write(jn_loop, &s->wop, s->fd, s->wq, k, jn_on_write, s);
+    s->wbusy = rc == 0;
+    return RC(rc);
+}
+static jv n_writable(jv self, int argc, jv *argv, jv newt) {
+    jn_sock *s = jn_of(A(0));
+    int rc;
+    if (!s) return RC(-EBADF);
+    if (s->wbusy) return RC(0);
+    rc = sy_aio_watch(jn_loop, &s->wop, s->fd, SY_AIO_WRITE, jn_on_writable, s);
+    s->wbusy = rc == 0;
+    return RC(rc);
+}
+static jv n_unsent(jv self, int argc, jv *argv, jv newt) { jn_sock *s = jn_of(A(0)); return RC(s ? s->wn - s->wat : 0); }
+static jv n_shutdown(jv self, int argc, jv *argv, jv newt) { jn_sock *s = jn_of(A(0)); return RC(s ? sy_shutdown(s->fd, SY_SHUT_WR) : -EBADF); }
+static jv n_close(jv self, int argc, jv *argv, jv newt) {    /* (id, 1 to reset the connection) */
+    jn_sock *s = jn_of(A(0));
+    int rc = 0;
+    if (!s) return RC(-EBADF);
+    s->closed = 1;
+    if (s->fd >= 0) {
+        if (INT(1) == 1) (void)sy_sockopt_set(s->fd, SY_SO_LINGER_S, 0);
+        rc = sy_aio_close(jn_loop, s->fd);
+    } else if (s->rbusy) (void)sy_aio_cancel(jn_loop, &s->rop);
+    jn_drop(s);
+    return RC(rc);
+}
+static jv jn_show(const sy_addr_t *a) {    /* [address, family, port] */
+    char b[200];
+    jx_obj *r = jx_array();
+    sy_addr_t bare = *a;
+    char *t = b;
+    size_t n;
+    if (a->family == SY_AF_UNIX) { jx_push(r, jx_cstr(a->path)); jx_push(r, jx_num(1)); return OBJ(r); }
+    bare.port = 0;
+    if (a->family == SY_AF_INET6 && !memcmp(a->ip, "\0\0\0\0\0\0\0\0\0\0\377\377", 12)) {    /* as everybody writes it: ::ffff:1.2.3.4 */
+        snprintf(b, sizeof b, "::ffff:%d.%d.%d.%d", a->ip[12], a->ip[13], a->ip[14], a->ip[15]);
+        jx_push(r, jx_cstr(b)); jx_push(r, jx_num(6)); jx_push(r, jx_num(a->port));
+        return OBJ(r);
+    }
+    if (sy_addr_fmt(&bare, b, sizeof b) < 0) b[0] = 0;
+    n = strlen(b);    /* 1.2.3.4:0 or [::1]:0 */
+    if (n > 2 && b[n - 1] == '0' && b[n - 2] == ':') b[n -= 2] = 0;
+    if (t[0] == '[' && n > 1) { b[n - 1] = 0; t++; }
+    jx_push(r, jx_cstr(t));
+    jx_push(r, jx_num(a->family));
+    jx_push(r, jx_num(a->port));
+    return OBJ(r);
+}
+static jv n_address(jv self, int argc, jv *argv, jv newt) {    /* (id, 1 for that of the peer) */
+    jn_sock *s = jn_of(A(0));
+    sy_addr_t a;
+    int rc;
+    if (!s) return RC(-EBADF);
+    rc = INT(1) ? sy_sock_peer(s->fd, &a) : sy_sock_local(s->fd, &a);
+    return rc < 0 ? RC(rc) : jn_show(&a);
+}
+static jv n_option(jv self, int argc, jv *argv, jv newt) {    /* (id, "nodelay" ..., value) */
+    static const char *const name[] = { "nodelay", "keepalive", "rcvbuf", "sndbuf" };
+    static const int opt[] = { SY_SO_NODELAY, SY_SO_KEEPALIVE, SY_SO_RCVBUF, SY_SO_SNDBUF };
+    jn_sock *s = jn_of(A(0));
+    char *t = jx_text(A(1), 0);
+    long v = 0;
+    int i, rc;
+    if (!s) return RC(-EBADF);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    if (!strcmp(t, "keepidle")) {    /* after how many seconds of silence the kernel asks: TCP_KEEPIDLE, then once a second, ten times */
+#if defined(__x86_64__)
+        long nr = 54;
+#else
+        long nr = 208;
+#endif
+        static const int o[] = { 4, 5, 6 };
+        int w[3];
+        w[0] = (int)LONG(2); w[1] = 1; w[2] = 10;
+        for (i = 0; i < 3; i++) if ((rc = (int)sy_syscall6(nr, s->fd, 6, o[i], (long)(w + i), 4)) < 0) return RC(rc);
+        return RC(0);
+    }
+#endif
+    for (i = 0; i < 4; i++) if (!strcmp(t, name[i])) {
+        if (argc > 2) return RC(sy_sockopt_set(s->fd, opt[i], LONG(2)));
+        rc = sy_sockopt_get(s->fd, opt[i], &v);
+        return RC(rc < 0 ? rc : v);
+    }
+    return RC(-ENOPROTOOPT);
+}
+static jv n_fd(jv self, int argc, jv *argv, jv newt) { jn_sock *s = jn_of(A(0)); return RC(s ? s->fd : -1); }
+static jv n_resolve(jv self, int argc, jv *argv, jv newt) {    /* (name, family or 0): addresses, or a negative number */
+    sy_addr_t a[32];
+    jx_obj *r;
+    int i, n = sy_resolve(jx_text(A(0), 0), 0, INT(1), a, 32);
+    if (n < 0) return RC(n);
+    r = jx_array();
+    for (i = 0; i < n; i++) jx_push(r, jn_show(&a[i]));
+    return OBJ(r);
+}
+static jv n_parse(jv self, int argc, jv *argv, jv newt) {    /* (address): its 4 or 16 bytes */
+    sy_addr_t a;
+    int rc = sy_addr_parse(&a, jx_text(A(0), 0), 0);
+    return rc < 0 ? RC(rc) : OBJ(jb_buffer(a.ip, a.family == SY_AF_INET4 ? 4 : 16));
+}
+
+static jv n_canon(jv self, int argc, jv *argv, jv newt) {    /* (address): as it is usually written */
+    sy_addr_t a;
+    int rc = sy_addr_parse(&a, jx_text(A(0), 0), 0);
+    return rc < 0 ? JX_UNDEF : JX_O(jn_show(&a))->elem[0];
+}
+
+/* ---- datagrams: thin calls on descriptors; js/udp.js waits for them with watch() ---- */
+#if defined(__linux__)
+static int jn_sockaddr(unsigned char *b, const sy_addr_t *a) {    /* as the kernel wants it; its length */
+    memset(b, 0, 28);
+    b[0] = a->family == SY_AF_INET4 ? 2 : 10;
+    b[2] = (unsigned char)(a->port >> 8);
+    b[3] = (unsigned char)a->port;
+    if (a->family == SY_AF_INET4) { memcpy(b + 4, a->ip, 4); return 16; }
+    memcpy(b + 8, a->ip, 16);
+    memcpy(b + 24, &a->scope, 4);
+    return 28;
+}
+#endif
+static jv n_udpBind(jv self, int argc, jv *argv, jv newt) {    /* (address, port or -1 for no bind, 1 only IPv6 + 4 reuse address + 8 reuse port + 32 errors of the net + 64 a stream, fd of a socket that is there): the fd */
+    sy_addr_t a;
+    int port = INT(1), flags = INT(2), rc = sy_addr_parse(&a, jx_text(A(0), 0), port < 0 ? 0 : port);
+    if (rc < 0) return RC(rc);
+#if defined(__linux__)
+    {
+        unsigned char b[28];
+        int n = jn_sockaddr(b, &a), one = 1, fd = argc > 3 ? INT(3) : socket(a.family == SY_AF_INET4 ? 2 : 10, (flags & 64 ? 1 : 2) | 02000000 | 04000, 0);
+        if (fd < 0) return RC(-errno);
+        if (port < 0) return RC(fd);
+        rc = 0;
+        if ((flags & 1) && a.family == SY_AF_INET6 && setsockopt(fd, 41, 26, &one, sizeof one)) rc = -errno;
+        if (!rc && (flags & 4) && setsockopt(fd, 1, 2, &one, sizeof one)) rc = -errno;
+        if (!rc && (flags & 8) && setsockopt(fd, 1, 15, &one, sizeof one)) rc = -errno;
+        if (!rc && (flags & 32)) (void)setsockopt(fd, a.family == SY_AF_INET4 ? 0 : 41, a.family == SY_AF_INET4 ? 11 : 25, &one, sizeof one);
+        if (!rc && bind(fd, (const struct sockaddr *)b, (socklen_t)n)) rc = -errno;
+        if (rc < 0) { if (argc <= 3) (void)sy_close(fd); return RC(rc); }
+        return RC(fd);
+    }
+#else
+    return RC(flags & 12 || argc > 3 ? -ENOSYS : sy_udp_bind(&a));
+#endif
+}
+static jv n_udpConnect(jv self, int argc, jv *argv, jv newt) {    /* (fd, address, port); without an address the peer is given up */
+#if defined(__linux__)
+    unsigned char b[28];
+    sy_addr_t a;
+    int n = 16, rc;
+    memset(b, 0, sizeof b);
+    if (argc > 1) { rc = sy_addr_parse(&a, jx_text(A(1), 0), INT(2)); if (rc < 0) return RC(rc); n = jn_sockaddr(b, &a); }
+    return RC(connect(INT(0), (const struct sockaddr *)b, (socklen_t)n) ? -errno : 0);
+#else
+    return RC(-ENOSYS);
+#endif
+}
+static jv n_udpSend(jv self, int argc, jv *argv, jv newt) {    /* (fd, bytes, address or undefined for the peer, port) */
+    sy_addr_t a;
+    long n;
+    unsigned char *p = jb_bytes(A(1), &n);
+    int rc;
+    if (A(2) == JX_UNDEF) {
+#if defined(__linux__)
+        n = send(INT(0), p ? (const char *)p : "", (size_t)n, 0x4040);    /* no signal, no waiting */
+        return RC(n < 0 ? -errno : n);
+#else
+        return RC(-ENOTCONN);
+#endif
+    }
+    rc = sy_addr_parse(&a, jx_text(A(2), 0), INT(3));
+    return RC(rc < 0 ? rc : sy_udp_send_to(INT(0), p ? (const char *)p : "", n, &a));
+}
+static jv n_udpRecv(jv self, int argc, jv *argv, jv newt) {    /* (fd, room): [length, address, family, port], or a negative errno */
+    sy_addr_t a;
+    long n, k;
+    unsigned char *p = jb_bytes(A(1), &n);
+    jx_obj *r;
+    jv from;
+    memset(&a, 0, sizeof a);
+    k = sy_udp_recv_from(INT(0), p, n, &a, 0);
+    if (k < 0) return RC(k);
+    from = jn_show(&a);
+    r = jx_array();
+    jx_push(r, jx_num((double)k));
+    for (k = 0; k < 3; k++) jx_push(r, JX_O(from)->elem[k]);
+    return OBJ(r);
+}
+static jv n_udpClear(jv self, int argc, jv *argv, jv newt) {    /* (fd): what came back about datagrams that were sent is dropped; how many there were */
+    int n = 0;
+#if defined(__linux__)
+    char b[16];
+    while (n < 1024 && recv(INT(0), b, sizeof b, 0x2040) >= 0) n++;
+#endif
+    return RC(n);
+}
+static jv n_udpListen(jv self, int argc, jv *argv, jv newt) {    /* (fd) of a stream */
+#if defined(__linux__)
+    return RC(listen(INT(0), 511) ? -errno : 0);
+#else
+    return RC(-ENOSYS);
+#endif
+}
+static jv n_udpName(jv self, int argc, jv *argv, jv newt) {    /* (fd, 1 for that of the peer) */
+    sy_addr_t a;
+    int rc = INT(1) ? sy_sock_peer(INT(0), &a) : sy_sock_local(INT(0), &a);
+    return rc < 0 ? RC(rc) : jn_show(&a);
+}
+static jv n_udpOption(jv self, int argc, jv *argv, jv newt) {    /* (fd, level, name, number or bytes), in the numbers of Linux */
+#if defined(__linux__)
+    long n;
+    unsigned char *p;
+    int v;
+    if (JX_ISNUM(A(3))) { v = INT(3); return RC(setsockopt(INT(0), INT(1), INT(2), &v, sizeof v) ? -errno : 0); }
+    p = jb_bytes(A(3), &n);
+    return RC(setsockopt(INT(0), INT(1), INT(2), p, (socklen_t)n) ? -errno : 0);
+#else
+    return RC(-ENOPROTOOPT);
+#endif
+}
+static jv n_udpBuffer(jv self, int argc, jv *argv, jv newt) {    /* (fd, "rcvbuf" or "sndbuf", size) */
+    int o = jx_text(A(1), 0)[0] == 'r' ? SY_SO_RCVBUF : SY_SO_SNDBUF, rc;
+    long v = 0;
+    if (argc > 2) return RC(sy_sockopt_set(INT(0), o, LONG(2)));
+    rc = sy_sockopt_get(INT(0), o, &v);
+    return RC(rc < 0 ? rc : v);
+}
+static jv n_udpKind(jv self, int argc, jv *argv, jv newt) {    /* (fd): what node's guessHandleType says */
+    sy_stat_t s;
+    sy_addr_t a;
+    int fd = INT(0);
+    if (sy_fstat(fd, &s) < 0) return jx_cstr("UNKNOWN");
+    if (s.kind == 'f') return jx_cstr("FILE");
+    if (s.kind == 'c') return jx_cstr(isatty(fd) ? "TTY" : "FILE");
+    if (s.kind == 'p') return jx_cstr("PIPE");
+    if (s.kind != 's' || sy_sock_local(fd, &a) < 0) return jx_cstr("UNKNOWN");
+#if defined(__linux__)
+    {
+        int type = 0;
+        socklen_t n = sizeof type;
+        if (getsockopt(fd, 1, 3, &type, &n)) return jx_cstr("UNKNOWN");
+        if (type == 2) return jx_cstr(a.family == SY_AF_UNIX ? "UNKNOWN" : "UDP");
+        return jx_cstr(a.family == SY_AF_UNIX ? "PIPE" : "TCP");
+    }
+#else
+    return jx_cstr(a.family == SY_AF_UNIX ? "PIPE" : "UDP");
+#endif
+}
+
+/* a descriptor is closed by somebody else: the loop forgets it, and what was heard of it is not for the next one of that number */
+void jn_closing(int fd) {
+    long k;
+    for (k = jn_evat; k < jn_evn; k++) if (jn_ev[k].kind == JN_READY && jn_ev[k].id == fd) jn_ev[k].id = -1;
+    if (fd >= 0 && fd < jn_nseen && jn_seen[fd]) {
+        for (k = 0; k < jn_wn; k++) if (jn_w[k]->armed && jn_w[k]->fd == fd) jn_w[k]->fd = -1;    /* its number may have another owner before the callback comes */
+        jn_seen[fd] = 0;
+        (void)sy_aio_forget(jn_loop, fd);
+    }
+}
+/* from the handler of a signal */
+void jn_wake(void) { if (jn_loop) sy_aio_wake(jn_loop); }
+/* the loop, for what waits with it: the end of a child on Windows */
+sy_aio_t *jn_aio(void) { return jn_start() < 0 ? 0 : jn_loop; }
+
+static void jn_add(jx_obj *n, const char *name, jx_native f) { jx_def(n, jx_name(name), OBJ(jx_fn(name, f, 0)), JP_ALL); }
+/* N.net: all of these */
+void jn_init(jx_obj *n) {
+    jx_obj *s = jx_new(JC_OBJECT, 0);
+    (void)jn_start();    /* its descriptors are there before the program counts its own, as in Bun */
+    jx_def(n, jx_name("net"), OBJ(s), JP_ALL);
+    jn_add(s, "step", n_step); jn_add(s, "take", n_take); jn_add(s, "pending", n_pending); jn_add(s, "watch", n_watch);
+    jn_add(s, "listen", n_listen); jn_add(s, "open", n_open); jn_add(s, "accept", n_accept); jn_add(s, "connect", n_connect);
+    jn_add(s, "read", n_read); jn_add(s, "send", n_send); jn_add(s, "queue", n_queue); jn_add(s, "writable", n_writable); jn_add(s, "unsent", n_unsent);
+    jn_add(s, "shutdown", n_shutdown); jn_add(s, "close", n_close); jn_add(s, "address", n_address); jn_add(s, "option", n_option);
+    jn_add(s, "udpBind", n_udpBind); jn_add(s, "udpConnect", n_udpConnect); jn_add(s, "udpSend", n_udpSend); jn_add(s, "udpRecv", n_udpRecv); jn_add(s, "udpName", n_udpName); jn_add(s, "udpClear", n_udpClear); jn_add(s, "udpListen", n_udpListen); jn_add(s, "udpOption", n_udpOption); jn_add(s, "udpBuffer", n_udpBuffer); jn_add(s, "udpKind", n_udpKind);
+    jn_add(s, "fd", n_fd); jn_add(s, "resolve", n_resolve); jn_add(s, "parse", n_parse); jn_add(s, "canon", n_canon);
+}
