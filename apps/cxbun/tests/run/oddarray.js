@@ -1,0 +1,21 @@
+const show = f => { try { console.log(f()); } catch (e) { console.log(e?.name, e?.message); } };
+const odd = (n = 3, i = 0, log) => { const a = Array.from({ length: n }, (_, k) => "v" + k); Object.defineProperty(a, i, { get() { log?.push("get " + i); return "z"; }, set(v) { log?.push("set " + v); }, enumerable: true, configurable: true }); return a; };
+console.log(odd()[0], odd(3, 1)[1], odd().length, odd(3, 2).at(-1), Reflect.get(odd(), 0), "0" in odd(), Object.keys(odd(3, 1)), Object.entries(odd(3, 2)));
+{ const a = ["a"]; Object.defineProperty(a, 0, { get() { return "z"; } }); console.log(a[0], a, JSON.stringify(a), Object.getOwnPropertyDescriptor(a, 0)); }
+{ const r = []; for (const x of odd(4, 2)) r.push(x); for (const k in odd(4, 2)) r.push(k); console.log(r, [...odd()], Math.max(...[1, 2]), ((...x) => x)(...odd())); const [p, q, ...s] = odd(4, 1); console.log(p, q, s); const { 0: u, ...w } = odd(); console.log(u, w, { ...odd(3, 1) }); }
+for (const m of ["slice", "concat", "join", "toString", "reverse", "sort", "toSorted", "toReversed", "flat", "entries", "keys", "values", "pop", "shift"]) show(() => { const log = [], a = odd(3, m === "pop" ? 2 : 0, log), r = a[m](); return [m, typeof r === "object" && !Array.isArray(r) ? [...r] : r === a ? "self" : r, a.length, log.join()].map(x => JSON.stringify(x)).join(" "); });
+for (const [m, ...x] of [["push", 1, 2], ["unshift", 7], ["splice", 0, 1], ["splice", 1, 1, "n", "m"], ["splice", 0, 0, 5], ["fill", 9], ["indexOf", "z"], ["lastIndexOf", "z"], ["includes", "z"], ["with", 1, 2], ["copyWithin", 1, 0, 1], ["toSpliced", 1, 1]]) show(() => { const log = [], a = odd(3, 0, log), r = a[m](...x); return [m, r === a ? "self" : r, a.length, log.join(), Object.keys(a)].map(x => JSON.stringify(x)).join(" "); });
+for (const m of ["forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "flatMap"]) show(() => { const log = [], a = odd(3, 1, log), r = a[m](x => { log.push(x); return m === "every" || x === "z"; }); return m + " " + JSON.stringify(r) + " " + log.join(); });
+show(() => { const log = []; return odd(3, 1, log).reduce((p, x) => p + x) + odd(3, 2, log).reduceRight((p, x) => p + x) + log; });
+show(() => { const log = [], a = odd(3, 1, log); a[1] = 5; a["1"]++; a[1] += "x"; return log.join("|") + a[1]; });
+show(() => { "use strict"; const a = [1, 2]; Object.defineProperty(a, 0, { value: 9, writable: false }); try { a[0] = 3; } catch (e) { return e.name + a[0] + JSON.stringify(Object.getOwnPropertyDescriptor(a, 0)); } return a[0]; });
+show(() => { const a = [1, 2, 3]; Object.defineProperty(a, 1, { enumerable: false }); return [Object.keys(a), a.length, a[1], JSON.stringify(a), (a[1] = 8, a[1]), Object.keys(a), Object.getOwnPropertyNames(a)]; });
+show(() => { const a = odd(3, 1); delete a[1]; const was = [1 in a, a[1], a.length]; a[1] = 4; return [was, a]; });
+show(() => { const a = odd(3, 1); Object.defineProperty(a, 1, { value: 6, writable: true, enumerable: true, configurable: true }); a[1]++; return [a, a[1]]; });
+show(() => { const a = odd(3, 2); a.length = 1; a.push("n", "m"); return a; });
+show(() => { const a = [1, 2, 3]; Object.defineProperty(a, 1, { value: 2, configurable: false }); let e; try { (function () { "use strict"; a.length = 0; })(); } catch (x) { e = x.name; } return [a.length, e]; });
+show(() => { const a = []; Object.defineProperty(a, 2, { get: () => 7, configurable: true }); return [a.length, a[2], Object.keys(a), a.indexOf(7), 2 in a, 1 in a]; });
+show(() => { const a = [1, 2, 3], r = []; for (const x of a) { if (x === 1) Object.defineProperty(a, 1, { get: () => "late" }); r.push(x); } return r; });
+show(() => { const a = Object.freeze(odd(2, 0)); return [a[0], Object.isFrozen(a), Object.isSealed(a)]; });
+show(() => structuredClone(odd())); show(() => [1, 2].concat(odd(2, 1))); show(() => String.fromCharCode.apply(null, Object.defineProperty([65, 66], 0, { get: () => 67 }))); show(() => new Set(odd())); show(() => Array.from(odd(), x => x + 1)); show(() => JSON.stringify({ a: odd(2, 1) }, null, 1));
+show(() => { (function () { Object.defineProperty(arguments, 0, { get: () => "ag" }); console.log(arguments[0], [...arguments], arguments.length); })(1, 2); });

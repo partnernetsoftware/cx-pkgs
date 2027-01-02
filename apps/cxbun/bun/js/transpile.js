@@ -173,7 +173,7 @@ class Transpiler {
     if (r[2].length) throw N.buildErrors(r[2].map(m => ({ text: m[0] })), "Failed to load define");
     states.set(this, c);
   }
-  scan(code, loader) { self(this); code = bytes(code, "scan"); const r = run(this, code, loaderOf(loader), 1); return { imports: listed(r[1]), exports: r[2] }; }
+  scan(code, loader) { self(this); code = bytes(code, "scan"); const r = run(this, code, loaderOf(loader), 1); return { exports: r[2], imports: listed(r[1]).filter(x => x.kind !== "require-call") }; }
   scanImports(code, loader) { const c = self(this); code = bytes(code, "scanImports"); const l = loaderOf(loader); if (!script[l ?? c.loader]) throw bad("Only JavaScript-like files support this fast path"); return listed(run(this, code, l, 2)[1]); }
   transform(code, loader) { self(this); code = bytes(code, "transform"); const l = loaderOf(loader); return new Promise((ok, no) => setImmediate(() => { try { ok(run(this, code, l, 0)[0]); } catch (e) { no(e); } })); }
   transformSync(code, loader, context) {
