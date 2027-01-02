@@ -62,7 +62,7 @@ const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "n
 const write = async (to, v, o) => {
   const f = to instanceof BunFile ? to.where_() : to instanceof URL ? fileURLToPath(to) : to;
   if (v === undefined || v === null) throw new TE("Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write");
-  const b = v instanceof Blob ? v[stored]() : typeof v?.arrayBuffer === "function" ? new U8(await v.arrayBuffer()) : Array.isArray(v) ? join(v.map(partBytes)) : partBytes(v);
+  const b = (Object.prototype.toString.call(v) === "[object Archive]" ? N.archives().bytesOf(v) : undefined) ?? (v instanceof Blob ? v[stored]() : typeof v?.arrayBuffer === "function" ? new U8(await v.arrayBuffer()) : Array.isArray(v) ? join(v.map(partBytes)) : partBytes(v));
   if (typeof f === "number") { let at = 0; while (at < b.length) at += fs().writeSync(f, b, at); return b.length; }
   try { fs().writeFileSync(f, b, { mode: o?.mode }); } catch (e) { if (e.code !== "ENOENT" || o?.createPath === false) throw e; fs().mkdirSync(path.dirname(f), { recursive: true }); fs().writeFileSync(f, b, { mode: o?.mode }); }
   return b.length;
@@ -181,6 +181,7 @@ N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configura
 N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });
 N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurable: true });
+N.define(Bun, "Archive", { get: () => N.archives().Archive, enumerable: true, configurable: true });
 for (const k of ["CSRF", "FileSystemRouter"]) N.define(Bun, k, { get: () => N.more()[k], enumerable: true, configurable: true });
 N.define(Bun, "serve", { get: () => N.servePart().serve, enumerable: true, configurable: true });
 for (const k of ["listen", "connect"]) N.define(Bun, k, { get: () => N.socketPart()[k], enumerable: true, configurable: true });

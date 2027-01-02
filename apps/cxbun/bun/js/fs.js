@@ -121,7 +121,7 @@ const fs = {
   chmodSync(p, m) { p = str(p); ok(Y.chmod(p, mode(m, 0)), "chmod", p); }, lchownSync() {}, chownSync(p) { p = str(p); ok(Y.access(p, 0), "chown", p); }, fchmodSync() {}, fchownSync() {},
   truncateSync(p, n = 0) { if (typeof p === "number") return fs.ftruncateSync(p, n); p = str(p); const fd = ok(Y.open(p, RW, 0), "open", p); try { ok(Y.truncate(fd, n), "truncate", p); } finally { Y.close(fd); } },
   ftruncateSync(fd, n = 0) { ok(Y.truncate(fdOf(fd), n), "ftruncate"); }, fsyncSync(fd) { ok(Y.fsync(fdOf(fd)), "fsync"); }, fdatasyncSync(fd) { ok(Y.fsync(fdOf(fd)), "fdatasync"); },
-  utimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a), time(m)), "utime", p); }, lutimesSync(p, a, m) { fs.utimesSync(p, a, m); },
+  utimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a), time(m)), "utime", p); }, lutimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a), time(m), true), "lutime", p); },
   mkdtempSync(p, o) {
     p = str(p);
     const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";

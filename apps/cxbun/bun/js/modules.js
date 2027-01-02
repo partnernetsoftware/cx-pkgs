@@ -153,6 +153,8 @@ N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = 
 // the code of -e and -p names the modules without asking for them
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
 let more, jar, rare;
+let archives;
+N.archives = () => archives ??= N.load("archive")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
 N.cookies = () => jar ??= N.load("cookie")(N, G);
 N.extra = () => more ??= N.load("extra")(N, G);
