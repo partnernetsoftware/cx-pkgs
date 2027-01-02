@@ -472,6 +472,12 @@ const console = G.console = {
   clear() {},
   table(v, props) { if (props !== undefined && !Array.isArray(props)) throw new TypeError("The \"properties\" argument must be an instance of Array."); if (!arguments.length) return; if (v === null || typeof v !== "object" && typeof v !== "function") put(1, [v]); else N.write(1, N.tablePart().table(v, props)); },
 };
+for (const k of ["profile", "profileEnd", "timeStamp", "takeHeapSnapshot", "record", "recordEnd", "screenshot"]) console[k] = { [k]() {} }[k];
+console.write = (() => function (v) { let n = 0; for (const x of arguments.length ? arguments : [v]) { if (typeof x === "string") { n += Buffer.byteLength(x); N.write(1, x); continue; } if (x === null || typeof x !== "object" || N.bufInfo(x, 0) === undefined && N.viewInfo(x, 0) === undefined) throw new TypeError("write() expects a string, ArrayBufferView, or ArrayBuffer"); const b = N.bytesOf(x); n += b.length; N.builtin("fs").writeSync(1, b); } return n; })();
+for (const k of ["stdout", "stderr"]) { const at = v => N.define(console, "_" + k, { value: v, writable: true, enumerable: false, configurable: true }); N.define(console, "_" + k, { get() { const v = G.process[k]; at(v); return v; }, set: at, enumerable: false, configurable: true }); }
+N.define(console, "Console", { get() { const C = N.up("builtins/ConsoleObject").createConsoleConstructor(console); N.define(console, "Console", { value: C, writable: true, enumerable: true, configurable: true }); return C; }, set(v) { N.define(console, "Console", { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+N.define(console, Symbol.toStringTag, { value: "console", configurable: true });
+N.define(console, Symbol.asyncIterator, { value: { [Symbol.asyncIterator]() { return N.up("builtins/ConsoleObject").asyncIterator.call(console); } }[Symbol.asyncIterator], writable: true, configurable: true });
 let tables; N.tablePart = () => tables ??= N.load("table")(N, G);
 hide(G);
 const t0 = N.mono();
