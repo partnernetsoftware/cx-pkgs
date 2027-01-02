@@ -147,6 +147,7 @@ let formats, cron;
 N.define(Bun, "cron", { get: () => cron ??= N.load("cron")(N, G), enumerable: true, configurable: true });    // js/cron.js
 N.define(Bun, "udpSocket", { get: () => N.udpPart().udpSocket, enumerable: true, configurable: true });
 let small; for (const k of ["ArrayBufferSink", "mmap"]) N.define(Bun, k, { get: () => (small ??= N.load("small")(N, G))[k], enumerable: true, configurable: true });
+N.fmtPart = () => formats ??= N.load("format")(N, G);
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi", "sliceAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
 if (!Bun.dns) {
   const dns = { async lookup(h, o) { return N.socketPart().bunLookup(h, o); } };

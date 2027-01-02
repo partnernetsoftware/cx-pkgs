@@ -73,7 +73,7 @@ const runs = n => { const t = n.replace(/[. \/\\]+$/, ""), i = t.lastIndexOf("."
 const MAGIC = [["BM", "image/bmp"], ["\xff\xd8\xff", "image/jpeg"], ["II*\0", "image/tiff"], ["MM\0*", "image/tiff"], ["GIF89a", "image/gif"], ["\x89PNG\r\n\x1a\n", "image/png"]];
 const typeOver = (n, t, d) => {
   const e = essence(t), x = runs(n);
-  if (e === "" || e === "application/octet-stream") { const m = /[^\/]\.([^.\/]+)$/.exec(n), head = d.latin1Slice(0, 8); return (m && byExt(m[1])) ?? x ?? MAGIC.find(m => head.startsWith(m[0]))?.[1] ?? null; }
+  if (e === "" || e === "application/octet-stream") { const m = /[^\/]\.([^.\/]+)$/.exec(n), head = d.toString("latin1", 0, 8); return (m && byExt(m[1])) ?? x ?? MAGIC.find(m => head.startsWith(m[0]))?.[1] ?? null; }
   if (x === null) return null;
   const k = essence(x);
   if (k === "application/xml" && (e === "text/xml" || e === "image/svg+xml")) return null;
