@@ -17,7 +17,9 @@ const used = () => N.sys.heap(), three = n => ({ total: n, peak: n, current: n }
 const heapStats = () => {
   const [objectTypeCounts, objectCount] = counts(), n = used(), rss = process.memoryUsage().rss;
   objectTypeCounts.GlobalObject = 1;
-  return { objectTypeCounts, protectedObjectTypeCounts: { GlobalObject: 1 }, heapSize: n, heapCapacity: n, extraMemorySize: 0, objectCount, protectedObjectCount: 1, globalObjectCount: 1, protectedGlobalObjectCount: 1, mimalloc: { process: { rss_current: rss, rss_peak: rss }, allocated: three(n), committed: three(rss), heaps: three(1), threads: three(1) } };
+  const q = N.sqliteStats();
+  if (q[0]) objectTypeCounts.SQLDatabase = q[0];
+  return { objectTypeCounts, protectedObjectTypeCounts: { GlobalObject: 1 }, heapSize: n, heapCapacity: n, extraMemorySize: q[2], objectCount, protectedObjectCount: 1, globalObjectCount: 1, protectedGlobalObjectCount: 1, mimalloc: { process: { rss_current: rss, rss_peak: rss }, allocated: three(n), committed: three(rss), heaps: three(1), threads: three(1) } };
 };
 // the same counts as a snapshot: nodes without the edges between them
 const snapshot = type => {

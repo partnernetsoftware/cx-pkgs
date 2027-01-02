@@ -159,7 +159,11 @@ const run1 = async (f, ms, self) => {
   if (!f) return;
   let r;
   if (f.length > 0 && self !== "hookless") r = new Promise((ok, bad) => { const d = e => e ? bad(e) : ok(); const q = N.within(f, ms, d); if (q && typeof q.then === "function") q.then(undefined, bad); });
-  else r = N.within(f, ms);
+  else {
+    const t = N.mono();
+    r = N.within(f, ms);
+    if (ms > 0 && N.mono() - t > ms) { N.within(); throw new Failure("timed out after " + ms + "ms"); }
+  }
   if (r && typeof r.then === "function") { let t; try { await Promise.race([r, new Promise((_, bad) => { t = setTimeout(() => bad(new Failure("timed out after " + ms + "ms")), ms); })]); } finally { clearTimeout(t); N.within(); } }
   N.within();
 };

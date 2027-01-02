@@ -258,7 +258,38 @@ give(Set.prototype, {
   isDisjointFrom(o) { for (const x of this) if (o.has(x)) return false; return true; },
 });
 class WeakRef { #v; constructor(v) { this.#v = v; } deref() { return this.#v; } }
-class FinalizationRegistry { register() {} unregister() {} }
+const regs = new Set();
+class FinalizationRegistry {
+  #f; #l = new Set();
+  constructor(f) {
+    if (typeof f !== "function") throw new TE("First argument to FinalizationRegistry should be a function");
+    this.#f = f;
+    regs.add(N.sys.cell(this));
+  }
+  register(o, held, token) {
+    const held1 = v => v !== null && (typeof v === "object" || typeof v === "function" || typeof v === "symbol");
+    if (!held1(o)) throw new TE("register requires an object or a non-registered symbol as the target");
+    if (o === held) throw new TE("register expects the target object and the holdings parameter are not the same. Otherwise, the target can never be collected");
+    if (token !== undefined && !held1(token)) throw new TE("register requires an object or a non-registered symbol as the unregistration token");
+    if (typeof o !== "symbol") this.#l.add({ cell: N.sys.cell(o), held, token: token === undefined ? undefined : typeof token === "symbol" ? { token } : N.sys.cell(token) });
+  }
+  unregister(token) {
+    if (token === null || (typeof token !== "object" && typeof token !== "function" && typeof token !== "symbol")) throw new TE("unregister requires an object or a non-registered symbol as the unregistration token");
+    let r = false;
+    for (const e of this.#l) if (e.token && (e.token.token ?? N.sys.uncell(e.token)) === token) { this.#l.delete(e); r = true; }
+    return r;
+  }
+  static run() {    // one of the cells is empty
+    for (const c of [...regs]) {
+      const r = N.sys.uncell(c);
+      if (!r) { regs.delete(c); continue; }
+      for (const e of [...r.#l]) if (!N.sys.uncell(e.cell) && r.#l.delete(e)) try { const f = r.#f; f(e.held); } catch (x) { N.badLater(x); }
+    }
+  }
+}
+N.finalize = FinalizationRegistry.run;
+delete FinalizationRegistry.run;
+N.define(FinalizationRegistry.prototype, Symbol.toStringTag, { value: "FinalizationRegistry", configurable: true });
 N.define(WeakRef.prototype, Symbol.toStringTag, { value: "WeakRef", configurable: true });
 
 const Reflect = give({}, {
