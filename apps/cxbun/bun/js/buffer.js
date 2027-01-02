@@ -3,7 +3,9 @@ const O = Object, TE = TypeError, RE = RangeError, U8 = G.Uint8Array;
 const coded = N.coded;
 const show = v => N.received(v);
 const argType = (name, want, v) => coded(TE, "ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be " + want + ". Received " + show(v));
-const range = (name, want, v) => coded(RE, "ERR_OUT_OF_RANGE", "The value of \"" + name + "\" is out of range. It must be " + want + ". Received " + String(v));
+// Node puts _ between the thousands of a whole number beyond 32 bits
+const digits = v => { const s = String(v); if (typeof v === "bigint") return (v > 2n ** 32n || v < -(2n ** 32n) ? group(s) : s) + "n"; return Number.isInteger(v) && Math.abs(v) > 2 ** 32 ? group(s) : s; }, group = s => { let o = "", i = s.length; for (const from = s[0] === "-" ? 1 : 0; i >= from + 4; i -= 3) o = "_" + s.slice(i - 3, i) + o; return s.slice(0, i) + o; };
+const range = (name, want, v) => coded(RE, "ERR_OUT_OF_RANGE", "The value of \"" + name + "\" is out of range. It must be " + want + ". Received " + digits(v));
 const ENC = { utf8: 0, "utf-8": 0, utf16le: 1, "utf-16le": 1, ucs2: 1, "ucs-2": 1, latin1: 2, binary: 2, ascii: 3, hex: 4, base64: 5, base64url: 6 };
 const encId = e => e === undefined || e === null || e === "" ? 0 : ENC[String(e).toLowerCase()];
 const enc = e => { const k = encId(e); if (k === undefined) throw coded(TE, "ERR_UNKNOWN_ENCODING", "Unknown encoding: " + e); return k; };
