@@ -2,9 +2,9 @@
 // after Bun's src/runtime/shell (interpreter.rs, states/*.rs, builtin/*.rs) and src/js/builtins/shell.ts.
 // A command that is not built in is another process: its pipes to its neighbours are pipes of the system, and what the
 // script answers with is read from a pipe while the loop turns.
-const Y = N.sys, native = N.bun, TE = TypeError, fs = N.builtin("fs"), path = N.builtin("path"), { Buffer } = N.builtin("buffer");
+const Y = N.sys, X = N.net, native = N.bun, TE = TypeError, fs = N.builtin("fs"), path = N.builtin("path"), { Buffer } = N.builtin("buffer");
 const win = process.platform === "win32", Blob0 = G.Blob;
-const EAGAIN = Math.abs(Y.errno("EAGAIN")), EPIPE = Math.abs(Y.errno("EPIPE")), ENOSPC = Math.abs(Y.errno("ENOSPC"));
+const EAGAIN = Math.abs(Y.errno("EAGAIN")), EPIPE = Math.abs(Y.errno("EPIPE")), EIO = Math.abs(Y.errno("EIO")), ECONNRESET = Math.abs(Y.errno("ECONNRESET")), ENOSPC = Math.abs(Y.errno("ENOSPC"));
 // what the tools of the system say of an error, as Bun's coreutils_error_map has it
 const WORDS = { ENOENT: "No such file or directory", EACCES: "Permission denied", EISDIR: "Is a directory", ENOTDIR: "Not a directory", EEXIST: "File exists", ENOTEMPTY: "Directory not empty", EPERM: "Operation not permitted", EINVAL: "Invalid argument", ENAMETOOLONG: "File name too long", EBUSY: "Device or resource busy", EXDEV: "Invalid cross-device link", ELOOP: "Too many levels of symbolic links", EMFILE: "Too many open files", ENFILE: "Too many open files in system", ENOSPC: "No space left on device", EROFS: "Read-only file system", EPIPE: "Broken pipe", EBADF: "Bad file descriptor", EIO: "Input/output error", ETXTBSY: "Text file busy", EFBIG: "File too large", EMLINK: "Too many links", ENXIO: "No such device or address", ENODEV: "No such device", EAGAIN: "Resource temporarily unavailable", ENOMEM: "Cannot allocate memory", EFAULT: "Bad address", EINTR: "Interrupted system call", E2BIG: "Argument list too long", ENOEXEC: "Exec format error", ECHILD: "No child processes", ESPIPE: "Illegal seek", EDQUOT: "Disk quota exceeded", ENOTSUP: "Operation not supported", EOPNOTSUPP: "Operation not supported", ENOSYS: "Function not implemented", EOVERFLOW: "Value too large for defined data type", ERANGE: "Numerical result out of range", EDOM: "Numerical argument out of domain", ESRCH: "No such process" };
 const words = e => WORDS[e?.code] ?? (e?.code !== undefined ? "unknown error " + (e.errno ?? e.code) : String(e?.message ?? e));
@@ -122,10 +122,10 @@ function build(raw, args) {
 function parseText(src, strs, objs) {
   const r = native.shell(src, strs, objs.length, 0);
   if (r[0]) throw new Error(r[1]);
-  return new Parsed(JSON.parse(r[1]), objs);
+  return new Parsed(JSON.parse(r[1]), objs, r[2]);
 }
 class Parsed {
-  constructor(ast, objs) { this.ast = ast; this.objs = objs; this.cwd = undefined; this.env = undefined; this.quiet = false; }
+  constructor(ast, objs, big) { this.big = new Map; for (let i = 0; i < big.length; i += 2) this.big.set(big[i], big[i + 1]); this.ast = ast; this.objs = objs; this.cwd = undefined; this.env = undefined; this.quiet = false; }
   setCwd(c) { c = `${c}`; if (c.includes("\0")) throw nulError("cwd", c); this.cwd = c; }
   setQuiet(q) { this.quiet = !!q; }
   setEnv(e) {
@@ -182,7 +182,7 @@ function expandWith(it, env, word, assign, subs) {
   const mark = t => { for (let i = 0; i < t.length; i++) meta.add(cur.length + i); cur += t; };
   for (let i = lead ? 1 : 0; i < atoms.length; i++) {
     const a = atoms[i];
-    if (a.Text !== undefined) cur += a.Text;
+    if (a.Text !== undefined) cur += typeof a.Text === "number" ? it.big.get(a.Text) : a.Text;
     else if (a.Var !== undefined) cur += env.get(a.Var) ?? "";
     else if (a.VarArgv !== undefined) cur += argvN(it, a.VarArgv);
     else if (a.quoted_empty) qe = true;
@@ -313,7 +313,7 @@ async function pipeline(it, env, n, io) {
 
 // ---- one command
 const isExport = w => w.simple?.Text === "export";
-const isAssignWord = w => { const f = w.simple ?? w.compound.atoms[0]; return f?.Text !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(f.Text); };
+const isAssignWord = (it, w) => { const f = w.simple ?? w.compound.atoms[0]; return f?.Text !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(typeof f.Text === "number" ? it.big.get(f.Text) : f.Text); };
 const failing = async (io, s) => { await put(io.err, s); return 1; };
 async function cmd(it, env, n, io) {
   env.local.clear();
@@ -328,7 +328,7 @@ async function cmd(it, env, n, io) {
   }
   const args = [], all = n.name_and_args;
   for (let i = 0; i < all.length; i++) {
-    let x = expand(it, env, all[i], i > 0 && isExport(all[0]) && isAssignWord(all[i]));
+    let x = expand(it, env, all[i], i > 0 && isExport(all[0]) && isAssignWord(it, all[i]));
     if (x instanceof Promise) x = await x;
     if (x.fail) return 1;
     if (x.err) return failing(io, x.err + "\n");
@@ -400,16 +400,32 @@ function begin(argv, env, cwd, io, ended) {
   return p.pid;
 }
 const wire = s => s instanceof FdOut && !s.cap ? s.fd : s instanceof Discard ? NONE : undefined;
-const gulp = new Uint8Array(65536);
-// what a command writes into a pipe goes to the sink as it comes; done() at the end
+// what a command writes into a pipe goes to the sink as it comes; done(errno or 0) at the end
 const drain = (fd, sink, done) => {
-  let open = true;
-  N.watch({ ref: true, fds: () => open ? [fd] : [], check: () => !open, over: () => !open, ready() {
-    const n = Y.read(fd, gulp, 0, gulp.length, -1);
-    if (n === -EAGAIN) return;
-    if (n > 0) sink.push(Buffer.from(gulp.subarray(0, n))); else { open = false; shut(fd); done(-n); }
-  } });
+  Y.nonblock(fd, 1);
+  const id = X.open(fd);
+  N.held.n++;
+  N.conn.set(id, (k, n, b) => {
+    if (n > 0) { sink.push(b); X.read(id); return; }
+    N.conn.delete(id); X.close(id, 0); N.held.n--;
+    done(n === -EIO || n === -ECONNRESET ? 0 : -n);
+  });
+  X.read(id);
 };
+// the other way: write(bytes) answers when they are gone, true as long as somebody may read more
+class Feed {
+  constructor(fd) { Y.nonblock(fd, 1); this.id = X.open(fd); N.conn.set(this.id, (k, n) => this.said(n >= 0)); }
+  said(ok) { const w = this.wait; this.wait = undefined; if (!ok) this.close(); if (w) { N.held.n--; w(ok); } }
+  write(b) {
+    if (!this.id) return false;
+    const k = b.length ? X.send(this.id, b, 0, b.length) : 0;
+    if (k < 0) { this.close(); return false; }
+    if (k === b.length) return true;
+    X.queue(this.id, b, k, b.length - k); N.held.n++;
+    return new Promise(ok => { this.wait = ok; });
+  }
+  close() { if (this.id) { N.conn.delete(this.id); X.close(this.id, 0); this.id = 0; if (this.wait) this.said(false); } }
+}
 async function spawn(it, env, argv, cin, out, err, started) {
   const e = {}, its = [], ours = [];
   for (const [k, v] of env.exp) if (!env.local.has(k)) e[k] = v;
@@ -422,8 +438,8 @@ async function spawn(it, env, argv, cin, out, err, started) {
     if (o === undefined) { const p = pair(); o = p[1]; reads.push([p[0], out]); if (err === out) r = o; }
     if (r === undefined) { const p = pair(); r = p[1]; reads.push([p[0], err]); }
   } catch (x) { its.forEach(shut); ours.forEach(shut); return failing({ err }, "bun: " + words(x) + "\n"); }
-  let code = 0, bad = 0, gone = false, pid, one;    // bad: what the system said when the output could not be read, which is then the exit code
-  const ended = c => { code = c; gone = true; alive--; it.live.delete(pid); one(); };
+  let code = 0, bad = 0, gone = false, pid, one, feeder;    // bad: what the system said when the output could not be read, which is then the exit code
+  const ended = c => { code = c; gone = true; feeder?.close(); alive--; it.live.delete(pid); one(); };
   for (;;) {
     try { pid = begin(argv, e, env.cwd, [i, o, r], ended); break; } catch (x) {
       // the engine's table of children is full: ours end, and then there is room
@@ -439,13 +455,12 @@ async function spawn(it, env, argv, cin, out, err, started) {
   alive++;
   if (into >= 0) (async () => {
     // what it reads is written as the pipe has room; a body that fails is the failure of the script
-    Y.nonblock(into, 1);
-    const give = async b => { let at = 0; while (at < b.length && !it.failed && !gone) { const k = Y.write(into, b, at, Math.min(b.length - at, 65536), -1); if (k === -EAGAIN) { await pause(1); continue; } if (k < 0) return false; at += k; } return !it.failed && !gone; };
+    const f = feeder = new Feed(into), give = async b => !it.failed && !gone && await f.write(b) && !it.failed && !gone;
     try {
       if (feed) await give(feed);
       else for (;;) { const x = await cin.rd.read(); if (x.done || !await give(typeof x.value === "string" ? enc(x.value) : N.bytesOf(x.value))) break; }
     } catch (e) { it.fail(e); }
-    shut(into);
+    f.close();
     cin.stop?.();
   })();
   await new Promise(ok => {
@@ -884,9 +899,11 @@ builtins.cp = (c, a) => {
 const f32 = x => { if (Number.isInteger(x) && Math.abs(x) < 1e16) return String(x); for (let p = 1; p < 10; p++) { const s = x.toPrecision(p); if (Math.fround(Number(s)) === x) return String(Number(s)); } return String(x); };
 
 // ---- a script from start to end
+// one buffer with memory of its own
+const all = l => l.length === 1 && l[0].length === l[0].buffer.byteLength ? l[0] : Buffer.concat(l);
 function start(parsed, resolve, reject, argv) {
   const root = new Env();
-  const it = { failed: false, live: new Set(), stops: new Set(), objs: parsed.objs, argv, io: null, fail(e) { if (it.failed) return; it.failed = true; for (const pid of it.live) Y.kill(pid, 9); for (const f of it.stops) f(); reject(e); } };
+  const it = { failed: false, live: new Set(), stops: new Set(), objs: parsed.objs, big: parsed.big, argv, io: null, fail(e) { if (it.failed) return; it.failed = true; for (const pid of it.live) Y.kill(pid, 9); for (const f of it.stops) f(); reject(e); } };
   if (parsed.env) root.exp = new Map(parsed.env); else for (const k of Object.keys(process.env)) root.exp.set(k, String(process.env[k]));
   root.cwd = root.prev = process.cwd();
   if (parsed.cwd !== undefined) root.chdir(parsed.cwd, true);
@@ -904,7 +921,7 @@ function start(parsed, resolve, reject, argv) {
     if (isBytes(v)) (it.snap ??= new Map()).set(r.idx, N.bytesOf(v).slice());
   }
   it.io = { in: null, out: parsed.quiet ? new Mem(root.out) : new FdOut(1, root.out, false, it), err: parsed.quiet ? new Mem(root.err) : new FdOut(2, root.err, false, it) };
-  script(it, root, parsed.ast, it.io).then(code => { if (!it.failed) resolve(code, Buffer.concat(root.out), Buffer.concat(root.err)); }, e => it.fail(e));
+  script(it, root, parsed.ast, it.io).then(code => { if (!it.failed) resolve(code, all(root.out), all(root.err)); }, e => it.fail(e));
 }
 
 // ---- what a program sees: Bun's src/js/builtins/shell.ts
