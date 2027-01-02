@@ -146,6 +146,7 @@ class Response {
     r.headers.set("Location", u);
     return r;
   }
+  static { N.located = (r, url) => { r.#i.url = url; return r; }; }
   static error() { const r = new Response(null); r.#i.status = 0; r.#i.type = "error"; return r; }
   static [N.remade = Symbol()](b, i, extra) { const r = new Response(null, i); r[S] = b; O.assign(r.#i, extra); return r; }
   get status() { return this.#i.status; } get ok() { return this.#i.status >= 200 && this.#i.status < 300; } get statusText() { return this.#i.statusText; } get type() { return this.#i.type; } get url() { return this.#i.url; } get redirected() { return this.#i.redirected; } get headers() { return this.#h; }
@@ -162,8 +163,8 @@ class Request {
     o ??= {};
     let url = from ? from.url : String(u);
     if (!from) { if (url === "") throw new TE("Failed to construct 'Request': url is required."); try { url = new URL(url).href; } catch { throw N.coded(TE, "ERR_INVALID_URL", "Failed to construct 'Request': Invalid URL \"" + url + "\""); } }
-    const m = o.method === U ? from ? from.method : "GET" : String(o.method).toUpperCase();
-    this.#i = { url, method: METHODS.has(m) ? m : "GET", cache: o.cache ?? from?.cache ?? "default", mode: o.mode ?? from?.mode ?? "cors", credentials: o.credentials ?? from?.credentials ?? "include", redirect: o.redirect ?? from?.redirect ?? "follow" };
+    const m = o.method === U ? from ? from.method : "GET" : ((m, k) => METHODS.has(k = m.toUpperCase()) ? k : /^[!#$%&'*+.^_`|~\w-]+$/.test(m) ? m : "GET")(String(o.method));
+    this.#i = { url, method: m, cache: o.cache ?? from?.cache ?? "default", mode: o.mode ?? from?.mode ?? "cors", credentials: o.credentials ?? from?.credentials ?? "include", redirect: o.redirect ?? from?.redirect ?? "follow" };
     this.#h = new Headers(o.headers ?? from?.headers ?? U);
     const x = o.body !== U && o.body !== null ? body(o.body) : from ? copy(from[S]) : { b: null };
     N.define(this, S, { value: x, enumerable: false, writable: true });
