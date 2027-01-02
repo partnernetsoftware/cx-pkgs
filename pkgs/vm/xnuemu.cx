@@ -42,6 +42,29 @@ static int g_ring_on;                       /* XNU_A64RING: keep the last PCs fo
 static unsigned long g_ring[256];
 static unsigned int g_ring_i;
 
+/* One CPU executes guest instructions at a time. The interpreter implements
+   atomic read/modify/write in multiple host operations. Blocking host calls
+   and instruction budget boundaries let other guest threads run. */
+static int g_cpu_lock;
+static unsigned long g_last_cpu;
+
+static void xe_lock(a6_cpu *c) {
+    while (!__sync_bool_compare_and_swap(&g_cpu_lock, 0, 1))
+        XE(24, 0, 0, 0, 0, 0);   /* sched_yield */
+    if (g_last_cpu != (unsigned long)c) c->excl_addr = 0;
+    g_last_cpu = (unsigned long)c;
+}
+
+static void xe_unlock(void) {
+    __sync_lock_release(&g_cpu_lock);
+}
+
+struct xe_worker {
+    a6_cpu cpu;
+    long uc[128];
+    int returned;
+};
+
 static long xe_len(const char *s) { long n = 0; while (s[n]) n++; return n; }
 static void xe_say(const char *s) { XE(1, 2, s, xe_len(s), 0, 0); }
 static void xe_hex(unsigned long v) {
@@ -59,17 +82,17 @@ static uint64_t xe_clock(void *ud) {
 }
 
 /* the program faulted: report and die by the signal Darwin would send */
-static void xe_fatal(int lsig, const char *what) {
+static void xe_fatal(a6_cpu *c, int lsig, const char *what) {
     xe_say("cx-darwin: arm64 program stopped: ");
     xe_say(what);
     xe_say(" at pc ");
-    xe_hex(g_cpu.sr[A6_SR_ELR]);
+    xe_hex(c->sr[A6_SR_ELR]);
     xe_say(", esr ");
-    xe_hex(g_cpu.sr[A6_SR_ESR]);
+    xe_hex(c->sr[A6_SR_ESR]);
     xe_say("\n");
-    if (g_ring_on) {
+    if (g_ring_on && c == &g_cpu) {
         for (unsigned int i = 0; i < 256; i++) { xe_hex(g_ring[(g_ring_i + i) & 255]); xe_say(i % 8 == 7 ? "\n" : " "); }
-        for (int i = 0; i < 31; i++) { xe_say("x"); xe_hex((unsigned long)i); xe_say("="); xe_hex(g_cpu.x[i]); xe_say(i % 4 == 3 ? "\n" : " "); }
+        for (int i = 0; i < 31; i++) { xe_say("x"); xe_hex((unsigned long)i); xe_say("="); xe_hex(c->x[i]); xe_say(i % 4 == 3 ? "\n" : " "); }
         xe_say("\n");
     }
     struct { unsigned long h, fl, r, m; } dfl;
@@ -135,52 +158,99 @@ static void xe_deliver(int ds, unsigned long *h, long saved_mask) {
 
 /* HVC #0 from the vector page (a trapped svc or other exception) or from an import stub */
 static int xe_call(void *ud, int smc, uint64_t *x) {
-    (void)ud; (void)smc;
-    unsigned long pc = g_cpu.pc, vec = (unsigned long)g_vec;
+    (void)smc;
+    struct xe_worker *worker = (struct xe_worker *)ud;
+    a6_cpu *c = worker ? &worker->cpu : &g_cpu;
+    long *uc = worker ? worker->uc : g_uc;
+    unsigned long pc = c->pc, vec = (unsigned long)g_vec;
     if (pc == vec + 0x200) {
-        unsigned int ec = (unsigned int)(g_cpu.sr[A6_SR_ESR] >> 26) & 0x3f;
+        unsigned int ec = (unsigned int)(c->sr[A6_SR_ESR] >> 26) & 0x3f;
         if (ec != A6_EC_SVC) {
-            if (ec == A6_EC_BRK) xe_fatal(5, "brk");
-            if (ec == A6_EC_UNKNOWN) xe_fatal(4, "undefined instruction");
-            if (ec == A6_EC_PC_ALIGN || ec == A6_EC_SP_ALIGN) xe_fatal(10, "alignment fault");
-            xe_fatal(11, "exception");
+            if (ec == A6_EC_BRK) xe_fatal(c, 5, "brk");
+            if (ec == A6_EC_UNKNOWN) xe_fatal(c, 4, "undefined instruction");
+            if (ec == A6_EC_PC_ALIGN || ec == A6_EC_SP_ALIGN) xe_fatal(c, 10, "alignment fault");
+            xe_fatal(c, 11, "exception");
         }
         long nr = (long)x[16];
         if (nr == 184) {
+            if (worker) xe_fatal(c, 4, "worker sigreturn");
             xe_sigreturn(x[0]);
             /* the restored mask can unblock a signal raised inside the handler */
-            if (xn_emu_signal_pending()) { g_sig_check = 1; g_cpu.stop = 1; }
+            if (!worker && xn_emu_signal_pending()) { g_sig_check = 1; c->stop = 1; }
             return 0;
         }
         long x1 = 0;
-        long r = xn_emu_syscall(nr, (long *)x, &x1, g_uc);
-        if (g_bt) a6_tlb_flush(&g_cpu);   /* the host may have rewritten code pages (read, mmap): the translator compares them again */
-        if (xn_emu_signal_pending()) { g_sig_check = 1; g_cpu.stop = 1; }
+        c->excl_addr = 0;
+        xe_unlock();
+        long r = xn_emu_syscall(nr, (long *)x, &x1, uc);
+        xe_lock(c);
+        if (!worker && g_bt) a6_tlb_flush(c);   /* the host may have rewritten code pages (read, mmap): the translator compares them again */
+        if (!worker && xn_emu_signal_pending()) { g_sig_check = 1; c->stop = 1; }
         if (r < 0 && r > -4096) {
             x[0] = (uint64_t)xn_errno_l2d(-r);
-            g_cpu.sr[A6_SR_SPSR] |= A6_C;
+            c->sr[A6_SR_SPSR] |= A6_C;
         } else {
             x[0] = (uint64_t)r;
             x[1] = (uint64_t)x1;
-            g_cpu.sr[A6_SR_SPSR] &= ~(uint64_t)A6_C;
+            c->sr[A6_SR_SPSR] &= ~(uint64_t)A6_C;
         }
         return 0;
     }
-    if (pc == vec + 0x404 && g_ring_on) { xe_say("cx-darwin: instructions "); xe_hex((unsigned long)g_cpu.icount); xe_say("\n"); }
+    if (pc == vec + 0x404 && worker) {
+        worker->returned = 1;
+        return 1;
+    }
+    if (pc == vec + 0x404 && g_ring_on) { xe_say("cx-darwin: instructions "); xe_hex((unsigned long)c->icount); xe_say("\n"); }
     if (pc == vec + 0x404) XE(231, (long)(int)x[0], 0, 0, 0, 0);   /* main returned: exit */
     if (pc - g_stubs < xn_emu_stub_size() && (pc - g_stubs) % 16 == 4) {
         long k = (long)((pc - g_stubs) / 16);
-        x[0] = (uint64_t)xn_emu_import(k, (long *)x, (const long *)g_cpu.sp[1]);
-        if (xn_emu_signal_pending()) { g_sig_check = 1; g_cpu.stop = 1; }
+        c->excl_addr = 0;
+        xe_unlock();
+        x[0] = (uint64_t)xn_emu_import(k, (long *)x, (const long *)c->sp[1]);
+        xe_lock(c);
+        if (!worker && xn_emu_signal_pending()) { g_sig_check = 1; c->stop = 1; }
         return 0;
     }
-    xe_fatal(4, "hvc");
+    xe_fatal(c, 4, "hvc");
     return 1;
+}
+
+static int xe_cpu_init(a6_cpu *c, unsigned long pc, unsigned long sp) {
+    memset(c, 0, sizeof *c);            /* a6_init leaves callback and diagnostic fields to the caller */
+    a6_init(c);
+    if (a6_ram_add(c, 0, (unsigned char *)0, 1UL << 47, 0) < 0) return -12;
+    c->sr[A6_SR_VBAR] = (unsigned long)g_vec;
+    c->sr[A6_SR_SCTLR] |= 1UL << 23;   /* SPAN */
+    c->sr[A6_SR_CPACR] = 3UL << 20;    /* FP/SIMD */
+    c->call = xe_call;
+    c->clock = xe_clock;
+    c->daif = 0;
+    c->x[30] = (unsigned long)g_vec + 0x400;
+    c->sp[1] = sp;
+    c->pc = pc;
+    return 0;
+}
+
+static void *xe_thread(unsigned long pc, unsigned long sp, void *arg) {
+    struct xe_worker worker;
+    a6_cpu *c = &worker.cpu;
+    if (xe_cpu_init(c, pc, sp) < 0) xe_fatal(c, 4, "worker CPU initialization");
+    c->ud = &worker;
+    c->x[0] = (unsigned long)arg;
+    for (int i = 0; i < 128; i++) worker.uc[i] = 0;
+    worker.returned = 0;
+    while (!worker.returned) {
+        xe_lock(c);
+        int r = a6_run(c, 20000);
+        xe_unlock();
+        if (r == A6_RUN_STOP && !worker.returned)
+            xe_fatal(c, 4, c->why[0] ? c->why : "worker CPU stop");
+    }
+    return (void *)c->x[0];
 }
 
 static int xe_start(unsigned long pc, unsigned long sp, long argc, char **argv, char **envp, char **apple) {
     a6_cpu *c = &g_cpu;
-    a6_init(c);
 #if defined(_WIN32)
     return -38;
 #else
@@ -193,18 +263,9 @@ static int xe_start(unsigned long pc, unsigned long sp, long argc, char **argv, 
     g_vec[0x400 / 4] = 0xd503201fu;                                /* nop */
     g_vec[0x404 / 4] = 0xd4000002u;
     g_stubs = xn_emu_stub_page();
-    /* one RAM window over the whole user address space, host = guest address */
-    if (a6_ram_add(c, 0, (unsigned char *)0, 1UL << 47, 0) < 0) return -12;
-    c->sr[A6_SR_VBAR] = (unsigned long)g_vec;
-    c->sr[A6_SR_SCTLR] |= 1UL << 23;                               /* SPAN: no PAN on exceptions */
-    c->sr[A6_SR_CPACR] = 3UL << 20;                                /* FP/SIMD on */
-    c->call = xe_call;
-    c->clock = xe_clock;
-    c->daif = 0;
+    int init = xe_cpu_init(c, pc, sp);
+    if (init < 0) return init;
     c->x[0] = (uint64_t)argc; c->x[1] = (uint64_t)argv; c->x[2] = (uint64_t)envp; c->x[3] = (uint64_t)apple;
-    c->x[30] = (unsigned long)g_vec + 0x400;
-    c->sp[1] = sp;
-    c->pc = pc;
     for (int i = 0; envp && envp[i]; i++) {
         const char *e = envp[i];
         if (e[0] == 'X' && e[1] == 'N' && e[2] == 'U' && e[3] == '_' && e[4] == 'A' && e[5] == '6' && e[6] == '4') g_ring_on = e[7] == 'S' ? 2 : 1;
@@ -215,9 +276,10 @@ static int xe_start(unsigned long pc, unsigned long sp, long argc, char **argv, 
         if (!e && g_ring_on != 1) g_bt = a6b_attach(c);   /* XNU_NOBT=1: the interpreter only (not XNU_A64..., that is the debug ring) */
     }
     for (;;) {
+        xe_lock(c);
         if (g_ring_on) g_ring[g_ring_i++ & 255] = c->pc;
         int r = g_bt ? a6b_run(g_bt, 20000) : a6_run(c, g_ring_on == 1 ? 1 : 20000);
-        if (r == A6_RUN_STOP && !g_sig_check) xe_fatal(4, c->why[0] ? c->why : "cpu stop");
+        if (r == A6_RUN_STOP && !g_sig_check) xe_fatal(c, 4, c->why[0] ? c->why : "cpu stop");
         /* a signal caught during a system call is delivered right after it returns: finish
            the ERET in the vector page first */
         if (c->pc - (unsigned long)g_vec < 4096 && g_sig_check) { g_sig_check = 0; r = a6_run(c, 1); }
@@ -228,16 +290,19 @@ static int xe_start(unsigned long pc, unsigned long sp, long argc, char **argv, 
             int ds = xn_emu_next_signal(g_uc, h, &saved_mask);
             if (ds) xe_deliver(ds, h, saved_mask);
         }
+        xe_unlock();
     }
     return 0;
 }
 
 static void xe_icache(const void *start, unsigned long len) {
+    xe_lock(&g_cpu);
     if (g_bt) a6b_invalidate(g_bt, start, len);
     g_cpu.fetch_pcb = A6_NOFETCH;
+    xe_unlock();
 }
 
 int xne_install(void) {
-    xn_set_emu(xe_start, xe_icache);
+    xn_set_emu(xe_start, xe_icache, xe_thread);
     return 0;
 }
