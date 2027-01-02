@@ -18,7 +18,7 @@ const clip = (v, n) => v < 0 ? Math.max(0, n + v) : Math.min(v, n);
 
 give(Error, { isError: v => v !== null && typeof v === "object" && N.cls(v) === 3 });
 give(O, {
-  fromEntries(it) { const o = {}; for (const e of it) { const k = e[0]; N.define(o, k, { value: e[1], writable: true, enumerable: true, configurable: true }); } return o; },
+  fromEntries(it) { const o = {}; for (const e of it) { if (e === null || typeof e !== "object" && typeof e !== "function") throw new TypeError("Object.fromEntries requires the first iterable parameter yields objects"); const k = e[0]; N.define(o, k, { value: e[1], writable: true, enumerable: true, configurable: true }); } return o; },
   getOwnPropertyDescriptors(o) { const r = {}; for (const k of N.ownKeys(O(o))) r[k] = O.getOwnPropertyDescriptor(o, k); return r; },
   groupBy(it, f) { const r = O.create(null); let i = 0; for (const x of it) { const k = f(x, i++); (r[k] ??= []).push(x); } return r; },
 });
