@@ -465,6 +465,8 @@ const console = G.console = {
   count(l = "default") { const n = (counts.get(l) ?? 0) + 1; counts.set(l, n); put(1, [l + ": " + n]); }, countReset(l = "default") { counts.delete(l); },
   time(l = "default") { times.set(l, N.mono()); }, timeEnd(l = "default") { if (times.has(l)) { put(1, ["[" + (N.mono() - times.get(l)).toFixed(2) + "ms] " + l]); times.delete(l); } }, timeLog(l = "default", ...a) { put(1, ["[" + (N.mono() - times.get(l)).toFixed(2) + "ms] " + l, ...a]); },
   clear() {},
+  table(v, props) { if (props !== undefined && !Array.isArray(props)) throw new TypeError("The \"properties\" argument must be an instance of Array."); if (!arguments.length) return; if (v === null || typeof v !== "object" && typeof v !== "function") put(1, [v]); else N.write(1, N.tablePart().table(v, props)); },
 };
+let tables; N.tablePart = () => tables ??= N.load("table")(N, G);
 hide(G);
 const t0 = N.mono();

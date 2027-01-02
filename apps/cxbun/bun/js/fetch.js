@@ -84,14 +84,14 @@ const body = (v, how) => {
   if (v === U || v === null) return { b: null };
   if (typeof v === "string") return { b: B.from(v), type: TEXT, text: true };
   if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { throw N.coded(TE, v.locked ? "ERR_STREAM_LOCKED" : "ERR_BODY_ALREADY_USED", v.locked ? "ReadableStream is locked" : "Body already used"); } return { s: v }; }
-  if (v instanceof Blob) return { blob: v, type: WITH.includes(v.type) ? v.type + ";charset=utf-8" : v.type || U };
+  if (v instanceof Blob) return { blob: v, type: WITH.includes(v.type) ? v.type + ";charset=utf-8" : v.type || U, kind: v.where_ ? U : v.type || U };
   if (v instanceof FormData) { const [b, type] = encodeParts(v); return { b, type, form: true }; }
   if (v instanceof URLSearchParams) return { b: B.from(String(v)), type: "application/x-www-form-urlencoded;charset=UTF-8", form: true };
   if (v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v)) { const b = N.bytesOf(v), c = new Uint8Array(b.length); c.set(b); return { b: c }; }
   if (v instanceof Response || v instanceof Request) return body(v.body);
   if (typeof v === "function" && v.constructor?.name === "AsyncGeneratorFunction") v = v();
-  if (typeof v?.[Symbol.asyncIterator] === "function") { const it = v[Symbol.asyncIterator](); return { s: new ReadableStream({ async pull(c) { const r = await it.next(); if (r.done) c.close(); else c.enqueue(typeof r.value === "string" ? B.from(r.value) : r.value); }, cancel(w) { return it.return?.(w); } }) }; }
-  return { b: B.from(String(v)), type: TEXT };
+  if (typeof v?.[Symbol.asyncIterator] === "function") { const it = v[Symbol.asyncIterator](); return { s: new ReadableStream({ async pull(c) { const r = await it.next(); if (r.done) c.close(); else c.enqueue(typeof r.value === "string" ? B.from(r.value) : r.value); }, cancel() { return it.return?.(); } }) }; }
+  return { b: B.from(`${v}`), type: TEXT };
 };
 const used = () => { return N.coded(TE, "ERR_BODY_ALREADY_USED", "Body already used"); };
 const isUsed = x => x.used || !!x.s && !x.from?.idle && N.streamState(x.s).dist;
@@ -103,16 +103,16 @@ const json = b => { const s = str(b); if (s === "") throw new SyntaxError("Unexp
 const mine = (o, n) => { const x = o?.[S]; if (!x) { throw N.coded(TE, "ERR_INVALID_THIS", "Expected this to be instanceof " + n); } return x; };
 const mixin = C => {
   const P = {
-    get body() { const x = mine(this, C.name); if (x.b === null) return null; if (x.lazy && !x.used) { x.s = x.lazy.stream(); x.lazy = U; } if (!x.s && x.blob?.where_ && !x.used) { x.s = x.blob.stream(); x.b = x.blob = U; } if (!x.s) { const d = bytes(x), was = x.used; x.s = new ReadableStream({ type: "bytes", pull(c) { if (d.length) c.enqueue(own(d)); c.close(); c.byobRequest?.respond(0); } }); x.b = x.blob = U; if (was) { const g = x.s.getReader(); g.cancel(); g.releaseLock(); } } return x.s; },
+    get body() { const x = mine(this, C.name); if (x.b === null) return null; if (x.lazy && !x.used) { x.s = x.lazy.stream(); x.lazy = U; } if (!x.s && x.blob?.where_ && !x.used) { x.s = x.blob.stream(); x.b = x.blob = U; } if (!x.s) { const d = bytes(x), was = x.used; x.s = new ReadableStream({ type: "bytes", pull(c) { if (d.length) c.enqueue(own(d)); c.close(); c.byobRequest?.respond(0); } }); x.b = x.blob = U; if (was) x.s.getReader().cancel(); } return x.s; },
     get bodyUsed() { return isUsed(mine(this, C.name)); },
     textStream() { const b = mine(this, C.name); if (isUsed(b) || b.s?.locked) throw used(); return (this.body ?? new ReadableStream({ start(c) { c.close(); } })).pipeThrough(new TextDecoderStream()); },
     async text() { return str(await read(mine(this, C.name))); }, async json() { return json(await read(mine(this, C.name))); }, async arrayBuffer() { return own(await read(mine(this, C.name))).buffer; }, async bytes() { return own(await read(mine(this, C.name))); },
-    async blob() { const x = mine(this, C.name), type = this.headers.get("content-type") ?? x.type ?? ""; return new Blob([await read(x)], { type }); },
+    async blob() { const x = mine(this, C.name), h = this.headers.get("content-type"), type = h !== null && h !== x.type ? WITH.includes(h) ? h + ";charset=utf-8" : h : x.kind ?? x.type ?? (x.b === null ? "" : TEXT), r = new Blob([await read(x)]); r.type = type; return r; },
     async formData() { const x = mine(this, C.name), t = this.headers.get("content-type") ?? ""; if (/^application\/x-www-form-urlencoded/i.test(t)) return decodeUrl(str(await read(x))); const b = /^multipart\/form-data\s*;.*?boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(t); if (!b) throw wrong(); const d = await read(x); return decodeParts(B.from(d.buffer, d.byteOffset, d.length), b[1] ?? b[2]); },
   };
   for (const k of O.keys(P)) { const d = O.getOwnPropertyDescriptor(P, k), f = d.value; if (f) d.value = { [k]() { mine(this, C.name); return f.call(this); } }[k]; N.define(C.prototype, k, { ...d, enumerable: true }); }
 };
-const copy = x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; } if (x.s) { const [a, b] = x.s.tee(); x.s = a; return { ...x, s: b }; } return { ...x }; };
+const copy = x => { if (isUsed(x) || x.s?.locked) throw N.coded(TE, "ERR_BODY_ALREADY_USED", "Body is disturbed or locked"); if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; } if (x.s) { const [a, b] = x.s.tee(); x.s = a; return { ...x, s: b }; } return { ...x }; };
 const size = x => x.b ? x.b.length : x.blob ? x.blob.size : x.from && !x.from.err && !x.used ? x.from.expected ?? 0 : 0;
 const WITH = ["text/plain", "text/html", "text/css", "text/javascript", "application/json"];
 const sized = x => x.blob?.where_ && typeof x.blob.where_() === "string" && !N.builtin("fs").existsSync(x.blob.where_()) ? "" : " (" + N.human(size(x)) + ")";

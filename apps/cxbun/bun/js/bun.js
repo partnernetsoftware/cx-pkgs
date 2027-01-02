@@ -123,8 +123,19 @@ const spawn = (a, o) => {
   return p;
 };
 
-const inspect = (v, o) => N.inspect(v, o);
+// the options of Bun.inspect and of its table, in the types Bun makes of them; a depth of 8 if there is none
+N.inspectOptions = (o, most) => {
+  const d = typeof o === "number" ? o : o !== null && (typeof o === "object" || typeof o === "function") ? o.depth : undefined, r = { depth: most };
+  if (typeof d === "number") {
+    if (d !== Infinity && d !== -Infinity) { if (Math.trunc(d) !== d) throw inv("expected depth to be an integer, got " + d); if (d < 0) throw inv("expected depth to be greater than or equal to 0, got " + d); }
+    r.depth = Math.min(Math.abs(d), 65535);
+  }
+  if (o !== null && typeof o === "object") { if (o.colors) r.colors = true; if (o.sorted) r.sorted = true; if (o.compact !== undefined) r.compact = !!o.compact; }
+  return r;
+};
+const { inspect } = { inspect(v, o) { if (!arguments.length) return ""; const r = N.inspectOptions(o, 8); if (arguments[2] === true && (o === null || typeof o !== "object")) r.colors = true; return N.inspect(v, r); } };
 N.define(inspect, "custom", { value: Symbol.for("nodejs.util.inspect.custom") });
+N.define(inspect, "table", { get: () => N.tablePart().inspectTable, set(v) { N.define(inspect, "table", { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 const native = N.bun;
 const inv = m => { const e = new TE(m); N.define(e, "code", { value: "ERR_INVALID_ARG_TYPE", writable: true, configurable: true, enumerable: false }); return e; };
 const Glob = class Glob {
@@ -180,7 +191,7 @@ if (!Bun.dns) {
   N.define(Bun, "dns", { value: dns, enumerable: true, configurable: true });
 }
 for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync", "zstdCompressSync", "zstdDecompressSync", "zstdCompress", "zstdDecompress"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
-for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
+for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7", "randomUUIDv5"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
 N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configurable: true });
 N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });

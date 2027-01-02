@@ -513,7 +513,11 @@ const caller = noun => (f, self, unit) => {
   if (r instanceof Error || N.cls(r) === 7 && Object.prototype.toString.call(r) === "[object Error]") throw r;
   if (!isObject(r) || N.cls(r) !== 11) return;
   let s = N.promiseState(r);
-  if (s[0] === 0) { N.drainMicrotasks(); s = N.promiseState(r); }
+  for (let n = 0; s[0] === 0; n++) {
+    if (N.ticks.length) { const c = N.context(); N.drain(); N.context(c); } else if (n) break;
+    N.drainMicrotasks();
+    s = N.promiseState(r);
+  }
   if (s[0] === 1) return;
   if (s[0] === 2) { r.catch(() => { }); throw s[1]; }
   if (noun) throw new TE(SYNC(noun));
@@ -522,10 +526,11 @@ const caller = noun => (f, self, unit) => {
 const parserOf = (elements, documents, noun) => new Parser(elements, documents, caller(noun));
 const finish = g => { const r = g.next(); if (!r.done) throw new Error("unreachable"); };
 const HIGH = 16384;
+const join = l => { let n = 0; for (const b of l) n += b.length; const r = new U8(n); n = 0; for (const b of l) { r.set(b, n); n += b.length; } return r; };
 class Pipe {
-  constructor(parser) { this.parser = parser; this.cell = U; this.got = []; this.size = 0; this.done = false; this.err = U; this.failed = false; this.all = U; this.out = U; this.web = U; this.source = U; this.wait = U; this.running = false; }
-  push(s) { if (s === "" || this.done) return; const b = toBytes(s); if (this.out) { this.out.enqueue(b); return; } this.got.push(b); this.size += b.length; }
-  take() { const l = this.got; this.got = []; this.size = 0; return l.length === 1 ? l[0] : N.join(l.map(x => x)); }
+  constructor(parser) { this.parser = parser; this.cell = U; this.got = []; this.size = 0; this.done = false; this.err = U; this.failed = false; this.all = U; this.out = U; this.web = U; this.source = U; this.wait = U; this.running = false; this.after = U; this.broken = U; }
+  push(s) { if (s === "" || this.done || this.failed) return; const b = toBytes(s); if (this.out) { this.out.enqueue(b); return; } this.got.push(b); this.size += b.length; }
+  take() { const l = this.got; this.got = []; this.size = 0; return l.length === 1 ? l[0] : join(l); }
   // runs g to its end; a promise of a handler stops it meanwhile. true: it has ended
   drive(g, then) {
     const go = (throws, v) => {
@@ -533,7 +538,7 @@ class Pipe {
       this.running = true;
       try { r = throws ? g.throw(v) : g.next(); } catch (e) { this.running = false; this.push(this.parser.take()); this.fail(e); return false; }
       this.running = false;
-      this.push(this.parser.take());
+      if (this.broken) { this.parser.take(); this.fail(this.broken[0]); } else this.push(this.parser.take());
       if (r.done) { if (this.failed || this.done) return false; return true; }
       r.value.then(() => { if (go(false)) then(); }, e => { if (go(true, e)) then(); });
       return false;
@@ -555,6 +560,7 @@ class Pipe {
     if (this.cell) this.cell.failed = [e];
     if (this.out) this.out.error(e); else this.all?.reject(e);
     this.more();
+    this.after?.();
   }
   more() { const f = this.wait; this.wait = U; f?.(); }
   read() { if (this.failed) return Promise.reject(this.err); this.all = Promise.withResolvers(); const p = this.all.promise; this.more(); return p; }
@@ -562,11 +568,18 @@ class Pipe {
     return this.web = new ReadableStream({ type: "bytes",
       start: c => { this.out = c; if (this.failed) c.error(this.err); else { for (const d of this.got) c.enqueue(d); this.got = []; this.size = 0; } },
       pull: () => { this.more(); },
-      cancel: () => { this.done = true; const r = this.source; this.source = U; this.more(); return r?.cancel(new DOMException("The user aborted a request.", "AbortError")); } });
+      cancel: () => { this.done = true; const r = this.source; this.source = U; this.more(); this.after?.(); return r?.cancel(new DOMException("The operation was aborted.", "AbortError")); } });
   }
+  get again() { return !this.source; }    // its input is complete, so that a HEAD request leaves it for the next one
   behind() { return this.out ? !(this.out.desiredSize > 0) : !this.all && this.size > HIGH; }
-  pump(stream) {
-    const r = this.source = stream.getReader();
+  // the next piece: at once, when a reader asks, or with nobody reading in the next turn
+  paced(next) {
+    if (!this.behind()) next();
+    else if (this.out && this.web.locked) this.wait = next;
+    else { this.wait = next; setImmediate(() => { if (this.wait === next && !(this.out && this.web.locked)) this.more(); }); }
+  }
+  pump(r) {
+    this.source = r;
     const next = () => {
       if (this.done || this.failed) return;
       r.read().then(({ done, value }) => {
@@ -574,12 +587,53 @@ class Pipe {
         if (done) { this.source = U; this.end(); return; }
         const b = typeof value === "string" ? N.builtin("buffer").Buffer.from(value) : isObject(value) && (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) ? N.bytesOf(value) : U;
         if (!b) { this.fail(new TE("The stream of a body has to give bytes or text")); return; }
-        this.feed(b, () => { if (!this.behind()) next(); else if (this.out) this.wait = next; else { const go = () => { if (this.wait === go) this.wait = U; else return; next(); }; this.wait = go; setImmediate(go); } });
+        this.feed(b, () => this.paced(next));
       }, e => { this.source = U; this.fail(e); });
     };
-    next();
+    return next;
+  }
+  // a stream of `type: "direct"`: its sink writes into the parser. What comes while a
+  // handler runs waits until the parser is free again
+  direct(src) {
+    const queue = [], waits = [];
+    let busy = false, ended = false;
+    const work = outer => {
+      if (busy) return;
+      busy = true;
+      for (let n = 0; queue.length && !this.done && !this.failed; n++) {
+        // what a handler wrote during a write() of the program waits for a reader
+        if (outer === true && n && !this.all && !this.web?.locked) { busy = false; this.wait = work; if (ended) setImmediate(() => { if (this.wait === work) this.more(); }); return; }
+        let now = true, sync = true; this.feed(queue.shift(), () => { if (sync) now = false; else { busy = false; work(); } }); sync = false; if (now) { if (this.done || this.failed) break; return; }
+      }
+      busy = false;
+      if (this.done || this.failed) queue.length = 0;
+      if (ended && !this.done && !this.failed) { ended = false; this.source = U; busy = true; this.end(); }
+      for (const f of waits.splice(0)) f(0);
+    };
+    this.held = () => busy && !this.running;
+    this.after = () => { busy = false; work(); };
+    const over = () => ended || sink.shut || this.done || this.failed;
+    const open = () => { if (sink.shut) throw new Error("This HTMLRewriterSink has already been closed. A \"direct\" ReadableStream terminates its underlying socket once `async pull()` returns."); };
+    const broken = e => { if (over()) return; sink.shut = true; queue.length = 0; this.source = U; if (this.running) this.broken = [e]; else this.fail(e); };
+    const sink = { me: this, shut: false,
+      write(v) { open(); if (over()) return 0; const b = typeof v === "string" ? N.builtin("buffer").Buffer.from(v) : isObject(v) && (ArrayBuffer.isView(v) || v instanceof ArrayBuffer || v instanceof SharedArrayBuffer) ? N.bytesOf(v).slice() : U; if (!b) throw new TE("write() expects a string, ArrayBufferView, or ArrayBuffer"); if (!b.length) return 0; queue.push(b); work(true); return this.me.failed ? true : this.me.held() ? -b.length - 1 : b.length; },
+      flush(wait) { open(); if (wait !== true) return Promise.resolve(0); return new Promise(f => { if (!queue.length && !busy || over() && !busy) f(0); else waits.push(f); }); },
+      end() { if (over()) return; sink.shut = ended = true; work(); return 0; },
+      close(e) { if (e) broken(e); else sink.end(); },
+      error: broken,
+      start() { },
+    };
+    const face = { write: v => sink.write(v), flush: w => sink.flush(w), end: () => sink.end(), close: e => sink.close(e), error: e => sink.error(e), start: () => { } };
+    this.source = { cancel: async e => { queue.length = 0; await src.cancel?.(e); } };
+    let p;
+    try { p = src.pull(face); } catch (e) { sink.error(e); return; }
+    if (isObject(p) && typeof p.then === "function") p.then(() => sink.end(), e => sink.error(e));
   }
 }
+
+// a file in pieces, so that a large one is never in memory at once
+const PIECE = 65536;
+const pieces = blob => { let at = 0; const n = blob.size; return { now() { const b = N.bytesOf(blob.slice(at, at + PIECE)[N.stored]()); at += b.length; return b; }, more: () => at < n, async read() { if (at >= n) return { done: true }; const value = this.now(); return value.length ? { done: false, value } : { done: true }; }, async cancel() { at = n; } }; };
 
 const handlersOf = (o, names) => { const r = { self: o }; for (const k of names) { const f = o[k]; if (f === U) continue; if (typeof f !== "function") throw arg(k + " must be a function"); r[k] = f; } return r; };
 class HTMLRewriter {
@@ -622,17 +676,31 @@ var self, lists;
 const check = o => { if (!self(o)) throw N.coded(TE, "ERR_INVALID_THIS", "Expected this to be instanceof HTMLRewriter, but received an instance of " + (isObject(o) ? o.constructor?.name ?? "Object" : typeof o)); };
 const rewrite = (r, elements, documents) => {
   const x = N.bodyOf(r);
-  if (x.failed) throw x.failed[0];
+  if (x.failed && !x.s) throw x.failed[0];
   if (x.from?.err) throw x.from.err;
   if (x.used) throw arg("Response body already used");
   if (x.s && (x.s.locked || N.streamState(x.s).dist)) throw N.coded(Error, "ERR_STREAM_ALREADY_FINISHED", "Stream already used, please create a new one");
-  const pipe = new Pipe(parserOf(elements, documents)), cell = { b: U, lazy: pipe, type: x.type, text: x.text };
+  const pipe = new Pipe(parserOf(elements, documents)), cell = { b: U, lazy: pipe, type: x.text || r.headers.has("content-type") ? x.type : U, text: x.text, kind: x.s ? U : x.kind };
   const out = G.Response[N.remade](cell, { status: r.status || 200, statusText: r.statusText, headers: r.headers }, { url: r.url, status: r.status });
   pipe.cell = cell;
-  if (x.s || x.lazy || x.blob && !x.blob[N.stored]) { const s = r.body; x.used = true; pipe.pump(s); return out; }
+  if (x.s || x.lazy || x.blob && !x.blob[N.stored]) {
+    const s = r.body, d = N.streamState(s).direct;
+    x.used = true;
+    const reader = s.getReader();
+    if (d && !d.begun) { d.begun = true; pipe.direct(d.src); } else pipe.pump(reader)();
+    return out;
+  }
+  if (x.blob?.where_ && x.blob.size > PIECE) {
+    const f = pieces(x.blob), first = f.now();
+    x.used = true;
+    const next = pipe.pump(f);
+    pipe.feed(first, () => pipe.paced(next));
+    return out;
+  }
   const b = x.b === null ? new U8(0) : x.b ? N.bytesOf(x.b) : N.bytesOf(x.blob[N.stored]());
   x.used = true;
   pipe.feed(b, () => pipe.end(), true);
+  if (!pipe.done) cell.kind = U;
   return out;
 };
 shown(HTMLRewriter, "HTMLRewriter");

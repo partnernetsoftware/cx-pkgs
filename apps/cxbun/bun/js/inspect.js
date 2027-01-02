@@ -23,13 +23,15 @@ function inspect(v, opt, old) {
   const single = opt?.compact === true || opt?.compact > 0 && typeof opt.compact === "number" && false, sorted = opt?.sorted;
   const seen = new Set();
   let quoted = false;
+  // with colors: what a value, a name and a comma look like
+  const C = !!opt?.colors, R = "\x1b[0m", tint = (c, s) => C ? R + "\x1b[" + c + "m" + s + R : s, hue = (c, s) => C ? "\x1b[" + c + "m" + s + R : s, colon = C ? "\x1b[2m:\x1b[0m " : ": ", sayIn = (c, s) => { est += s.length; w(tint(c, s)); };
   let out = "", est = 0, ind = 0, depth = 0;
   const w = s => { out += s; }, tab = () => { out += "  ".repeat(ind); }, say = s => { out += s; est += s.length; };
   const good = () => { if (est > 80) { est = ind * 2; return true; } return false; };
-  const comma = () => { out += ","; est++; }, space = () => { out += " "; est++; };
+  const comma = () => { out += tint(2, ","); est++; }, space = () => { out += " "; est++; };
   const primitive = v => v === null || (typeof v !== "object" && typeof v !== "function");
   const exceeded = n => { if (!single && good()) { w("\n"); tab(); est = ind * 2; } w("[" + n + " ...]"); };
-  const key = k => { if (typeof k === "symbol") { const d = k.description ?? ""; est += 12 + d.length; w("[Symbol(" + d + ")]: "); } else if (!quoted && ident.test(k)) { est += k.length + 1; w(k + ": "); } else { est += k.length + 2; w(quote(k) + ": "); } };
+  const key = k => { if (typeof k === "symbol") { const d = k.description ?? ""; est += 12 + d.length; w(C ? R + "\x1b[2m[" + tint(34, "Symbol(" + d + ")") + "\x1b[2m]:" + R + " " : "[Symbol(" + d + ")]: "); } else if (!quoted && ident.test(k)) { est += k.length + 1; w((C ? R : "") + k + colon); } else { est += k.length + 2; w(tint(32, quote(k)) + colon); } };
   // the properties Bun shows: own ones, and what prototypes that are not built in add
   const each = (o, f) => {
     const had = new Set();
@@ -49,7 +51,7 @@ function inspect(v, opt, old) {
       }
     }
   };
-  const accessor = d => { const t = d.get && d.set ? "[Getter/Setter]" : d.get ? "[Getter]" : "[Setter]"; say(t); };
+  const accessor = d => { const t = d.get && d.set ? "[Getter/Setter]" : d.get ? "[Getter]" : "[Setter]"; est += t.length; w(hue(36, t)); };
   const props = (v, start) => {    // handle_first_property, one line for each, print_object_tail
     let i = start;
     const quoteName = typeof v === "function" ? "" : objectName(v);
@@ -63,7 +65,7 @@ function inspect(v, opt, old) {
       } else { comma(); if (single && !good()) space(); else if (start && !good()) space(); else { w("\n"); tab(); est = ind * 2; } }
       i++;
       key(k);
-      if (d.get || d.set) accessor(d); else go(d.value);
+      if (d.get || d.set) accessor(d); else if (C && typeof d.value === "string") { w(R + "\x1b[32m"); go(d.value); w(R); } else go(d.value);
     });
     return i;
   };
@@ -71,55 +73,56 @@ function inspect(v, opt, old) {
     if (v === N.cacheProxy && v) v = Object.fromEntries(Object.keys(v).map(k => [k, v[k]]));
     for (let t; typeof v === "object" && v !== null && (t = N.proxied(v, 0)) !== undefined;) v = t;
     switch (typeof v) {
-      case "string": if (top && opt?.raw) { w(v); return; } est += v.length; w(quote(v)); return;
-      case "number": say(Object.is(v, -0) ? "-0" : String(v)); return;
-      case "undefined": case "boolean": say(String(v)); return;
-      case "symbol": say(String(v)); return;
-      case "bigint": say(v + "n"); return;
+      case "string": if (top && opt?.raw) { w(v); return; } est += v.length; w(tint(32, quote(v))); return;
+      case "number": sayIn(33, Object.is(v, -0) ? "-0" : String(v)); return;
+      case "undefined": sayIn(2, "undefined"); return;
+      case "boolean": sayIn(33, String(v)); return;
+      case "symbol": sayIn(34, String(v)); return;
+      case "bigint": sayIn(33, v + "n"); return;
     }
-    if (v === null) { say("null"); return; }
+    if (v === null) { sayIn(33, "null"); return; }
     const c = N.cls(v);
     if (v === G) { say("[Global Object]"); return; }
     if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
     const wait = N.timerText(v);
-    if (wait) { say(wait); return; }
+    if (wait) { est += wait.length; w(C ? wait.replace(/^(\w+) \(#(\d+)(.*)\)$/, (m, n, i, more) => tint(34, n) + " \x1b[2m(#" + hue(33, i) + "\x1b[2m" + more + ")" + R) : wait); return; }
     const short = N.eventText?.(v);
     if (short) { const r = {}; for (const k of short[1]) r[k] = v[k]; if (seen.has(v)) { say("[Circular]"); return; } seen.add(v); w(short[0] + " "); go(r); seen.delete(v); return; }
     const j = N.jsonShown?.(v);
     if (j) { const was = quoted; quoted = true; go(j); quoted = was; return; }
     const f = v[custom];
-    if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
+    if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { stylize: x => x, depth: max, colors: C }, inspect); if (typeof r === "string") w(r); else go(r); return; }
     if (c === 2) {
       const n = typeof v.name === "string" ? v.name : "";
-      if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w("[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]"); return; }
-      if (N.ctor(v) >= 2) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w("[class " + (n || "(anonymous)") + up + "]"); return; }
+      if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w(hue(36, "[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]")); return; }
+      if (N.ctor(v) >= 2) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w(hue(36, "[class " + (n || "(anonymous)") + up + "]")); return; }
       const kind = ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][N.fnKind(v)];
-      w(n && n !== kind ? "[" + kind + ": " + n + "]" : "[" + kind + "]");
+      w(hue(36, n && n !== kind ? "[" + kind + ": " + n + "]" : "[" + kind + "]"));
       return;
     }
-    if (c === 8) { const t = v.getTime(); say(t !== t ? "Invalid Date" : v.toISOString()); return; }
-    if (c === 15) { say(String(v)); return; }
-    if (c === 5) { say("[" + className(v) + ": " + String(N.prim(v)) + "]"); return; }
-    if (c === 4) { say("[" + className(v) + ": " + String(N.prim(v)) + "]"); return; }
-    if (c === 6) { if (top && opt?.raw) w(N.prim(v)); else { est += N.prim(v).length; w("[String: " + quote(N.prim(v)) + "]"); } return; }
+    if (c === 8) { const t = v.getTime(); sayIn(35, t !== t ? "Invalid Date" : v.toISOString()); return; }
+    if (c === 15) { sayIn(31, String(v)); return; }
+    if (c === 5) { sayIn(33, "[" + className(v) + ": " + String(N.prim(v)) + "]"); return; }
+    if (c === 4) { sayIn(33, "[" + className(v) + ": " + String(N.prim(v)) + "]"); return; }
+    if (c === 6) { if (top && opt?.raw) w(N.prim(v)); else { est += N.prim(v).length; w(C ? tint(32, quote(N.prim(v))) : "[String: " + quote(N.prim(v)) + "]"); } return; }
     if (c === 7) { say("[Symbol: " + String(N.prim(v)) + "]"); return; }
     if (c >= 19 && c <= 21) {
       const b = c === 20 ? v : N.bytesOf(v), n = b.length;
       w((c === 21 ? "DataView" : className(v)) + "(" + n + ") ");
       if (!n) { say("[]"); return; }
       let o = "[ ";
-      for (let i = 0; i < n; i++) o += (i ? ", " : "") + (Object.is(b[i], -0) ? "-0" : typeof b[i] === "bigint" ? b[i] + "n" : b[i]);
+      for (let i = 0; i < n; i++) o += (i ? tint(2, ",") + " " : "") + tint(33, typeof b[i] === "bigint" ? b[i] + "n" : b[i]);
       w(o + " ]");
       return;
     }
-    if (seen.has(v)) { say("[Circular]"); return; }
+    if (seen.has(v)) { sayIn(36, "[Circular]"); return; }
     seen.add(v);
     try {
       if (c === 1 || c === 16) return array(v, c);
       if (c === 3 && v instanceof DOMException) { const o = Object.create(DOMException.prototype), all = { code: v.code, name: v.name, message: v.message, ...DOMException, toString: Error.prototype.toString }; for (const k of Object.keys(all)) N.define(o, k, { value: all[k], enumerable: true }); return go(o, top); }
       if (c === 3) return error(v);
       if (c === 9 || c === 10) return map(v, c);
-      if (c === 11) { const s = N.promiseState(v); w("Promise { "); if (s[0] === 0) w("<pending>"); else w(s[0] === 2 ? "<rejected>" : "<resolved>"); w(" }"); return; }
+      if (c === 11) { const s = N.promiseState(v); w("Promise { "); if (s[0] === 0) w(tint(36, "<pending>")); else w(tint(36, s[0] === 2 ? "<rejected>" : "<resolved>")); w(" }"); return; }
       if (c === 17 || c === 18) { w(c === 17 ? "WeakMap {}" : "WeakSet {}"); return; }
       if (depth > max) return exceeded(typeof v === "function" && v.name || "Object");
       if (!props(v, 0)) { const n = objectName(v); w((n ? n + " " : "") + "{}"); return; }
@@ -130,6 +133,7 @@ function inspect(v, opt, old) {
   const map = (v, c) => {
     const n = v.size, name = className(v);
     if (!n) { w(name + " {}"); return; }
+    if (depth > max) return exceeded(c === 9 ? "Map" : "Set");
     if (single) { w(name + "(" + n + ") { "); } else w(name + "(" + n + ") {\n");
     ind++;
     depth++;
@@ -150,16 +154,17 @@ function inspect(v, opt, old) {
     est += 2;
     nice = nice || !primitive(v[0]) || good();
     if (!single && nice) { est = ind * 2; w("[\n"); tab(); est++; } else say("[ ");
-    if (0 in v) go(v[0]); else hole = 0;
+    const item = x => { go(x); if (C && typeof x === "string") w(R); };
+    if (0 in v) item(v[0]); else hole = 0;
     const sep = () => { comma(); if (!single && good()) { w("\n"); nice = true; tab(); } else space(); };
-    const holes = k => { if (hole > 0) sep(); if (k === 1) say("empty item"); else say(k + " x empty items"); hole = -1; };
+    const holes = k => { if (hole > 0) sep(); sayIn(2, k === 1 ? "empty item" : k + " x empty items"); hole = -1; };
     for (; i < n; i++) {
       if (!(i in v)) { if (hole < 0) hole = i; continue; }
-      if (count >= 100) { comma(); if (single) space(); else { w("\n"); est = 0; tab(); } say("... " + (n - i) + " more items"); i = n; hole = -1; break; }
+      if (count >= 100) { comma(); if (single) space(); else { w("\n"); est = 0; tab(); } sayIn(2, "... " + (n - i) + " more items"); i = n; hole = -1; break; }
       count++;
       if (hole >= 0) holes(i - hole);
       sep();
-      go(v[i]);
+      item(v[i]);
     }
     if (hole >= 0) holes(n - hole);
     if (c === 1) props(v, n);

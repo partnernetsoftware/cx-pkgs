@@ -208,12 +208,13 @@ class Exchange {
   async answer(r) {
     if (this.state || this.c.gone) return;
     const x = N.bodyOf(r), H = r.headers, status = r.status;
-    if (r.bodyUsed) return this.failed(bad("Response body already used"));
+    if (r.bodyUsed) return this.failed(x.s ? N.coded(TypeError, "ERR_BODY_ALREADY_USED", "Body already used") : bad("Response body already used"));
+    if (this.method === "HEAD" && x.lazy?.again && !x.failed) { this.c.send(this.head(status, H, x.type, -1)); return this.finish(); }
     x.used = x.b !== null;
     const auto = x.type;
     if (x.b === null) return this.whole(status, H, U, null);
     if (x.blob && isFile(x.blob)) return this.file(status, H, x.blob);
-    if (x.b || x.blob) return this.whole(status, H, auto, x.b ? N.bytesOf(x.b) : N.bytesOf(x.blob[N.stored]()));
+    if (x.b || x.blob) { const b = N.bytesOf(x.b ?? x.blob[N.stored]()); return this.whole(status, H, !b.length && x.text ? U : auto ?? (!b.length ? U : x.blob ? "text/plain;charset=utf-8" : "application/octet-stream"), b); }
     if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; }
     if (this.method === "HEAD") { this.c.send(this.head(status, H, auto, -1)); x.s.cancel().catch(() => {}); return this.finish(); }
     await this.pour(x.s, status, H, auto);
@@ -405,7 +406,7 @@ class Server {
     const certs = secured(o.tls);
     s.tls = !!certs;
     const at = { allowHalfOpen: true, reusePort: o.reusePort, ipv6Only: o.ipv6Only, socket: {
-      open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); if (s.idles) c.unref(); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (x.ended) x.ended(); else if (!x.list.length) x.shut(); else { x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read) x.kill(); } },
+      open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); if (s.idles) c.unref(); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (x.ended) x.ended(); else if (!x.list.length) x.shut(); else { const y = x.list[0]; x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read || y.state !== 2 && !x.queue.length) { x.closed(); c.end(); } } },
       close(c) { c.data?.closed(); }, timeout(c) { const x = c.data; if (x?.timedOut) x.timedOut(); else x?.kill(); }, error() {},
     } };
     if (certs) { at.tls = certs[0]; at.socket.handshake = (c, ok, e) => { if (!ok || e && certs[0].request && certs[0].reject) c.data?.kill(); }; }

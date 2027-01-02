@@ -193,10 +193,11 @@ const byteController = (r, o, hwm) => {
 // Bun's own sort: `type: "direct"`, a sink that is written to while the reader waits
 const direct = (r, src, hwm) => {
   const parts = [];
-  let c, closed = false, flushWait, dead = false;
+  let c, flushWait, dead = false;
+  const d = r.direct = { src, begun: false };
   const flush = () => { if (!parts.length) return 0; const b = join(parts.splice(0).map(v => typeof v === "string" ? G.Buffer.from(v) : v)), u = new Uint8Array(b.buffer, b.byteOffset, b.length); if (u.length) c.enqueue(u); return u.length; };
   const face = { write(v) { if (dead) throw new TE("This HTTPResponseSink has already been closed"); const b = typeof v === "string" ? G.Buffer.from(v) : v instanceof ArrayBuffer || v instanceof SharedArrayBuffer ? new Uint8Array(v.slice(0)) : ArrayBuffer.isView(v) ? bytesOf(v).slice() : null; if (!b) throw new TE("write() expects a string, ArrayBufferView, or ArrayBuffer"); parts.push(b); return b.length; }, flush() { return flush(); }, end() { if (dead) return; flush(); dead = true; c.close(); }, close(e) { if (dead) return; if (e !== U) { dead = true; c.fail(e); return; } face.end(); }, start() {}, error(e) { dead = true; c.fail(e); } };
-  plainController(r, { src: U, start: U, pull: () => { if (closed) return; closed = true; const p = call(src.pull, src, face); return p.then(() => { face.end(); }); }, cancel: why => { dead = true; return call(src.cancel, src, why); } }, 0, () => 1);
+  plainController(r, { src: U, start: U, pull: () => { if (d.begun) return; d.begun = true; const p = call(src.pull, src, face); return p.then(() => { face.end(); }); }, cancel: why => { dead = true; return call(src.cancel, src, why); } }, 0, () => 1);
   c = r.c;
 };
 class ReadableStream {
