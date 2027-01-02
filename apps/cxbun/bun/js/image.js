@@ -84,13 +84,20 @@ const probe = (i, b) => {
 const job = (i, f) => {
   const s = i.source;
   if (s.blob) return (async () => {
-    const own = s.blob, b = await own.bytes();
-    if (typeof own.where_ === "function" && b.length > MAX_FILE) throw failed(4);
+    const own = s.blob, file = typeof own.where_ === "function" ? own.where_() : U;
+    if (file !== U) {    // before any of it is read
+      const [from, to] = own.range_();
+      let size = 0;
+      try { size = (typeof file === "number" ? fs.fstatSync(file) : fs.statSync(file)).size; } catch {}    // reading tells why
+      if (Math.min(size, to) - from > MAX_FILE) throw failed(4);
+    }
+    const b = await own.bytes();
+    if (file !== U && b.length > MAX_FILE) throw failed(4);
     if (i.source.blob) i.source = { bytes: b };
     return f();
   })();
   let v, e, ok = true;
-  try { v = f(); } catch (x) { e = x; ok = false; }
+  try { v = f(); v?.then?.(U, () => {}); } catch (x) { e = x; ok = false; }
   // a buffer that is being read is not detached by transfer()
   const held = s.view === U ? U : N.bufInfo(s.view, 0) !== U ? s.view : s.view.buffer;
   if (held) N.pin(held, 1);

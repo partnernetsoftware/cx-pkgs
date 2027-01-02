@@ -96,6 +96,6 @@ return named({
   setRandomSeed(n) { N.seed(Number(n)); }, startRemoteDebugger() { throw new Error("bun:jsc.startRemoteDebugger is not in cxbun yet"); }, totalCompileTime: () => 0, getProtectedObjects: () => [],
   generateHeapSnapshotForDebugging: () => snapshot("GCDebugging"), profile, codeCoverageForFile() {}, setTimeZone: zone,
   serialize: (...a) => N.clone().jsc.serialize(...a), deserialize: (...a) => N.clone().jsc.deserialize(...a),
-  estimateShallowMemoryUsageOf: v => N.footprint?.(v) ?? (v !== null && typeof v === "object" ? 64 : 0), percentAvailableMemoryInUse: () => process.memoryUsage().rss / N.builtin("os").totalmem(),
+  estimateShallowMemoryUsageOf: v => N.footprint?.(v) ?? (v !== null && typeof v === "object" ? 64 + (v instanceof G.Blob && !v.where_ ? v.size : 0) : 0), percentAvailableMemoryInUse: () => process.memoryUsage().rss / N.builtin("os").totalmem(),
   describe: jscDescribe, describeArray: v => "<Butterfly: " + address(v) + ">", setTimezone: zone,
 });
