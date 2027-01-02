@@ -312,7 +312,7 @@ const all = (h, input, more) => {    // everything at once; `more`: an archive c
 const window = (bits, wrap) => bits === U ? [wrap, 15] : bits < 0 ? [0, -bits] : bits > 15 ? bits > 31 ? [3, bits - 32] : [2, bits - 16] : [1, bits];
 const pack = wrap => (v, o) => {
   const d = source(v), lib = libs(o);
-  const level = o?.level ?? 6, h = Z.open(1, wrap, wrap ? 15 : Math.abs(o?.windowBits ?? 15), level, o?.memLevel ?? 8, o?.strategy ?? 0);
+  const level = whole(o?.level, 6), bits = whole(o?.windowBits, 15), mem = whole(o?.memLevel, 8), h = Z.open(1, wrap, wrap ? 15 : Math.abs(bits), level, mem, whole(o?.strategy, 0));
   if (!h) throw new Error("Zlib error: Invalid argument");
   const r = all(h, d);
   if (wrap && lib === "libdeflate") r[9] = 255;
@@ -321,10 +321,12 @@ const pack = wrap => (v, o) => {
 const unpack = wrap => (v, o) => {
   const d = source(v);
   libs(o);
-  const [w, bits] = window(o?.windowBits, wrap), h = Z.open(0, w, bits, 0, 0, 0);
+  const [w, bits] = window(o?.windowBits === U ? U : whole(o.windowBits, 15), wrap), h = Z.open(0, w, bits, 0, 0, 0);
   if (!h) throw new Error("Zlib error: Invalid argument");
   return all(h, d, w === 2);
 };
+// an option of theirs as a number of 32 bits
+const whole = (v, none) => { if (v === U) return none; const n = Math.trunc(Number(v)) || 0; if (Math.abs(n) > 2147483647) throw new Error("Zlib error: Invalid argument"); return n; };
 const bun = { gzipSync: pack(2), deflateSync: pack(0), gunzipSync: unpack(2), inflateSync: unpack(0) };
 // ---- Bun.zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync
 // what the headers of the frames add up to: a length, -1 when a frame does not say, -2 when it is no chain of whole frames
@@ -404,10 +406,12 @@ const soon = f => { const p = Promise.withResolvers(); later(() => { try { p.res
 const isData = v => { if (typeof v !== "string" && !(v instanceof String) && !view(v)) source(v); };
 const gone = v => typeof v === "object" && !(v instanceof String) && (v.buffer ?? v).detached === true;    // the options may have taken the memory away: nothing is left to pack
 const taken = v => gone(v) ? new Uint8Array(0) : source(v);
+// for work that is done later: memory that can shrink meanwhile is copied
+const kept = v => { const d = taken(v); return typeof v === "object" && (v.buffer ?? v).resizable ? d.slice() : d; };
 bun.zstdCompressSync = (v, ...o) => { isData(v); const l = zlevel(o[0]); return zpack(taken(v), l); };
 bun.zstdDecompressSync = v => zunpack(source(v));
-bun.zstdCompress = (v, ...o) => { isData(v); const l = zlevel(o[0]), d = taken(v); return soon(() => zpack(d, l)); };
-bun.zstdDecompress = v => { const d = source(v); return soon(() => zunpack(d)); };
+bun.zstdCompress = (v, ...o) => { isData(v); const l = zlevel(o[0]), d = kept(v); return soon(() => zpack(d, l)); };
+bun.zstdDecompress = v => { isData(v); const d = kept(v); return soon(() => zunpack(d)); };
 for (const k of Object.keys(bun)) N.named(k, bun[k]);
 const crc32 = (data, value = 0) => {
   if (typeof data !== "string" && !ArrayBuffer.isView(data)) throw E("ERR_INVALID_ARG_TYPE", "data", ["Buffer", "TypedArray", "DataView", "string"], data);
