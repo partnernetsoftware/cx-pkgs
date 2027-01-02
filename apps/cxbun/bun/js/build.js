@@ -141,10 +141,10 @@ class Plugins {
     }
     if (waits.length) await Promise.all(waits);
   }
-  note(r) { if (!isObj(r)) return; for (const l of ["errors", "warnings"]) if (Array.isArray(r[l])) for (const m of r[l]) this.said.push(given(m, l === "errors" ? "error" : "warning")); }
+  note(r) { if (!isObj(r)) return; for (const l of ["errors", "warnings"]) if (Array.isArray(r[l])) for (const m of r[l]) this.said.push(given(m, l === "errors" ? "error" : "warn")); }
 }
 // a message of a plugin, as esbuild writes them
-const given = (m, level) => { const t = isText(m) ? { text: String(m) } : { text: String(m?.text ?? m?.message ?? "") }; const l = m?.location; if (isObj(l)) { const s = String(l.lineText ?? ""), line = l.line ?? 1; t.file = l.file ?? ""; t.source = "\n".repeat(Math.max(0, line - 1)) + s; t.offset = Math.max(0, line - 1) + (l.column ?? 0); t.length = l.length ?? 0; } t.level = level; return N.buildMessage(t, level === "warning" ? "warning" : "error"); };
+const given = (m, level) => { const t = isText(m) ? { text: String(m) } : { text: String(m?.text ?? m?.message ?? "") }; const l = m?.location; if (isObj(l)) { const s = String(l.lineText ?? ""), line = l.line ?? 1; t.file = l.file ?? ""; t.source = "\n".repeat(Math.max(0, line - 1)) + s; t.offset = Math.max(0, line - 1) + (l.column ?? 0); t.length = l.length ?? 0; } t.level = level; return N.buildMessage(t, level); };
 const tests = (r, s) => { if (r.global || r.sticky) r.lastIndex = 0; return r.test(s); };
 
 // ---- one build
@@ -162,11 +162,13 @@ async function bundle(c, plug) {
   const at = (file, offset) => { const t = texts[file]; return /[^\0-\x7f]/.test(t) ? Buffer.from(t).subarray(0, offset).toString().length : offset; };
   const placed = (text, file, offset, length, more) => ({ text, file: list[file].ns === "file" ? list[file].path : list[file].ns + ":" + list[file].path, source: texts[file], offset: at(file, offset), length, ...more });
   const base = ["ws=" + +!!c.minify.whitespace, "syntax=" + +!!c.minify.syntax, "restructure=" + +!!c.minify.restructure, "target=" + c.target, "shake=" + +c.treeShaking, "runtime=1"];
-  const env = c.nodeEnv ?? (G.process.env.NODE_ENV || "development"), defines = { "process.env.NODE_ENV": JSON.stringify(env), "process.env.BUN_ENV": JSON.stringify(env) };
-  if (c.target === "browser") defines["process.browser"] = "true"; else defines["process.browser"] = "false";
-  if (c.env !== "disable") for (const [k, v] of O.entries(G.process.env)) if (c.env === "inline" || k.startsWith(c.env.slice(0, c.env.indexOf("*")))) defines["process.env." + k] = JSON.stringify(v);
-  O.assign(defines, c.define);
-  for (const k of O.keys(defines).sort()) base.push("def:" + k + "=" + defines[k].replace(/\n/g, " "));
+  const env = c.nodeEnv ?? "production", plain = { "process.env.NODE_ENV": JSON.stringify(env), "process.env.BUN_ENV": JSON.stringify(env) };
+  plain["process.browser"] = c.target === "browser" ? "true" : "false";
+  const defines = {}, one = s => s.replace(/\n/g, " ");
+  for (const [k, v] of O.entries(c.define)) { const d = k.replace(/\[\s*(?:"([^"]*)"|'([^']*)')\s*\]/g, (m, x, y) => "." + (x ?? y)); defines[d] = v; delete plain[d]; }
+  if (c.env !== "disable") for (const [k, v] of O.entries(G.process.env)) if ((c.env === "inline" || k.startsWith(c.env.slice(0, c.env.indexOf("*")))) && !O.hasOwn(defines, "process.env." + k) && !(c.nodeEnv && O.hasOwn(plain, "process.env." + k))) plain["process.env." + k] = JSON.stringify(v);
+  for (const k of O.keys(plain).sort()) base.push("dot:" + k + "=" + one(plain[k]));
+  for (const k of O.keys(defines).sort()) base.push("def:" + k + "=" + one(defines[k]));
   const lines = base.join("\n") + "\n", langs = new Map();
   const langOf = dir => { let l = langs.get(dir); if (l === undefined) { l = N.lang(dir); if (c.production) l += "dev=0\n"; for (const k in c.jsx ?? {}) l += k + "=" + c.jsx[k] + "\n"; langs.set(dir, l); } return l; };
   const add = (path, pretty, ns, text, lang, flags, dir) => {
@@ -275,6 +277,7 @@ async function bundle(c, plug) {
       while (todo.length) {
         const [n, i, [kind, path, offset, length, type, tries], dir] = todo.shift(), from = list[n];
         try {
+          if (path === "bun:wrap") { B.target(b, n, i, 0); continue; }
           let to = plug.resolve.length ? await resolvePlugin(path, from.path, from.ns, KINDS[kind], dir) : null, loader = type === undefined ? undefined : WITH[type];
           if (!to) {
             to = from.ns !== "file" && !R.isPath(path) && plug.load.some(h => h.ns !== "file") && /^[\w-]+:/.test(path) && plug.load.some(h => h.ns === path.slice(0, path.indexOf(":"))) ? { path: path.slice(path.indexOf(":") + 1), ns: path.slice(0, path.indexOf(":")) } : null;
@@ -308,7 +311,7 @@ async function bundle(c, plug) {
     if (!c.root && entries.length) { let d = dirOf(entries[0].ns && entries[0].ns !== "file" ? join(c.cwd, "x") : entries[0].path); for (const e of entries) if (!e.ns || e.ns === "file") while (d !== "/" && !e.path.startsWith(d + "/")) d = dirOf(d); c.root = d; } else if (c.root) c.root = join(c.root[0] === "/" ? c.root : c.cwd + "/" + c.root);
     if (!errors()) for (const e of entries) { try { await load(e, undefined, true); } catch (x) { if (x?.missing || x?.code === "ENOENT") logs.push(N.buildMessage('Could not find the entry point "' + e.path + '"')); else throw x; } }
     await drain();
-    const say = () => { let last; for (const [text, file, offset, length, warning, note] of B.said(b)) { const m = offset < 0 ? { text } : placed(text, file, offset, length); if (note && last) { (last.notes ??= []).push(m); continue; } last = m; m.level = warning ? "warning" : "error"; logs.push(N.buildMessage(m, m.level)); } };
+    const say = () => { let last; for (const [text, file, offset, length, warning, note] of B.said(b)) { const m = offset < 0 ? { text } : placed(text, file, offset, length); if (note && last) { (last.notes ??= []).push(m); continue; } last = m; m.level = warning ? "warn" : "error"; logs.push(N.buildMessage(m, m.level)); } };
     if (errors() || B.said(b).length) { say(); if (errors()) return { outputs: [], logs, ok: false }; logs.length = plug.said.length; }
     const [ok, chunks] = B.link(b);
     say();
@@ -344,7 +347,7 @@ function build(config) {
     if (plug.end.length) {
       const got = result ?? { outputs: [], success: false, logs: isObj(fault) && Array.isArray(fault.errors) ? fault.errors : [fault] };
       let fresh = false;
-      const note = r => { if (!isObj(r)) return; for (const m of Array.isArray(r.errors) ? r.errors : []) { got.logs.push(given(m, "error")); got.success = false; fresh = true; } for (const m of Array.isArray(r.warnings) ? r.warnings : []) got.logs.push(given(m, "warning")); };
+      const note = r => { if (!isObj(r)) return; for (const m of Array.isArray(r.errors) ? r.errors : []) { got.logs.push(given(m, "error")); got.success = false; fresh = true; } for (const m of Array.isArray(r.warnings) ? r.warnings : []) got.logs.push(given(m, "warn")); };
       const all = [];
       for (const f of plug.end) { try { const x = f(got); if (x instanceof Promise) all.push(x.then(note)); else note(x); } catch (e) { all.push(Promise.reject(e)); } }
       await Promise.all(all);
