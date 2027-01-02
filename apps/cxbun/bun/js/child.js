@@ -159,7 +159,9 @@ const way = (v, i, sync) => {
     const w = v.where_?.();
     if (w !== undefined) return typeof w === "number" ? way(w, i, sync) : { t: "path", path: w };
     if (i === 1 || i === 2) throw bad("Blobs are immutable, and cannot be used for stdout/stderr");
-    return bytes(v[N.stored]());
+    const b = bytes(v[N.stored]());
+    if (i > 2 && b.b) throw bad("Blob cannot be used for stdio[" + i + "] yet");
+    return b;
   }
   if (v instanceof ReadableStream) {
     if (i > 2) throw bad("ReadableStream cannot be used for stdio[" + i + "] yet");
@@ -263,7 +265,7 @@ function launch(r) {
         case "inherit": fds[i] = i < 3 ? INHERIT : i; break;
         case "fd": fds[i] = w.fd; break;
         case "path": { const f = Y.open(w.path, (i === 0 ? 0 : i < 3 ? 1 : 2) | (win ? 256 : process.platform === "darwin" ? 512 : 64), 0o664); if (f < 0) no(f); close.push(f); fds[i] = f; break; }
-        default: fds[i] = NUL;
+        default: fds[i] = i < 3 ? NUL : INHERIT;    // above 2: closed
       }
       if (w.t === "ipc" && r.ipc && i > 2) r.at ??= i;
     });
