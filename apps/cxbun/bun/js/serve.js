@@ -251,7 +251,7 @@ class Exchange {
       if (!only) return this.whole(status, H, U, null);
       // how long the answer to a GET would be is not known
       const te = H.has("transfer-encoding"), cl = te ? null : H.get("content-length");
-      if (cl !== null) this.extra = "content-length: " + cl + "\r\n"; else if (!te && this.keep && !H.has("connection")) this.extra = "Connection: keep-alive\r\n";
+      if (cl !== null && /^\d+$/.test(cl)) this.extra = "content-length: " + cl + "\r\n"; else if (!te && this.keep && !H.has("connection")) this.extra = "Connection: keep-alive\r\n";
       this.c.send(this.head(status, H, U, te ? -1 : null));
       return this.finish();
     }

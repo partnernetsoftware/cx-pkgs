@@ -173,7 +173,8 @@ class Job {
   leave() { if (this.over) return; this.over = true; this.r.quiet?.(); this.line.kill(); }
 }
 const KNOWN = { "content-md5": "Content-MD5", dnt: "DNT", te: "TE", etag: "ETag", "www-authenticate": "WWW-Authenticate", "x-xss-protection": "X-XSS-Protection", "x-dns-prefetch-control": "X-DNS-Prefetch-Control", "sec-websocket-key": "Sec-WebSocket-Key", "sec-websocket-accept": "Sec-WebSocket-Accept", "sec-websocket-extensions": "Sec-WebSocket-Extensions", "sec-websocket-protocol": "Sec-WebSocket-Protocol", "sec-websocket-version": "Sec-WebSocket-Version" };
-const spelled = k => KNOWN[k] ?? k.replace(/(^|-)[a-z]/g, c => c.toUpperCase());
+const said = new Map(O.entries(KNOWN));
+const spelled = k => { let s = said.get(k); if (s === U) { s = k.replace(/(^|-)[a-z]/g, c => c.toUpperCase()); if (said.size < 500) said.set(k, s); } return s; };
 const headText = (r, u) => {
   const through = r.proxy && !r.secure;
   let s = r.method + " " + (through ? u.origin : "") + u.pathname + u.search + " HTTP/1.1\r\n";
