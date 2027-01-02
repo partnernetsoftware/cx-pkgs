@@ -43,8 +43,8 @@ The software CPU is shared by both kinds. So "arm64 on x86_64" says nothing abou
 
 **Names of the parts.** One part of `cxsimu` for each system, not for each processor: `cx-darwin`, `cx-windows`,
 `cx-linux`. The tool reads the processor from the file. `cx-windows` is the new name of `cx-win32` (owner, 2027-01-01):
-many read "win32" as 32 bits, and it runs 64-bit programs. Until the rename is done, the folder and the program are
-still called `cx-win32`. There is no `cx-win64`, `cx-lnx64` or `cx-lnx32`.
+many read "win32" as 32 bits, and it runs 64-bit programs. The folder and the program are now called `cx-windows`; for one
+transition release a `cx-win32` launcher still starts it. There is no `cx-win64`, `cx-lnx64` or `cx-lnx32`.
 
 **What `cxsimu` runs (2027-01-01).**
 
