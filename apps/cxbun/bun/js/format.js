@@ -301,7 +301,7 @@ const lines = (who, v, start, end) => {
   const clip = (x, or) => typeof x === "number" && x >= 0 ? Math.min(Math.trunc(x), v.length) : or;
   end = clip(end, v.length); start = Math.min(clip(start, 0), end);
   if (bytes && start === 0 && end > 2 && v[0] === 0xef && v[1] === 0xbb && v[2] === 0xbf) start = 3;
-  const s = bytes ? N.decode(v, 0, start, end) : start === 0 && end === v.length ? v : v.slice(start, end), r = N.jsonLines(s);
+  const s = bytes ? N.decode(v, 0, start, end) : start === 0 && end === v.length ? v : v.slice(start, end), r = N.jsonLines(s, bytes);
   r[1] = start + (bytes ? N.utf8Length(s.slice(0, r[1])) : r[1]);
   return r;
 };

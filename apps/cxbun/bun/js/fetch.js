@@ -54,6 +54,7 @@ class FormData {
   static from(v, b) { const s = typeof v === "string" ? v : v instanceof Blob ? N.bytesOf(v[N.stored]()) : N.bytesOf(v); return b === U ? decodeUrl(typeof s === "string" ? s : B.from(s).toString()) : decodeParts(typeof s === "string" ? B.from(s) : B.from(s.buffer, s.byteOffset, s.length), String(b)); }
   [custom](d, o) { const j = this.toJSON(), k = O.keys(j), one = v => typeof v === "string" ? JSON.stringify(v) : N.inspect(v).replace(/\n/g, "\n  "); return k.length ? "FormData {\n" + k.map(n => "  " + JSON.stringify(n) + ": " + (Array.isArray(j[n]) ? "[ " + j[n].map(one).join(", ") + " ]" : one(j[n])) + ",\n").join("") + "}" : "FormData {}"; }
 }
+N.define(FormData.prototype, "toJSON", { writable: false });
 N.define(FormData.prototype, Symbol.iterator, { value: FormData.prototype.entries, writable: true, configurable: true });
 const ends = s => s.replace(/\r\n|\r|\n/g, "\r\n"), escFile = s => s.replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/"/g, "%22");
 const esc = s => s.replace(/\r\n|\r|\n/g, "%0D%0A").replace(/"/g, "%22");
@@ -158,7 +159,7 @@ const bytes = x => x.b ? N.bytesOf(x.b) : x.blob ? N.bytesOf(x.blob[N.stored]())
 const read = async x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.b === null) return new Uint8Array(0); x.used = true; if (x.lazy) return x.lazy.read(); if (x.s) return N.readAll(x.s, "bytes"); if (x.blob && !x.blob[N.stored]) return x.blob.bytes(); return bytes(x); };
 const own = b => { const u = new Uint8Array(b.length); u.set(b); return u; };
 const str = b => new TextDecoder().decode(b);
-const json = b => { const s = str(b); if (s === "") throw new SyntaxError("Unexpected end of JSON input"); return JSON.parse(s); };
+const json = b => { const s = str(b); if (s === "") throw new SyntaxError("Unexpected end of JSON input"); return N.parseBytes(s); };
 const mine = (o, n) => { const x = o?.[S]; if (!x) { throw N.coded(TE, "ERR_INVALID_THIS", "Expected this to be instanceof " + n); } return x; };
 const mixin = C => {
   const P = {
@@ -174,7 +175,7 @@ const mixin = C => {
 const copy = x => { if (isUsed(x) || x.s?.locked) throw N.coded(TE, "ERR_BODY_ALREADY_USED", "Body is disturbed or locked"); if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; } if (x.s) { const k = N.streamState(x.s).kept, [a, b] = x.s.tee(); x.s = a; if (k) N.streamState(a).kept = N.streamState(b).kept = k; return { ...x, s: b }; } return { ...x }; };
 const size = x => x.b ? x.b.length : x.blob ? x.blob.size : x.from && !x.from.err && !x.used ? x.from.expected ?? 0 : 0;
 const WITH = ["text/plain", "text/html", "text/css", "text/javascript", "application/json"];
-const sized = x => x.blob?.where_ && typeof x.blob.where_() === "string" && !N.builtin("fs").existsSync(x.blob.where_()) ? "" : " (" + N.human(size(x)) + ")";
+const sized = x => x.blob?.where_ && typeof x.blob.where_() === "string" && !N.builtin("fs").statSync(x.blob.where_(), { throwIfNoEntry: false })?.isFile() ? "" : " (" + N.human(size(x)) + ")";
 const MEMBERS = ["cancel", "getReader", "pipeThrough", "pipeTo", "tee", "values", "blob", "bytes", "json", "text"];
 const stream = s => { const t = N.streamState(s), l = ["locked: " + s.locked, ...MEMBERS.map(k => k + ": [Function: " + k + "]"), "[Symbol(Symbol.asyncIterator)]: [Function: values]", "[Symbol(nodejs.stream.readable)]: " + (t.s === "readable"), "[Symbol(nodejs.stream.errored)]: " + (t.s === "errored"), "[Symbol(nodejs.stream.disturbed)]: " + !!t.dist, "[Symbol(nodejs.util.inspect.custom)]: [Function: anonymous]"]; return "  ReadableStream {\n" + l.map(x => "    " + x + ",\n").join("") + "  }"; };
 const inner = x => x.blob ? "  " + ind(x.blob[custom]()) : x.b ? "  Blob (" + N.human(size(x)) + ")" : x.s && !x.used && !x.from?.err ? stream(x.s) : null;

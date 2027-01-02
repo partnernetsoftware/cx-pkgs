@@ -462,7 +462,7 @@ N.tick = force => {
 
 // ---- console: the printer is loaded when something is printed that is not a text
 // what a text adds to the length of a line: its bytes, if it is not all Latin-1. A line is one for all arguments (carry)
-N.size = s => { if (!/[^\0-\xff]/.test(s)) return s.length; let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 128 ? 1 : c < 2048 || c >= 0xd800 && c < 0xe000 ? 2 : 3; } return n; };
+N.size = s => { if (N.wide(s)) return 2 * s.length; if (!/[^\0-\xff]/.test(s)) return s.length; let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 128 ? 1 : c < 2048 || c >= 0xd800 && c < 0xe000 ? 2 : 3; } return n; };
 const show = (v, o) => { if (typeof v === "string") { o.carry += N.size(v); return v; } return typeof v === "object" && N.cls(v) === 6 ? N.prim(v) : N.inspect(v, o); };
 let indent = "";
 const line = (a, level) => { const how = { carry: 0, indent: indent.length / 2, level }; let o = "", i = 0; if (a.length > 1 && typeof a[0] === "object" && N.cls(a[0]) === 6 && N.prim(a[0]).includes("%")) a[0] = N.prim(a[0]); if (a.length && typeof a[0] === "string" && a[0].includes("%") && a.length > 1) { how.carry = N.size(a[0]); a = format(a, how); o = a[0]; i = 1; } for (; i < a.length; i++) o += (i ? " " : "") + (i === a.length - 1 && typeof a[i] === "object" && N.cls(a[i]) === 6 ? N.inspect(a[i], how) : show(a[i], how)); return o; };

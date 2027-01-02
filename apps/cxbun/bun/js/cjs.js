@@ -55,7 +55,7 @@ const proto = { require(id) { str(id, "id"); if (id === "") throw N.codeError("E
 O.assign(Module.prototype, proto);
 const ext = f => { const b = f.slice(f.lastIndexOf(sep) + 1), i = b.lastIndexOf("."); return i <= 0 ? ".js" : b.slice(i); };
 const plain = (m, f) => { const t = K.text(f); if (t === undefined) throw N.fsError?.("ENOENT", "open", f) ?? new Error("Cannot read file \"" + f + "\""); m._compile(t, f); };
-const handlers = { ".js": plain, ".json": (m, f) => { m.exports = JSON.parse(K.text(f)); }, ".node": (m, f) => process.dlopen(m, f), ".ts": (m, f) => plain(m, f), ".cts": (m, f) => plain(m, f), ".mjs": (m, f) => plain(m, f), ".mts": (m, f) => plain(m, f) };
+const handlers = { ".js": plain, ".json": (m, f) => { m.exports = N.parseBytes(K.text(f)); }, ".node": (m, f) => process.dlopen(m, f), ".ts": (m, f) => plain(m, f), ".cts": (m, f) => plain(m, f), ".mjs": (m, f) => plain(m, f), ".mts": (m, f) => plain(m, f) };
 const kept = { ...handlers };
 let touched = false;    // somebody put a handler of its own in
 const extensions = new Proxy(O.assign(O.create(null), handlers), { set(t, k, v) { t[k] = v; touched = O.keys(t).some(x => t[x] !== kept[x]); return true; }, defineProperty(t, k, d) { touched = true; return Reflect.defineProperty(t, k, d); }, deleteProperty(t, k) { delete t[k]; touched = O.keys(t).some(x => t[x] !== kept[x]); return true; } });
