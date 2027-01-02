@@ -1,7 +1,7 @@
 // What console.log and Bun.inspect print. The layout is that of Bun's src/jsc/ConsoleObject.rs: one pass, and a guess of
 // the length of the line (est) that says when to break it.
 const ident = /^[A-Za-z_$][A-Za-z0-9_$]*$/, custom = Symbol.for("nodejs.util.inspect.custom");
-const quote = s => JSON.stringify(s);
+const quote = s => JSON.stringify(s), REACT = ["react.element", "react.transitional.element", "react.fragment"].map(k => Symbol.for(k));
 const nameOf = o => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const d = Object.getOwnPropertyDescriptor(p, "constructor"); if (d) { if (typeof d.value === "function" && d.value.name) return d.value.name; if (d.value !== undefined) break; } } const t = o[Symbol.toStringTag]; return typeof t === "string" && t ? t : "Object"; };
 const className = o => { const t = o[Symbol.toStringTag], n = nameOf(o); return n === "Object" && typeof t === "string" && t ? t : n; };
 const objectName = o => { const n = className(o); return n !== "Object" ? n : Object.getPrototypeOf(o) === null ? "[Object: null prototype]" : ""; };
@@ -70,6 +70,35 @@ function inspect(v, opt, old) {
     });
     return i;
   };
+  // an element of React, as a tag
+  const jsx = v => {
+    const t = v.type, bare = typeof t === "string", name = bare ? t : typeof t === "symbol" ? "" : (typeof t === "object" && t !== null) || typeof t === "function" ? (typeof t.name === "string" && t.name) || "NoName" : t === undefined && !("type" in v) ? "unknown" : String(t);
+    const on = C ? "\x1b[" + (bare ? 32 : 36) + "m" : "", off = C ? R : "", line = n => { w("\n" + "  ".repeat(ind + n)); }, inner = x => { ind++; go(x); ind--; };
+    say(off + "<" + on + name + off);
+    if (v.key !== undefined && v.key !== null) { say(" key="); go(v.key); }
+    const p = v.props;
+    if (p !== null && (typeof p === "object" || typeof p === "function")) {
+      const keys = Object.keys(p).filter(k => k !== ""), kids = p.children, has = "children" in p && kids !== undefined, n = keys.length - (has ? 1 : 0);
+      let gap = true;
+      keys.forEach((k, i) => {
+        if (k === "children") return;
+        if (gap) say(" ");
+        gap = false;
+        say((C ? R + "\x1b[34m" : "") + k.slice(0, 128) + (C ? "\x1b[2m" : "") + "=" + off);
+        if (C && typeof p[k] === "string") { w(R + "\x1b[32m"); inner(p[k]); w(R); } else inner(p[k]);
+        if (!single && i + 1 < n && i > 3) line(1); else if (i + 1 < n) say(" ");
+      });
+      if (has && !single) {
+        const list = N.cls(kids) === 1, el = kids !== null && typeof kids === "object" && Object.hasOwn(kids, "$$typeof") && REACT.includes(kids.$$typeof);
+        if (typeof kids === "string" ? kids === "" : list && !kids.length) return;
+        if (typeof kids === "string") { w(off + ">"); if (kids.length < 128) w(kids); else { line(1); w(kids); line(0); } }
+        else if (el) { w(">"); line(1); inner(kids); line(0); }
+        else if (list) { w(">"); line(1); for (let i = 0; i < kids.length; i++) { if (i) line(1); if (typeof kids[i] === "string") w(kids[i]); else inner(kids[i]); } line(0); }
+        if (typeof kids === "string" || el || list) { w("</" + off + on + name + off + ">"); return; }
+      }
+    }
+    say(" />");
+  };
   const go = (v, top) => {
     if (v === N.cacheProxy && v) v = Object.fromEntries(Object.keys(v).map(k => [k, v[k]]));
     for (let t; v !== null && (typeof v === "object" || typeof v === "function") && (t = N.proxied(v, 0)) !== undefined;) { if (N.proxied(v, 1) === null) { w("<Revoked Proxy>"); return; } v = t; }
@@ -85,6 +114,7 @@ function inspect(v, opt, old) {
     const c = N.cls(v);
     if (v === G) { say("[Global Object]"); return; }
     if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
+    if (typeof v === "object" && Object.hasOwn(v, "$$typeof") && REACT.includes(v.$$typeof)) { jsx(v); return; }
     const wait = N.timerText(v);
     if (wait) { est += wait.length; w(C ? wait.replace(/^(\w+) \(#(\d+)(.*)\)$/, (m, n, i, more) => tint(34, n) + " \x1b[2m(#" + hue(33, i) + "\x1b[2m" + more + ")" + R) : wait); return; }
     const short = N.eventText?.(v);
