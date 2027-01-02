@@ -17,7 +17,7 @@ N.builtin = name => {
   return m;
 };
 const only = new Set(["test"]);    // found with `node:` alone
-N.bunLacks = has => "$ FFI FetchSession Image RedisClient S3Client SQL Terminal WebView build diff isStandaloneExecutable openInEditor password postgres readableStreamToFormData redis s3 secrets sql".split(" ").filter(k => !Object.prototype.propertyIsEnumerable.call(has, k));
+N.bunLacks = has => "$ FFI FetchSession RedisClient S3Client SQL Terminal WebView build diff isStandaloneExecutable openInEditor password postgres readableStreamToFormData redis s3 secrets sql".split(" ").filter(k => !Object.prototype.propertyIsEnumerable.call(has, k));
 N.isBuiltin = name => Object.hasOwn(makers, bare(name)) && !only.has(name);
 N.builtinNames = () => Object.keys(makers);
 let printer;
@@ -230,7 +230,7 @@ N.shellFile = (file, text, zero) => {
   const bad = e => { console.error(`error: Failed to run ${text === undefined ? zero.slice(zero.lastIndexOf("/") + 1) : "script " + file}: ${e?.message ?? e}`); process.exitCode = 1; };
   try { N.shellPart().runFile(text ?? N.readText(file), [zero, ...(text === undefined ? process.argv.slice(2) : [])]).then(code => { process.exitCode = code; }, bad); } catch (e) { bad(e); }
 };
-let archives, graphs;
+let archives, graphs, images;
 N.graphs = () => graphs ??= N.load("graph")(N, G);
 N.own = () => () => {};    // js/graph.js: what was opened in the context of a graph is closed with it
 N.silent = () => false;
@@ -247,6 +247,7 @@ N.terminals = () => tty ??= N.load("term")(N, G);
 }
 N.clone = () => cloning ??= N.load("clone")(N, G);
 N.archives = () => archives ??= N.load("archive")(N, G);
+N.images = () => images ??= N.load("image")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
 let wrapped;
 N.wrap = () => wrapped ??= N.load("wrap")(N, G);    // the helpers of lowered decorators

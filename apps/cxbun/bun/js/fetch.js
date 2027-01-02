@@ -139,6 +139,7 @@ const body = (v, how) => {
   if (typeof v === "string") return { b: B.from(v), type: TEXT, text: true };
   if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { throw new TE("Body object should not be disturbed or locked"); } return { s: v, made: true }; }
   if (v instanceof Blob) return { blob: v, guess: guessed.has(v), type: WITH.includes(v.type) ? v.type + ";charset=utf-8" : v.type || U, kind: v.where_ ? U : v.type || U };
+  if (N.imageBody) { const r = N.imageBody(v); if (r) return r; }
   if (v instanceof FormData) { const [b, type] = encodeParts(v); return { b, type, form: true }; }
   if (v instanceof URLSearchParams) return { b: B.from(String(v)), type: "application/x-www-form-urlencoded;charset=UTF-8", form: true };
   if (v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v)) { const b = N.bytesOf(v), c = new Uint8Array(b.length); c.set(b); return { b: c }; }

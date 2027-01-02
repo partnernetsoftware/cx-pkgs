@@ -586,9 +586,10 @@ const runEntryNow = (s, e, single) => new Promise(resolve => {
   s.deadline = ms > 0 && ms < 2 ** 31 ? N.mono() + ms : 0;
   if (s.deadline) timer = T.real.setTimeout(() => { if (single) killDangling(s); if (e.around !== undefined) { if (s.ctx !== undefined) X.timedOut(s); end("fail", X.aroundTimeout(e)); } else end("timeout"); }, ms);
   // what process.nextTick() holds runs before the callback counts as over
+  // (`last`: concurrent tests that end together do not wait for each other)
   // and so does the rest of the function that called done()
   // and so do the matchers that wait for a promise and were not awaited: T.matcherDone() wakes
-  const finish2 = () => { if (!over && single && s.pending > 0) { s.wake = finish2; return; } if (N.ticks.length && !over) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (!over) { s.doneCalled = true; N.unheard(); } if (over) return; if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
+  const finish2 = () => { if (!over && single && s.pending > 0) { s.wake = finish2; return; } if (!over && N.ticks.some(t => t.last !== true)) { N.ticks.push({ f: finish2, a: [], ctx: undefined, last: true }); return; } if (!over) { s.doneCalled = true; N.unheard(); } if (over) return; if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
   const finish = () => { if (!over) resolved.then(finish2); };
   const args = e.args ? e.args.slice() : [];
   if (e.kind === "test" && e.whole) args.length = 0, args.push(e.args[0]);
