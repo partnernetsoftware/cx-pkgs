@@ -4,15 +4,19 @@ const Y = N.sys, { Buffer } = N.builtin("buffer"), path = N.builtin("path"), TE 
 const win = process.platform === "win32";
 const str = p => {
   if (typeof p === "string") { if (p.includes("\0")) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received " + N.inspect(p)); return p; }
-  if (N.viewInfo(p, 0) >= 0) return N.decode(p, 0, 0, p.length);
+  if (N.viewInfo(p, 0) >= 0) return Y.name(p);
   if (p instanceof URL) return N.builtin("url").fileURLToPath(p);
   if (p instanceof String) return str(String(p));
   throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or TypedArray");
 };
+const loose = p => { if (p && typeof p === "object" && p.href && p.protocol && p.auth === undefined && p.path === undefined && typeof p.pathname === "string") return N.builtin("url").fileURLToPath(p); return str(p); };    // streams and cp take a URL of another implementation as well
 const coded = N.coded;
-const fail = (rc, call, p, to) => { throw N.sysError(rc, call, p, to); };
+const plain = s => s.isWellFormed() ? s : N.decode(new Uint8Array(Y.nameBytes(s)), 0, 0, 1e9);    // a name for a program: what is not UTF-8 in it is lost
+N.plainName = plain;
+const fail = (rc, call, p, to) => { throw N.sysError(rc, call, typeof p === "string" ? plain(p) : p, typeof to === "string" ? plain(to) : to); };
 const ok = (rc, call, p, to) => { if (typeof rc === "number" && rc < 0) fail(rc, call, p, to); return rc; };
 const fdOf = fd => { if (typeof fd !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"fd\" argument must be of type number. Received " + N.received(fd)); if (!Number.isInteger(fd)) throw N.codeError("ERR_OUT_OF_RANGE", "fd", "an integer", fd); if (fd < 0 || fd > 2147483647) throw N.codeError("ERR_OUT_OF_RANGE", "fd", ">= 0 && <= 2147483647", fd); return fd; };
+const owner = (v, n) => { if (typeof v !== "number") throw N.codeError("ERR_INVALID_ARG_TYPE", n, "number", v); if (!Number.isInteger(v)) throw N.codeError("ERR_OUT_OF_RANGE", n, "an integer", v); if (v < -1 || v > 4294967295) throw N.codeError("ERR_OUT_OF_RANGE", n, ">= -1 && <= 4294967295", v); return v | 0; };
 const encOf = o => { const e = typeof o === "string" ? o : o?.encoding; if (e != null && e !== "buffer" && !Buffer.isEncoding(e)) throw coded(TE, "ERR_INVALID_ARG_VALUE", "encoding '" + e + "' is an invalid encoding"); return e; };
 const mode = (m, d) => m === undefined || m === null ? d : typeof m === "string" ? parseInt(m, 8) : m;
 const names = ["O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND"], bits = process.platform === "linux" ? [0, 1, 2, 64, 128, 512, 1024] : process.platform === "darwin" ? [0, 1, 2, 512, 2048, 1024, 8] : [0, 1, 2, 256, 1024, 512, 8];
@@ -22,16 +26,31 @@ const [RD, WR, RW, CR, EX, TR, AP] = bits;
 const FLAGS = { r: RD, "rs": RD, "r+": RW, "rs+": RW, w: WR | CR | TR, wx: WR | CR | TR | EX, "w+": RW | CR | TR, "wx+": RW | CR | TR | EX, a: WR | CR | AP, ax: WR | CR | AP | EX, "a+": RW | CR | AP, "ax+": RW | CR | AP | EX, as: WR | CR | AP };
 const flags = (f, d) => { if (f === undefined || f === null) return d; if (typeof f === "number") return f; if (!(f in FLAGS)) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'flags' is invalid. Received '" + f + "'"); return FLAGS[f]; };
 
-class Stats {
-  constructor(a, big) { ["dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size"].forEach((k, i) => { this[k] = a[i]; }); this.blksize = 4096; this.blocks = Math.ceil(a[7] / 512); this.atimeMs = a[8]; this.mtimeMs = a[9]; this.ctimeMs = a[10]; this.birthtimeMs = a[10]; }
-  get atime() { return new Date(this.atimeMs); } get mtime() { return new Date(this.mtimeMs); } get ctime() { return new Date(this.ctimeMs); } get birthtime() { return new Date(this.birthtimeMs); }
-}
+const STAT = ["dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "blksize", "blocks"], TIMES = ["atime", "mtime", "ctime", "birthtime"];
+const statKind = (name, big) => {
+  const C = { [name]: function (dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...times) { const t = new.target ? this : Object.create(C.prototype); [dev, ino, mode, nlink, uid, gid, rdev, size, blksize, blocks].forEach((v, i) => { t[STAT[i]] = v; }); TIMES.forEach((k, i) => { t[k + "Ms"] = times[i]; }); if (!new.target) return t; } }[name];
+  N.define(C, "length", { value: 0, configurable: true });
+  for (const k of Object.keys(kinds).sort()) { const v = big ? BigInt(kinds[k]) : kinds[k], m = big ? 61440n : 61440; C.prototype[k] = { [k]() { return (this.mode & m) === v; } }[k]; }
+  for (const k of TIMES) N.define(C.prototype, k, { get() { if (this === C.prototype) return new Date(NaN); return this[k] = new Date(Number(this[k + "Ms"])); }, set(v) { N.define(this, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+  N.shown.add(C);
+  return C;
+};
+// what the system said of a file: a has its numbers in the order of STAT up to size, the three times, and then the blocks where the system has them
+const shown = (a, o) => {
+  const big = !!o?.bigint, blocks = a[11] ?? (big ? (a[7] + 511n) / 512n : Math.ceil(a[7] / 512)), t = [a[8], a[9], a[10], a[10]];
+  const r = new (big ? BigIntStats : Stats)(a[0], a[2], a[3], a[4], a[5], a[6], a[12] ?? (big ? 4096n : 4096), a[1], a[7], blocks, ...(big ? t.map(v => v / 1000000n) : t));
+  if (big) TIMES.forEach((k, i) => { r[k + "Ns"] = t[i]; });
+  return r;
+};
 const kinds = { isFile: 32768, isDirectory: 16384, isSymbolicLink: 40960, isFIFO: 4096, isSocket: 49152, isCharacterDevice: 8192, isBlockDevice: 24576 };
 class Dirent { #m; constructor(name, parentPath, m) { this.name = name; this.parentPath = parentPath; this.#m = m; } get path() { return this.parentPath; } get kind_() { return this.#m; } }
-for (const [k, v] of Object.entries(kinds)) { N.define(Stats.prototype, k, { value: { [k]() { return (this.mode & 61440) === v; } }[k], writable: true, configurable: true }); N.define(Dirent.prototype, k, { value: { [k]() { return this.kind_ === v; } }[k], writable: true, configurable: true }); }
+const Stats = statKind("Stats", false), BigIntStats = statKind("BigIntStats", true);
+// what was said of a file, or a file that is not there: nothing but noughts
+N.statsOf = (a, big) => shown(a ?? Array(13).fill(big ? 0n : 0), { bigint: big });
+for (const [k, v] of Object.entries(kinds)) { N.define(Dirent.prototype, k, { value: { [k]() { return this.kind_ === v; } }[k], writable: true, configurable: true }); }
 
 const bytes = (v, e) => typeof v === "string" ? Buffer.from(v, e) : N.viewInfo(v, 0) !== undefined || N.bufInfo(v, 0) !== undefined ? N.bytesOf(v) : (() => { throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView"); })();
-const stat = (p, o, follow, call) => { const s = str(p), a = Y.stat(s, follow); if (typeof a === "number") { if (o?.throwIfNoEntry === false && (a === Y.errno("ENOENT") * -1 || a === Y.errno("ENOTDIR") * -1)) return undefined; fail(a, call, s); } return new Stats(a); };
+const stat = (p, o, follow, call) => { const s = str(p), a = Y.stat(s, follow, !!o?.bigint); if (typeof a === "number") { if (o?.throwIfNoEntry === false && (a === Y.errno("ENOENT") * -1 || a === Y.errno("ENOTDIR") * -1)) return undefined; fail(a, call, s); } return shown(a, o); };
 const all = (fd, size) => { const parts = []; let n = 0; for (;;) { const b = Buffer.alloc(size > 0 ? size + 1 : 65536), k = ok(Y.read(fd, b, 0, b.length, -1), "read"); if (k === 0) break; parts.push(b.subarray(0, k)); n += k; size = 0; } return parts.length === 1 ? parts[0] : Buffer.concat(parts, n); };
 const writeAll = (fd, b, call, p) => { let at = 0; while (at < b.length) at += ok(Y.write(fd, b, at, b.length - at, -1), call, p); };
 const text = (b, e) => e && e !== "buffer" ? b.toString(e) : b;
@@ -73,7 +92,7 @@ const fs = {
   existsSync(p) { try { return Y.access(str(p), 0) === 0; } catch { return false; } },
   accessSync(p, m = 0) { p = str(p); ok(Y.access(p, m), "access", p); },
   statSync(p, o) { return stat(p, o, true, "stat"); }, lstatSync(p, o) { return stat(p, o, false, "lstat"); },
-  fstatSync(fd) { const a = Y.stat(fdOf(fd), true); ok(a, "fstat"); return new Stats(a); },
+  fstatSync(fd, o) { const a = Y.stat(fdOf(fd), true, !!o?.bigint); ok(a, "fstat"); return shown(a, o); },
   mkdirSync(p, o) {
     p = str(p);
     const m = mode(typeof o === "object" ? o?.mode : o, 0o777);
@@ -88,8 +107,8 @@ const fs = {
   unlinkSync(p) { p = str(p); ok(Y.unlink(p), "unlink", p); },
   rmSync(p, o) {
     p = str(p);
-    const s = Y.stat(p, false);
-    if (typeof s === "number") { if (o?.force) return; fail(s, "lstat", p); }
+    const s = p === "" ? -Y.errno("ENOENT") : Y.stat(p, false);
+    if (typeof s === "number") { if (o?.force && (s === -Y.errno("ENOENT") || s === -Y.errno("ENOTDIR"))) return; fail(s, s === -Y.errno("ENOENT") ? "lstat" : "rm", p); }
     if ((s[2] & 61440) !== 16384) { const rc = Y.unlink(p); if (!(o?.force && rc === -Y.errno("ENOENT"))) ok(rc, "rm", p); return; }
     if (!o?.recursive) { const e = coded(Error, "ERR_FS_EISDIR", "Path is a directory: rm returned EISDIR (is a directory) " + p); e.name = "SystemError"; e.errno = Y.errno("EISDIR"); e.syscall = "rm"; e.path = p; throw e; }
     // by the names in open directories, so that a tree whose paths are too long for the system leaves too
@@ -97,7 +116,7 @@ const fs = {
       const l = ok(Y.readdir(fd, true), "rm", at);
       for (let i = 0; i < l.length; i += 2) {
         const k = l[i], q = path.join(at, k);
-        if (l[i + 1] !== 1) {
+        if (l[i + 1] !== 4) {
           const rc = Y.unlinkat(fd, k, false);
           if (rc === 0 || rc === -Y.errno("ENOENT")) continue;
           if (l[i + 1] !== 0 || rc !== -Y.errno("EISDIR") && rc !== -Y.errno("EPERM")) fail(rc, "rm", q);
@@ -123,7 +142,7 @@ const fs = {
     try { const d = fs.readFileSync(a); ok(Y.truncate(fd, 0), "copyfile", a, b); writeAll(fd, d, "copyfile", a); } finally { Y.close(fd); }
   },
   cpSync(a, b, o) {
-    a = str(a); b = str(b);
+    a = loose(a); b = loose(b);
     if (o?.filter && !o.filter(a, b)) return;
     const s = Y.stat(a, !!o?.dereference);
     ok(s, "lstat", a);
@@ -137,10 +156,13 @@ const fs = {
   symlinkSync(t, p) { t = str(t); p = str(p); ok(Y.symlink(t, p), "symlink", t, p); }, linkSync(a, b) { a = str(a); b = str(b); ok(Y.link(a, b), "link", a, b); },
   readlinkSync(p, o) { p = str(p); return text2(ok(Y.readlink(p), "readlink", p), encOf(o)); },
   realpathSync(p, o) { p = str(p); return text2(ok(Y.realpath(p), "realpath", p), encOf(o)); },
-  chmodSync(p, m) { p = str(p); ok(Y.chmod(p, mode(m, 0)), "chmod", p); }, lchownSync() {}, chownSync(p) { p = str(p); ok(Y.access(p, 0), "chown", p); }, fchmodSync() {}, fchownSync() {},
+  chmodSync(p, m) { p = str(p); ok(Y.chmod(p, mode(m, 0)), "chmod", p); }, lchownSync() {}, chownSync(p, u, g) { p = str(p); ok(Y.chown(p, owner(u, "uid"), owner(g, "gid")), "chown", p); }, fchmodSync(fd, m) { ok(Y.fchmod(fdOf(fd), mode(m, 0) & 0o7777), "fchmod"); }, fchownSync() {},
   truncateSync(p, n = 0) { if (typeof p === "number") return fs.ftruncateSync(p, n); p = str(p); const fd = ok(Y.open(p, RW, 0), "open", p); try { ok(Y.truncate(fd, n), "truncate", p); } finally { Y.close(fd); } },
   ftruncateSync(fd, n = 0) { ok(Y.truncate(fdOf(fd), n), "ftruncate"); }, fsyncSync(fd) { ok(Y.fsync(fdOf(fd)), "fsync"); }, fdatasyncSync(fd) { ok(Y.fsync(fdOf(fd)), "fdatasync"); },
-  utimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a), time(m)), "utime", p); }, lutimesSync(p, a, m) { fs.utimesSync(p, a, m); },
+  utimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a, "atime"), time(m, "mtime")), "utime", p); }, lutimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a, "atime"), time(m, "mtime"), true), "lutime", p); },
+  futimesSync(fd, a, m) { fdOf(fd); a = time(a, "atime"); m = time(m, "mtime"); ok(Y.utimes(inHand(fd, "futime"), a, m), "futime"); },
+  // the kind of the file system and the count of its files stay 0: sys.fs does not say them
+  statfsSync(p, o) { p = str(p); const [bsize, frsize, blocks, bfree, bavail] = ok(Y.statfs(p), "statfs", p), r = { type: 0, bsize, frsize, blocks, bfree, bavail, files: 0, ffree: 0 }; if (o?.bigint) for (const k in r) r[k] = BigInt(r[k]); return r; },
   mkdtempSync(p, o) {
     p = str(p);
     const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -149,24 +171,31 @@ const fs = {
   readdirSync(p, o) {
     p = str(p);
     const e = encOf(o), out = [];
+    const need = !!(o?.withFileTypes || o?.recursive);
     const walk = (dir, rel) => {
-      for (const k of ok(Y.readdir(dir), "scandir", p).sort((a, b) => a < b ? -1 : 1)) {
-        const q = path.join(dir, k), need = o?.withFileTypes || o?.recursive, s = need ? Y.stat(q, false) : 0, m = need && typeof s !== "number" ? s[2] & 61440 : 0;
-        out.push(o?.withFileTypes ? new Dirent(k, dir, m) : text2(rel ? rel + path.sep + k : k, e));
+      let l = ok(Y.readdir(dir, need), "scandir", p), kinds;
+      if (need) { kinds = new Map(); const n = []; for (let i = 0; i < l.length; i += 2) { n.push(l[i]); kinds.set(l[i], l[i + 1]); } l = n; }    // the kind comes with the name; a file system that does not say it is asked
+      for (const k of l.sort((a, b) => a < b ? -1 : 1)) {
+        const q = path.join(dir, k); let m = 0;
+        if (need) { const t = kinds.get(k); if (t > 0) m = t << 12; else { const s = Y.stat(q, false); if (typeof s !== "number") m = s[2] & 61440; } }
+        out.push(o?.withFileTypes ? new Dirent(plain(k), dir, m) : text2(rel ? rel + path.sep + k : k, e));
         if (o?.recursive && m === 16384) walk(q, rel ? rel + path.sep + k : k);
       }
     };
     walk(p, "");
     return out;
   },
+  openAsBlob(path, options) { return Promise.resolve(Bun.file(path, options)); },
   opendirSync(p) { const a = fs.readdirSync(p, { withFileTypes: true }); let i = 0; const d = { path: str(p), readSync: () => a[i++] ?? null, read: async () => a[i++] ?? null, closeSync() {}, close: async () => {}, async *[Symbol.asyncIterator]() { while (i < a.length) yield a[i++]; } }; return d; },
   readvSync(fd, bs, pos) { let n = 0; for (const b of bs) { const k = fs.readSync(fd, b, 0, b.byteLength, pos == null ? null : pos + n); n += k; if (k < b.byteLength) break; } return n; },
   writevSync(fd, bs, pos) { let n = 0; for (const b of bs) n += fs.writeSync(fd, b, 0, b.byteLength, pos == null ? null : pos + n); return n; },
-  watch() { throw new Error("fs.watch is not in cxbun yet"); }, watchFile() { throw new Error("fs.watchFile is not in cxbun yet"); }, unwatchFile() {},
+  watch(p, o, f) { return N.up("internal/fs/watch").watch(p, o, f); }, watchFile(p, o, f) { return N.up("internal/fs/watchfile").watchFile(p, o, f); }, unwatchFile(p, f) { return N.up("internal/fs/watchfile").unwatchFile(p, f); },
 };
 fs.realpathSync.native = fs.realpathSync;
-const time = t => t instanceof Date ? t.getTime() / 1000 : typeof t === "string" ? +t : t;
-const text2 = (s, e) => e === "buffer" ? Buffer.from(s) : e && e !== "utf8" && e !== "utf-8" ? Buffer.from(s).toString(e) : s;
+const time = (t, n) => { if (t === undefined) throw coded(TE, "ERR_INVALID_ARG_TYPE", n + " is required"); const v = t instanceof Date ? t.getTime() / 1000 : typeof t === "string" ? +t : t; if (typeof v !== "number" || !isFinite(v)) throw coded(TE, "ERR_INVALID_ARG_TYPE", n + " must be a number or a Date"); return v < 0 ? Date.now() / 1000 : v; };
+// a file that is open, as a name: times and owners are set through it
+const inHand = (fd, call) => { ok(Y.stat(fdOf(fd)), call); return (process.platform === "linux" ? "/proc/self/fd/" : "/dev/fd/") + fd; };
+const text2 = (s, e) => e && e !== "utf8" && e !== "utf-8" ? (b => e === "buffer" ? b : b.toString(e))(Buffer.from(Y.nameBytes(s))) : plain(s);
 const kFd = Symbol("kFd"), kRef = Symbol("kRef"), kUnref = Symbol("kUnref");
 let handles;
 const makeHandle = (...a) => new (handles ??= handleClass())(...a);
@@ -181,7 +210,7 @@ const handleClass = () => class FileHandle extends N.builtin("events") {
   async read(b, at, n, pos) { if (b === undefined || N.viewInfo(b, 0) === undefined) { const o = b ?? {}; b = o.buffer ?? Buffer.alloc(16384); at = o.offset; n = o.length; pos = o.position; } return { bytesRead: fs.readSync(this.#fd, b, at, n, pos), buffer: b }; }
   async write(b, at, n, pos) { return { bytesWritten: fs.writeSync(this.#fd, b, at, n, pos), buffer: b }; }
   async readFile(o) { return fs.readFileSync(this.#fd, o); } async writeFile(v, o) { fs.writeFileSync(this.#fd, v, o); } async appendFile(v, o) { fs.writeFileSync(this.#fd, v, o); }
-  async stat() { return fs.fstatSync(this.#fd); } async truncate(n) { fs.ftruncateSync(this.#fd, n); } async sync() { fs.fsyncSync(this.#fd); } async datasync() { fs.fsyncSync(this.#fd); } async chmod() {} async chown() {}
+  async stat(o) { return fs.fstatSync(this.#fd, o); } async truncate(n) { fs.ftruncateSync(this.#fd, n); } async sync() { fs.fsyncSync(this.#fd); } async datasync() { fs.fsyncSync(this.#fd); } async chmod(m) { fs.fchmodSync(this.#fd, m); } async chown() {}
   async readv(bs, p) { return { bytesRead: fs.readvSync(this.#fd, bs, p), buffers: bs }; } async writev(bs, p) { return { bytesWritten: fs.writevSync(this.#fd, bs, p), buffers: bs }; }
 };
 const promises = { constants, async open(p, f, m) { return makeHandle(fs.openSync(p, f, m)); }, async exists(p) { return fs.existsSync(p); } };
@@ -204,6 +233,15 @@ N.define(promises, "$data", { value: { kRef, kUnref, kFd, get FileHandle() { ret
 // the streams over files are Bun's own text; they come when they are asked for
 const lazy = (k, get) => N.define(fs, k, { get() { const v = get(); N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); return v; }, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 const streams = () => N.up("internal/fs/streams");
+const globs = () => N.up("internal/fs/glob");
+fs.globSync = function globSync(p, o) { return Array.from(globs().globSync(p, o ?? {})); };
+fs.glob = function glob(p, o, cb) { if (typeof o === "function") { cb = o; o = undefined; } if (typeof cb !== "function") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function. Received " + N.received(cb)); Array.fromAsync(globs().glob(p, o ?? {})).then(r => process.nextTick(cb, null, r), e => process.nextTick(cb, e)); };
+promises.watch = function watch(p, o) { return N.watchPart().watchAll(p, o); };
+promises.glob = async function* glob(p, o) { yield* new (globs().Glob)(p, o).glob(); };
+promises.lchmod ??= async function lchmod(_path, _mode) { throw N.codeError("ERR_METHOD_NOT_IMPLEMENTED", "lchmod()"); };
+fs._toUnixTimestamp = function _toUnixTimestamp(t, name = "time") { if (typeof t === "string" && +t == t) return +t; if (isFinite(t)) return t < 0 ? Date.now() / 1000 : t; if (t instanceof Date) return t.getTime() / 1000; throw N.codeError("ERR_INVALID_ARG_TYPE", name, "number or Date", t); };
+fs.mkdtempDisposableSync = function mkdtempDisposableSync(p, o) { const d = fs.mkdtempSync(p, o), full = path.resolve(d), remove = () => { fs.rmSync(full, { recursive: true, force: true }); }; return { path: d, remove, [Symbol.dispose]: remove }; };
+promises.mkdtempDisposable = async function mkdtempDisposable(p, o) { const d = await promises.mkdtemp(p, o), full = path.resolve(d), remove = async () => { await promises.rm(full, { recursive: true, force: true }); }; return { path: d, remove, [Symbol.asyncDispose]: remove }; };
 for (const k of ["ReadStream", "WriteStream"]) { lazy(k, () => streams()[k]); lazy("File" + k, () => streams()[k]); }
 fs.createReadStream = function createReadStream(p, o) { return new fs.ReadStream(p, o); };
 fs.createWriteStream = function createWriteStream(p, o) { return new fs.WriteStream(p, o); };

@@ -88,6 +88,27 @@ const randomUUID = o => { uuidOptions(o); const b = fill(new Uint8Array(16)); b[
 let last = 0, seq = 0;
 const uuid7 = (enc, t = Date.now()) => {
   if (enc !== null && typeof enc === "object") enc = U; if (t instanceof Date) t = +t; const b = fill(new Uint8Array(16)); if (t === last) seq = seq + 1 & 4095; else { last = t; seq = (b[6] & 7) << 8 | b[7]; } for (let i = 5, x = t; i >= 0; i--) { b[i] = x % 256; x = Math.floor(x / 256); } b[6] = 112 | seq >> 8; b[7] = seq & 255; b[8] = b[8] & 63 | 128; return enc === U || enc === "hex" ? dash(hex(b)) : enc === "buffer" ? B.from(b) : B.from(b).toString(enc); };
+// a UUID of a name: the namespace and the name through SHA-1. SHA-1 is broken; RFC 9562 keeps it for this version.
+const SPACES = { dns: "10", url: "11", oid: "12", x500: "14" };
+/** @deprecated SHA-1 is not safe against collisions; the result is a name, not a secret or a proof. */
+const uuid5 = function randomUUIDv5(name, namespace, encoding) {
+  const text = v => typeof v === "string" ? v : v instanceof String ? String(v) : U, isBuf = v => v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || isView(v);
+  const take = (v, what) => { const t = text(v); if (t === U && !isBuf(v)) throw wrong(what + " must be a string, ArrayBuffer or ArrayBufferView"); return t ?? v; };
+  const inv = m => coded(TE, "ERR_INVALID_ARG_VALUE", m);
+  name = take(name, "name"); namespace = take(namespace, "namespace"); encoding = text(encoding);
+  const how = encoding === U ? "hex" : encoding.toLowerCase();
+  if (how !== "buffer" && !B.isEncoding(how)) throw coded(TE, "ERR_UNKNOWN_ENCODING", "Encoding must be one of base64, base64url, hex, or buffer");
+  let space;
+  if (typeof namespace === "string") {
+    const known = SPACES[namespace.toLowerCase()], t = known ? "6ba7b8" + known + "-9dad-11d1-80b4-00c04fd430c8" : namespace;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t) || t.length !== 36) throw inv("Invalid UUID format for namespace");
+    space = B.from(t.replace(/-/g, ""), "hex");
+  } else { space = B.from(N.bytesOf(namespace)); if (space.length !== 16) throw inv("Namespace must be exactly 16 bytes"); }
+  const b = B.from(CryptoHasher.hash("sha1", B.concat([space, typeof name === "string" ? B.from(name) : N.bytesOf(name)]))).subarray(0, 16);
+  b[6] = b[6] & 15 | 80; b[8] = b[8] & 63 | 128;
+  return how === "hex" ? dash(hex(b)) : how === "buffer" ? B.from(b) : b.toString(how);
+};
+N.define(uuid7, "length", { value: 2, configurable: true });
 const call = (cb, f, bare = false) => { let r, e; try { r = f(); } catch (x) { e = x; } setImmediate(() => { if (e) cb(e); else cb(bare ? U : null, r); }); };    // Bun gives some of them undefined for "no error"
 const cbIs = (f, name = "callback") => { if (typeof f !== "function") throw E("ERR_INVALID_ARG_TYPE", name, "function", f); };
 const randomBytes = (n, cb) => { if (typeof n !== "number") throw E("ERR_INVALID_ARG_TYPE", "size", "number", n); if (!(n >= 0 && n <= 2147483647)) throw E("ERR_OUT_OF_RANGE", "size", ">= 0 && <= 2147483647", n); if (cb !== U) { cbIs(cb); call(cb, () => fill(B.alloc(Math.trunc(n)))); return; } return fill(B.alloc(Math.trunc(n))); };
@@ -221,5 +242,5 @@ N.cryptoBinding = binding; N.isKeyObject = isKeyObject; N.isCryptoKey = isCrypto
 N.cryptoRest = { pbkdf2, pbkdf2Sync, randomInt, randomUUID, randomUUIDv7: o => (uuidOptions(o), uuid7()), randomBytes, randomFillSync, randomFill, secureHeapUsed: () => ({ total: 0, used: 0, utilization: 0, min: 0 }), getFips: () => 0, setFips() {}, setEngine() {}, scrypt, scryptSync, argon2: missing("argon2"), argon2Sync: missing("argon2Sync") };
 N.timingSafeEqual = timingSafeEqual;
 const noNew = (C, m) => new Proxy(C, { apply() { throw coded(TE, "ERR_ILLEGAL_CONSTRUCTOR", m); } }), web = { CryptoKey: noNew(CryptoKey, "Illegal constructor"), SubtleCrypto: noNew(SubtleCrypto, "Illegal constructor"), Crypto: noNew(Crypto, "Crypto constructor cannot be invoked without 'new'") };
-for (const n in web) N.define(web[n].prototype, "constructor", { value: web[n], writable: true, configurable: true });
-return { crypto: new Crypto(ME), ...web, bun: { ...bunClasses, randomUUIDv7: uuid7 } };
+for (const n of Object.keys(web)) N.define(web[n].prototype, "constructor", { value: web[n], writable: true, configurable: true });
+return { crypto: new Crypto(ME), ...web, bun: { ...bunClasses, randomUUIDv7: uuid7, randomUUIDv5: uuid5 } };

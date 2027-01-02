@@ -32,8 +32,8 @@ class Line {
   hooks(t, done) {
     const l = this, h = {
       open(s) { l.sock = s; }, data(s, d) { l.job ? l.job.read(d) : s.terminate(); },
-      drain() { l.flush(); }, end(s) { l.ended = true; if (l.job) l.job.cut(); else s.terminate(); },
-      close() { l.gone = true; l.drop(); l.job?.cut(); }, error(s, e) { l.fail = e; }, connectError() {},
+      drain() { l.flush(); l.job?.drained?.(); }, end(s) { l.ended = true; if (l.job) l.job.cut(); else s.terminate(); },
+      close(s, e) { l.gone = true; l.fail ??= e; l.drop(); l.job?.cut(); }, error(s, e) { l.fail = e; }, connectError() {},
     };
     if (t) h.handshake = (s, ok, e) => { l.sock = s; if (ok && !(e && t.reject)) done.resolve(l); else { done.reject(new Refused(e)); s.terminate(); } };
     return h;
@@ -46,10 +46,11 @@ class Line {
   inside(outer, t) {
     const done = Promise.withResolvers(), socket = this.hooks(t, done), o = outer.sock;
     if (!outer.tls) { outer.job = { read() {}, cut() {} }; this.sock = o.upgradeTLS({ tls: t, socket })[1]; return done.promise; }
-    const pipe = { get destroyed() { return !!outer.gone; }, writableEnded: false, write(b) { outer.send(b); } }, close = socket.close;
+    this.outer = outer;
+    const pipe = { get destroyed() { return !!outer.gone; }, writableEnded: false, write(b) { outer.send(b); }, pause() { o.pause(); }, resume() { o.resume(); }, end() { if (!this.writableEnded) { this.writableEnded = true; if (!outer.queue.length) o.shutdown(); } } }, close = socket.close;
     socket.close = () => { close(); outer.kill(); };
     const [s, [data, end, shut]] = sockets.upgradeDuplexToTLS(pipe, { tls: t, socket, strict: true }, true);
-    outer.job = { read: data, cut() { end(); if (outer.gone) shut(); } };
+    outer.job = { read: data, drained: () => { this.flush(); if (!this.queue.length) this.job?.drained?.(); }, cut() { end(); if (outer.gone) shut(); } };
     this.sock = s; this.base = o;
     return done.promise;
   }
@@ -58,6 +59,7 @@ class Line {
   resume() { this.sock.resume(); this.base?.resume(); }
   send(d) { this.queue.push(typeof d === "string" ? Buffer.from(d, "latin1") : Buffer.from(d.buffer, d.byteOffset, d.byteLength)); this.flush(); }
   flush() {
+    if (this.outer?.queue.length) return;    // it waits here, without what TLS would add
     while (this.queue.length) {
       const b = this.queue[0], n = this.sock.write(b);
       if (n < 0) { this.queue = []; break; }
@@ -96,12 +98,12 @@ class Incoming {
     this.done = true;
     if (this.out) { this.out.close(); this.out.byobRequest?.respond(0); } else if (this.all) this.all.resolve(this.take()); else if (this.cell) { this.cell.b = this.take(); this.cell.lazy = U; }
   }
-  fail(e) { if (this.done || this.err) return; this.err = e; this.got = []; if (this.out) this.out.error(e); else this.all?.reject(e); }
+  fail(e) { if (this.done || this.err) return; this.err = e; this.got = []; if (this.out) { this.idle = !N.streamState(this.web).dist; this.out.error(e); } else this.all?.reject(e); }
   take() { const b = this.got.length === 1 ? this.got[0] : Buffer.concat(this.got); this.got = []; return b; }
   read() { if (this.err) return Promise.reject(this.err); this.all = Promise.withResolvers(); this.job.hold(false); return this.all.promise; }
   stream() {
     const me = this;
-    return new ReadableStream({ type: "bytes",
+    return this.web = new ReadableStream({ type: "bytes",
       start(c) { me.out = c; if (me.err) c.error(me.err); else { for (const d of me.got) c.enqueue(new Uint8Array(d)); me.got = []; } },
       pull() { me.job.hold(false); }, cancel() { me.done = true; me.job.leave(); } });
   }
@@ -113,8 +115,8 @@ const unpack = (kinds, job) => {
   const Z = N.builtin("zlib");
   let made = null;
   const body = job.body, make = first => {
-    const k = kinds[0], z = k === "deflate" && (first[0] & 15) !== 8 ? Z.createInflateRaw() : k === "deflate" ? Z.createInflate() : Z.createGunzip();
-    z.on("data", d => body.push(d)); z.on("end", () => job.whole()); z.on("error", () => { body.fail(fault("ZlibError", "ZlibError: Decompression error: ZlibError", job.url)); job.leave(); });
+    const k = kinds[0], z = k === "br" ? Z.createBrotliDecompress() : k === "zstd" ? Z.createZstdDecompress() : k === "deflate" && (first[0] & 15) !== 8 ? Z.createInflateRaw() : k === "deflate" ? Z.createInflate() : Z.createGunzip();
+    z.on("data", d => body.push(d)); z.on("end", () => job.whole()); z.on("error", e => { if ((k === "br" || k === "zstd") && e.code === "Z_BUF_ERROR") { job.whole(); return; } body.fail(k === "br" ? during("BrotliDecompressionError", job.url) : k === "zstd" ? during("ZstdDecompressionError", job.url) : fault("ZlibError", "ZlibError: Decompression error: ZlibError", job.url)); job.leave(); });
     return z;
   };
   return { push(d) { (made ??= make(d)).write(d); }, end() { if (made) made.end(); else job.whole(); } };
@@ -138,7 +140,7 @@ class Job {
     this.keep = keep && r.keep;
     this.seen = true;
     const kinds = r.decode && !none ? codings(H.get("content-encoding") ?? "") : [];
-    if (kinds.length === 1 && ["gzip", "x-gzip", "deflate"].includes(kinds[0])) this.zip = unpack(kinds, this);
+    if (kinds.length === 1 && ["gzip", "x-gzip", "deflate", "br", "zstd"].includes(kinds[0])) this.zip = unpack(kinds, this);
     else if (kinds.length && ["br", "zstd", "gzip", "deflate"].includes(kinds[0])) { this.p.reject(new Error("cxbun: fetch cannot decode content-encoding " + kinds.join(", ") + " yet")); this.leave(); return 1; }
     this.p.resolve({ status, text, headers: H, none, body: this.body, job: this });
     return none ? 1 : 0;
@@ -171,7 +173,8 @@ class Job {
   leave() { if (this.over) return; this.over = true; this.r.quiet?.(); this.line.kill(); }
 }
 const KNOWN = { "content-md5": "Content-MD5", dnt: "DNT", te: "TE", etag: "ETag", "www-authenticate": "WWW-Authenticate", "x-xss-protection": "X-XSS-Protection", "x-dns-prefetch-control": "X-DNS-Prefetch-Control", "sec-websocket-key": "Sec-WebSocket-Key", "sec-websocket-accept": "Sec-WebSocket-Accept", "sec-websocket-extensions": "Sec-WebSocket-Extensions", "sec-websocket-protocol": "Sec-WebSocket-Protocol", "sec-websocket-version": "Sec-WebSocket-Version" };
-const spelled = k => KNOWN[k] ?? k.replace(/(^|-)[a-z]/g, c => c.toUpperCase());
+const said = new Map(O.entries(KNOWN));
+const spelled = k => { let s = said.get(k); if (s === U) { s = k.replace(/(^|-)[a-z]/g, c => c.toUpperCase()); if (said.size < 500) said.set(k, s); } return s; };
 const headText = (r, u) => {
   const through = r.proxy && !r.secure;
   let s = r.method + " " + (through ? u.origin : "") + u.pathname + u.search + " HTTP/1.1\r\n";
@@ -187,7 +190,7 @@ const headText = (r, u) => {
   if (!has("user-agent")) s += "User-Agent: Bun/" + Bun.version + "\r\n";
   if (!has("accept")) s += "Accept: */*\r\n";
   if (!has("host")) s += "Host: " + u.host + "\r\n";
-  if (!has("accept-encoding") && r.decode) s += "Accept-Encoding: gzip, deflate\r\n";    // Bun asks for br and zstd too, which are not read here yet
+  if (!has("accept-encoding") && r.decode) s += "Accept-Encoding: gzip, deflate, br, zstd\r\n";
   if (r.stream) s += "Transfer-Encoding: chunked\r\n"; else if (r.bytes || !["GET", "HEAD", "TRACE"].includes(r.method) && METHODS.has(r.method)) s += "Content-Length: " + (r.bytes?.length ?? 0) + "\r\n";
   return s + "\r\n";
 };
@@ -213,6 +216,13 @@ const safety = () => N.secure ?? N.load("secure")(N, G);
 const numbers = new WeakMap();
 let count = 0;
 const number = o => { let n = numbers.get(o); if (!n) numbers.set(o, n = ++count); return n; };
+const proxyText = (to, p) => {
+  const own = k => p.more.find(x => x[0] === k)?.[1].trim(), auth = own("proxy-authorization") ?? (p.username || p.password ? basic(p) : undefined);
+  let s = "CONNECT " + to + " HTTP/1.1\r\nHost: " + (own("host") ?? to) + "\r\nProxy-Connection: " + (own("proxy-connection") ?? "Keep-Alive") + "\r\n";
+  if (auth !== undefined) s += "Proxy-Authorization: " + auth + "\r\n";
+  for (const [k, v, as] of p.more) if (k !== "host" && k !== "proxy-connection" && k !== "proxy-authorization") s += (as ?? k) + ": " + v.trim() + "\r\n";
+  return s + "\r\n";
+};
 // a proxy is asked for a tunnel to this place
 const tunnel = (l, to, p, url) => {
   const { promise, resolve, reject } = Promise.withResolvers(), told = e => { N.define(e, "told", { value: true }); reject(e); };
@@ -226,10 +236,7 @@ const tunnel = (l, to, p, url) => {
     },
     cut() { told(cut(url)); },
   };
-  let s = "CONNECT " + to + " HTTP/1.1\r\nHost: " + to + "\r\nProxy-Connection: Keep-Alive\r\n";
-  if ((p.username || p.password) && !p.more.some(x => x[0] === "proxy-authorization")) s += "Proxy-Authorization: " + basic(p) + "\r\n";
-  for (const [k, v, as] of p.more) s += (as ?? k) + ": " + v + "\r\n";
-  l.send(s + "\r\n");
+  l.send(proxyText(to, p));
   return promise;
 };
 // one exchange; a line that was kept and turns out to be closed is replaced once
@@ -266,13 +273,13 @@ const exchange = async r => {
     try { return await job.p.promise; } catch (e) { if (!job.again || fresh || r.stream) throw e; }
   }
 };
+const noProxy = (host, port) => { const E = process.env, no = (E.no_proxy ?? E.NO_PROXY ?? "").split(",").map(x => x.trim()).filter(Boolean); return no.some(x => x === "*" || host === x.replace(/^\./, "") || host.endsWith(x[0] === "." ? x : "." + x) || host + ":" + port === x); };
 const proxyFor = (o, u) => {
   const E = process.env, q = o.proxy, given = typeof q === "string" ? q || U : q !== null && typeof q === "object" ? q instanceof URL ? q.href : q.url === U || q.url === null ? U : q.url instanceof URL ? q.url.href : q.url : U;
   const wrong = () => coded("ERR_INVALID_ARG_VALUE", "fetch() proxy URL is invalid"), p = given === U ? u.protocol === "https:" ? E.https_proxy || E.HTTPS_PROXY : E.http_proxy || E.HTTP_PROXY : given;
   if (given === U) {
     if (!p) return null;
-    const no = (E.no_proxy ?? E.NO_PROXY ?? "").split(",").map(x => x.trim()).filter(Boolean), h = u.hostname;
-    if (no.some(x => x === "*" || h === x.replace(/^\./, "") || h.endsWith(x[0] === "." ? x : "." + x) || u.host === x)) return null;
+    if (noProxy(u.hostname, u.port || (u.protocol === "https:" ? 443 : 80))) return null;
   }
   let r;
   try { if (typeof p !== "string" || !p) throw 0; r = new URL(p); if (!r.hostname && !p.includes("://")) r = new URL("http://" + p); } catch { throw wrong(); }    // `localhost:80` is a URL too, of a scheme nobody knows
@@ -282,7 +289,8 @@ const proxyFor = (o, u) => {
 };
 const TYPES = ["content-encoding", "content-language", "content-location", "content-type"], SECRET = ["authorization", "cookie", "host", "proxy-authorization"];
 const answer = (a, url, moved) => {
-  const x = a.none ? { b: null } : { lazy: a.body };
+  const x = a.none ? { b: null } : { lazy: a.body, from: a.body }, n = a.headers.get("content-length");
+  if (!a.none && n !== null) a.body.expected = +n;
   if (!a.none) { if (a.body.done) { x.b = a.body.take(); x.lazy = U; } else a.body.cell = x; }
   return Response[N.remade](x, { status: a.status, statusText: a.text, headers: a.headers }, { url, redirected: moved, type: "basic" });
 };
@@ -295,12 +303,13 @@ const data = url => {
 async function run(input, o) {
   if (input === U) throw coded("ERR_MISSING_ARGS", "The \"input\" argument must be specified");
   const from = input instanceof Request ? input : null;
-  o = o === null || typeof o !== "object" ? {} : o;
+  o = o === null || typeof o !== "object" ? {} : N.given(o);
   let url = from ? from.url : String(input instanceof URL ? input.href : typeof input === "object" && typeof input?.url === "string" ? input.url : input), u;
   if (!url) throw coded("ERR_INVALID_URL", "fetch() URL must not be a blank string.");
   try { u = new URL(url); } catch { throw coded("ERR_INVALID_URL", "fetch() URL is invalid"); }
-  if (u.protocol === "data:") return data(url);
-  if (u.protocol === "file:") { const f = Bun.file(N.builtin("url").fileURLToPath(u)); if (!await f.exists()) throw O.assign(new TE("Failed to open file"), { code: "ENOENT", path: f.name }); return Response[N.remade]({ blob: f }, { status: 200, statusText: "", headers: { "content-type": f.type } }, { url, type: "basic" }); }
+  if (u.protocol === "data:") return data(u.href.replace(/#.*$/s, ""));
+  if (u.protocol === "blob:") { const s = u.href.replace(/#.*$/s, ""), b = N.objectURL.find(s); if (!b) throw coded("ERR_INVALID_ARG_VALUE", "Failed to resolve " + s); return Response[N.remade]({ blob: b }, { status: 200, statusText: "", headers: b.type ? { "content-type": N.makeBody(b).type } : {} }, { url: s, type: "basic" }); }
+  if (u.protocol === "file:") { const f = Bun.file(N.builtin("url").fileURLToPath(u)); if (!await f.exists()) throw O.assign(new TE("Failed to open file"), { code: "ENOENT", path: f.name }); return Response[N.remade]({ blob: f }, { status: 200, statusText: "", headers: { "content-type": f.type } }, { url: u.href.replace(/#.*$/s, ""), type: "basic" }); }
   if (u.protocol !== "http:" && u.protocol !== "https:") throw coded("ERR_INVALID_ARG_VALUE", "protocol must be http:, https: or s3:");
   const m = o.method === U ? from ? from.method : "GET" : String(o.method), up = m.toUpperCase();
   const r = { method: METHODS.has(up) ? up : m, headers: new Headers(o.headers ?? from?.headers ?? U), decode: o.decompress !== false, keep: o.keepalive !== false && !/close/i.test(new Headers(o.headers ?? from?.headers ?? U).get("connection") ?? ""), signal: o.signal ?? (from ? N.signalOf(from) : U) ?? null, unix: o.unix };
@@ -308,7 +317,7 @@ async function run(input, o) {
   const x = o.body !== U && o.body !== null ? N.makeBody(o.body) : from ? N.bodyOf(from) : { b: null };
   if (x.b !== null && (r.method === "GET" || r.method === "HEAD")) throw coded("ERR_INVALID_ARG_VALUE", "fetch() request with GET/HEAD method cannot have body.");
   if (r.signal?.aborted) throw r.signal.reason;
-  if (x.type && !x.text && !r.headers.has("content-type")) r.headers.set("content-type", x.type);
+  if (x.type && !x.text && !x.guess && !r.headers.has("content-type")) r.headers.set("content-type", x.type);
   if (x.s) { if (x.s.locked || N.streamState(x.s).dist) throw coded("ERR_BODY_ALREADY_USED", "Body already used"); r.stream = x.s; } else if (x.b !== null) r.bytes = await N.readBody(x);
   if (u.username || u.password) { if (!r.headers.has("authorization")) r.headers.set("authorization", basic(u)); }
   const redirect = o.redirect ?? from?.redirect ?? "follow";
@@ -344,4 +353,4 @@ made.preconnect = warm;
 const second = { fetch(input, init) { return run(input, init); } }.fetch;
 N.define(second, "length", { value: 1, configurable: true });
 second.preconnect = warm;
-return { fetch: made, bun: second, Incoming, spelled };
+return { fetch: made, bun: second, Incoming, spelled, Line, Refused, unreachable, proxyText, noProxy };

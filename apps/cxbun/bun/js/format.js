@@ -293,10 +293,24 @@ const YAML = { parse(s) { return F.yaml(source(s)); }, stringify(v, r, s) { retu
 const TOML = { parse(s) { return F.toml(source(s), time); }, stringify(v, r) { return toml(v, r); } };
 const JSON5 = { parse(s) { return F.json5(source(s)); }, stringify(v, r, s) { return json5(v, r, s); } };
 const JSONC = { parse(s) { return F.jsonc(source(s)); } };
-const JSONL = {
-  parse(s) { const a = []; for (const l of source(s).split("\n")) { if (!l.trim()) continue; try { a.push(JSON.parse(l)); } catch (e) { if (a.length) break; throw new SyntaxError("Failed to parse JSONL"); } } return a; },
-  parseChunk() { notYet("JSONL.parseChunk"); },
+// the values of V from START to END, in characters of a string or bytes of a buffer: [values, read, 0 all read | 1 ends within a value | 2 wrong]
+const lines = (who, v, start, end) => {
+  if (v === undefined || v === null) throw new TE("JSONL." + who + " requires a string argument");
+  const c = typeof v === "object" ? N.cls(v) : 0, bytes = c === 20 || c === 19 && !v.detached;
+  if (bytes) { if (v.buffer?.detached) throw new TE("ArrayBuffer is detached"); v = N.bytesOf(v); } else v = `${v}`;
+  const clip = (x, or) => typeof x === "number" && x >= 0 ? Math.min(Math.trunc(x), v.length) : or;
+  end = clip(end, v.length); start = Math.min(clip(start, 0), end);
+  if (bytes && start === 0 && end > 2 && v[0] === 0xef && v[1] === 0xbb && v[2] === 0xbf) start = 3;
+  const s = bytes ? N.decode(v, 0, start, end) : start === 0 && end === v.length ? v : v.slice(start, end), r = N.jsonLines(s);
+  r[1] = start + (bytes ? N.utf8Length(s.slice(0, r[1])) : r[1]);
+  return r;
 };
+const badLine = () => new SyntaxError("Failed to parse JSONL");
+const JSONL = {
+  parse(s) { const r = lines("parse", s); if (r[2] === 2 && !r[0].length) throw badLine(); return r[0]; },
+  parseChunk(s) { const [values, read, how] = lines("parseChunk", s, arguments[1], arguments[2]); return { values, read, done: how === 0, error: how === 2 ? badLine() : null }; },
+};
+N.define(JSONL, Symbol.toStringTag, { value: "JSONL", configurable: true });
 const xmlCompact = o => { if (o === undefined || o === null) return true; if (typeof o !== "object") throw new TE("XML.parse options must be an object"); return o.compact !== false; };
 const XML = { parse(s, o) { return F.xml(typeof s === "object" && s !== null && N.cls(s) >= 19 && N.cls(s) <= 21 ? N.bytesOf(s) : String(s), xmlCompact(o), typeof s === "string"); }, stringify(v, r, s) { return xml(v, r, s); } };
 
@@ -306,7 +320,7 @@ const markdown = {
   html(s, o) {
     let f = 7;
     if (o) {
-      for (const k in MD) if (o[k] !== undefined) f = o[k] ? f | MD[k] : f & ~MD[k];
+      for (const k of Object.keys(MD)) if (o[k] !== undefined) f = o[k] ? f | MD[k] : f & ~MD[k];
       const a = o.autolinks, h = o.headings;
       if (a === true) f |= 56; else if (a) f |= (a.url ? 8 : 0) | (a.www ? 16 : 0) | (a.email ? 32 : 0);
       if (h === true) f |= 192; else if (h) f |= (h.ids ? 64 : 0) | (h.autolink ? 192 : 0);
@@ -329,4 +343,14 @@ return {
   YAML, TOML, JSON5, JSONC, JSONL, XML, markdown, color,
   stringWidth: (s, o) => F.width(String(s ?? ""), o?.countAnsiEscapeCodes ?? false, !(o?.ambiguousIsNarrow ?? true)), stripANSI: s => F.strip(String(s)),
   wrapAnsi: (s, n, o) => F.wrap(String(s), n === undefined ? 1e9 : Math.min(1e9, Number(n)), (o?.hard ? 1 : 0) | (o?.wordWrap !== false ? 2 : 0) | (o?.trim !== false ? 4 : 0) | (o?.ambiguousIsNarrow === false ? 8 : 0)),
+  sliceAnsi(s, a, b, e, n) {
+    s = String(s);
+    const int = v => { v = Number(v); return v !== v ? 0 : Math.trunc(v) + 0; }, from = a === undefined ? 0 : int(a), to = b === undefined ? Infinity : int(b);
+    let dots = "", wide = false;
+    if (typeof e === "string") { dots = e; if (typeof n === "boolean") wide = !n; }
+    else if (typeof e === "boolean") wide = !e;
+    else if (e !== null && (typeof e === "object" || typeof e === "function")) { const d = e.ellipsis; if (typeof d === "string") dots = d; const w = e.ambiguousIsNarrow; if (w !== undefined) wide = !w; }
+    else if (e === undefined && typeof n === "boolean") wide = !n;
+    return F.slice(s, from, to, dots, wide);
+  },
 };

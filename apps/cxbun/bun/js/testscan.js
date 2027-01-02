@@ -238,7 +238,7 @@ const make = (cwd, ignore) => {
           const k = names[i + 1];
           if (k < 0) continue;       // a device, a pipe, a socket: not kept
           const lower = lowerAscii(names[i]);
-          const e = { dir: name, name: names[i], lower, kind: k === DIR ? DIR : FILE, needStat: k === 0, symlink: "", seen: false };
+          const e = { dir: name, name: names[i], lower, kind: k === 4 ? DIR : FILE, needStat: k === 0, symlink: "", seen: false };
           if (!l.byName.has(lower)) l.byName.set(lower, e);
           if (fresh) s.next(e);
         }

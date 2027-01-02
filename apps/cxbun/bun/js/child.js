@@ -2,7 +2,7 @@
 const Y = N.sys, { Buffer } = N.builtin("buffer"), EventEmitter = N.builtin("events"), TE = TypeError;
 const coded = N.coded;
 const INHERIT = -1, NUL = -2, PIPE = -3;
-const envList = e => { const a = []; for (const k in e) if (e[k] !== undefined) a.push(k + "=" + e[k]); return a; };
+const envList = e => { const a = []; for (const k of Object.keys(e)) if (e[k] !== undefined) a.push(k + "=" + e[k]); return a; };
 const find = (cmd, env, cwd) => cmd.includes("/") || process.platform === "win32" ? cmd : N.which(cmd, { PATH: env?.PATH ?? process.env.PATH, cwd }) ?? cmd;
 // one child: {argv, env, cwd, io: [0, 1, 2]}; io: INHERIT, NUL, PIPE or a descriptor
 function launch(o) {
