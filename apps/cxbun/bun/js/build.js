@@ -158,7 +158,7 @@ const fragment = s => s?.includes("#") ? s.slice(s.indexOf("#")) : "";
 const fromData = u => { const at = u.indexOf(","), head = u.slice(5, at), body = u.slice(at + 1); let b; const t = Buffer.from(body); if (!body.includes("%")) b = t; else { const out = []; for (let i = 0; i < t.length; i++) { const h = t[i] === 37 ? t.subarray(i + 1, i + 3).toString("latin1") : ""; if (/^[0-9a-f]{2}$/i.test(h)) { out.push(parseInt(h, 16)); i += 2; } else out.push(t[i]); } b = Buffer.from(out); } return /;\s*base64\s*$/i.test(head) ? Buffer.from(b.toString("latin1"), "base64") : b; };
 // the lines that bjv_new (bun/jsvisit.cx) reads
 function configOf(c) {
-  const base = ["ws=" + +!!c.minify.whitespace, "syntax=" + +!!c.minify.syntax, "restructure=" + +!!c.minify.restructure, "target=" + c.target, "shake=" + +c.treeShaking, "runtime=1", "idents=" + +!!(c.single && c.minify.identifiers), "imports=1"];
+  const base = ["ws=" + +!!c.minify.whitespace, "syntax=" + +!!c.minify.syntax, "restructure=" + +!!c.minify.restructure, "target=" + c.target, "shake=" + +c.treeShaking, "runtime=1", "keep=" + +!!c.minify.keepNames, "inline=" + +!!(c.minify.syntax && (!c.single || c.target === "bun")), "idents=" + +!!(c.single && c.minify.identifiers), "imports=1"];
   const env = c.nodeEnv ?? "production", plain = { "process.env.NODE_ENV": JSON.stringify(env), "process.env.BUN_ENV": JSON.stringify(env) };
   plain["process.browser"] = c.target === "browser" ? "true" : "false";
   const defines = {}, one = s => s.replace(/\n/g, " ");
@@ -410,7 +410,7 @@ async function bundle(c, plug) {
 // `--no-bundle`: each file is only translated
 async function single(c) {
   const logs = [], outputs = [], shown = f => { const r = relative(c.cwd, f); return r === "" ? f : r; };
-  const lines = configOf({ ...c, single: true }) + (c.minify.identifiers ? "" : "") + "trim=1\n";
+  const lines = configOf({ ...c, single: true }) + "marks=" + +(c.marks ?? !c.minify.whitespace) + "\ntrim=1\n";
   let root;
   const files = c.entrypoints.map(e => join(e[0] === "/" ? e : c.cwd + "/" + e));
   for (const f of files) { const d = dirOf(f); if (root === undefined) root = d; while (root !== "/" && d !== root && !d.startsWith(root + "/")) root = dirOf(root); }
@@ -516,7 +516,7 @@ async function cli(argv) {
   if (few("--format", ["esm", "cjs", "iife"], v => "error: Invalid format - must be esm, cjs, or iife")) return;
   const prod = !!o["--production"], all = !!o["--minify"] || prod, c = {
     target: o["--target"] ?? (o["--bytecode"] ? "bun" : "browser"), format: o["--format"] ?? (o["--bytecode"] ? "cjs" : "esm"), bytecode: !!o["--bytecode"], external: [...list["--external"] ?? [], ...list["-e"] ?? []].flatMap(x => x.split(",")), packages: o["--packages"] ?? "bundle",
-    minify: { whitespace: all || !!o["--minify-whitespace"], syntax: all || !!o["--minify-syntax"], identifiers: all || !!o["--minify-identifiers"], keepNames: !!o["--keep-names"] }, naming: { entry: o["--entry-naming"], chunk: o["--chunk-naming"], asset: o["--asset-naming"] },
+    minify: { whitespace: all || !!o["--minify-whitespace"], syntax: all || !!o["--minify-syntax"] || !!o["--minify-restructure"], restructure: !!o["--minify-restructure"], identifiers: all || !!o["--minify-identifiers"], keepNames: !!o["--keep-names"] }, naming: { entry: o["--entry-naming"], chunk: o["--chunk-naming"], asset: o["--asset-naming"] },
     define: {}, loader: {}, conditions: (list["--conditions"] ?? []).flatMap(x => x.split(",")), root: o["--root"], banner: o["--banner"] ?? "", footer: o["--footer"] ?? "", publicPath: o["--public-path"] ?? "", env: o["--env"] ?? "disable", drop: list["--drop"] ?? [], dropLabels: (list["--drop-labels"] ?? []).flatMap(x => x.split(",")), features: list["--feature"] ?? [], splitting: !!o["--splitting"],
     sourcemap: o["--sourcemap"] === true ? "linked" : o["--sourcemap"] ?? "none", treeShaking: o["--tree-shaking"] !== "false", ignoreMarks: !!o["--ignore-dce-annotations"], marks: o["--emit-dce-annotations"] ? true : undefined, mainFields: list["--main-fields"]?.flatMap(x => x.split(",")), cwd: process.cwd(), entrypoints: entry, plugins: [], production: prod, nodeEnv: prod ? "production" : undefined, metafile: o["--metafile"],
   };
