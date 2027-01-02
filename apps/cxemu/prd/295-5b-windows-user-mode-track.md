@@ -1,4 +1,4 @@
-## 5b. Windows user mode track (cx-win32)
+## 5b. Windows simulation track (cx-windows)
 
 Owner idea (2026-12-22): most Windows programs we test are user-mode programs. A VM image boots
 a whole operating system before the program starts; here the program is loaded directly and the
@@ -13,9 +13,9 @@ own machines), fewer Windows CI runners, and a small Windows computer an agent c
   input (user32, gdi32) drawn into a framebuffer that cxemu's KVM control and MCP tools already
   drive, so `screenshot`, `key`, `pointer` and the a11y verbs work as they do on a VM.
 - **Honesty rule.** No function, flag or information class returns a made-up answer: what is not
-  implemented ends the run with `cx-win32: unimplemented DLL!Name` and status 125. A pass here
+  implemented ends the run with `cx-windows: unimplemented DLL!Name` and status 125. A pass here
   is a pre-check; the native Windows job stays the proof until the difference list is empty.
-- **Yardstick.** `apps/cx-win32/fixtures/native-pass.txt` lists the checks that pass on the native Windows
+- **Yardstick.** `apps/cx-windows/fixtures/native-pass.txt` lists the checks that pass on the native Windows
   CI job; `wincheck` runs them here, and each known difference carries its reason in that list.
   A marked check that starts to pass fails the run until its mark is removed.
 - **Environment as an image.** An environment is a directory (files, later the registry hive
