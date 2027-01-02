@@ -361,7 +361,7 @@ async function bundle(c, plug) {
           }
           if (!to) {
             const pkg = !R.isPath(path) && path[0] !== "#";
-            if (tries && kind !== 1 || kind === 4) { B.target(b, n, i, -1, path); continue; }
+            if (tries && kind !== 1 && (kind !== 3 || tries === 2 || true) || kind === 4) { B.target(b, n, i, -1, path); continue; }
             logs.push(unresolved(placed('Could not resolve: "' + path + '"' + (pkg ? '. Maybe you need to "bun install"?' : ""), n, offset, length), KINDS[kind], path));
             B.target(b, n, i, -1, path);
           } else if (to.external !== undefined) B.target(b, n, i, -1, to.external, to.builtin === true);
@@ -380,7 +380,7 @@ async function bundle(c, plug) {
     for (const e of roots) {
       let to = plug.resolve.length ? await resolvePlugin(e, "", "", "entry-point-build", c.cwd) : null;
       if (to?.external !== undefined) { logs.push(N.buildMessage('The entry point "' + e + '" cannot be marked as external')); continue; }
-      to ??= R.resolve(R.isPath(e) ? e : "./" + e, c.cwd, "import") ?? (R.isPath(e) ? null : R.resolve(e, c.cwd, "import"));
+      if (!to) { const builtin = R.isPath(e) ? null : R.resolve(e, c.cwd, "import"), own = R.entry(R.isPath(e) ? e : "./" + e, c.cwd); to = own ?? (R.isPath(e) ? null : R.entry(e, c.cwd)); if (!to?.path && builtin && (builtin.builtin || builtin.external !== undefined && /^(bun|node)(:|$)/.test(builtin.external))) { logs.push(N.buildMessage('Cannot use "' + e + '" as an entry point: it resolves to a builtin module')); continue; } }
       if (!to?.path) { logs.push(N.buildMessage('Could not find the entry point "' + e + '"')); continue; }
       entries.push(to);
     }

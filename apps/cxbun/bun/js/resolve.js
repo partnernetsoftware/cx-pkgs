@@ -106,7 +106,7 @@ return o => {
   // { path }, { external: text }, { disabled: path } or null
   const resolve = (name, from, kind) => {
     const found = r => { if (r === null) return null; if (typeof r !== "string") return r; const f = real(r), p = above(dirOf(f)), s = swapped(p, f); if (s === false) return { disabled: f }; if (typeof s === "string") { const t = file(join(p.dir, s), kind, true); if (t) return { path: real(t) }; } if (isFileExternal(f)) return { external: isPath(name) ? f : name }; return { path: f }; };
-    if (isExternal(name)) return { external: name };
+    if (isExternal(name) || name === "bun:wrap") return { external: name };
     if (/^(https?:|\/\/)/.test(name)) return { external: name };
     if (name.startsWith("data:")) { const m = /^data:([^;,]*)/.exec(name)[1].trim().toLowerCase(), l = { "text/javascript": "js", "application/javascript": "js", "application/json": "json", "text/css": "css", "text/plain": "text" }[m]; return l && name.includes(",") && (kind !== "url") ? { path: name, ns: "dataurl", loader: l } : { external: name }; }
     if (name.startsWith("file://")) name = G.Bun.fileURLToPath(name);
@@ -133,5 +133,7 @@ return o => {
     const r = inPackages(name, from, kind);
     return r === null ? null : found(r);
   };
-  return { resolve, facts, real, isPath };
+  // an entry is in the bundle, whatever is said of imports
+  const entry = (name, from) => { const was = [names.splice(0), stars.splice(0), o.packages]; o.packages = undefined; try { return resolve(name, from, "import"); } finally { names.push(...was[0]); stars.push(...was[1]); o.packages = was[2]; } };
+  return { resolve, entry, facts, real, isPath };
 };

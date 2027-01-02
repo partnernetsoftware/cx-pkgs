@@ -184,8 +184,14 @@ const config = (file, deep) => {
   for (const up of [].concat(j.extends ?? [])) if (typeof up === "string" && up[0] === ".") { const f = N.sys.path(0, 4, dir, up), u = config(f.endsWith(".json") ? f : f + ".json", deep + 1); if (u?.paths) { r.paths = u.paths; r.dir = u.dir; } if (u?.base) r.base = u.base; if (u) Object.assign(r.lang, u.lang); }
   const c = j.compilerOptions ?? {};
   Object.assign(r.lang, N.langOf(c));
-  if (typeof c.baseUrl === "string") r.base = N.sys.path(0, 4, dir, c.baseUrl);
+  const from = s => /^\$\{configDir\}/.test(s) ? "\0" + s.slice(12) : s;    // the folder of the file that is read first, which may extend this one
+  if (typeof c.baseUrl === "string") r.base = c.baseUrl.startsWith("${configDir}") ? from(c.baseUrl) : N.sys.path(0, 4, dir, c.baseUrl);
   if (c.paths && typeof c.paths === "object") { r.paths = c.paths; r.dir = dir; }
+  if (!deep) {
+    const own = s => s[0] === "\0" ? N.sys.path(0, 4, dir, "./" + s.slice(1)) : s;
+    if (r.base) r.base = own(r.base);
+    if (r.paths) r.paths = Object.fromEntries(Object.entries(r.paths).map(([k, v]) => [k, Array.isArray(v) ? v.map(t => typeof t === "string" ? own(from(t)) : t) : v]));
+  }
   return r;
 };
 const above = dir => { if (configs.has(dir)) return configs.get(dir); let r = config(dir + (dir === "/" ? "" : "/") + "tsconfig.json", 0); if (!r) { const up = N.sys.path(0, 1, dir); r = up === dir ? null : above(up); } configs.set(dir, r); return r; };
@@ -216,7 +222,7 @@ N.paths = (from, name) => {
   const root = c.base ?? c.dir;
   let best = null, star = "";
   if (c.paths) for (const k of Object.keys(c.paths)) { const i = k.indexOf("*"); if (i < 0) { if (k === name) { best = k; star = ""; break; } } else if (name.length >= k.length - 1 && name.startsWith(k.slice(0, i)) && name.endsWith(k.slice(i + 1)) && (best === null || i > best.indexOf("*"))) { best = k; star = name.slice(i, name.length - (k.length - i - 1)); } }
-  if (best !== null) for (const t of c.paths[best]) out.push(N.sys.path(0, 4, root, t.replace("*", () => star)));
+  if (best !== null) for (const t of c.paths[best]) { const f = t.replace("*", () => star); out.push(f[0] === "/" ? N.sys.path(0, 4, f) : N.sys.path(0, 4, root, f)); }
   if (c.base) out.push(N.sys.path(0, 4, c.base, name));
   return out;
 };

@@ -161,23 +161,23 @@ and the size values and their handler in `bun/cssrule.cx` from `src/css/properti
 `bun/cssmq.cx` is derived from `src/css/media_query.rs`, `values/ratio.rs` and
 `values/resolution.rs`, and the `@media` rules in `bun/cssrule.cx` from `src/css/rules/media.rs`,
 `rules/mod.rs` and `rules/mangle.rs`; `bun/cssmq.cx` is kept under the MPL 2.0 as well and
-says so at its top. `bun/csssup.cx` is derived from `src/css/rules/supports.rs` and is kept
+says so at its top. The part of `bun/cssrule.cx` named for it (csssup) is derived from `src/css/rules/supports.rs` and is kept
 under the MPL 2.0 as well. The `@layer` rules in `bun/cssrule.cx` follow
 `src/css/rules/layer.rs` and `rules/mangle.rs`, the `@container` rules there and their conditions in
-`bun/cssmq.cx` follow `src/css/rules/container.rs`, the `@page` rules `src/css/rules/page.rs`. `bun/cssbox.cx` and the handler of margin, padding and inset in `bun/cssrule.cx` are derived from
-`src/css/properties/margin_padding.rs`; `bun/cssbox.cx` is kept under the MPL 2.0 as well and says so at its top. `bun/cssfont.cx` and the font handler in
-`bun/cssrule.cx` are derived from `src/css/properties/font.rs`; `bun/cssfont.cx` is under the MPL 2.0 as well. `bun/cssxform.cx` is derived from
+`bun/cssmq.cx` follow `src/css/rules/container.rs`, the `@page` rules `src/css/rules/page.rs`. `bun/cssrule.cx` and the handler of margin, padding and inset in `bun/cssrule.cx` are derived from
+`src/css/properties/margin_padding.rs`; `bun/cssrule.cx` is kept under the MPL 2.0 as well and says so at its top. `bun/cssmisc.cx` and the font handler in
+`bun/cssrule.cx` are derived from `src/css/properties/font.rs`; `bun/cssmisc.cx` is under the MPL 2.0 as well. `bun/cssxform.cx` is derived from
 `src/css/properties/transform.rs` and `src/css/values/angle.rs` and is under the MPL 2.0 as well. `bun/csstrans.cx` is derived from `src/css/properties/transition.rs`,
 `src/css/values/easing.rs` and `src/css/values/time.rs` and is under the MPL 2.0 as well; the color-scheme
-code in `bun/cssrule.cx` is derived from `src/css/properties/ui.rs`. `bun/cssbg.cx` and the background handler in `bun/cssrule.cx` are derived from
+code in `bun/cssrule.cx` is derived from `src/css/properties/ui.rs`. `bun/cssborder.cx` and the background handler in `bun/cssrule.cx` are derived from
 `src/css/properties/background.rs`, `src/css/values/gradient.rs`, `src/css/values/image.rs`, `src/css/values/position.rs` and the image part of
-`src/css/small_list.rs`; `bun/cssbg.cx` is under the MPL 2.0 as well. `bun/cssborder.cx` and the border handler in `bun/cssrule.cx` are derived from
+`src/css/small_list.rs`; `bun/cssborder.cx` is under the MPL 2.0 as well. `bun/cssborder.cx` and the border handler in `bun/cssrule.cx` are derived from
 `src/css/properties/border.rs`, and the border-radius part of both from `src/css/properties/border_radius.rs` and
-`src/css/values/size.rs`; `bun/cssborder.cx` is under the MPL 2.0 as well. `bun/cssflex.cx` and the flex handler in `bun/cssrule.cx` are derived from
-`src/css/properties/flex.rs`; `bun/cssflex.cx` is under the MPL 2.0 as well. `bun/cssalign.cx` and the alignment handler in `bun/cssrule.cx` are derived from
+`src/css/values/size.rs`; `bun/cssborder.cx` is under the MPL 2.0 as well. `bun/cssalign.cx` and the flex handler in `bun/cssrule.cx` are derived from
+`src/css/properties/flex.rs`; `bun/cssalign.cx` is under the MPL 2.0 as well. `bun/cssalign.cx` and the alignment handler in `bun/cssrule.cx` are derived from
 `src/css/properties/align.rs`; `bun/cssalign.cx` is under the MPL 2.0 as well. `bun/cssmisc.cx` is derived from
 `src/css/values/alpha.rs`, `src/css/values/ratio.rs`, `src/css/values/size.rs` and the `AspectRatio` and `BoxSizing` types of
-`src/css/properties/size.rs`, and is under the MPL 2.0 as well. `bun/cssshadow.cx` is derived from
+`src/css/properties/size.rs`, and is under the MPL 2.0 as well. The part of `bun/cssrule.cx` named for it (cssshadow) is derived from
 `src/css/properties/box_shadow.rs` and the `TextShadow` type of `src/css/properties/text.rs`, and is under the MPL 2.0 as well. The cut of a repeated rule in `bun/cssrule.cx` follows
 `src/bundler/linker_context/findDuplicateCSSRules.rs`, which is Bun's own (MIT).
 `tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
