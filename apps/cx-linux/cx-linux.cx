@@ -1,0 +1,1063 @@
+#pragma cx use vm.a64
+#pragma cx use vm.a64bt
+#pragma cx use sys.syscall
+#pragma cx use sys.sig
+
+#define SC(n, a, b, c, d, e) sy_syscall6(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e))
+#define ARENA (1UL << 36)
+#define STACK (1UL << 20)
+#define STACK_TOP (1UL << 35)
+#define VECTOR (STACK_TOP + 4096)
+#define PAGE 4096UL
+#define PAGES (ARENA / PAGE)
+#define PHDR_BASE (VECTOR + PAGE)
+#define MAP_BASE (PHDR_BASE + (4UL << 20))
+#define MAX_THREADS 16
+#define PATH_MAX_ 4096
+#define PG_PRESENT 0x80
+#define PG_READ 1
+#define PG_WRITE 2
+#define PG_EXEC 4
+#define NOTIFY_MAGIC 0x5a
+#define O_ARM_DIRECTORY 0x4000L
+#define O_ARM_NOFOLLOW 0x8000L
+#define O_ARM_DIRECT 0x10000L
+#define O_ARM_LARGEFILE 0x20000L
+#define O_HOST_DIRECTORY 0x10000L
+#define O_HOST_NOFOLLOW 0x20000L
+#define O_HOST_DIRECT 0x4000L
+#define O_HOST_LARGEFILE 0x8000L
+
+typedef struct guest_thread {
+    a6_cpu cpu;
+    long tid;
+    unsigned long clear_tid, waiting, deadline;
+} guest_thread;
+
+typedef struct elf_header {
+    unsigned char ident[16];
+    unsigned short type, machine;
+    unsigned version;
+    unsigned long entry, phoff, shoff;
+    unsigned flags;
+    unsigned short ehsize, phsize, phnum, shsize, shnum, shstr;
+} elf_header;
+
+typedef struct elf_phdr {
+    unsigned type, flags;
+    unsigned long off, va, pa, filesz, memsz, align;
+} elf_phdr;
+
+static unsigned char *arena;
+static unsigned char *pages;
+static volatile int *missing_in_family;
+static char executable[4096];
+static guest_thread threads[MAX_THREADS];
+static guest_thread *current;
+static long next_tid = 1L << 29;
+static unsigned long brk_base, brk_end, map_next = MAP_BASE;
+static long notify_rd = -1, notify_wr = -1, top_pid;
+static int is_top;
+
+static uint64_t clock_ns(void *ud);
+
+static int last_status;
+
+static void say(const char *s) { SC(1, 2, s, strlen(s), 0, 0); }
+
+static void die_now(int code) {
+    SC(231, code, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+static unsigned long roundup(unsigned long n) { return (n + PAGE - 1) & ~(PAGE - 1); }
+
+/* ---- guest memory map and checked accessors ---- */
+
+static int guest_ok(unsigned long address, unsigned long len, int need) {
+    if (!len) return address <= ARENA;
+    if (address < PAGE || address >= ARENA || len > ARENA - address) return 0;
+    unsigned long first = address >> 12, last = (address + len - 1) >> 12;
+    for (unsigned long p = first; p <= last; p++)
+        if ((pages[p] & (unsigned char)need) != (unsigned char)need) return 0;
+    return 1;
+}
+
+static long guest_in(unsigned long address, void *dst, unsigned long len) {
+    if (!guest_ok(address, len, PG_READ)) return -14;
+    if (len) memcpy(dst, arena + address, len);
+    return 0;
+}
+
+static long guest_out(unsigned long address, const void *src, unsigned long len) {
+    if (!guest_ok(address, len, PG_WRITE)) return -14;
+    if (len) memcpy(arena + address, src, len);
+    return 0;
+}
+
+static long guest_buf(unsigned long address, unsigned long len, int need) {
+    if (!guest_ok(address, len, need)) return -1;
+    if (!len) return (long)arena;
+    return (long)(arena + address);
+}
+
+static void invalidate_bt(unsigned long address, unsigned long len) {
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (threads[i].cpu.bt) a6b_invalidate(threads[i].cpu.bt, arena + address, len);
+}
+
+static int map_at(unsigned long address, unsigned long size, int prot, int flags, long fd, long off) {
+    if (!size || (address & (PAGE - 1)) || address < PAGE || address >= ARENA) return -22;
+    unsigned long len = roundup(size);
+    if (len < size || len > ARENA - address) return -22;
+    long r = __mmap(arena + address, len, prot, (flags | 0x10) & ~0x100000, fd, off);
+    if (r < 0) return (int)r;
+    invalidate_bt(address, len);
+    for (unsigned long p = address >> 12; p < (address + len) >> 12; p++)
+        pages[p] = (unsigned char)((prot & 7) | PG_PRESENT);
+    return 0;
+}
+
+static long protect_at(unsigned long address, unsigned long len, int prot) {
+    if (!len) return 0;
+    if ((address & (PAGE - 1)) || address < PAGE || address >= ARENA) return -22;
+    unsigned long n = roundup(len);
+    if (n < len || n > ARENA - address) return -22;
+    long r = SC(10, arena + address, n, prot, 0, 0);
+    if (r < 0) return r;
+    for (unsigned long p = address >> 12; p < (address + n) >> 12; p++)
+        pages[p] = (unsigned char)((prot & 7) | PG_PRESENT);
+    return 0;
+}
+
+static long discard_at(unsigned long address, unsigned long len) {
+    if ((address & (PAGE - 1)) || !len) return -22;
+    unsigned long n = roundup(len);
+    if (n < len || address < PAGE || address >= ARENA || n > ARENA - address) return -22;
+    long r = __mmap(arena + address, n, 0, 0x4032, -1, 0);
+    if (r < 0) return r;
+    invalidate_bt(address, n);
+    for (unsigned long p = address >> 12; p < (address + n) >> 12; p++) pages[p] = 0;
+    return 0;
+}
+
+static long set_pages_rw(unsigned long address, unsigned long len) {
+    if ((address & (PAGE - 1)) || !len) return -22;
+    unsigned long n = roundup(len);
+    if (n < len || address < PAGE || address >= ARENA || n > ARENA - address) return -22;
+    long r = __mmap(arena + address, n, 3, 0x4032, -1, 0);
+    if (r < 0) return r;
+    invalidate_bt(address, n);
+    for (unsigned long p = address >> 12; p < (address + n) >> 12; p++)
+        pages[p] = (unsigned char)(PG_READ | PG_WRITE | PG_PRESENT);
+    return 0;
+}
+
+static long guest_copy_str(unsigned long address, char *buf, unsigned long cap) {
+    if (!cap) return -22;
+    if (address < PAGE || address >= ARENA) return -14;
+    for (unsigned long i = 0; i < cap; i++) {
+        unsigned long a = address + i;
+        if (a >= ARENA || !(pages[a >> 12] & PG_READ)) return -14;
+        char c = (char)arena[a];
+        buf[i] = c;
+        if (!c) return 0;
+    }
+    return -36;
+}
+
+static long guest_str_ok(unsigned long address) {
+    if (address < PAGE || address >= ARENA) return -14;
+    for (unsigned long a = address; ; a++) {
+        if (a >= ARENA || !(pages[a >> 12] & PG_READ)) return -14;
+        if (!arena[a]) return 0;
+    }
+}
+
+static long get_guest_path(unsigned long address, char *buf, unsigned long cap, const char **out, int *is_exe) {
+    long r = guest_copy_str(address, buf, cap);
+    if (r < 0) return r;
+    if (is_exe) *is_exe = 0;
+    if (executable[0] && !strcmp(buf, "/proc/self/exe")) {
+        *out = executable;
+        if (is_exe) *is_exe = 1;
+    } else {
+        *out = buf;
+    }
+    return 0;
+}
+
+static long guest_u32(unsigned long address, unsigned *out) {
+    unsigned v;
+    long r = guest_in(address, &v, sizeof v);
+    if (r < 0) return r;
+    *out = v;
+    return 0;
+}
+
+static long guest_put_u32(unsigned long address, unsigned value) {
+    return guest_out(address, &value, sizeof value);
+}
+
+/* ---- signal handling and missing-call notification ---- */
+
+static void cpu_fault(int sig) {
+    (void)sig;
+    SC(1, 2, "cx-linux: guest CPU fault\n", 26, 0, 0);
+    die_now(126);
+}
+
+static void notify_signal(int sig) {
+    (void)sig;
+    char buf[32];
+    for (;;) {
+        long n = SC(0, notify_rd, buf, sizeof(buf), 0, 0);
+        if (n <= 0) break;
+        for (long i = 0; i < n; i++)
+            if ((unsigned char)buf[i] == NOTIFY_MAGIC) die_now(125);
+    }
+}
+
+static long dup_high(long fd) {
+    long r = SC(72, fd, 0, 200, 0, 0);
+    if (r >= 0) SC(3, fd, 0, 0, 0, 0);
+    return r;
+}
+
+static int setup_notify(void) {
+    int sv[2];
+    if (SC(53, 1, 1, 0, (long)sv, 0) < 0) return -1;
+    long rd = dup_high(sv[0]);
+    long wr = dup_high(sv[1]);
+    if (rd < 0 || wr < 0) {
+        if (rd < 0) SC(3, sv[0], 0, 0, 0, 0);
+        if (wr < 0) SC(3, sv[1], 0, 0, 0, 0);
+        if (rd >= 0) SC(3, rd, 0, 0, 0, 0);
+        if (wr >= 0) SC(3, wr, 0, 0, 0, 0);
+        return -1;
+    }
+    notify_rd = rd;
+    notify_wr = wr;
+    top_pid = SC(39, 0, 0, 0, 0, 0);
+    is_top = 1;
+    if (SC(72, notify_rd, 8, top_pid, 0, 0) < 0) return -1;
+    if (SC(72, notify_rd, 4, 0x2800, 0, 0) < 0) return -1;
+    return 0;
+}
+
+static int arm_notify(void) {
+    if (!is_top || notify_rd < 0) return 0;
+    if (SC(72, notify_rd, 8, top_pid, 0, 0) < 0) return -1;
+    if (SC(72, notify_rd, 4, 0x2800, 0, 0) < 0) return -1;
+    return 0;
+}
+
+static int is_internal_fd(long fd) {
+    return fd >= 0 && (fd == notify_rd || fd == notify_wr);
+}
+
+static void check_missing(void) {
+    if (missing_in_family && *missing_in_family) die_now(125);
+    if (is_top && notify_rd >= 0) {
+        char buf[32];
+        for (;;) {
+            long n = SC(0, notify_rd, buf, sizeof(buf), 0, 0);
+            if (n <= 0) break;
+            for (long i = 0; i < n; i++)
+                if ((unsigned char)buf[i] == NOTIFY_MAGIC) die_now(125);
+        }
+    }
+}
+
+static int install_signals(void) {
+    if (sy_sig_handle(11, cpu_fault) != 0) return -1;
+    if (is_top && notify_rd >= 0 && sy_sig_handle(29, notify_signal) != 0) return -1;
+    return 0;
+}
+
+static int pread_full(long fd, void *buf, unsigned long size, unsigned long off) {
+    unsigned char *p = buf;
+    while (size) {
+        long n = SC(17, fd, p, size, off, 0);
+        if (n == -4) continue;
+        if (n <= 0) return -8;
+        size -= n;
+        off += n;
+        p += n;
+    }
+    return 0;
+}
+
+static int load_elf(long fd, elf_header *h, unsigned long *phaddr) {
+    if (pread_full(fd, h, sizeof(*h), 0) < 0 ||
+        memcmp(h->ident, "\177ELF\2\1\1", 7) || h->type != 2 || h->version != 1 ||
+        h->ehsize != sizeof(*h) || h->phsize != sizeof(elf_phdr) ||
+        !h->phnum || h->phoff > (1UL << 62)) return -8;
+    if (h->machine != 183) return -95;
+
+    unsigned long previous = PAGE;
+    unsigned long phbytes = (unsigned long)h->phnum * sizeof(elf_phdr);
+    int entry_ok = 0;
+    for (unsigned i = 0; i < h->phnum; i++) {
+        elf_phdr p;
+        if (pread_full(fd, &p, sizeof(p), h->phoff + i * sizeof(p)) < 0) return -8;
+        if (p.type == 3 || p.type == 2) return -8;
+        if (p.type != 1 || !p.memsz) continue;
+        if (p.va < PAGE || p.va >= STACK_TOP - STACK || p.memsz > STACK_TOP - STACK - p.va ||
+            p.filesz > p.memsz || p.off > (1UL << 62) ||
+            (p.va & (PAGE - 1)) != (p.off & (PAGE - 1))) return -8;
+        unsigned long lo = p.va & ~(PAGE - 1), hi = roundup(p.va + p.memsz);
+        if (lo < previous) return -8;
+        if (map_at(lo, hi - lo, 3, 0x22, -1, 0) < 0) return -12;
+        if (pread_full(fd, arena + p.va, p.filesz, p.off) < 0) return -8;
+        int prot = 1 | (p.flags & 2);
+        if (protect_at(lo, hi - lo, prot) < 0) return -8;
+        if ((p.flags & 1) && h->entry >= p.va && h->entry - p.va < p.filesz) entry_ok = 1;
+        if (h->phoff >= p.off && h->phoff - p.off <= p.filesz &&
+            phbytes <= p.filesz - (h->phoff - p.off)) *phaddr = p.va + h->phoff - p.off;
+        previous = hi;
+    }
+    if (entry_ok && !*phaddr) {
+        if (map_at(PHDR_BASE, roundup(phbytes), 3, 0x22, -1, 0) < 0 ||
+            pread_full(fd, arena + PHDR_BASE, phbytes, h->phoff) < 0 ||
+            protect_at(PHDR_BASE, roundup(phbytes), 1) < 0) return -8;
+        *phaddr = PHDR_BASE;
+    }
+    brk_base = previous;
+    brk_end = previous;
+    return entry_ok ? 0 : -8;
+}
+
+static unsigned long push_string(unsigned long *top, const char *str) {
+    unsigned long n = strlen(str) + 1;
+    if (n > *top - (STACK_TOP - STACK)) return 0;
+    *top -= n;
+    memcpy(arena + *top, str, n);
+    return *top;
+}
+
+static unsigned long entry_stack(int argc, char **argv, char **envp, const elf_header *h, unsigned long phaddr) {
+    unsigned long random = STACK_TOP - 16, top = random;
+    unsigned long aux[] = {
+        3, phaddr, 4, sizeof(elf_phdr), 5, h->phnum, 6, PAGE, 9, h->entry,
+        11, SC(102, 0, 0, 0, 0, 0), 12, SC(107, 0, 0, 0, 0, 0),
+        13, SC(104, 0, 0, 0, 0, 0), 14, SC(108, 0, 0, 0, 0, 0),
+        17, 100, 25, random, 31, 0, 0, 0
+    };
+    long envc = 0;
+    while (envp && envp[envc]) envc++;
+    if ((unsigned long)argc + envc > STACK / 8 - 64) return 0;
+    if (map_at(STACK_TOP - STACK, STACK, 3, 0x22, -1, 0) < 0) return 0;
+    if (SC(318, arena + random, 16, 0, 0, 0) != 16) return 0;
+    for (long i = envc; i > 0; i--) if (!push_string(&top, envp[i - 1])) return 0;
+    for (int i = argc; i > 0; i--) if (!push_string(&top, argv[i - 1])) return 0;
+    aux[23] = top;
+    unsigned long bytes = (argc + envc + 3) * 8 + sizeof(aux);
+    if (top - (STACK_TOP - STACK) < bytes + 15) return 0;
+    unsigned long sp = (top - bytes) & ~15UL;
+    unsigned long *out = (unsigned long *)(arena + sp);
+    *out++ = (unsigned long)argc;
+    for (int i = 0; i < argc; i++) {
+        *out++ = top;
+        top += strlen(argv[i]) + 1;
+    }
+    *out++ = 0;
+    for (long i = 0; i < envc; i++) {
+        *out++ = top;
+        top += strlen(envp[i]) + 1;
+    }
+    *out++ = 0;
+    memcpy(out, aux, sizeof(aux));
+    return sp;
+}
+
+const char *lx_syscall_name(unsigned long nr);
+
+static void missing(unsigned long nr) {
+    char msg[96];
+    const char *name = lx_syscall_name(nr);
+    if (name) snprintf(msg, sizeof(msg), "cx-linux: unimplemented syscall %s\n", name);
+    else snprintf(msg, sizeof(msg), "cx-linux: unimplemented syscall %lu\n", nr);
+    say(msg);
+    if (missing_in_family) *missing_in_family = 1;
+    if (!is_top && notify_wr >= 0) {
+        char b = NOTIFY_MAGIC;
+        SC(1, notify_wr, &b, 1, 0, 0);
+    }
+    die_now(125);
+}
+
+/* ---- open flag translation ---- */
+
+static long open_flags_to_host(long f) {
+    long r = f & ~(O_ARM_DIRECTORY | O_ARM_NOFOLLOW | O_ARM_DIRECT | O_ARM_LARGEFILE);
+    if (f & O_ARM_DIRECTORY) r |= O_HOST_DIRECTORY;
+    if (f & O_ARM_NOFOLLOW) r |= O_HOST_NOFOLLOW;
+    if (f & O_ARM_DIRECT) r |= O_HOST_DIRECT;
+    if (f & O_ARM_LARGEFILE) r |= O_HOST_LARGEFILE;
+    return r;
+}
+
+static long open_flags_to_guest(long f) {
+    long r = f & ~(O_HOST_DIRECTORY | O_HOST_NOFOLLOW | O_HOST_DIRECT | O_HOST_LARGEFILE);
+    if (f & O_HOST_DIRECTORY) r |= O_ARM_DIRECTORY;
+    if (f & O_HOST_NOFOLLOW) r |= O_ARM_NOFOLLOW;
+    if (f & O_HOST_DIRECT) r |= O_ARM_DIRECT;
+    if (f & O_HOST_LARGEFILE) r |= O_ARM_LARGEFILE;
+    return r;
+}
+
+static long guest_readlink(long dirfd, unsigned long addr, unsigned long out, unsigned long cap) {
+    char pbuf[PATH_MAX_];
+    const char *path;
+    int is_exe = 0;
+    long r = get_guest_path(addr, pbuf, sizeof(pbuf), &path, &is_exe);
+    if (r < 0) return r;
+    if (is_exe) {
+        if (!cap) return -22;
+        unsigned long len = strlen(executable);
+        if (len > cap) len = cap;
+        if (guest_ok(out, len, PG_WRITE) == 0) return -14;
+        if (len && guest_out(out, executable, len) < 0) return -14;
+        return (long)len;
+    }
+    if (cap && guest_ok(out, cap, PG_WRITE) == 0) return -14;
+    return SC(267, dirfd, path, guest_buf(out, cap, PG_WRITE), cap, 0);
+}
+
+static long guest_stat(long fd, unsigned long path, unsigned long result, long flags, int at) {
+    unsigned long native[18];
+    char pbuf[PATH_MAX_];
+    const char *p = 0;
+    long r;
+    if (at) {
+        r = get_guest_path(path, pbuf, sizeof(pbuf), &p, 0);
+        if (r < 0) return r;
+    }
+    if (guest_ok(result, 128, PG_WRITE) == 0) return -14;
+    r = at ? SC(262, fd, p, native, flags, 0) : SC(5, fd, native, 0, 0, 0);
+    if (r < 0) return r;
+    unsigned char out[128];
+    memset(out, 0, sizeof(out));
+    memcpy(out, native, 16);                           /* dev, ino */
+    *(unsigned *)(out + 16) = (unsigned)native[3];     /* mode */
+    *(unsigned *)(out + 20) = (unsigned)native[2];     /* nlink */
+    memcpy(out + 24, (unsigned char *)native + 28, 8); /* uid, gid */
+    *(unsigned long *)(out + 32) = native[5];          /* rdev */
+    *(unsigned long *)(out + 48) = native[6];          /* size */
+    *(unsigned *)(out + 56) = (unsigned)native[7];     /* blksize */
+    memcpy(out + 64, native + 8, 56);                  /* blocks and times */
+    return guest_out(result, out, 128);
+}
+
+static long guest_getcwd(unsigned long buf, unsigned long size) {
+    if (size && guest_ok(buf, size, PG_WRITE) == 0) return -14;
+    if (!size && buf >= ARENA) return -14;
+    return SC(79, size ? (long)(arena + buf) : (long)arena, size, 0, 0, 0);
+}
+
+static long guest_brk(unsigned long to) {
+    if (to < brk_base || to >= STACK_TOP - STACK) return (long)brk_end;
+    unsigned long prev = roundup(brk_end), next = roundup(to);
+    if (next > prev) {
+        if (set_pages_rw(prev, next - prev) < 0) return (long)brk_end;
+    } else if (next < prev) {
+        if (discard_at(next, prev - next) < 0) return (long)brk_end;
+    }
+    brk_end = to;
+    return (long)to;
+}
+
+static long guest_mmap(uint64_t *x) {
+    unsigned long len = x[1];
+    unsigned long prot = x[2];
+    int flags = (int)x[3];
+    long fd = (long)x[4];
+    long off = (long)x[5];
+    if (!len) return -22;
+    if (len > ARENA - PAGE) return -12;
+    unsigned long rlen = roundup(len);
+    if (rlen < len || rlen > ARENA - PAGE) return -12;
+    int fixed = (flags & 0x10) != 0;
+    int noreplace = (flags & 0x100000) != 0;
+    unsigned long addr;
+    if (fixed || noreplace) {
+        addr = x[0];
+        if (addr & (PAGE - 1)) return -22;
+        if (addr < PAGE || addr >= ARENA || rlen > ARENA - addr) return -12;
+        if (noreplace) {
+            for (unsigned long p = addr >> 12; p < (addr + rlen) >> 12; p++)
+                if (pages[p] & PG_PRESENT) return -17;
+        }
+    } else {
+        addr = map_next;
+        if (addr >= ARENA || rlen > ARENA - addr) return -12;
+    }
+    if (flags & 0x20) fd = -1;
+    long r = map_at(addr, rlen, (int)prot, flags & ~(0x100000), fd, off);
+    if (r < 0) return r;
+    if (!fixed && !noreplace) map_next += rlen;
+    return (long)addr;
+}
+
+static long guest_unmap(unsigned long addr, unsigned long len) {
+    if (addr & (PAGE - 1)) return -22;
+    if (!len) return -22;
+    if (addr >= ARENA) return -22;
+    unsigned long n = roundup(len);
+    if (n < len || n > ARENA - addr) return -22;
+    if (addr < PAGE) {
+        unsigned long skip = PAGE - addr;
+        if (n <= skip) return 0;
+        addr = PAGE;
+        n -= skip;
+    }
+    return discard_at(addr, n);
+}
+
+static int futex_wake(unsigned long address, int max) {
+    int woken = 0;
+    if (max <= 0) return 0;
+    for (int i = 0; i < MAX_THREADS && woken < max; i++) {
+        guest_thread *t = &threads[i];
+        if (t->tid && t->waiting == address) {
+            t->waiting = 0;
+            t->deadline = 0;
+            woken++;
+        }
+    }
+    return woken;
+}
+
+static long guest_futex(unsigned long address, long op, int value, unsigned long timeout) {
+    if (address & 3) return -22;
+    if (guest_ok(address, 4, PG_READ) == 0) return -14;
+    switch (op & ~128L) {
+    case 0: {
+        unsigned word;
+        if (guest_u32(address, &word) < 0) return -14;
+        if ((int)word != value) return -11;
+        if (timeout) {
+            long ts[2];
+            if (guest_in(timeout, ts, 16) < 0) return -14;
+            if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000L) return -22;
+            unsigned long now = clock_ns(0);
+            unsigned long sec = (unsigned long)ts[0];
+            unsigned long nsec = (unsigned long)ts[1];
+            unsigned long rem = 0xffffffffffffffffUL - now;
+            if (nsec >= rem || sec > (rem - nsec) / 1000000000UL) {
+                current->deadline = 0xffffffffffffffffUL;
+            } else {
+                current->deadline = now + sec * 1000000000UL + nsec;
+                if (!current->deadline) current->deadline = 1;
+            }
+        } else {
+            current->deadline = 0;
+        }
+        current->waiting = address;
+        current->cpu.stop = 1;
+        return 0;
+    }
+    case 1:
+        return futex_wake(address, value);
+    default:
+        missing(98);
+        return -38;
+    }
+}
+
+static long guest_clone(uint64_t *x) {
+    unsigned long flags = x[0], stack = x[1], ptid = x[2], tls = x[3], ctid = x[4];
+    const unsigned long shared = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000;
+    const unsigned long options = 0x80000 | 0x100000 | 0x200000 | 0x1000000;
+    if (flags == 17) {
+        if (stack >= ARENA || (stack & 15)) return -22;
+        long parent = SC(39, 0, 0, 0, 0, 0);
+        long pid = SC(57, 0, 0, 0, 0, 0);
+        if (pid < 0) return pid;
+        if (pid == 0) {
+            SC(157, 1, 9, 0, 0, 0);               /* PR_SET_PDEATHSIG, SIGKILL */
+            if (notify_rd >= 0) {
+                SC(3, notify_rd, 0, 0, 0, 0);
+                notify_rd = -1;
+            }
+            is_top = 0;
+            if (SC(110, 0, 0, 0, 0, 0) != parent) die_now(125);
+            for (int i = 0; i < MAX_THREADS; i++)
+                if (&threads[i] != current) { threads[i].tid = 0; threads[i].cpu.bt = 0; }
+            current->tid = SC(39, 0, 0, 0, 0, 0);
+            current->clear_tid = 0;
+            current->waiting = 0;
+            current->deadline = 0;
+            if (stack) current->cpu.sp[1] = stack;
+        }
+        return pid;
+    }
+    if ((flags & (0x100 | 0x800 | 0x10000)) != (0x100 | 0x800 | 0x10000) ||
+        (flags & ~(shared | options))) {
+        missing(220);
+        return -38;
+    }
+    if (!stack || stack >= ARENA || (stack & 15)) return -22;
+    if ((flags & 0x100000) && guest_ok(ptid, 4, PG_WRITE) == 0) return -14;
+    if ((flags & (0x200000 | 0x1000000)) && guest_ok(ctid, 4, PG_WRITE) == 0) return -14;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        guest_thread *t = &threads[i];
+        if (t->tid || t->cpu.bt) continue;
+        memcpy(&t->cpu, &current->cpu, sizeof(t->cpu));
+        t->cpu.ud = &t->cpu;
+        t->cpu.bt = 0;
+        t->cpu.bt_page = 0;
+        t->cpu.fetch_pcb = A6_NOFETCH;
+        t->cpu.excl_addr = 0;
+        t->cpu.pc = VECTOR + 0x204;
+        t->cpu.sp[1] = stack;
+        t->cpu.x[0] = 0;
+        if (flags & 0x80000) t->cpu.sr[A6_SR_TPIDR0] = tls;
+        t->tid = next_tid++;
+        t->clear_tid = flags & 0x200000 ? ctid : 0;
+        t->waiting = 0;
+        t->deadline = 0;
+        if (flags & 0x100000) guest_put_u32(ptid, (unsigned)t->tid);
+        if (flags & 0x1000000) guest_put_u32(ctid, (unsigned)t->tid);
+        return t->tid;
+    }
+    return -11;
+}
+
+static long guest_tgkill(long pid, long tid, long sig) {
+    if (pid <= 0 || tid <= 0 || sig < 0 || sig > 64) return -22;
+    if (pid != SC(39, 0, 0, 0, 0, 0)) return -3;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        if (threads[i].tid == tid) return SC(62, pid, sig, 0, 0, 0);
+    }
+    return -3;
+}
+
+static int copy_vector(char **out, int cap, unsigned long ptr) {
+    if (!ptr) {
+        out[0] = 0;
+        return 0;
+    }
+    for (int i = 0; i < cap - 1; i++) {
+        unsigned long item;
+        if (guest_in(ptr, &item, sizeof item) < 0) return -14;
+        if (!item) {
+            out[i] = 0;
+            return i;
+        }
+        if (guest_str_ok(item) < 0) return -14;
+        out[i] = (char *)(arena + item);
+        ptr += 8;
+    }
+    return -7;
+}
+
+static long guest_exec(unsigned long path, unsigned long args, unsigned long env) {
+    char pbuf[PATH_MAX_];
+    const char *p;
+    long r = get_guest_path(path, pbuf, sizeof(pbuf), &p, 0);
+    if (r < 0) return r;
+    long ar = SC(439, -100, p, 1, 0x200, 0);
+    if (ar < 0) return ar;
+    long fd = SC(257, -100, p, 0x80000, 0, 0);
+    if (fd < 0) return fd;
+    elf_header h;
+    r = pread_full(fd, &h, sizeof(h), 0);
+    SC(3, fd, 0, 0, 0, 0);
+    if (r < 0 || memcmp(h.ident, "\177ELF\2\1\1", 7) || h.type != 2 || h.version != 1 ||
+        h.machine != 183 || h.ehsize != sizeof(h) || h.phsize != sizeof(elf_phdr) || !h.phnum) return -8;
+    char *av[1024], *ev[1024];
+    char tpid[24], trd[24], twr[24];
+    snprintf(tpid, sizeof(tpid), "%ld", top_pid);
+    snprintf(trd, sizeof(trd), "%ld", notify_rd);
+    snprintf(twr, sizeof(twr), "%ld", notify_wr);
+    av[0] = "/proc/self/exe";
+    av[1] = "--guest-exec";
+    av[2] = "--top-pid";
+    av[3] = tpid;
+    av[4] = "--notify-rd";
+    av[5] = trd;
+    av[6] = "--notify-wr";
+    av[7] = twr;
+    av[8] = (char *)p;
+    int n = copy_vector(av + 9, 1024 - 9, args);
+    if (n < 0) return n;
+    int m = copy_vector(ev, 1024, env);
+    if (m < 0) return m;
+    return SC(59, av[0], av, ev, 0, 0);
+}
+
+static long guest_wait(long pid, unsigned long status, long options, unsigned long usage) {
+    int local_status = 0;
+    long status_ptr = (long)&local_status;
+    if (status) {
+        if (guest_ok(status, sizeof(int), PG_WRITE) == 0) return -14;
+        status_ptr = (long)(arena + status);
+    }
+    long usage_ptr = 0;
+    if (usage) {
+        if (guest_ok(usage, 144, PG_WRITE) == 0) return -14;
+        usage_ptr = (long)(arena + usage);
+    }
+    return SC(61, pid, status_ptr, options, usage_ptr, 0);
+}
+
+static long guest_exit_group(int status) {
+    int st;
+    for (;;) {
+        long r = SC(61, -1, (long)&st, 0, 0, 0);
+        if (r == -4) continue;
+        if (r <= 0) break;
+    }
+    check_missing();
+    die_now(status & 0xff);
+    return 0;
+}
+
+static long dispatch(uint64_t *x) {
+    long a = (long)x[0], b = (long)x[1], c = (long)x[2], d = (long)x[3], e = (long)x[4];
+    char pbuf[PATH_MAX_], qbuf[PATH_MAX_];
+    const char *p, *q;
+    switch (x[8]) {
+    case 17: return guest_getcwd(x[0], x[1]);
+    case 23:
+        if (is_internal_fd(a)) return -9;
+        return SC(32, a, 0, 0, 0, 0);
+    case 24:
+        if (is_internal_fd(a) || is_internal_fd(b)) return -9;
+        return SC(292, a, b, c, 0, 0);
+    case 25: {
+        if (is_internal_fd(a)) return -9;
+        long cmd = b;
+        if (cmd == 0 || cmd == 1 || cmd == 2) return SC(72, a, cmd, c, 0, 0);
+        if (cmd == 1030) return SC(72, a, 1030, c, 0, 0);
+        if (cmd == 3) {
+            long r = SC(72, a, 3, 0, 0, 0);
+            return r < 0 ? r : open_flags_to_guest(r);
+        }
+        if (cmd == 4) return SC(72, a, 4, open_flags_to_host(c), 0, 0);
+        missing(25);
+        return -38;
+    }
+    case 29: {
+        if (is_internal_fd(a)) return -9;
+        long need = 0;
+        if (b == 0x5401) need = 36;
+        else if (b == 0x5413) need = 8;
+        else if (b == 0x541b) need = 4;
+        if (!need) return -25;
+        if (guest_ok(c, (unsigned long)need, PG_WRITE) == 0) return -14;
+        return SC(16, a, b, (long)(arena + c), 0, 0);
+    }
+    case 34: {
+        long r = get_guest_path(x[1], pbuf, sizeof(pbuf), &p, 0);
+        if (r < 0) return r;
+        return SC(258, a, p, c, 0, 0);
+    }
+    case 35: {
+        long r = get_guest_path(x[1], pbuf, sizeof(pbuf), &p, 0);
+        if (r < 0) return r;
+        return SC(263, a, p, c, 0, 0);
+    }
+    case 36: {
+        long r = get_guest_path(x[0], pbuf, sizeof(pbuf), &p, 0);
+        if (r < 0) return r;
+        r = get_guest_path(x[2], qbuf, sizeof(qbuf), &q, 0);
+        if (r < 0) return r;
+        return SC(266, p, b, q, 0, 0);
+    }
+    case 37: {
+        long r = get_guest_path(x[1], pbuf, sizeof(pbuf), &p, 0);
+        if (r < 0) return r;
+        r = get_guest_path(x[3], qbuf, sizeof(qbuf), &q, 0);
+        if (r < 0) return r;
+        return SC(265, a, p, c, q, e);
+    }
+    case 38: {
+        long r = get_guest_path(x[1], pbuf, sizeof(pbuf), &p, 0);
+        if (r < 0) return r;
+        r = get_guest_path(x[3], qbuf, sizeof(qbuf), &q, 0);
+        if (r < 0) return r;
+        return SC(264, a, p, c, q, 0);
+    }
+    case 46:
+        if (is_internal_fd(a)) return -9;
+        return SC(77, a, b, 0, 0, 0);
+    case 56: {
+        long r = get_guest_path(x[1], pbuf, sizeof(pbuf), &p, 0);
+        if (r < 0) return r;
+        return SC(257, a, p, open_flags_to_host(c), d, 0);
+    }
+    case 57:
+        if (is_internal_fd(a)) return -9;
+        return SC(3, a, 0, 0, 0, 0);
+    case 59: {
+        long ptr = guest_buf(x[0], 8, PG_WRITE);
+        if (ptr < 0) return -14;
+        return SC(293, ptr, open_flags_to_host(b), 0, 0, 0);
+    }
+    case 61: {
+        if (is_internal_fd(a)) return -9;
+        long ptr = guest_buf(x[1], x[2], PG_WRITE);
+        if (ptr < 0) return -14;
+        return SC(217, a, ptr, c, 0, 0);
+    }
+    case 62:
+        if (is_internal_fd(a)) return -9;
+        return SC(8, a, b, c, 0, 0);
+    case 63: {
+        if (is_internal_fd(a)) return -9;
+        long ptr = guest_buf(x[1], x[2], PG_WRITE);
+        if (ptr < 0) return -14;
+        return SC(0, a, ptr, c, 0, 0);
+    }
+    case 64: {
+        if (is_internal_fd(a)) return -9;
+        long ptr = guest_buf(x[1], x[2], PG_READ);
+        if (ptr < 0) return -14;
+        return SC(1, a, ptr, c, 0, 0);
+    }
+    case 78: return guest_readlink(a, x[1], x[2], x[3]);
+    case 79: return guest_stat(a, b, c, d, 1);
+    case 80:
+        if (is_internal_fd(a)) return -9;
+        return guest_stat(a, 0, b, 0, 0);
+    case 82:
+        if (is_internal_fd(a)) return -9;
+        return SC(74, a, 0, 0, 0, 0);
+    case 93: {
+        int others = 0;
+        for (int i = 0; i < MAX_THREADS; i++)
+            if (threads[i].tid && &threads[i] != current) others++;
+        if (current == &threads[0] || !others) last_status = (int)a;
+        if (current->clear_tid) {
+            if (guest_put_u32(current->clear_tid, 0) == 0) futex_wake(current->clear_tid, 1);
+        }
+        current->tid = 0;
+        current->cpu.stop = 1;
+        return 0;
+    }
+    case 94: return guest_exit_group((int)a);
+    case 96:
+        current->clear_tid = x[0];
+        return current->tid;
+    case 98: return guest_futex(x[0], b, (int)c, x[3]);
+    case 113: {
+        long ptr = guest_buf(x[1], 16, PG_WRITE);
+        if (ptr < 0) return -14;
+        return SC(228, a, ptr, 0, 0, 0);
+    }
+    case 131: return guest_tgkill(a, b, c);
+    case 172: return SC(39, 0, 0, 0, 0, 0);
+    case 173: return SC(110, 0, 0, 0, 0, 0);
+    case 174: return SC(102, 0, 0, 0, 0, 0);
+    case 175: return SC(107, 0, 0, 0, 0, 0);
+    case 176: return SC(104, 0, 0, 0, 0, 0);
+    case 177: return SC(108, 0, 0, 0, 0, 0);
+    case 178: return current->tid;
+    case 214: return guest_brk(a);
+    case 215: return guest_unmap(a, b);
+    case 220: return guest_clone(x);
+    case 221: return guest_exec(x[0], x[1], x[2]);
+    case 222: return guest_mmap(x);
+    case 260: return guest_wait(a, x[1], c, x[3]);
+    case 261: {
+        long nptr = 0, optr = 0;
+        if (c) {
+            if (guest_ok(c, 16, PG_READ) == 0) return -14;
+            nptr = (long)(arena + c);
+        }
+        if (d) {
+            if (guest_ok(d, 16, PG_WRITE) == 0) return -14;
+            optr = (long)(arena + d);
+        }
+        return SC(302, a, b, nptr, optr, 0);
+    }
+    case 276: {
+        long r = get_guest_path(x[1], pbuf, sizeof(pbuf), &p, 0);
+        if (r < 0) return r;
+        r = get_guest_path(x[3], qbuf, sizeof(qbuf), &q, 0);
+        if (r < 0) return r;
+        return SC(316, a, p, c, q, e);
+    }
+    case 278: {
+        long ptr = guest_buf(x[0], x[1], PG_WRITE);
+        if (ptr < 0) return -14;
+        return SC(318, ptr, b, c, 0, 0);
+    }
+    default: missing(x[8]); return -38;
+    }
+}
+
+static uint64_t clock_ns(void *ud) {
+    (void)ud;
+    long ts[2] = {0, 0};
+    SC(228, 1, ts, 0, 0, 0);
+    return (uint64_t)ts[0] * 1000000000ULL + (uint64_t)ts[1];
+}
+
+static int trap(void *ud, int smc, uint64_t *x) {
+    a6_cpu *c = ud;
+    if (smc || c->pc != VECTOR + 0x200 || ((c->sr[A6_SR_ESR] >> 26) & 63) != A6_EC_SVC) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "cx-linux: CPU exception at %lx, ESR %lx\n", c->sr[A6_SR_ELR], c->sr[A6_SR_ESR]);
+        say(msg);
+        return 1;
+    }
+    if (missing_in_family && *missing_in_family) die_now(125);
+    x[0] = (uint64_t)dispatch(x);
+    if (missing_in_family && *missing_in_family) die_now(125);
+    a6_tlb_flush(c);
+    return 0;
+}
+
+static int run_arm64(unsigned long entry, unsigned long sp) {
+    if (map_at(VECTOR, PAGE, 3, 0x22, -1, 0) < 0) return 126;
+    unsigned int *vec = (unsigned int *)(arena + VECTOR + 0x200);
+    vec[0] = 0xd4000002u;
+    vec[1] = 0xd69f03e0u;
+    if (protect_at(VECTOR, PAGE, 1) < 0) return 126;
+    guest_thread *leader = &threads[0];
+    a6_cpu *cpu = &leader->cpu;
+    leader->tid = SC(39, 0, 0, 0, 0, 0);
+    a6_init(cpu);
+    if (a6_ram_add(cpu, 0, arena, ARENA, 0) < 0) return 126;
+    cpu->sr[A6_SR_VBAR] = VECTOR;
+    cpu->sr[A6_SR_SCTLR] |= 1UL << 23;
+    cpu->sr[A6_SR_CPACR] = 3UL << 20;
+    cpu->ud = cpu;
+    cpu->call = trap;
+    cpu->clock = clock_ns;
+    cpu->sp[1] = sp;
+    cpu->pc = entry;
+    if (!getenv("CX_LINUX_INTERPRET")) a6b_attach(cpu);
+    a6_cpu *previous = 0;
+    for (;;) {
+        if (missing_in_family && *missing_in_family) die_now(125);
+        int alive = 0, ran = 0;
+        unsigned long nearest = 0;
+        for (int i = 0; i < MAX_THREADS; i++) {
+            current = &threads[i];
+            if (!current->tid) continue;
+            alive++;
+            cpu = &current->cpu;
+            if (current->waiting && current->deadline) {
+                if (current->deadline <= clock_ns(0)) {
+                    current->waiting = 0;
+                    current->deadline = 0;
+                    cpu->x[0] = (uint64_t)-110;
+                } else if (!nearest || current->deadline < nearest) nearest = current->deadline;
+            }
+            if (current->waiting) continue;
+            ran++;
+            cpu->stop = 0;
+            if (cpu != previous) {
+                cpu->excl_addr = 0;
+                a6_tlb_flush(cpu);
+                cpu->fetch_pcb = A6_NOFETCH;
+                previous = cpu;
+            }
+            ab *bt = cpu->bt;
+            int r = bt ? a6b_run(bt, 20000) : a6_run(cpu, 20000);
+            if (missing_in_family && *missing_in_family) die_now(125);
+            if (!current->tid) {
+                a6b_detach(bt);
+                previous = 0;
+            } else if (!current->waiting && r != A6_RUN_BUDGET) {
+                if (cpu->why[0]) say(cpu->why);
+                return 126;
+            }
+        }
+        if (!alive) return (int)guest_exit_group(last_status);
+        if (!ran) {
+            check_missing();
+            if (!nearest) {
+                int cst;
+                for (;;) {
+                    long wr = SC(61, -1, (long)&cst, 1, 0, 0);   /* WNOHANG */
+                    if (wr == -4) continue;
+                    if (wr == 0) {
+                        for (;;) {
+                            long br = SC(61, -1, (long)&cst, 0, 0, 0);
+                            if (br == -4) continue;
+                            break;
+                        }
+                        check_missing();
+                        continue;
+                    }
+                    if (wr < 0) break;
+                }
+                check_missing();
+                say("cx-linux: all guest threads are blocked\n");
+                return 126;
+            }
+            unsigned long now = clock_ns(0), ns = nearest > now ? nearest - now : 0;
+            long ts[2] = { (long)(ns / 1000000000UL), (long)(ns % 1000000000UL) };
+            SC(35, ts, 0, 0, 0, 0);
+        }
+    }
+}
+
+int main(int argc, char **argv, char **envp) {
+    if (argc < 2) {
+        say("usage: cx-linux PROGRAM [ARG]...\n");
+        return 2;
+    }
+    int arg_start = 1;
+    const char *path = argv[1];
+    if (!strcmp(argv[1], "--guest-exec")) {
+        int i = 2;
+        long ip_top = 0, ip_rd = -1, ip_wr = -1;
+        while (i < argc) {
+            if (!strcmp(argv[i], "--top-pid") && i + 1 < argc) {
+                ip_top = atol(argv[i + 1]);
+                i += 2;
+            } else if (!strcmp(argv[i], "--notify-rd") && i + 1 < argc) {
+                ip_rd = atol(argv[i + 1]);
+                i += 2;
+            } else if (!strcmp(argv[i], "--notify-wr") && i + 1 < argc) {
+                ip_wr = atol(argv[i + 1]);
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        if (i >= argc) return 126;
+        path = argv[i];
+        arg_start = i + 1;
+        notify_rd = ip_rd;
+        notify_wr = ip_wr;
+        top_pid = ip_top ? ip_top : SC(39, 0, 0, 0, 0, 0);
+        is_top = top_pid == SC(39, 0, 0, 0, 0, 0);
+        if (is_top && notify_rd >= 0 && arm_notify() < 0) return 126;
+    } else {
+        if (setup_notify() < 0) return 126;
+    }
+    if (install_signals() < 0) return 126;
+    check_missing();
+    missing_in_family = (volatile int *)__mmap(0, PAGE, 3, 0x21, -1, 0);
+    if ((long)missing_in_family < 0) return 126;
+    arena = (unsigned char *)__mmap(0, ARENA, 0, 0x22, -1, 0);
+    if ((long)arena < 0) return 126;
+    pages = (unsigned char *)__mmap(0, PAGES, 3, 0x22 | 0x4000, -1, 0);
+    if ((long)pages < 0) return 126;
+    long fd = SC(257, -100, path, 0x80000, 0, 0);
+    elf_header h;
+    unsigned long phaddr = 0;
+    int r = fd < 0 ? (int)fd : load_elf(fd, &h, &phaddr);
+    if (fd >= 0) {
+        char fdpath[64];
+        snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%ld", fd);
+        long n = SC(267, -100, fdpath, executable, sizeof(executable) - 1, 0);
+        if (n > 0) executable[n] = 0;
+        SC(3, fd, 0, 0, 0, 0);
+    }
+    if (r < 0) {
+        say(r == -95 ? "cx-linux: unsupported ELF processor\n" : "cx-linux: cannot load static ELF\n");
+        return 126;
+    }
+    unsigned long sp = entry_stack(argc - arg_start, argv + arg_start, envp, &h, phaddr);
+    if (!sp) return 126;
+    return run_arm64(h.entry, sp);
+}
