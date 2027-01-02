@@ -588,7 +588,8 @@ const runEntryNow = (s, e, single) => new Promise(resolve => {
   // what process.nextTick() holds runs before the callback counts as over
   // and so does the rest of the function that called done()
   // and so do the matchers that wait for a promise and were not awaited: T.matcherDone() wakes
-  const finish2 = () => { if (!over && single && s.pending > 0) { s.wake = finish2; return; } if (N.ticks.length && !over) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (!over) { s.doneCalled = true; N.unheard(); } if (over) return; if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
+  const finish2 = () => { if (!over && single && s.pending > 0) { s.wake = finish2; return; } if (!over && N.ticks.some(t => t.f.ends !== true)) { N.ticks.push({ f: finish2, a: [], ctx: undefined }); return; } if (!over) { s.doneCalled = true; N.unheard(); } if (over) return; if (doneError !== undefined) end("fail", doneError.e); else end("ok"); };
+  finish2.ends = true;    // tests of a concurrent group that end together do not wait for each other
   const finish = () => { if (!over) resolved.then(finish2); };
   const args = e.args ? e.args.slice() : [];
   if (e.kind === "test" && e.whole) args.length = 0, args.push(e.args[0]);
