@@ -44,6 +44,8 @@ const shown = (a, o) => {
 const kinds = { isFile: 32768, isDirectory: 16384, isSymbolicLink: 40960, isFIFO: 4096, isSocket: 49152, isCharacterDevice: 8192, isBlockDevice: 24576 };
 class Dirent { #m; constructor(name, parentPath, m) { this.name = name; this.parentPath = parentPath; this.#m = m; } get path() { return this.parentPath; } get kind_() { return this.#m; } }
 const Stats = statKind("Stats", false), BigIntStats = statKind("BigIntStats", true);
+// what was said of a file, or a file that is not there: nothing but noughts
+N.statsOf = (a, big) => shown(a ?? Array(13).fill(big ? 0n : 0), { bigint: big });
 for (const [k, v] of Object.entries(kinds)) { N.define(Dirent.prototype, k, { value: { [k]() { return this.kind_ === v; } }[k], writable: true, configurable: true }); }
 
 const bytes = (v, e) => typeof v === "string" ? Buffer.from(v, e) : N.viewInfo(v, 0) !== undefined || N.bufInfo(v, 0) !== undefined ? N.bytesOf(v) : (() => { throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView"); })();
@@ -163,7 +165,7 @@ const fs = {
   opendirSync(p) { const a = fs.readdirSync(p, { withFileTypes: true }); let i = 0; const d = { path: str(p), readSync: () => a[i++] ?? null, read: async () => a[i++] ?? null, closeSync() {}, close: async () => {}, async *[Symbol.asyncIterator]() { while (i < a.length) yield a[i++]; } }; return d; },
   readvSync(fd, bs, pos) { let n = 0; for (const b of bs) { const k = fs.readSync(fd, b, 0, b.byteLength, pos == null ? null : pos + n); n += k; if (k < b.byteLength) break; } return n; },
   writevSync(fd, bs, pos) { let n = 0; for (const b of bs) n += fs.writeSync(fd, b, 0, b.byteLength, pos == null ? null : pos + n); return n; },
-  watch() { throw new Error("fs.watch is not in cxbun yet"); }, watchFile() { throw new Error("fs.watchFile is not in cxbun yet"); }, unwatchFile() {},
+  watch(p, o, f) { return N.up("internal/fs/watch").watch(p, o, f); }, watchFile(p, o, f) { return N.up("internal/fs/watchfile").watchFile(p, o, f); }, unwatchFile(p, f) { return N.up("internal/fs/watchfile").unwatchFile(p, f); },
 };
 fs.realpathSync.native = fs.realpathSync;
 const time = (t, n) => { if (t === undefined) throw coded(TE, "ERR_INVALID_ARG_TYPE", n + " is required"); const v = t instanceof Date ? t.getTime() / 1000 : typeof t === "string" ? +t : t; if (typeof v !== "number" || !isFinite(v)) throw coded(TE, "ERR_INVALID_ARG_TYPE", n + " must be a number or a Date"); return v < 0 ? Date.now() / 1000 : v; };
@@ -210,6 +212,7 @@ const streams = () => N.up("internal/fs/streams");
 const globs = () => N.up("internal/fs/glob");
 fs.globSync = function globSync(p, o) { return Array.from(globs().globSync(p, o ?? {})); };
 fs.glob = function glob(p, o, cb) { if (typeof o === "function") { cb = o; o = undefined; } if (typeof cb !== "function") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function. Received " + N.received(cb)); Array.fromAsync(globs().glob(p, o ?? {})).then(r => process.nextTick(cb, null, r), e => process.nextTick(cb, e)); };
+promises.watch = function watch(p, o) { return N.watchPart().watchAll(p, o); };
 promises.glob = async function* glob(p, o) { yield* new (globs().Glob)(p, o).glob(); };
 promises.lchmod ??= async function lchmod(_path, _mode) { throw N.codeError("ERR_METHOD_NOT_IMPLEMENTED", "lchmod()"); };
 fs._toUnixTimestamp = function _toUnixTimestamp(t, name = "time") { if (typeof t === "string" && +t == t) return +t; if (isFinite(t)) return t < 0 ? Date.now() / 1000 : t; if (t instanceof Date) return t.getTime() / 1000; throw N.codeError("ERR_INVALID_ARG_TYPE", name, "number or Date", t); };

@@ -201,7 +201,7 @@ file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd =
 file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.listeners(t, k) : [], countEventListeners: (t, k) => N.listeners ? N.listeners(t, k).length : 0 });
 file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.mono() });
 file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });
-file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
+file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => k === "watch" || k === "watchFile" ? N.watchPart()[k] : N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
 const sock = (name, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => N.socketPart()[k], enumerable: true, configurable: true }); };
 sock("node_net_binding.bind.ts", "newDetachedSocket", "doConnect");
 sock("socket_body.bind.ts", "getBytesRead", "hasPendingRead");
