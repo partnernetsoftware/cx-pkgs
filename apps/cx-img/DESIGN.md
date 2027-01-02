@@ -121,7 +121,7 @@ agent (MCP over HTTPS) -> Worker -> CxmailContainer DO -> container: cxmail serv
 - **Image recipe** (built and run here with the 12-23 cxmail source, cx 0.5.151, `--via-tape`):
 
 ```sh
-cx build -b lnx/x86_64 app/cxmail.cx cx-pkgs/pkgs/sqlite/amalg/sqlite-cx.c -o cxmail
+cx build -b lnx/x86_64 app/cxmail.cx -o cxmail
 cx-img build --out cxmail.tar --tag cxmail:<ver> --arch amd64 --entrypoint /cxmail --file cxmail:/cxmail \
     --tmp --user 65534:65534 --expose 8765 --arg serve --arg --bind --arg 0.0.0.0 --arg --allow-nonloopback \
     --arg --port --arg 8765 --arg --store --arg http://store.cxmail     # (--store once the seam exists)

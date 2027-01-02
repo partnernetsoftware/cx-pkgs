@@ -6,7 +6,7 @@ inline serve mode on Windows); check each against the app before relying on it.
 
 ## What fits the image as is
 
-- One static program: `cx build -b lnx/x86_64 app.cx pkgs/sqlite/amalg/sqlite-cx.c`
+- One static program: `cx build -b lnx/x86_64 app.cx`
   gives an ELF with SQLite inside, no `libsqlite`, no loader. `cx-img` accepts it if it has no
   `PT_INTERP` (checked at build time). Image content: that ELF, plus `--ca-bundle` if it calls out
   over TLS, plus `--tmp` if SQLite needs a temp directory (see below).

@@ -146,8 +146,8 @@ and build it twice:
 ```
 gcc -O1 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_WAL \
     -DSQLITE_DISABLE_INTRINSIC -DSQLITE_OS_OTHER=1 \
-    pkgs/sqlite/amalg/sqlite-cx.c digest.c -o digest-ref
-cx build digest.c pkgs/sqlite/amalg/sqlite-cx.c -o digest-test
+    pkgs/sqlite/amalg/sqlite_c.c digest.c -o digest-ref
+cx build digest.c pkgs/sqlite/amalg/sqlite_c.c -o digest-test
 cx build apps/progfuzz/progfuzz.cx -o progfuzz
 ./progfuzz run --ref $PWD/digest-ref --test $PWD/digest-test --dir /tmp/pf --seed 1 --cases 4000
 ```

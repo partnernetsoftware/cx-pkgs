@@ -1,5 +1,5 @@
 /* Test-only loader over the vendored SQLite, including its declarations. */
-#include "../../pkgs/sqlite/amalg/sqlite-cx.c"
+#include "../../pkgs/sqlite/amalg/sqlite_c.c"
 
 const char *sq_test_hidden;
 int sq_test_refs;
