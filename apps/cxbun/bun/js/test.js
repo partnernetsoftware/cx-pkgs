@@ -171,6 +171,8 @@ const chosen = t => !filter || filter.test(name(t));
 const active = g => g.test ? chosen(g) && mode(g) !== "skip" && mode(g) !== "todo" && (!result.only || isOnly(g)) : g.kids.some(active);
 let defaultTimeout = Number(N.testLimit) || 5000;
 let left = 0;    // tests whose names the option -t does not take
+// a test that ran out of time leaves no process behind
+const rest = e => { const n = /^timed out after \d+ms$/.test(e?.message) ? N.killRest() : 0; if (n) N.write(2, "killed " + n + " dangling process" + (n === 1 ? "" : "es") + "\n"); };
 const runTest = async t => {
   const m = mode(t), label = (() => { const p = []; for (let q = t; q && q !== root; q = q.up) p.unshift(q.name); return p.join(" > "); })();
   if (!chosen(t)) { left++; return; }
@@ -183,7 +185,7 @@ const runTest = async t => {
   const ms = t.opt?.timeout || defaultTimeout, tries = 1 + (t.opt?.retry ?? 0);
   for (let k = 0; k < tries; k++) {
     bad = false;
-    try { for (const g of chain) for (const f of g.beforeEach) await run1(f, ms); await run1(t.f, ms); if (asserts && (asserts.want < 0 ? asserts.n === 0 : asserts.n !== asserts.want)) throw new Failure("expected " + (asserts.want < 0 ? "at least 1" : asserts.want) + " assertion" + (asserts.want === 1 ? "" : "s") + ", but test ended with " + asserts.n); } catch (e) { err = e; bad = true; }
+    try { for (const g of chain) for (const f of g.beforeEach) await run1(f, ms); await run1(t.f, ms); if (asserts && (asserts.want < 0 ? asserts.n === 0 : asserts.n !== asserts.want)) throw new Failure("expected " + (asserts.want < 0 ? "at least 1" : asserts.want) + " assertion" + (asserts.want === 1 ? "" : "s") + ", but test ended with " + asserts.n); } catch (e) { err = e; bad = true; rest(e); }
     try { for (const g of [...chain].reverse()) for (const f of g.afterEach) await run1(f, ms); while (finished.length) await finished.pop()(); } catch (e) { if (!bad) { err = e; bad = true; } }
     if (!bad) break;
   }

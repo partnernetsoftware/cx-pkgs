@@ -124,6 +124,8 @@ const [plat, arch] = Y.host(), EventEmitter = N.builtin("events");
 if (!(process instanceof EventEmitter)) Object.setPrototypeOf(Object.getPrototypeOf(process), EventEmitter.prototype);
 const env = {};
 for (const e of Y.env()) { const i = e.indexOf("=", 1); env[e.slice(0, i)] = e.slice(i + 1); }
+if (N.parent) { delete env.NODE_CHANNEL_FD; delete env.NODE_CHANNEL_SERIALIZATION_MODE; }
+const speaks = n => N.parent && (n === "message" || n === "disconnect");    // the channel to the parent opens for who listens
 // a new time zone counts at once for every Date: TZ is a name that hears of it, once it is there and before
 let zone;
 const TZ = { get: () => zone, set(v) { zone = String(v); N.timeZone(zone); if (!Object.hasOwn(env, "TZ")) N.define(env, "TZ", TZ); }, enumerable: true, configurable: true };
@@ -133,8 +135,8 @@ Object.setPrototypeOf(env, Object.create(Object.prototype, { TZ: { get() {}, set
 const sigs = new Set(), isSig = n => typeof n === "string" && /^SIG[A-Z0-9]+$/.test(n) && n !== "SIGKILL" && n !== "SIGSTOP" && N.sigNo.known(n);
 const heed = n => { if (!isSig(n) || sigs.has(n)) return; sigs.add(n); Y.sigHandle(N.sigNo(n), 1); N.signals = () => { for (let s; (s = Y.sigTake());) { const k = N.sigName(s); if (sigs.has(k)) process.emit(k, k, s); } }; };
 const quiet = n => { if (sigs.has(n) && process.listenerCount(n) === 0) { sigs.delete(n); Y.sigHandle(N.sigNo(n), 0); } };
-for (const k of ["on", "addListener", "once", "prependListener", "prependOnceListener"]) N.define(Object.getPrototypeOf(process), k, { value: N.named(k, function (n, f) { const r = EventEmitter.prototype[k].call(this, n, f); heed(n); return r; }), writable: true, configurable: true });
-for (const k of ["off", "removeListener", "removeAllListeners"]) N.define(Object.getPrototypeOf(process), k, { value: N.named(k, function (...a) { const r = EventEmitter.prototype[k].apply(this, a); if (a.length) quiet(a[0]); else for (const s of [...sigs]) quiet(s); return r; }), writable: true, configurable: true });
+for (const k of ["on", "addListener", "once", "prependListener", "prependOnceListener"]) N.define(Object.getPrototypeOf(process), k, { value: N.named(k, function (n, f) { const r = EventEmitter.prototype[k].call(this, n, f); heed(n); if (speaks(n)) N.ipc().mine.changed(true); return r; }), writable: true, configurable: true });
+for (const k of ["off", "removeListener", "removeAllListeners"]) N.define(Object.getPrototypeOf(process), k, { value: N.named(k, function (...a) { const r = EventEmitter.prototype[k].apply(this, a); if (a.length) quiet(a[0]); else for (const s of [...sigs]) quiet(s); if (N.parent && (!a.length || speaks(a[0]))) N.ipc().mine.changed(false); return r; }), writable: true, configurable: true });
 let warned = false;
 const t0 = N.mono(), ok = (rc, c, p) => { if (typeof rc === "number" && rc < 0) throw N.sysError(rc, c, p); return rc; };
 const out = fd => { let s; return () => s ??= Object.assign(new EventEmitter(), { fd, isTTY: Y.isatty(fd) || undefined, writable: true, columns: 80, rows: 24, _type: "fs", _writableState: { errorEmitted: false }, write(v, e, cb) { if (typeof e === "function") cb = e; if (typeof v === "string") N.write(fd, v); else { const b = N.bytesOf(v); let at = 0; while (at < b.length) { const k = Y.write(fd, b, at, b.length - at, -1); if (k <= 0) break; at += k; } } if (cb) process.nextTick(cb); return true; }, end(v, e, cb) { if (v !== undefined && typeof v !== "function") this.write(v, e); (typeof v === "function" ? v : cb)?.(); return this; }, cork() {}, uncork() {}, getColorDepth: () => 1, hasColors: () => false, getWindowSize: () => [80, 24], ref() { return this; }, unref() { return this; } }); };
@@ -156,6 +158,10 @@ const P = {
 };
 if (plat !== "win32") Object.assign(P, { getuid: () => Y.id(2), geteuid: () => Y.id(3), getgid: () => Y.id(4), getegid: () => Y.id(5), getgroups: () => [Y.id(4)], setuid() {}, setgid() {} });
 Object.defineProperties(process, Object.getOwnPropertyDescriptors(P));
+{ const C = N.parent && N.ipc().mine, own = (k, v) => N.define(process, k, { value: v, writable: true, enumerable: true, configurable: true });
+  own("send", C ? { send(message) { return C.send(...arguments); } }.send : undefined); own("disconnect", C ? { disconnect() { C.disconnect(); } }.disconnect : undefined);
+  N.define(process, "connected", { get: N.named("connected", () => !!C && C.connected()), set: N.named("connected", v => { own("connected", v); }), enumerable: true, configurable: true });
+  if (C) N.define(process, "channel", { get() { const v = C.channel(); own("channel", v); return v; }, set(v) { own("channel", v); }, enumerable: true, configurable: true }); else own("channel", undefined); }
 N.define(process, Symbol.toStringTag, { value: "process", configurable: true });
 N.define(process, "_events", { value: Object.create(null), writable: true, enumerable: false }); N.define(process, "_eventsCount", { value: 0, writable: true, enumerable: false });
 let input;
