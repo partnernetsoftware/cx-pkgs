@@ -128,7 +128,10 @@ class TCPSocket {
 const where = (o, peer, i) => { const s = o[S]; let a = s.seen[peer]; if (!a) { if (s.state !== OPEN) return undefined; a = X.address(s.id, peer); if (typeof a === "number" || a[1] === 1) return undefined; s.seen[peer] = a; } return a[i]; };
 const count = s => { const on = s.state === OPEN ? s.ref : s.state === 0 && (s.ref || s.dials); if (on !== s.counted) { s.counted = on; held += on ? 1 : -1; } };
 const left = s => { let n = s.queued ? X.unsent(s.id) : 0; for (const b of s.later) n += b.length; if (s.early) for (const b of s.early) n += b.length; return n; };
-const plain = (s, b) => s.queued || s.later.length ? 0 : X.send(s.id, b, 0, b.length);
+const plain = (s, b) => { if (s.queued || s.later.length) return 0; const k = X.send(s.id, b, 0, b.length); if (k > 0 && (s.eof && s.half || s.paused)) afterEnd(s); return k; };
+// a peer that is gone for good answers a write with a reset, which nobody notices who does not read: an empty write tells it
+const NOTHING = Buffer.alloc(1);
+const afterEnd = s => { if (s.looks) return; s.looks = true; const id = s.id; setTimeout(() => { s.looks = false; const o = live.get(id); if (o?.[S] !== s || s.state !== OPEN) return; const k = X.send(id, NOTHING, 0, 0); if (k < 0) gone(o, fault(k, "write"), 0); }, 5).unref(); };
 const put = (s, b) => s.e ? sealed(s, b) : plain(s, b);
 // bytes that wait: one write at a time is with the loop
 const keep = (s, b) => { if (s.e) s.early.push(b); else { s.later.push(b); push(s); } };

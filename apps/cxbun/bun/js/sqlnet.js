@@ -149,7 +149,7 @@ class Link {
   }
   get peer() { const c = this.sock?.getPeerX509Certificate?.(); return c ? N.keys.cert(new Uint8Array(c.raw)) : null; }
   refer(on) { this.kept = on; if (this.sock) { if (on) this.sock.ref(); else this.sock.unref(); } }
-  shut() { const s = this.sock; if (s && (s.readyState !== -1 || s.fd !== -1)) { this.refer(true); s.close(); } }
+  shut() { const s = this.sock; if (s && (s.readyState !== -1 || s.fd !== -1)) { this.refer(true); s.close(); if (this.set.mode) N.socketPart().letGo(s); } }    // under TLS the answer to our goodbye is not waited for
   // as much of what waits as the connection takes
   push() {
     const o = this.out;
