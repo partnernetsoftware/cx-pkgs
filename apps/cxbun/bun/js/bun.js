@@ -22,6 +22,7 @@ class Blob {
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } const all = this[stored](), r = new Blob([all.slice(a, b)], { type: t }), n = Math.trunc(a) || 0; r.#from = this.#from + Math.min(all.length, n < 0 ? Math.max(0, all.length + n) : n); return r; }
+  image(o) { return new (N.images().Image)(this, o); }
   stream(n) { return new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
   [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (this instanceof File && this.name !== undefined) l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this.#from) l.push(offsetOf(this.#from)); if (this instanceof File && this.lastModified) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
 }
@@ -202,6 +203,7 @@ N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurab
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });
 N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurable: true });
 N.define(Bun, "ModuleGraph", { get: () => N.graphs().ModuleGraph, enumerable: true, configurable: true });
+N.define(Bun, "Image", { get: () => N.images().Image, enumerable: true, configurable: true });
 N.define(Bun, "Archive", { get: () => N.archives().Archive, enumerable: true, configurable: true });
 for (const k of ["CSRF", "FileSystemRouter"]) N.define(Bun, k, { get: () => N.more()[k], enumerable: true, configurable: true });
 N.define(Bun, "serve", { get: () => N.servePart().serve, enumerable: true, configurable: true });

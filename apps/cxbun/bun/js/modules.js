@@ -185,11 +185,12 @@ N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = 
 // the code of -e and -p names the modules without asking for them
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
 let more, jar, rare;
-let archives, graphs;
+let archives, graphs, images;
 N.graphs = () => graphs ??= N.load("graph")(N, G);
 N.own = () => () => {};    // js/graph.js: what was opened in the context of a graph is closed with it
 N.silent = () => false;
 N.archives = () => archives ??= N.load("archive")(N, G);
+N.images = () => images ??= N.load("image")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
 let wrapped;
 N.wrap = () => wrapped ??= N.load("wrap")(N, G);    // the helpers of lowered decorators

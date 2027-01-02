@@ -1,0 +1,402 @@
+/* Pixels of 8-bit RGBA: resize in two passes with 14-bit weights, rotate, flip, brightness and saturation, a palette by
+ * median cut, and ThumbHash (public domain, Evan Wallace).  The numbers follow Bun's src/jsc/bindings/image_resize.cpp
+ * and src/runtime/image, so that files come out with the same bytes. */
+#pragma cx module imgkern
+
+/* what the codecs of pictures return, and a picture: `px` has w * h * 4 bytes; both blocks are malloc'ed */
+enum { IM_OK, IM_UNKNOWN, IM_DECODE, IM_ENCODE, IM_PIXELS, IM_UNSUPPORTED, IM_MEMORY };
+typedef struct { unsigned char *px, *icc; long nicc; int w, h; } im_pic;
+
+enum { IK_BOX, IK_LINEAR, IK_LANCZOS3, IK_MITCHELL, IK_NEAREST, IK_CUBIC, IK_LANCZOS2, IK_MKS2013, IK_MKS2021 };
+enum { IK_SHIFT = 14, IK_ONE = 1 << 14, IK_ROUND = 1 << 13, IK_TAPS = 256 };
+#define IK_PI 3.14159265358979323846
+#define IK_PIF 3.14159265f
+
+typedef struct { int start, n; } ik_span;
+
+/* to the nearest, and of two to the even one */
+static long ik_near(double v) { double big = 6755399441055744.0; v = v + big; return (long)(v - big); }
+static float ik_fma(float a, float b, float c) { return (float)((double)a * (double)b + (double)c); }
+static double ik_sinc(double x) { double p; if (fabs(x) < 1e-8) return 1.0; p = IK_PI * x; return sin(p) / p; }
+static double ik_bc(double B, double C, double x) {
+    double xx;
+    x = fabs(x);
+    xx = x * x;
+    if (x < 1.0) return ((12 - 9 * B - 6 * C) * xx * x + (-18 + 12 * B + 6 * C) * xx + (6 - 2 * B)) / 6.0;
+    if (x < 2.0) return ((-B - 6 * C) * xx * x + (6 * B + 30 * C) * xx + (-12 * B - 48 * C) * x + (8 * B + 24 * C)) / 6.0;
+    return 0.0;
+}
+static double ik_filter(int kind, double x) {
+    switch (kind) {
+    case IK_BOX: case IK_NEAREST: return x > -0.5 && x <= 0.5 ? 1.0 : 0.0;
+    case IK_LINEAR: x = fabs(x); return x < 1.0 ? 1.0 - x : 0.0;
+    case IK_MITCHELL: return ik_bc(1.0 / 3.0, 1.0 / 3.0, x);
+    case IK_CUBIC: return ik_bc(0.0, 0.5, x);
+    case IK_LANCZOS2: x = fabs(x); return x < 2.0 ? ik_sinc(x) * ik_sinc(x / 2.0) : 0.0;
+    case IK_MKS2013:
+        x = fabs(x);
+        if (x >= 2.5) return 0.0;
+        if (x >= 1.5) return -(x - 2.5) * (x - 2.5) / 8.0;
+        if (x >= 0.5) return (4.0 * x * x - 11.0 * x + 7.0) / 4.0;
+        return 17.0 / 16.0 - 7.0 * x * x / 4.0;
+    case IK_MKS2021:
+        x = fabs(x);
+        if (x >= 4.5) return 0.0;
+        if (x >= 3.5) return -(4.0 * x * x - 36.0 * x + 81.0) / 1152.0;
+        if (x >= 2.5) return (4.0 * x * x - 27.0 * x + 45.0) / 144.0;
+        if (x >= 1.5) return -(24.0 * x * x - 113.0 * x + 130.0) / 144.0;
+        if (x >= 0.5) return (140.0 * x * x - 379.0 * x + 239.0) / 144.0;
+        return 577.0 / 576.0 - 239.0 * x * x / 144.0;
+    default: x = fabs(x); return x < 3.0 ? ik_sinc(x) * ik_sinc(x / 3.0) : 0.0;
+    }
+}
+static double ik_radius(int kind) {
+    switch (kind) {
+    case IK_BOX: case IK_NEAREST: return 0.5;
+    case IK_LINEAR: return 1.0;
+    case IK_MITCHELL: case IK_CUBIC: case IK_LANCZOS2: return 2.0;
+    case IK_MKS2013: return 2.5;
+    case IK_MKS2021: return 4.5;
+    default: return 3.0;
+    }
+}
+static long ik_taps(int kind, int from, int to) {
+    double s = (double)to / from;
+    long n = (long)ceil(ik_radius(kind) / (s < 1.0 ? s : 1.0)) * 2 + 2;
+    return n > IK_TAPS ? IK_TAPS : n;
+}
+/* weights of one axis, `stride` for each output pixel; each set adds up to IK_ONE exactly */
+static void ik_weights(int kind, int from, int to, ik_span *span, short *weight, long stride) {
+    double scale = (double)to / (double)from, fscale = kind == IK_NEAREST || scale >= 1.0 ? 1.0 : scale;
+    double support = ik_radius(kind) / fscale, fw[256];
+    int i;
+    if (support > 127.0) support = 127.0;
+    for (i = 0; i < to; i++) {
+        double center = (i + 0.5) / scale - 0.5, sum = 0.0, inv;
+        int start = (int)floor(center - support + 0.5), end = (int)floor(center + support + 0.5), n, k, isum = 0, big = 0;
+        short *w = weight + (long)i * stride;
+        if (start < 0) start = 0;
+        if (end >= from) end = from - 1;
+        n = end - start + 1;
+        if (n > stride) n = (int)stride;
+        if (n < 1) { n = 1; if (start >= from) start = from - 1; }
+        for (k = 0; k < n; k++) { fw[k] = ik_filter(kind, ((start + k) - center) * fscale); sum += fw[k]; }
+        inv = sum != 0.0 ? 1.0 / sum : 0.0;
+        for (k = 0; k < n; k++) {
+            long q = ik_near(fw[k] * inv * IK_ONE);
+            q = q < -32768 ? -32768 : q > 32767 ? 32767 : q;
+            w[k] = (short)q;
+            isum += (int)q;
+            if ((q < 0 ? -q : q) > (w[big] < 0 ? -(long)w[big] : w[big])) big = k;
+        }
+        w[big] = (short)(w[big] + (IK_ONE - isum));
+        span[i].start = start;
+        span[i].n = n;
+    }
+}
+static unsigned char ik_u8(int v) { return (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v); }
+static void ik_across(const unsigned char *src, long sw, long sh, unsigned char *dst, long dw, const ik_span *span, const short *weight, long stride) {
+    long x, y;
+    for (y = 0; y < sh; y++, src += sw * 4) {
+        const short *w = weight;
+        for (x = 0; x < dw; x++, w += stride, dst += 4) {
+            const unsigned char *p = src + (long)span[x].start * 4;
+            int n = span[x].n, k, r = IK_ROUND, g = IK_ROUND, b = IK_ROUND, a = IK_ROUND;
+            for (k = 0; k < n; k++, p += 4) { int v = w[k]; r += p[0] * v; g += p[1] * v; b += p[2] * v; a += p[3] * v; }
+            dst[0] = ik_u8(r >> IK_SHIFT); dst[1] = ik_u8(g >> IK_SHIFT); dst[2] = ik_u8(b >> IK_SHIFT); dst[3] = ik_u8(a >> IK_SHIFT);
+        }
+    }
+}
+/* `sums` holds one row */
+static void ik_down(const unsigned char *src, long dw, unsigned char *dst, long dh, const ik_span *span, const short *weight, long stride, int *sums) {
+    long row = dw * 4, x, y;
+    for (y = 0; y < dh; y++, dst += row, weight += stride) {
+        const unsigned char *p = src + (long)span[y].start * row;
+        int n = span[y].n, k;
+        for (x = 0; x < row; x++) sums[x] = IK_ROUND;
+        for (k = 0; k < n; k++, p += row) { int v = weight[k]; if (v) for (x = 0; x < row; x++) sums[x] += p[x] * v; }
+        for (x = 0; x < row; x++) dst[x] = ik_u8(sums[x] >> IK_SHIFT);
+    }
+}
+/* 0, or -1 without memory */
+int ik_resize(const unsigned char *src, int sw, int sh, unsigned char *dst, int dw, int dh, int kind) {
+    long tx, ty;
+    unsigned char *tmp;
+    ik_span *xs, *ys;
+    short *xw, *yw;
+    int *sums, rc = -1;
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return -1;
+    tx = ik_taps(kind, sw, dw);
+    ty = ik_taps(kind, sh, dh);
+    tmp = (unsigned char *)malloc((unsigned long)dw * (unsigned long)sh * 4);
+    xs = (ik_span *)malloc((unsigned long)dw * sizeof *xs);
+    ys = (ik_span *)malloc((unsigned long)dh * sizeof *ys);
+    xw = (short *)malloc((unsigned long)(dw * tx) * 2);
+    yw = (short *)malloc((unsigned long)(dh * ty) * 2);
+    sums = (int *)malloc((unsigned long)dw * 16);
+    if (tmp && xs && ys && xw && yw && sums) {
+        ik_weights(kind, sw, dw, xs, xw, tx);
+        ik_weights(kind, sh, dh, ys, yw, ty);
+        ik_across(src, sw, sh, tmp, dw, xs, xw, tx);
+        ik_down(tmp, dw, dst, dh, ys, yw, ty, sums);
+        rc = 0;
+    }
+    free(tmp); free(xs); free(ys); free(xw); free(yw); free(sums);
+    return rc;
+}
+
+/* clockwise; for 90 and 270 the sides of `dst` are swapped */
+void ik_rotate(const unsigned char *src, long w, long h, unsigned char *dst, int degrees) {
+    const unsigned *s = (const unsigned *)src;
+    unsigned *d = (unsigned *)dst, *p;
+    long x, y;
+    if (degrees == 180) { for (x = 0, y = w * h; x < w * h; x++) d[--y] = s[x]; return; }
+    for (y = 0; y < h; y++) {
+        if (degrees == 90) for (p = d + h - 1 - y, x = 0; x < w; x++, p += h) *p = *s++;
+        else for (p = d + y + (w - 1) * h, x = 0; x < w; x++, p -= h) *p = *s++;
+    }
+}
+void ik_flip(const unsigned char *src, long w, long h, unsigned char *dst, int horizontal) {
+    long x, y;
+    for (y = 0; y < h; y++) {
+        const unsigned *s = (const unsigned *)src + (horizontal ? y : h - 1 - y) * w;
+        unsigned *d = (unsigned *)dst + y * w;
+        if (horizontal) for (x = 0; x < w; x++) d[w - 1 - x] = s[x];
+        else memcpy(d, s, (unsigned long)w * 4);
+    }
+}
+static unsigned char ik_tone(float c, float y, float sat, float bri) {
+    float v = ik_fma(c - y, sat, y) * bri + 0.5f;
+    return (unsigned char)(v > 0.0f ? v < 255.0f ? v : 255.0f : 0.0f);
+}
+void ik_modulate(unsigned char *p, long n, float bri, float sat) {
+    for (; n >= 4; n -= 4, p += 4) {
+        float r = p[0], g = p[1], b = p[2], y = ik_fma(r, 0.299f, ik_fma(g, 0.587f, b * 0.114f));
+        p[0] = ik_tone(r, y, sat, bri); p[1] = ik_tone(g, y, sat, bri); p[2] = ik_tone(b, y, sat, bri);
+    }
+}
+
+/* ---- a palette by median cut */
+
+typedef struct { unsigned lo, hi; unsigned char min[4], max[4]; } ik_cut;
+static void ik_shrink(const unsigned char *px, const unsigned *order, unsigned lo, unsigned hi, ik_cut *b) {
+    unsigned i;
+    int c;
+    b->lo = lo; b->hi = hi;
+    for (c = 0; c < 4; c++) { b->min[c] = 255; b->max[c] = 0; }
+    for (i = lo; i < hi; i++) {
+        const unsigned char *p = px + (unsigned long)order[i] * 4;
+        for (c = 0; c < 4; c++) { if (p[c] < b->min[c]) b->min[c] = p[c]; if (p[c] > b->max[c]) b->max[c] = p[c]; }
+    }
+}
+static int ik_widest(const ik_cut *b, int *span) {
+    int best = 0, c;
+    *span = -1;
+    for (c = 0; c < 4; c++) if (b->max[c] - b->min[c] > *span) { *span = b->max[c] - b->min[c]; best = c; }
+    return best;
+}
+static int ik_nearest(const unsigned char *pal, int k, int r, int g, int b, int a) {
+    int i, best = 0, far = 0x7fffffff;
+    for (i = 0; i < k; i++, pal += 4) {
+        int x = r - pal[0], y = g - pal[1], z = b - pal[2], w = a - pal[3], d = x * x + y * y + z * z + w * w;
+        if (d < far) { far = d; best = i; }
+    }
+    return best;
+}
+/* Floyd and Steinberg, every other row from the right */
+static int ik_dither(const unsigned char *px, long w, long h, const unsigned char *pal, int k, unsigned char *out) {
+    int *cur = (int *)calloc((unsigned long)w * 4, sizeof(int)), *nxt = (int *)calloc((unsigned long)w * 4, sizeof(int)), *t;
+    long x, y, i;
+    int c;
+    if (!cur || !nxt) { free(cur); free(nxt); return -1; }
+    for (y = 0; y < h; y++) {
+        int ltr = !(y & 1), step = ltr ? 4 : -4;
+        for (i = 0; i < w; i++) {
+            long at = y * w + (x = ltr ? i : w - 1 - i), off = x * 4, ahead = i + 1 < w ? off + step : -1, behind = i ? off - step : -1;
+            int v[4], best;
+            for (c = 0; c < 4; c++) v[c] = px[at * 4 + c] + cur[off + c];
+            best = ik_nearest(pal, k, ik_u8(v[0]), ik_u8(v[1]), ik_u8(v[2]), ik_u8(v[3]));
+            out[at] = (unsigned char)best;
+            for (c = 0; c < 4; c++) {
+                int e = v[c] - pal[best * 4 + c];
+                if (ahead >= 0) { cur[ahead + c] += e * 7 >> 4; nxt[ahead + c] += e >> 4; }
+                if (behind >= 0) nxt[behind + c] += e * 3 >> 4;
+                nxt[off + c] += e * 5 >> 4;
+            }
+        }
+        t = cur; cur = nxt; nxt = t;
+        memset(nxt, 0, (unsigned long)w * 4 * sizeof(int));
+    }
+    free(cur); free(nxt);
+    return 0;
+}
+/* `pal` has room for 1024 bytes, `out` for a byte per pixel: how many colours, or -1 without memory */
+int ik_quantize(const unsigned char *px, long w, long h, int want, int dither, unsigned char *pal, unsigned char *out, int *alpha) {
+    unsigned n = (unsigned)(w * h), i, *order = (unsigned *)malloc((unsigned long)n * 4), *tmp = (unsigned *)malloc((unsigned long)n * 4);
+    ik_cut *box = (ik_cut *)malloc(256 * sizeof *box);
+    int k = 1, c, j;
+    want = want < 1 ? 1 : want > 256 ? 256 : want;
+    if (!order || !tmp || !box) { free(order); free(tmp); free(box); return -1; }
+    for (i = 0; i < n; i++) order[i] = i;
+    ik_shrink(px, order, 0, n, box);
+    while (k < want) {
+        int pick = 0, best = -1, s, ch;
+        unsigned count[257], lo, hi, mid;
+        for (j = 0; j < k; j++) { ik_widest(box + j, &s); if (s > best) { best = s; pick = j; } }
+        if (best <= 0) break;
+        lo = box[pick].lo; hi = box[pick].hi;
+        if (hi - lo < 2) break;
+        ch = ik_widest(box + pick, &s);
+        memset(count, 0, sizeof count);
+        for (i = lo; i < hi; i++) count[px[(unsigned long)order[i] * 4 + ch] + 1]++;
+        for (j = 0; j < 256; j++) count[j + 1] += count[j];
+        for (i = lo; i < hi; i++) tmp[count[px[(unsigned long)order[i] * 4 + ch]]++] = order[i];
+        memcpy(order + lo, tmp, (unsigned long)(hi - lo) * 4);
+        mid = lo + (hi - lo) / 2;
+        ik_shrink(px, order, lo, mid, box + pick);
+        ik_shrink(px, order, mid, hi, box + k++);
+    }
+    *alpha = 0;
+    for (j = 0; j < k; j++) {
+        uint64_t sum[4] = { 0, 0, 0, 0 }, cnt = box[j].hi - box[j].lo;
+        for (i = box[j].lo; i < box[j].hi; i++) for (c = 0; c < 4; c++) sum[c] += px[(unsigned long)order[i] * 4 + c];
+        for (c = 0; c < 4; c++) pal[j * 4 + c] = (unsigned char)((sum[c] + cnt / 2) / cnt);
+        if (pal[j * 4 + 3] < 255) *alpha = 1;
+    }
+    free(order); free(tmp); free(box);
+    if (dither) return ik_dither(px, w, h, pal, k, out) ? -1 : k;
+    for (i = 0; i < n; i++, px += 4)
+        if (i && !memcmp(px, px - 4, 4)) out[i] = out[i - 1];
+        else out[i] = (unsigned char)ik_nearest(pal, k, px[0], px[1], px[2], px[3]);
+    return k;
+}
+
+/* ---- ThumbHash */
+
+typedef struct { float dc, scale, ac[49]; int n; } ik_wave;
+static void ik_dct(const float *chan, int w, int h, int nx, int ny, ik_wave *c) {
+    float fx[100];
+    int cx, cy, x, y;
+    memset(c, 0, sizeof *c);
+    for (cy = 0; cy < ny; cy++) for (cx = 0; cx * ny < nx * (ny - cy); cx++) {
+        float f = 0.0f;
+        for (x = 0; x < w; x++) fx[x] = cosf(IK_PIF / (float)w * (float)cx * ((float)x + 0.5f));
+        for (y = 0; y < h; y++) {
+            float fy = cosf(IK_PIF / (float)h * (float)cy * ((float)y + 0.5f));
+            for (x = 0; x < w; x++) f += chan[x + y * w] * fx[x] * fy;
+        }
+        f /= (float)(w * h);
+        if (cx >= w || cy >= h) f = 0.0f;       /* more waves than pixels look like fewer */
+        if (!cx && !cy) c->dc = f;
+        else { c->ac[c->n++] = f; if (fabsf(f) > c->scale) c->scale = fabsf(f); }
+    }
+    if (c->scale > 0.0f) for (x = 0; x < c->n; x++) c->ac[x] = 0.5f + 0.5f / c->scale * c->ac[x];
+}
+static unsigned ik_r(float v) { v = roundf(v); return v > 0.0f ? (unsigned)v : 0; }
+static int ik_most(int a, int b) { return a > b ? a : b; }
+/* an image of up to 100 x 100 to at most 25 bytes: how many, or -1 without memory */
+int ik_thumbhash(int w, int h, const unsigned char *px, unsigned char *out) {
+    float avg[4] = { 0, 0, 0, 0 }, *l = (float *)malloc(4 * 10000 * sizeof(float)), *p = l + 10000, *q = p + 10000, *a = q + 10000, lim;
+    ik_wave *c = (ik_wave *)calloc(4, sizeof *c);
+    int i, j, n = w * h, alpha, lx, ly, big = ik_most(w, h), land = w > h, len = 5, odd = 0;
+    unsigned h24, h16;
+    if (!l || !c) { free(l); free(c); return -1; }
+    for (i = 0; i < n; i++) {
+        float al = (float)px[i * 4 + 3] / 255.0f;
+        for (j = 0; j < 3; j++) avg[j] += al / 255.0f * (float)px[i * 4 + j];
+        avg[3] += al;
+    }
+    if (avg[3] > 0.0f) for (j = 0; j < 3; j++) avg[j] /= avg[3];
+    alpha = avg[3] < (float)n;
+    lim = alpha ? 5.0f : 7.0f;
+    lx = ik_most(1, (int)roundf(lim * (float)w / (float)big));
+    ly = ik_most(1, (int)roundf(lim * (float)h / (float)big));
+    for (i = 0; i < n; i++) {
+        float al = (float)px[i * 4 + 3] / 255.0f;
+        float r = avg[0] * (1.0f - al) + al / 255.0f * (float)px[i * 4];
+        float g = avg[1] * (1.0f - al) + al / 255.0f * (float)px[i * 4 + 1];
+        float b = avg[2] * (1.0f - al) + al / 255.0f * (float)px[i * 4 + 2];
+        l[i] = (r + g + b) / 3.0f;
+        p[i] = (r + g) / 2.0f - b;
+        q[i] = r - g;
+        a[i] = al;
+    }
+    ik_dct(l, w, h, ik_most(lx, 3), ik_most(ly, 3), c);
+    ik_dct(p, w, h, 3, 3, c + 1);
+    ik_dct(q, w, h, 3, 3, c + 2);
+    if (alpha) ik_dct(a, w, h, 5, 5, c + 3);
+    h24 = ik_r(63.0f * c[0].dc) | ik_r(31.5f + 31.5f * c[1].dc) << 6 | ik_r(31.5f + 31.5f * c[2].dc) << 12 | ik_r(31.0f * c[0].scale) << 18 | (unsigned)alpha << 23;
+    h16 = (unsigned)(land ? ly : lx) | ik_r(63.0f * c[1].scale) << 3 | ik_r(63.0f * c[2].scale) << 9 | (unsigned)land << 15;
+    out[0] = (unsigned char)h24; out[1] = (unsigned char)(h24 >> 8); out[2] = (unsigned char)(h24 >> 16);
+    out[3] = (unsigned char)h16; out[4] = (unsigned char)(h16 >> 8);
+    if (alpha) out[len++] = (unsigned char)(ik_r(15.0f * c[3].dc) | ik_r(15.0f * c[3].scale) << 4);
+    for (j = 0; j < 4; j++) for (i = 0; i < c[j].n; i++) {
+        unsigned u = ik_r(15.0f * c[j].ac[i]);
+        if (odd) out[len - 1] |= (unsigned char)(u << 4); else out[len++] = (unsigned char)u;
+        odd = !odd;
+    }
+    free(l); free(c);
+    return len;
+}
+typedef struct { const unsigned char *p; int n, at, bad; } ik_nib;
+static int ik_channel(ik_nib *s, float *out, int nx, int ny, float scale) {
+    int n = 0, cx, cy;
+    for (cy = 0; cy < ny; cy++) for (cx = cy ? 0 : 1; cx * ny < nx * (ny - cy); cx++) {
+        int v;
+        if (s->at / 2 >= s->n) { s->bad = 1; return n; }
+        v = s->at & 1 ? s->p[s->at / 2] >> 4 : s->p[s->at / 2] & 15;
+        s->at++;
+        out[n++] = ((float)v / 7.5f - 1.0f) * scale;
+    }
+    return n;
+}
+static float ik_idct(const float *ac, int nx, int ny, const float *fx, const float *fy) {
+    float v = 0.0f;
+    int cx, cy;
+    for (cy = 0; cy < ny; cy++) { float f = fy[cy] * 2.0f; for (cx = cy ? 0 : 1; cx * ny < nx * (ny - cy); cx++) v += *ac++ * fx[cx] * f; }
+    return v;
+}
+static unsigned char ik_unit(float v) { return (unsigned char)((v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v) * 255.0f); }
+/* pixels of up to 32 x 32, to be freed; 0 if the hash is bad or there is no memory */
+unsigned char *ik_thumbpixels(const unsigned char *s, int n, int *pw, int *ph) {
+    unsigned h24, h16;
+    float ldc, pdc, qdc, ls, ps, qs, adc = 1.0f, as = 1.0f, ratio, la[49], pa[8], qa[8], aa[16], fx[8], fy[8];
+    int alpha, land, lx, ly, w, h, x, y, c;
+    ik_nib r;
+    unsigned char *px, *o;
+    if (n < 5) return 0;
+    h24 = s[0] | s[1] << 8 | s[2] << 16;
+    h16 = s[3] | s[4] << 8;
+    ldc = (float)(h24 & 63) / 63.0f; pdc = (float)(h24 >> 6 & 63) / 31.5f - 1.0f; qdc = (float)(h24 >> 12 & 63) / 31.5f - 1.0f;
+    ls = (float)(h24 >> 18 & 31) / 31.0f; ps = (float)(h16 >> 3 & 63) / 63.0f; qs = (float)(h16 >> 9 & 63) / 63.0f;
+    alpha = (int)(h24 >> 23); land = (int)(h16 >> 15);
+    lx = ik_most(3, land ? alpha ? 5 : 7 : (int)(h16 & 7));
+    ly = ik_most(3, land ? (int)(h16 & 7) : alpha ? 5 : 7);
+    if (alpha) { if (n < 6) return 0; adc = (float)(s[5] & 15) / 15.0f; as = (float)(s[5] >> 4) / 15.0f; }
+    r.p = s; r.n = n; r.at = alpha ? 12 : 10; r.bad = 0;
+    ik_channel(&r, la, lx, ly, ls);
+    ik_channel(&r, pa, 3, 3, ps * 1.25f);
+    ik_channel(&r, qa, 3, 3, qs * 1.25f);
+    if (alpha) ik_channel(&r, aa, 5, 5, as);
+    if (r.bad) return 0;
+    ratio = (float)lx / (float)ly;
+    w = ratio > 1.0f ? 32 : (int)roundf(32.0f * ratio);
+    h = ratio > 1.0f ? (int)roundf(32.0f / ratio) : 32;
+    o = px = (unsigned char *)malloc((unsigned long)(w * h) * 4);
+    if (!px) return 0;
+    for (y = 0; y < h; y++) for (x = 0; x < w; x++, o += 4) {
+        float l = ldc, p = pdc, q = qdc, a = adc, b, rr, g;
+        for (c = 0; c < ik_most(lx, alpha ? 5 : 3); c++) fx[c] = cosf(IK_PIF / (float)w * ((float)x + 0.5f) * (float)c);
+        for (c = 0; c < ik_most(ly, alpha ? 5 : 3); c++) fy[c] = cosf(IK_PIF / (float)h * ((float)y + 0.5f) * (float)c);
+        l += ik_idct(la, lx, ly, fx, fy);
+        p += ik_idct(pa, 3, 3, fx, fy);
+        q += ik_idct(qa, 3, 3, fx, fy);
+        if (alpha) a += ik_idct(aa, 5, 5, fx, fy);
+        b = l - 2.0f / 3.0f * p;
+        rr = (3.0f * l - b + q) / 2.0f;
+        g = rr - q;
+        o[0] = ik_unit(rr); o[1] = ik_unit(g); o[2] = ik_unit(b); o[3] = ik_unit(a);
+    }
+    *pw = w; *ph = h;
+    return px;
+}
