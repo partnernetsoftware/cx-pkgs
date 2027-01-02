@@ -12,19 +12,21 @@ N.human = n => {
   const m = Math.min(Math.floor(Math.floor(Math.log2(n)) / 9), 8), v = n / 1000 ** m;
   return v.toFixed(Math.abs(v - Math.trunc(v)) <= 0.1 ? 1 : 2) + " " + " KMGTPEZY"[m] + "B";
 };
+// where a slice begins is shown as Bun shows it
+const offsetOf = n => "offset: " + n + "\n";
 class Blob {
-  #b; #type;
+  #b; #type; #from = 0;
   constructor(parts = [], o) { if (parts === null || typeof parts !== "object" || typeof parts[Symbol.iterator] !== "function" && N.viewInfo(parts, 0) === undefined && N.bufInfo(parts, 0) === undefined && !(parts instanceof Blob)) throw new TE("new Blob() expects an Array"); this.#b = Array.isArray(parts) || typeof parts[Symbol.iterator] === "function" && N.viewInfo(parts, 0) === undefined ? join([...parts].map(partBytes)) : partBytes(parts).slice(); const t = o?.type === undefined ? "" : String(o.type); this.#type = /[^\x20-\x7e]/.test(t) ? "" : t.toLowerCase(); }
   [stored]() { return this.#b; }
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
-  slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } return new Blob([this[stored]().slice(a, b)], { type: t }); }
+  slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } const all = this[stored](), r = new Blob([all.slice(a, b)], { type: t }), n = Math.trunc(a) || 0; r.#from = this.#from + Math.min(all.length, n < 0 ? Math.max(0, all.length + n) : n); return r; }
   stream(n) { return new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
-  [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (this instanceof File) l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this instanceof File) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
+  [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (this instanceof File) l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this.#from) l.push(offsetOf(this.#from)); if (this instanceof File && this.lastModified) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
 }
 N.hide(Blob.prototype);
 N.define(Blob.prototype, Symbol.toStringTag, { value: "Blob", configurable: true });
-class File extends Blob { #n; #m; constructor(parts, name, o) { if (arguments.length < 2) throw new TE("Not enough arguments"); super(parts, o); this.#n = String(name); this.#m = o?.lastModified ?? Date.now(); } get name() { return this.#n; } get lastModified() { return this.#m; } get webkitRelativePath() { return ""; } }
+class File extends Blob { #n; #m; constructor(parts, name, o) { if (arguments.length < 2) throw new TE("Not enough arguments"); super(parts, o); this.#n = String(name); const m = o?.lastModified; this.#m = m === undefined ? Date.now() : +m || 0; } get name() { return this.#n; } get lastModified() { return this.#m; } get webkitRelativePath() { return ""; } }
 N.hide(File.prototype);
 N.define(File.prototype, Symbol.toStringTag, { value: "File", configurable: true });
 const MIME = { txt: "text/plain;charset=utf-8", html: "text/html;charset=utf-8", css: "text/css;charset=utf-8", js: "text/javascript;charset=utf-8", mjs: "text/javascript;charset=utf-8", ts: "text/javascript;charset=utf-8", tsx: "text/javascript;charset=utf-8", jsx: "text/javascript;charset=utf-8", json: "application/json;charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml", webp: "image/webp", ico: "image/x-icon", wasm: "application/wasm", pdf: "application/pdf", zip: "application/zip", gz: "application/gzip", xml: "text/xml", md: "text/markdown", csv: "text/csv", mp4: "video/mp4", mp3: "audio/mpeg", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", toml: "application/toml", yaml: "text/yaml", yml: "text/yaml" };
@@ -40,7 +42,7 @@ class BunFile extends Blob {
   async stat() { return fs().statSync(this.#p); } async delete() { fs().unlinkSync(this.#p); } async unlink() { fs().unlinkSync(this.#p); } async write(v) { return write(this, v); }
   slice(a = 0, b, t) { if (typeof a === "string") { t = a; a = 0; b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } const n = this.size; a = a < 0 ? Math.max(0, n + a) : a; b = b === undefined ? undefined : b < 0 ? Math.max(0, n + b) : b; return new BunFile(this.#p, t ?? this.type, this.#a + a, b === undefined ? this.#b : this.#a + b); }
   writer() { const p = this.#p, fd = typeof p === "number" ? p : fs().openSync(p, "w"); let n = 0; const w = { write(v) { const b = typeof v === "string" ? utf8(v) : N.bytesOf(v); let at = 0; while (at < b.length) at += fs().writeSync(fd, b, at); n += b.length; return b.length; }, flush() { const k = n; n = 0; return k; }, end(e) { if (typeof p !== "number") fs().closeSync(fd); if (e) throw e; return w.flush(); }, start() {}, ref() {}, unref() {} }; return w; }
-  [Symbol.for("nodejs.util.inspect.custom")]() { return "FileRef (" + (typeof this.#p === "number" ? "fd: " + this.#p : JSON.stringify(this.#p)) + ") {\n  type: " + JSON.stringify(this.type) + "\n}"; }
+  [Symbol.for("nodejs.util.inspect.custom")]() { return "FileRef (" + (typeof this.#p === "number" ? "fd: " + this.#p : JSON.stringify(this.#p)) + ") {\n  type: " + JSON.stringify(this.type) + (this.#a ? ",\n  " + offsetOf(this.#a) : "") + "\n}"; }
 }
 N.hide(BunFile.prototype);
 // URL.createObjectURL: blobs by their name

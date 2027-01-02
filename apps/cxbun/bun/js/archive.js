@@ -107,7 +107,7 @@ const excludes = (want, p, kind) => want(p) === NEVER || kind !== FILE && want(p
 // ---- where an entry goes: a path below the destination, "" for the destination itself
 const placeOf = name => {
   const l = [];
-  for (const p of name.split(/[/\\]/)) if (p === "" || p === ".") continue; else if (p === "..") l.pop(); else l.push(p);
+  for (const p of (name.includes("\\") ? name.replaceAll("\\", "/") : name).split("/")) if (p === "" || p === ".") continue; else if (p === "..") l.pop(); else l.push(p);
   return (WIN ? l.map(legal) : l).join("/");
 };
 const legal = s => {
@@ -140,12 +140,13 @@ class Disk {
   // the folder rel without symlinks; what is not there is made when made is given, and made hears of it
   real(rel, made) {
     const left = rel === "" ? [] : rel.split("/").map(name => [name, true]), here = [];
-    let links = 0, given = "";
+    let links = 0, looked = 0, given = "";
     while (left.length) {
       const [name, own] = left.shift();
       if (own) given = given === "" ? name : given + "/" + name;
       if (name === "" || name === ".") continue;
       if (name === "..") { if (!here.length) throw "EXDEV"; here.pop(); continue; }
+      if ((looked += here.length + 1) > 65536) throw "ELOOP";
       const p = this.at([...here, name].join("/"));
       let s = fs.lstatSync(p, { throwIfNoEntry: false });
       if (!s) {
@@ -314,7 +315,7 @@ const extractAll = (b, root, want, times) => using(b, t => {
     const rel = placeOf(name);
     if (rel === "") continue;
     const to = kind === FOLDER ? rel + "/" : rel, perm = mode & 0o777 || 0o600, time = times ? mtime : U, chosen = !want || selects(want, to);
-    if (utf8(rel).length >= 4096 || rel.split("/").length > 256) { if (!chosen) continue; throw failed("ENAMETOOLONG", rel, "open"); }
+    if (rel.length > 1365 && utf8(rel).length >= 4096 || rel.split("/").length > 256) { if (!chosen) continue; throw failed("ENAMETOOLONG", rel, "open"); }
     if (!chosen || !disk.empty && astray(rel, kind)) {
       if (kind === FOLDER) { const s = folders.get(rel)?.[0]; if (s === U) { passed = true; note(rel, [PASSED, perm]); } else if (s === MADE) { disk.take(rel, perm); note(rel, [SETTLED]); } }
       continue;

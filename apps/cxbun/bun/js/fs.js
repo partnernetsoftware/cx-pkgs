@@ -22,16 +22,29 @@ const [RD, WR, RW, CR, EX, TR, AP] = bits;
 const FLAGS = { r: RD, "rs": RD, "r+": RW, "rs+": RW, w: WR | CR | TR, wx: WR | CR | TR | EX, "w+": RW | CR | TR, "wx+": RW | CR | TR | EX, a: WR | CR | AP, ax: WR | CR | AP | EX, "a+": RW | CR | AP, "ax+": RW | CR | AP | EX, as: WR | CR | AP };
 const flags = (f, d) => { if (f === undefined || f === null) return d; if (typeof f === "number") return f; if (!(f in FLAGS)) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'flags' is invalid. Received '" + f + "'"); return FLAGS[f]; };
 
-class Stats {
-  constructor(a, big) { ["dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size"].forEach((k, i) => { this[k] = a[i]; }); this.blksize = 4096; this.blocks = Math.ceil(a[7] / 512); this.atimeMs = a[8]; this.mtimeMs = a[9]; this.ctimeMs = a[10]; this.birthtimeMs = a[10]; }
-  get atime() { return new Date(this.atimeMs); } get mtime() { return new Date(this.mtimeMs); } get ctime() { return new Date(this.ctimeMs); } get birthtime() { return new Date(this.birthtimeMs); }
-}
+const STAT = ["dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "blksize", "blocks"], TIMES = ["atime", "mtime", "ctime", "birthtime"];
+const statKind = (name, big) => {
+  const C = { [name]: function (dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...times) { const t = new.target ? this : Object.create(C.prototype); [dev, ino, mode, nlink, uid, gid, rdev, size, blksize, blocks].forEach((v, i) => { t[STAT[i]] = v; }); TIMES.forEach((k, i) => { t[k + "Ms"] = times[i]; }); if (!new.target) return t; } }[name];
+  N.define(C, "length", { value: 0, configurable: true });
+  for (const k of Object.keys(kinds).sort()) { const v = big ? BigInt(kinds[k]) : kinds[k], m = big ? 61440n : 61440; C.prototype[k] = { [k]() { return (this.mode & m) === v; } }[k]; }
+  for (const k of TIMES) N.define(C.prototype, k, { get() { if (this === C.prototype) return new Date(NaN); return this[k] = new Date(Number(this[k + "Ms"])); }, set(v) { N.define(this, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+  N.shown.add(C);
+  return C;
+};
+// what the system said of a file: a has its numbers in the order of STAT up to size, the three times, and then the blocks where the system has them
+const shown = (a, o) => {
+  const big = !!o?.bigint, blocks = a[11] ?? (big ? (a[7] + 511n) / 512n : Math.ceil(a[7] / 512)), t = [a[8], a[9], a[10], a[10]];
+  const r = new (big ? BigIntStats : Stats)(a[0], a[2], a[3], a[4], a[5], a[6], a[12] ?? (big ? 4096n : 4096), a[1], a[7], blocks, ...(big ? t.map(v => v / 1000000n) : t));
+  if (big) TIMES.forEach((k, i) => { r[k + "Ns"] = t[i]; });
+  return r;
+};
 const kinds = { isFile: 32768, isDirectory: 16384, isSymbolicLink: 40960, isFIFO: 4096, isSocket: 49152, isCharacterDevice: 8192, isBlockDevice: 24576 };
 class Dirent { #m; constructor(name, parentPath, m) { this.name = name; this.parentPath = parentPath; this.#m = m; } get path() { return this.parentPath; } get kind_() { return this.#m; } }
-for (const [k, v] of Object.entries(kinds)) { N.define(Stats.prototype, k, { value: { [k]() { return (this.mode & 61440) === v; } }[k], writable: true, configurable: true }); N.define(Dirent.prototype, k, { value: { [k]() { return this.kind_ === v; } }[k], writable: true, configurable: true }); }
+const Stats = statKind("Stats", false), BigIntStats = statKind("BigIntStats", true);
+for (const [k, v] of Object.entries(kinds)) { N.define(Dirent.prototype, k, { value: { [k]() { return this.kind_ === v; } }[k], writable: true, configurable: true }); }
 
 const bytes = (v, e) => typeof v === "string" ? Buffer.from(v, e) : N.viewInfo(v, 0) !== undefined || N.bufInfo(v, 0) !== undefined ? N.bytesOf(v) : (() => { throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView"); })();
-const stat = (p, o, follow, call) => { const s = str(p), a = Y.stat(s, follow); if (typeof a === "number") { if (o?.throwIfNoEntry === false && (a === Y.errno("ENOENT") * -1 || a === Y.errno("ENOTDIR") * -1)) return undefined; fail(a, call, s); } return new Stats(a); };
+const stat = (p, o, follow, call) => { const s = str(p), a = Y.stat(s, follow, !!o?.bigint); if (typeof a === "number") { if (o?.throwIfNoEntry === false && (a === Y.errno("ENOENT") * -1 || a === Y.errno("ENOTDIR") * -1)) return undefined; fail(a, call, s); } return shown(a, o); };
 const all = (fd, size) => { const parts = []; let n = 0; for (;;) { const b = Buffer.alloc(size > 0 ? size + 1 : 65536), k = ok(Y.read(fd, b, 0, b.length, -1), "read"); if (k === 0) break; parts.push(b.subarray(0, k)); n += k; size = 0; } return parts.length === 1 ? parts[0] : Buffer.concat(parts, n); };
 const writeAll = (fd, b, call, p) => { let at = 0; while (at < b.length) at += ok(Y.write(fd, b, at, b.length - at, -1), call, p); };
 const text = (b, e) => e && e !== "buffer" ? b.toString(e) : b;
@@ -73,7 +86,7 @@ const fs = {
   existsSync(p) { try { return Y.access(str(p), 0) === 0; } catch { return false; } },
   accessSync(p, m = 0) { p = str(p); ok(Y.access(p, m), "access", p); },
   statSync(p, o) { return stat(p, o, true, "stat"); }, lstatSync(p, o) { return stat(p, o, false, "lstat"); },
-  fstatSync(fd) { const a = Y.stat(fdOf(fd), true); ok(a, "fstat"); return new Stats(a); },
+  fstatSync(fd, o) { const a = Y.stat(fdOf(fd), true, !!o?.bigint); ok(a, "fstat"); return shown(a, o); },
   mkdirSync(p, o) {
     p = str(p);
     const m = mode(typeof o === "object" ? o?.mode : o, 0o777);
@@ -163,7 +176,7 @@ const handleClass = () => class FileHandle extends N.builtin("events") {
   async read(b, at, n, pos) { if (b === undefined || N.viewInfo(b, 0) === undefined) { const o = b ?? {}; b = o.buffer ?? Buffer.alloc(16384); at = o.offset; n = o.length; pos = o.position; } return { bytesRead: fs.readSync(this.#fd, b, at, n, pos), buffer: b }; }
   async write(b, at, n, pos) { return { bytesWritten: fs.writeSync(this.#fd, b, at, n, pos), buffer: b }; }
   async readFile(o) { return fs.readFileSync(this.#fd, o); } async writeFile(v, o) { fs.writeFileSync(this.#fd, v, o); } async appendFile(v, o) { fs.writeFileSync(this.#fd, v, o); }
-  async stat() { return fs.fstatSync(this.#fd); } async truncate(n) { fs.ftruncateSync(this.#fd, n); } async sync() { fs.fsyncSync(this.#fd); } async datasync() { fs.fsyncSync(this.#fd); } async chmod() {} async chown() {}
+  async stat(o) { return fs.fstatSync(this.#fd, o); } async truncate(n) { fs.ftruncateSync(this.#fd, n); } async sync() { fs.fsyncSync(this.#fd); } async datasync() { fs.fsyncSync(this.#fd); } async chmod() {} async chown() {}
   async readv(bs, p) { return { bytesRead: fs.readvSync(this.#fd, bs, p), buffers: bs }; } async writev(bs, p) { return { bytesWritten: fs.writevSync(this.#fd, bs, p), buffers: bs }; }
 };
 const promises = { constants, async open(p, f, m) { return makeHandle(fs.openSync(p, f, m)); }, async exists(p) { return fs.existsSync(p); } };
