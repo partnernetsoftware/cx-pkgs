@@ -8,7 +8,8 @@ const at = { cwd: d.path }, line = l => l.map(n => n.replaceAll(path.sep, "/")).
 console.log(line(fs.globSync("**/*.js", at)), "|", line(fs.globSync(["*.txt", "s/*"], at)), "|", line(fs.globSync("**/*.js", { ...at, exclude: ["s/t/**"] })), "|", fs.globSync("**/*.js", { ...at, withFileTypes: true }).map(e => e.name + e.isFile()).sort().join());
 console.log(no(() => fs.globSync(1)), "|", no(() => fs.globSync("*", { exclude: "x" })));
 for (const v of ["1", 1.5, new Date(5000), "x", NaN, null, {}]) console.log(no(() => { fs.utimesSync(f, v, v); return fs.statSync(f).mtimeMs; }));
-const fd = fs.openSync(f); fs.futimesSync(fd, 7, 8); console.log(fs.fstatSync(fd).atimeMs, fs.fstatSync(fd).mtimeMs); fs.closeSync(fd);
+const fd = fs.openSync(f, "r+");    // Windows sets no times through a file that is open to read
+ fs.futimesSync(fd, 7, 8); console.log(fs.fstatSync(fd).atimeMs, fs.fstatSync(fd).mtimeMs); fs.closeSync(fd);
 console.log(no(() => fs.futimesSync(999, 1, 1)), "|", no(() => fs.futimesSync("a", 1, 1)));
 const s = fs.statfsSync(d.path), b = fs.statfsSync(d.path, { bigint: true });
 console.log(Object.keys(s).join(), s.bsize > 0, s.blocks >= s.bfree, typeof b.bsize, no(() => fs.statfsSync("/none/here")));
@@ -19,7 +20,7 @@ console.log(fs._toUnixTimestamp("5"), fs._toUnixTimestamp(new Date(9000)), fs._t
   console.log(line(l));
   const it = fs.promises.glob(1); console.log(await it.next().catch(e => e.code));
   await new Promise(r => fs.glob("*", at, (e, l) => { console.log(e, line(l)); r(); }));
-  await new Promise(r => fs.futimes(fs.openSync(f), 3, 4, e => { console.log(e, fs.statSync(f).mtimeMs); r(); }));
+  await new Promise(r => fs.futimes(fs.openSync(f, "r+"), 3, 4, e => { console.log(e, fs.statSync(f).mtimeMs); r(); }));
   const t = await fs.promises.mkdtempDisposable(path.join(d.path, "q-")); console.log(fs.existsSync(t.path)); await t[Symbol.asyncDispose](); await t.remove(); console.log(fs.existsSync(t.path));
   console.log(await fs.promises.lchmod("a", 1).catch(e => e.code + " " + e.message));
   d[Symbol.dispose](); console.log(fs.existsSync(d.path));

@@ -398,7 +398,7 @@ function launch(r) {
   const fds = [], close = [], ends = r.ends = [];
   const no = rc => { for (const f of ends) if (f >= 0) Y.close(f); throw failed(rc, r); };
   try {
-    const pair = (i, out, sock) => { const p = Y.pipe(sock ? 1 : 0); if (typeof p === "number") no(p); const [mine, its] = sock || out ? p : [p[1], p[0]]; ends[i] = mine; close.push(its); fds[i] = its; };
+    const pair = (i, out, sock) => { const p = Y.pipe(sock ? 1 : out ? 0 : 2); if (typeof p === "number") no(p); const [mine, its] = sock || out ? p : [p[1], p[0]]; ends[i] = mine; close.push(its); fds[i] = its; };
     if (r.term) fds[0] = fds[1] = fds[2] = r.term.slave();
     r.io.forEach((w, i) => {
       if (r.term && i < 3) return;

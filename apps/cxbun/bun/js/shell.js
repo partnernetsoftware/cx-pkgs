@@ -438,7 +438,7 @@ async function spawn(it, env, argv, cin, out, err, started) {
   let i = SAME, o = wire(out), r = wire(err), into = -1, feed, left = 1;
   const reads = [];
   try {
-    if (cin) { if (cin.fd !== undefined) i = cin.fd; else if (cin.bytes && !cin.bytes.length) i = NONE; else { feed = cin.bytes; const p = Y.pipe(); if (typeof p === "number") throw N.sysError(-p, "pipe"); i = p[0]; into = p[1]; its.push(i); ours.push(into); } }
+    if (cin) { if (cin.fd !== undefined) i = cin.fd; else if (cin.bytes && !cin.bytes.length) i = NONE; else { feed = cin.bytes; const p = Y.pipe(2); if (typeof p === "number") throw N.sysError(-p, "pipe"); i = p[0]; into = p[1]; its.push(i); ours.push(into); } }
     if (o === undefined) { const p = pair(); o = p[1]; reads.push([p[0], out]); if (err === out) r = o; }
     if (r === undefined) { const p = pair(); r = p[1]; reads.push([p[0], err]); }
   } catch (x) { its.forEach(shut); ours.forEach(shut); return failing({ err }, "bun: " + words(x) + "\n"); }
