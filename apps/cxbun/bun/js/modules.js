@@ -184,6 +184,10 @@ N.deferred = (target, wake) => {
 };
 N.whenAll = (all, v) => Promise.all(all).then(() => v);
 N.noSource = path => new SyntaxError("Source phase import object is not defined for module '" + path + "'");
+N.tsconfig = above;
+let globs;
+N.metaGlob = (...a) => (globs ??= N.load("metaglob")(N, G)).replace(...a);
+N.metaGlobFn = meta => { meta.glob = (globs ??= N.load("metaglob")(N, G)).glob; };
 N.lang = dir => { const l = above(dir)?.lang ?? {}; let s = "dev=" + (G.process.env.NODE_ENV === "production" ? 0 : 1) + "\n"; for (const k in l) s += k + "=" + l[k] + "\n"; return s; };
 N.paths = (from, name) => {
   const c = above(from), out = [];
