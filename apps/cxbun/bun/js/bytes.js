@@ -152,14 +152,28 @@ const made = {};
   kinds[t] = made[name] = C;
 });
 const ENC = { utf8: 0, latin1: 2, hex: 4, base64: 5, base64url: 6 };
+const B8 = "Uint8Array.prototype.";
+const u8 = (v, f) => { if (N.viewInfo(v, 0) === undefined || kind(v) !== made.Uint8Array) throw new TE(B8 + f + " requires that |this| be a Uint8Array"); };
+const alphabet = (o, f) => { if (o === null || typeof o !== "object" && typeof o !== "function") throw new TE(f + " requires that options be an object"); const a = o.alphabet; if (a !== undefined && a !== "base64" && a !== "base64url") throw new TE(f + " requires that alphabet be \"base64\" or \"base64url\""); return a === "base64url"; };
+const WAYS = ["loose", "strict", "stop-before-partial"];
+const from64 = (s, o, f, to) => {
+  if (typeof s !== "string") throw new TE(f + " requires a string");
+  let url = false, how = 0;
+  if (o !== undefined) { url = alphabet(o, f); const h = o.lastChunkHandling; if (h !== undefined && (how = WAYS.indexOf(h)) < 0) throw new TE(f + " requires that lastChunkHandling be \"loose\", \"strict\", or \"stop-before-partial\""); }
+  return N.fromBase64(s, url, how, to ? len(to) : 2 ** 52);
+};
+const fromHex = (s, f, to) => { if (typeof s !== "string") throw new TE(f + " requires a string"); if (s.length % 2) throw new SyntaxError(f + " requires a string of even length"); return N.fromHex(s, to ? len(to) : 2 ** 52); };
+const BAD64 = " requires a valid base64 string", BADHEX = " requires a string containing only \"0123456789abcdefABCDEF\"";
+const wrote = (to, [b, read, bad], m) => { const written = N.bufInfo(b, 0); N.move(to, 0, b, 0, written); if (bad) throw new SyntaxError(m); return { read, written }; };
 give(made.Uint8Array.prototype, {
-  toHex() { return N.decode(this, 4, 0, len(this)); },
-  toBase64(o) { const s = N.decode(this, o?.alphabet === "base64url" ? 6 : 5, 0, len(this)); return o?.omitPadding ? s.replace(/=+$/, "") : o?.alphabet === "base64url" ? s + "===".slice((s.length + 3) % 4) : s; },
-  setFromHex(s) { const b = new made.Uint8Array(N.encode(String(s), 4)), n = Math.min(b.length, this.length); N.move(this, 0, b, 0, n); return { read: n * 2, written: n }; },
+  toHex() { u8(this, "toHex"); return N.decode(this, 4, 0, len(this)); },
+  toBase64() { u8(this, "toBase64"); const o = arguments[0]; let url = false, bare = false; if (o !== undefined) { url = alphabet(o, B8 + "toBase64"); bare = !!o.omitPadding; } const n = len(this), s = N.decode(this, url ? 6 : 5, 0, n); return bare ? url ? s : s.replace(/=+$/, "") : url ? s + "===".slice((s.length + 3) % 4) : s; },
+  setFromBase64(s) { u8(this, "setFromBase64"); const f = B8 + "setFromBase64"; return wrote(this, from64(s, arguments[1], f, this), f + BAD64); },
+  setFromHex(s) { u8(this, "setFromHex"); const f = B8 + "setFromHex"; return wrote(this, fromHex(s, f, this), f + BADHEX); },
 });
 give(made.Uint8Array, {
-  fromHex(s) { if (typeof s !== "string") throw new TE("Uint8Array.fromHex requires a string"); if (s.length % 2 || /[^0-9a-f]/i.test(s)) throw new SyntaxError("Uint8Array.fromHex requires a hex string"); return new made.Uint8Array(N.encode(s, 4)); },
-  fromBase64(s, o) { if (typeof s !== "string") throw new TE("Uint8Array.fromBase64 requires a string"); const t = s.replace(/[\t\n\f\r ]/g, ""); if (!(o?.alphabet === "base64url" ? /^[\w-]*={0,2}$/ : /^[A-Za-z0-9+\/]*={0,2}$/).test(t) || t.replace(/=/g, "").length % 4 === 1) throw new SyntaxError("Uint8Array.fromBase64 requires a valid base64 string"); return new made.Uint8Array(N.encode(t, 5)); },
+  fromHex(s) { const r = fromHex(s, "Uint8Array.fromHex"); if (r[2]) throw new SyntaxError(B8 + "fromHex" + BADHEX); return new made.Uint8Array(r[0]); },
+  fromBase64(s) { const f = "Uint8Array.fromBase64", r = from64(s, arguments[1], f); if (r[2]) throw new SyntaxError(f + BAD64); return new made.Uint8Array(r[0]); },
 });
 
 // ---- DataView
@@ -206,16 +220,29 @@ class TextEncoder {
   encode(s = "") { return new U8(N.encode(String(s), 0)); }
   encodeInto(s, to) { s = String(s); let read = 0, written = 0; const b = new U8(N.encode(s, 0)); if (b.length <= to.length) { N.move(to, 0, b, 0, b.length); return { read: s.length, written: b.length }; } for (const c of s) { const k = N.utf8Length(c); if (written + k > to.length) break; written += k; read += c.length; } N.move(to, 0, b, 0, written); return { read, written }; }
 }
-const LABELS = { "utf-8": "utf-8", utf8: "utf-8", "unicode-1-1-utf-8": "utf-8", "utf-16le": "utf-16le", "utf-16": "utf-16le", "ucs-2": "utf-16le", unicode: "utf-16le", "utf-16be": "utf-16be", latin1: "windows-1252", "iso-8859-1": "windows-1252", ascii: "windows-1252", "us-ascii": "windows-1252", "windows-1252": "windows-1252", "cp1252": "windows-1252" };
+const LABELS = { __proto__: null, "utf-8": "utf-8", utf8: "utf-8", "utf-16le": "utf-16le", latin1: "windows-1252" };
+let old;    // js/enctab.js: every label, and the indexes of the old encodings
+const named = s => { let e = LABELS[s]; if (e || old) return e; old = N.load("enctab")(N, G); for (const k of Object.keys(old.labels)) for (const l of old.labels[k].split(" ")) LABELS[l] = k; return LABELS[s]; };
+// an index as it is packed: how far each code point is from the one before, its low bytes first, then the middle ones, then the high ones
+const unpacked = { __proto__: null }, points = k => unpacked[k] ??= ((b, n) => { const t = new Uint32Array(n); for (let i = 0, was = 0; i < n; i++) { const d = b[i] | b[n + i] << 8 | b[2 * n + i] << 16; t[i] = was += d & 1 ? -(d + 1 >> 1) : d >> 1; } return t; })(...(b => [b, b.length / 3])(N.builtin("zlib").inflateRawSync(new U8(N.encode(old[k], 5)))));
+const KINDS = { __proto__: null, gbk: [1, "gb"], gb18030: [1, "gb"], big5: [2, "big5"], "euc-jp": [3, "jis0208", "jis0212"], shift_jis: [4, "jis0208"], "euc-kr": [5, "euckr"], "iso-2022-jp": [6, "jis0208"] };
+const old8 = e => unpacked[e] ??= e === "x-user-defined" ? Uint32Array.from({ length: 128 }, (_, i) => 0xf780 + i) : Uint32Array.from(old.single[e === "iso-8859-8-i" ? "iso-8859-8" : e], c => c.charCodeAt(0));
 const W1252 = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178];
 class TextDecoder {
-  #enc; #fatal; #keep; #rest = null; #begun = false;
-  constructor(label = "utf-8", o) { const e = LABELS[String(label).trim().toLowerCase()]; if (!e) throw N.coded(RE, "ERR_ENCODING_NOT_SUPPORTED", "Unsupported encoding label \"" + label + "\""); this.#enc = e; this.#fatal = !!o?.fatal; this.#keep = !!o?.ignoreBOM; }
+  #enc; #fatal; #keep; #rest = null; #begun = false; #state = 0;
+  constructor(label = "utf-8", o) { const l = String(label).replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, ""), e = /^[\x21-\x7e]+$/.test(l) ? named(l.toLowerCase()) : undefined; if (!e || e === "replacement") throw N.coded(RE, "ERR_ENCODING_NOT_SUPPORTED", "Unsupported encoding label \"" + label + "\""); this.#enc = e; this.#fatal = !!o?.fatal; this.#keep = !!o?.ignoreBOM; }
   decode(v, o) {
     let b = bytesOf(v);
     if (this.#enc === "windows-1252") return N.decode(b, 2, 0, b.length).replace(/[\x80-\x9f]/g, c => String.fromCharCode(W1252[c.charCodeAt(0) - 128]));
     const stream = !!o?.stream;
     if (this.#rest) { const q = new U8(this.#rest.length + b.length); q.set(this.#rest); q.set(b, this.#rest.length); b = q; this.#rest = null; }
+    if (!this.#enc.startsWith("utf-")) {
+      const k = KINDS[this.#enc], [s, used, bad, state] = k ? N.oldText(b, k[0], points(k[1]), k[0] === 1 ? unpacked.ranges ??= new Uint32Array(old.ranges) : k[2] && points(k[2]), stream, this.#state) : N.oldText(b, 0, old8(this.#enc), undefined, stream, 0);
+      this.#state = stream ? state : 0;
+      if (bad && this.#fatal) { this.#state = 0; const x = new TE("The encoded data was not valid for encoding " + this.#enc); x.code = "ERR_ENCODING_INVALID_ENCODED_DATA"; throw x; }
+      if (stream && used < b.length) this.#rest = b.slice(used);
+      return s;
+    }
     let [s, used, bad] = N.stream(b, this.#enc === "utf-8" ? 0 : this.#enc === "utf-16le" ? 1 : 2, stream);
     if (bad && this.#fatal) { this.#begun = false; const x = new TE("The encoded data was not valid for encoding " + this.#enc); x.code = "ERR_ENCODING_INVALID_ENCODED_DATA"; throw x; }
     if (stream && used < b.length) this.#rest = b.slice(used);
