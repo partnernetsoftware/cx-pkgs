@@ -143,11 +143,17 @@ const body = (v, how) => {
   if (v instanceof URLSearchParams) return { b: B.from(String(v)), type: "application/x-www-form-urlencoded;charset=UTF-8", form: true };
   if (v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v)) { const b = N.bytesOf(v), c = new Uint8Array(b.length); c.set(b); return { b: c }; }
   if (v instanceof Response || v instanceof Request) return body(v.body);
-  if (typeof v === "function" && v.constructor?.name === "AsyncGeneratorFunction") v = v();
-  if (typeof v?.[Symbol.asyncIterator] === "function") { const it = v[Symbol.asyncIterator](); return { made: true, s: new ReadableStream({ async pull(c) { const r = await it.next(); if (r.done) c.close(); else c.enqueue(typeof r.value === "string" ? B.from(r.value) : r.value); }, cancel() { return it.return?.(); } }) }; }
+  const it = N.streamOf(v);
+  if (it) return { made: true, s: it };
   return { b: B.from(`${v}`), type: TEXT };
 };
+// what an async generator, or an object that is asked like one, gives; undefined for any other value
+N.streamOf = v => {
+  if (typeof v === "function" && v.constructor?.name === "AsyncGeneratorFunction") v = v();
+  if (typeof v?.[Symbol.asyncIterator] === "function") { const it = v[Symbol.asyncIterator](); return new ReadableStream({ async pull(c) { const r = await it.next(); if (r.done) c.close(); else c.enqueue(typeof r.value === "string" ? B.from(r.value) : r.value); }, cancel() { return it.return?.(); } }); }
+};
 const used = () => { return N.coded(TE, "ERR_BODY_ALREADY_USED", "Body already used"); };
+N.bodyBlob = v => { const x = v?.[S]; return x?.blob ?? (x?.s && !N.streamState(x.s).dist ? N.fileOf?.get(x.s) : U); };    // the shell opens a file that is a body, or whose stream is one, itself
 const isUsed = x => x.used || !!x.s && !x.from?.idle && N.streamState(x.s).dist;
 const bytes = x => x.b ? N.bytesOf(x.b) : x.blob ? N.bytesOf(x.blob[N.stored]()) : new Uint8Array(0);
 const read = async x => { if (isUsed(x) || x.s?.locked) throw used(); if (x.b === null) return new Uint8Array(0); x.used = true; if (x.lazy) return x.lazy.read(); if (x.s) return N.readAll(x.s, "bytes"); if (x.blob && !x.blob[N.stored]) return x.blob.bytes(); return bytes(x); };

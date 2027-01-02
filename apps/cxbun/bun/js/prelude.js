@@ -257,9 +257,6 @@ give(Set.prototype, {
   isSupersetOf(o) { for (const x of wrap(o.keys())) if (!this.has(x)) return false; return true; },
   isDisjointFrom(o) { for (const x of this) if (o.has(x)) return false; return true; },
 });
-class WeakRef { #v; constructor(v) { this.#v = v; } deref() { return this.#v; } }
-class FinalizationRegistry { register() {} unregister() {} }
-N.define(WeakRef.prototype, Symbol.toStringTag, { value: "WeakRef", configurable: true });
 
 const Reflect = give({}, {
   apply(f, self, a) { fnCheck(f, "Reflect.apply target"); return N.apply.call(f, self, a); },
@@ -300,7 +297,7 @@ const civil = t => { const d = Math.floor(t / DAY), ms = t - d * DAY, z = d + 71
 const make = (y, m, d = 1, h = 0, i = 0, s = 0, ms = 0) => { [y, m, d, h, i, s, ms] = [y, m, d, h, i, s, ms].map(x => Math.trunc(+x)); return (days(y, m) + d - 1) * DAY + h * 36e5 + i * 6e4 + s * 1e3 + ms; };
 const local = t => t + N.offset(t) * 1e3, utc = t => { const g = t - N.offset(t) * 1e3; return t - N.offset(g) * 1e3; };
 const clipT = t => Math.abs(t) <= 864e13 ? Math.trunc(t) + 0 : NaN;
-const parse = s => {
+const parse = s => clipT(parse0(s)), parse0 = s => {    // a time out of Date's range is no time
   let m = /^([+-]\d{6}|\d{4})(?:-(\d\d)(?:-(\d\d))?)?(?:[T ](\d\d):(\d\d)(?::(\d\d)(?:[.,](\d+))?)?)?\s*(Z|[+-]\d\d:?\d\d)?$/i.exec(s);
   if (m) {
     const mo = +(m[2] ?? 1), d = +(m[3] ?? 1), h = +(m[4] ?? 0);
@@ -384,7 +381,7 @@ const dec = keep => s => {
   }
   return o;
 };
-give(G, { Iterator, AggregateError, WeakRef, FinalizationRegistry, Reflect, Date, encodeURIComponent: enc(AN), encodeURI: enc(AN + RES), decodeURIComponent: dec(""), decodeURI: dec(RES) });
+give(G, { Iterator, AggregateError, Reflect, Date, encodeURIComponent: enc(AN), encodeURI: enc(AN + RES), decodeURIComponent: dec(""), decodeURI: dec(RES) });
 G.global = G;
 hide(G);
 
@@ -397,7 +394,9 @@ const before = (a, b) => a.at !== b.at ? a.at < b.at : a.seq < b.seq;
 const sink = (e, i) => { const n = heap.length; for (;;) { let c = 2 * i + 1; if (c >= n) break; if (c + 1 < n && before(heap[c + 1], heap[c])) c++; if (!before(heap[c], e)) break; heap[i] = heap[c]; i = c; } heap[i] = e; };
 const drop = () => { const e = heap.pop(); if (heap.length) sink(e, 0); };
 const arm = (t, ms) => {
+  if (t.fake && !N.fake) return;
   if (!timers.has(t.id)) { timers.set(t.id, t); if (t.ref) refs++; }
+  if (t.fake) return N.fake.arm(t, ms);
   t.from = Math.floor(N.mono());
   const e = { at: t.at = N.mono() + ms, seq: t.seq = seq++, t };
   if (heap.length > 2 * timers.size + 64) { let k = 0; for (const x of heap) if (x.t.seq === x.seq && timers.has(x.t.id)) heap[k++] = x; heap.length = k; for (let i = k >> 1; i-- > 0;) sink(heap[i], i); }
@@ -409,24 +408,27 @@ const arm = (t, ms) => {
 const stop = h => { if (h == null) return; const t = typeof h === "object" ? h.t_ : typeof h === "string" && !/^(0|[1-9]\d*)$/.test(h) ? undefined : timers.get(+h); if (!t || t.off) return; t.off = true; if (timers.delete(t.id) && t.ref) refs--; };
 const hold = (h, on) => { const t = h.t_; if (t.ref !== on) { t.ref = on; if (timers.has(t.id)) refs += on ? 1 : -1; } return h; };
 class Immediate { constructor(t) { N.define(this, "t_", { value: t }); } ref() { return hold(this, true); } unref() { return hold(this, false); } hasRef() { return this.t_.ref && timers.has(this.t_.id); } [Symbol.toPrimitive]() { return this.t_.id; } [Symbol.dispose]() { stop(this); } }
-class Timeout { constructor(t) { N.define(this, "t_", { value: t }); } close() { stop(this); return this; } hasRef() { return this.t_.ref && timers.has(this.t_.id); } ref() { return hold(this, true); } refresh() { const t = this.t_; if (!t.off && !(t.runs && t.again)) arm(t, t.ms); return this; } unref() { return hold(this, false); } [Symbol.toPrimitive]() { return this.t_.id; } [Symbol.dispose]() { stop(this); } get _idleStart() { return this.t_.from; } set _idleStart(v) { this.t_.from = v; } get _idleTimeout() { return this.t_.ms; } set _idleTimeout(v) { this.t_.ms = v; } get _onTimeout() { return this.t_.f; } set _onTimeout(f) { this.t_.f = f; } get _repeat() { return this.t_.again ? this.t_.ms : null; } set _repeat(v) { this.t_.again = typeof v === "number"; if (v >= 1) this.t_.ms = v; } }
+class Timeout { constructor(t) { N.define(this, "t_", { value: t }); } close() { stop(this); return this; } hasRef() { return this.t_.ref && timers.has(this.t_.id); } ref() { return hold(this, true); } refresh() { const t = this.t_; if (!t.off && !(t.runs && t.again && !t.fake)) arm(t, t.ms); return this; } unref() { return hold(this, false); } [Symbol.toPrimitive]() { return this.t_.id; } [Symbol.dispose]() { stop(this); } get _idleStart() { return this.t_.from; } set _idleStart(v) { this.t_.from = v; } get _idleTimeout() { return this.t_.ms; } set _idleTimeout(v) { this.t_.ms = v; } get _onTimeout() { return this.t_.f; } set _onTimeout(f) { this.t_.f = f; } get _repeat() { return this.t_.again ? this.t_.ms : null; } set _repeat(v) { this.t_.again = typeof v === "number"; if (v >= 1) this.t_.ms = v; } }
 for (const C of [Timeout, Immediate]) N.define(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true }), N.define(C.prototype, "_destroyed", { get() { return !timers.has(this.t_.id); }, configurable: true });
 N.timerText = v => v instanceof Timeout ? "Timeout (#" + v.t_.id + (v.t_.again ? ", repeats)" : ")") : v instanceof Immediate ? "Immediate (#" + v.t_.id + ")" : undefined;
 const warned = new Set();
 N.timerWarning = (name, text) => { G.process.emitWarning(text, name); };
-const start = (f, ms, a, again) => {
+// `fake` asks for the clock of bun:test (N.fake, set by js/faketimers.js while it stands in); there a timeout may have no delay at all
+const start = (f, ms, a, again, fake) => {
   if (typeof f !== "function") { throw N.coded(TypeError, "ERR_INVALID_ARG_TYPE", (again === 2 ? "setImmediate" : again ? "setInterval" : "setTimeout") + " expects a function"); }
   if (again !== 2) {
     const n = +ms, why = n > 2147483647 ? "Overflow" : n < 0 ? "Negative" : n !== n && ms !== undefined ? "NaN" : "";
     if (why && !(why !== "Overflow" && warned.has(why))) { warned.add(why); N.timerWarning("Timeout" + why + "Warning", n + (why === "Overflow" ? " does not fit into a 32-bit signed integer." : why === "NaN" ? " is not a number." : " is a negative number.") + "\nTimeout duration was set to 1."); }
-    ms = n >= 1 && !why ? Math.trunc(n) : 1;
+    ms = n >= 1 && !why ? Math.trunc(n) : fake && N.fake && !again && why !== "Overflow" ? 0 : 1;
   } else ms = 0;
   const t = { id: ++tid, f, a, ms, ctx: N.context(), at: 0, seq: 0, again: again === 1, ref: true, off: false };
   if (N.silent?.(t.ctx)) { t.off = true; return t.h = again === 2 ? new Immediate(t) : new Timeout(t); }
-  if (again === 2) { timers.set(tid, t); refs++; soon.push(t); return t.h = new Immediate(t); }
+  if (fake && N.fake) t.fake = true;
+  if (again === 2) { timers.set(tid, t); refs++; if (t.fake) N.fake.arm(t, 0, true); else soon.push(t); return t.h = new Immediate(t); }
   arm(t, ms);
   return t.h = new Timeout(t);
 };
+N.timerKit = { start, stop, Immediate, over(t) { t.seq = -1; if (timers.delete(t.id) && t.ref) refs--; } };
 give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { if (!(h instanceof Immediate)) stop(h); }, clearInterval(h) { if (!(h instanceof Immediate)) stop(h); }, clearImmediate(h) { if (h instanceof Immediate) stop(h); } });
 for (const k of ["setTimeout", "setInterval", "setImmediate"]) N.define(G[k], Symbol.for("nodejs.util.promisify.custom"), { get: () => N.builtin("timers/promises")[k], enumerable: true, configurable: true });
 N.stopTimers = which => { for (const t of [...timers.values()]) if (which(t.ctx)) stop(t.h); };
@@ -485,5 +487,20 @@ N.define(console, "Console", { get() { const C = N.up("builtins/ConsoleObject").
 N.define(console, Symbol.toStringTag, { value: "console", configurable: true });
 N.define(console, Symbol.asyncIterator, { value: { [Symbol.asyncIterator]() { return N.up("builtins/ConsoleObject").asyncIterator.call(console); } }[Symbol.asyncIterator], writable: true, configurable: true });
 let tables; N.tablePart = () => tables ??= N.load("table")(N, G);
+// import.meta.env: process.env, and under `bun test` with the variables Vite gives a test (jr_exec of jsrun.cx asks here)
+let viteEnv;
+N.metaEnv = () => {
+  const env = () => G.process.env, flags = { DEV: true, PROD: false, SSR: true }, texts = { MODE: "test", BASE_URL: "/" };
+  if (!N.testing) return env();
+  return viteEnv ??= new Proxy({}, {
+    get(t, k) { const e = env(), v = e[k]; if (typeof k !== "string") return v; if (k in flags) return Object.hasOwn(e, k) ? v !== "" : flags[k]; return v === undefined && k in texts ? texts[k] : v; },
+    set(t, k, v) { env()[k] = typeof k === "string" && k in flags ? (v ? "1" : "") : v; return true; },
+    has: (t, k) => k in env(),
+    deleteProperty(t, k) { delete env()[k]; return true; },
+    ownKeys: () => Reflect.ownKeys(env()),
+    getOwnPropertyDescriptor(t, k) { const d = Reflect.getOwnPropertyDescriptor(env(), k); if (d) d.configurable = true; return d; },
+    defineProperty(t, k, d) { Object.defineProperty(env(), k, d); return true; },
+  });
+};
 hide(G);
 const t0 = N.mono();

@@ -1,8 +1,10 @@
 // What console.log and Bun.inspect print. The layout is that of Bun's src/jsc/ConsoleObject.rs: one pass, and a guess of
 // the length of the line (est) that says when to break it.
 const ident = /^[A-Za-z_$][A-Za-z0-9_$]*$/, custom = Symbol.for("nodejs.util.inspect.custom");
-const quote = s => JSON.stringify(s);
-const nameOf = o => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const d = Object.getOwnPropertyDescriptor(p, "constructor"); if (d) { if (typeof d.value === "function" && d.value.name) return d.value.name; if (d.value !== undefined) break; } } const t = o[Symbol.toStringTag]; return typeof t === "string" && t ? t : "Object"; };
+const quote = s => JSON.stringify(s), REACT = ["react.element", "react.transitional.element", "react.fragment"].map(k => Symbol.for(k));
+// a chain of prototypes ends, unless a Proxy answers getPrototypeOf with itself: the walks stop after CHAIN steps
+const CHAIN = 1000;
+const nameOf = o => { for (let p = o, n = 0; p && n < CHAIN; p = Object.getPrototypeOf(p), n++) { const d = Object.getOwnPropertyDescriptor(p, "constructor"); if (d) { if (typeof d.value === "function" && d.value.name) return d.value.name; if (d.value !== undefined) break; } } const t = o[Symbol.toStringTag]; return typeof t === "string" && t ? t : "Object"; };
 const className = o => { const t = o[Symbol.toStringTag], n = nameOf(o); return n === "Object" && typeof t === "string" && t ? t : n; };
 const objectName = o => { const n = className(o); return n !== "Object" ? n : Object.getPrototypeOf(o) === null ? "[Object: null prototype]" : ""; };
 const errorHead = e => { const n = String(e.name ?? "Error"), m = String(e.message ?? ""); return n === "Error" && m ? "error: " + m : n + ": " + m; };
@@ -36,8 +38,8 @@ function inspect(v, opt, old) {
   // the properties Bun shows: own ones, and what prototypes that are not built in add
   const each = (o, f) => {
     const had = new Set();
-    for (let p = o; p; p = Object.getPrototypeOf(p)) {
-      if (p !== o) { const q = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (builtinProtos.has(p) || typeof q === "function" && !N.isCode(q) && !N.shown.has(q)) break; }
+    for (let p = o, n = 0; p && n < CHAIN; p = Object.getPrototypeOf(p), n++) {
+      if (p !== o) { const q = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (builtinProtos.has(p) || typeof q === "function" && !N.isCode(q) && !N.shown.has(q) && q !== WeakRef && q !== FinalizationRegistry) break; }
       let ks = N.ownKeys(p);
       if (sorted) ks = ks.slice().sort((a, b) => String(a) < String(b) ? -1 : 1);
       for (const k of ks) {
@@ -46,7 +48,7 @@ function inspect(v, opt, old) {
         if (!d.enumerable && !(p !== o && (d.get || d.set || !N.shown.has(p.constructor)) && k !== Symbol.toStringTag)) continue;
         if (p === o && N.cls(o) === 1 && typeof k === "string" && /^\d+$/.test(k)) continue;
         had.add(k);
-        const lib = p !== o && N.shown.has(p.constructor);
+        const lib = p !== o && (N.shown.has(p.constructor) || N.shown.has(p));
         if (lib && typeof k === "string" && k.endsWith("_")) continue;
         f(k, lib && d.get || d.get && d.get === N.trusted ? { value: o[k] } : d);
       }
@@ -70,9 +72,38 @@ function inspect(v, opt, old) {
     });
     return i;
   };
+  // an element of React, as a tag
+  const jsx = v => {
+    const t = v.type, bare = typeof t === "string", name = bare ? t : typeof t === "symbol" ? "" : (typeof t === "object" && t !== null) || typeof t === "function" ? (typeof t.name === "string" && t.name) || "NoName" : t === undefined && !("type" in v) ? "unknown" : String(t);
+    const on = C ? "\x1b[" + (bare ? 32 : 36) + "m" : "", off = C ? R : "", line = n => { w("\n" + "  ".repeat(ind + n)); }, inner = x => { ind++; go(x); ind--; };
+    say(off + "<" + on + name + off);
+    if (v.key !== undefined && v.key !== null) { say(" key="); go(v.key); }
+    const p = v.props;
+    if (p !== null && (typeof p === "object" || typeof p === "function")) {
+      const keys = Object.keys(p).filter(k => k !== ""), kids = p.children, has = "children" in p && kids !== undefined, n = keys.length - (has ? 1 : 0);
+      let gap = true;
+      keys.forEach((k, i) => {
+        if (k === "children") return;
+        if (gap) say(" ");
+        gap = false;
+        say((C ? R + "\x1b[34m" : "") + k.slice(0, 128) + (C ? "\x1b[2m" : "") + "=" + off);
+        if (C && typeof p[k] === "string") { w(R + "\x1b[32m"); inner(p[k]); w(R); } else inner(p[k]);
+        if (!single && i + 1 < n && i > 3) line(1); else if (i + 1 < n) say(" ");
+      });
+      if (has && !single) {
+        const list = N.cls(kids) === 1, el = kids !== null && typeof kids === "object" && Object.hasOwn(kids, "$$typeof") && REACT.includes(kids.$$typeof);
+        if (typeof kids === "string" ? kids === "" : list && !kids.length) return;
+        if (typeof kids === "string") { w(off + ">"); if (kids.length < 128) w(kids); else { line(1); w(kids); line(0); } }
+        else if (el) { w(">"); line(1); inner(kids); line(0); }
+        else if (list) { w(">"); line(1); for (let i = 0; i < kids.length; i++) { if (i) line(1); if (typeof kids[i] === "string") w(kids[i]); else inner(kids[i]); } line(0); }
+        if (typeof kids === "string" || el || list) { w("</" + off + on + name + off + ">"); return; }
+      }
+    }
+    say(" />");
+  };
   const go = (v, top) => {
     if (v === N.cacheProxy && v) v = Object.fromEntries(Object.keys(v).map(k => [k, v[k]]));
-    for (let t; v !== null && (typeof v === "object" || typeof v === "function") && (t = N.proxied(v, 0)) !== undefined;) { if (N.proxied(v, 1) === null) { w("<Revoked Proxy>"); return; } v = t; }
+    for (let t; v !== null && (typeof v === "object" || typeof v === "function") && (t = N.proxied(v, 0)) !== undefined;) { if (N.proxied(v, 1) === null) { say("<Revoked Proxy>"); return; } v = t; }
     switch (typeof v) {
       case "string": if (top && opt?.raw) { w(v); return; } est += N.size(v); w(tint(32, quote(v))); return;
       case "number": sayIn(33, Object.is(v, -0) ? "-0" : String(v)); return;
@@ -84,7 +115,8 @@ function inspect(v, opt, old) {
     if (v === null) { sayIn(33, "null"); return; }
     const c = N.cls(v);
     if (v === G) { say("[Global Object]"); return; }
-    if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
+    if (N.domDepth >= 0) { const t = N.T ? N.T.part("snapdom").message(v, depth, x => inspect(x, { depth: max, compact: true })) : domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
+    if (typeof v === "object" && Object.hasOwn(v, "$$typeof") && REACT.includes(v.$$typeof)) { jsx(v); return; }
     const wait = N.timerText(v);
     if (wait) { est += wait.length; w(C ? wait.replace(/^(\w+) \(#(\d+)(.*)\)$/, (m, n, i, more) => tint(34, n) + " \x1b[2m(#" + hue(33, i) + "\x1b[2m" + more + ")" + R) : wait); return; }
     const short = N.eventText?.(v);
@@ -96,7 +128,7 @@ function inspect(v, opt, old) {
     if (c === 2) {
       const n = typeof v.name === "string" ? v.name : "";
       if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w(hue(36, "[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]")); return; }
-      if (N.ctor(v) >= 2) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w(hue(36, "[class " + (n || "(anonymous)") + up + "]")); return; }
+      if (N.ctor(v) >= 2 || (N.isMock !== undefined && N.isMock(v))) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w(hue(36, "[class " + (n || "(anonymous)") + up + "]")); return; }
       const kind = ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][N.fnKind(v)];
       w(hue(36, n && n !== kind ? "[" + kind + ": " + n + "]" : "[" + kind + "]"));
       return;

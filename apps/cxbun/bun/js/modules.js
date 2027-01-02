@@ -6,6 +6,8 @@ N.version = "1.5.0";
 N.revision = "9749a871ac9f4fec0bc51eea60116890314e5e37";
 const bare = name => name.startsWith("node:") ? name.slice(5) : name;
 N.builtin = name => {
+  // under `bun test` the names of the packages of Vitest and Jest give the runner; they are no built-in modules to node:module
+  if (N.testing && (name === "vitest" || name === "@jest/globals" || name === "bun:test/vitest")) { N.builtin("bun:test"); return name === "@jest/globals" ? N.T.exports : N.T.ctx().module; }
   const k = bare(name);
   if (made.has(k)) return made.get(k);
   const f = makers[k];
@@ -15,12 +17,17 @@ N.builtin = name => {
   return m;
 };
 const only = new Set(["test"]);    // found with `node:` alone
+N.bunLacks = has => "$ FFI FetchSession RedisClient S3Client SQL Terminal WebView build diff isStandaloneExecutable openInEditor password postgres readableStreamToFormData redis s3 secrets sql".split(" ").filter(k => !Object.prototype.propertyIsEnumerable.call(has, k));
 N.isBuiltin = name => Object.hasOwn(makers, bare(name)) && !only.has(name);
 N.builtinNames = () => Object.keys(makers);
 let printer;
 N.inspect = (v, o, old) => (printer ??= N.load("inspect")(N, G))(v, o, old);
 // a part that is asked for one of its names while it loads shows what it has by then (N.early); it never loads twice
-const late = (names, part) => { let all, busy = false; for (const k of names) Object.defineProperty(G, k, { get() { if (!all) { if (busy) return N.early?.[k]; busy = true; try { all = part(); } finally { busy = false; } } const v = all[k]; N.define(G, k, { value: v, writable: true, configurable: true, enumerable: false }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: false, configurable: true }); };
+// N.lazies: their getters by name; who asks for the descriptor of one gets it made, a plain property (N.lazy, jslib.cx)
+N.lazy(N.lazies = Object.create(null));
+// the names of globalThis that Bun lists (Object.keys, a spread); the classes of the language and most of the web's are not
+const listed = new Set("addEventListener alert atob btoa clearImmediate clearInterval clearTimeout confirm dispatchEvent fetch postMessage prompt queueMicrotask removeEventListener reportError setImmediate setInterval setTimeout structuredClone global Bun File crypto navigator performance process Blob Buffer BuildError BuildMessage Crypto HTMLRewriter Request ResolveError ResolveMessage Response TextDecoder AbortController AbortSignal BroadcastChannel CloseEvent CompressionStream CryptoKey CustomEvent DecompressionStream DOMException ErrorEvent Event EventTarget FormData Headers MessageChannel MessageEvent MessagePort Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming PerformanceServerTiming PerformanceTiming SubtleCrypto TextDecoderStream TextEncoder TextEncoderStream URLPattern WebSocket Worker self onmessage onerror".split(" "));
+const late = (names, part) => { let all, busy = false; for (const k of names) Object.defineProperty(G, k, { get: N.lazies[k] = function () { if (!all) { if (busy) return N.early?.[k]; busy = true; try { all = part(); } finally { busy = false; } } const v = all[k]; N.define(G, k, { value: v, writable: true, configurable: true, enumerable: listed.has(k) }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, configurable: true, enumerable: true }); }, enumerable: listed.has(k), configurable: true }); };
 late(["ArrayBuffer", "SharedArrayBuffer", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "DataView", "Atomics", "TextEncoder", "TextDecoder", "atob", "btoa"], () => N.load("bytes")(N, G));
 late(["Buffer"], () => N.builtin("buffer"));
 late(["process", "DOMException", "Event", "CustomEvent", "MessageEvent", "ErrorEvent", "CloseEvent", "EventTarget", "AbortSignal", "AbortController", "structuredClone"], () => N.load("web")(N, G));
@@ -101,42 +108,54 @@ N.pluginPart = () => plugins ??= N.load("plugin")(N, G);
 N.servePart = () => serving ??= N.load("serve")(N, G);
 N.socketPart = () => sockets ??= N.load("socket")(N, G);
 N.watch = w => { watchers.add(w); };
-N.ready = fd => { for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); w.check(); break; } };
-N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.ready(e[1]); return true; };    // js/socket.js knows more kinds
+N.ready = fd => { const f = N.awaits.get(fd); if (f) { N.awaits.delete(fd); f(); return; } for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); w.check(); break; } };
+N.conn = new Map();       // what is read and written besides sockets: the number of a connection to what hears its events
+N.awaits = new Map();     // a descriptor that N.net.watch() looks at, to what is called once it can be read
+N.held = { n: 0 };        // how many of them, and of the children, keep the program running
+N.due = [];               // what has a turn of its own, before the events
+N.children = () => 0;     // js/child.js: 1 when the end of a child was told, -1 when one will be told soon, -2: before the timers
+N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.ready(e[1]); else N.conn.get(e[1])?.(e[0], e[2], e[3] && N.builtin("buffer").Buffer.from(e[3])); return true; };    // js/socket.js knows more kinds
 N.holds = N.listens = () => false;
 // One event, or else one timer and a look at what came. What an event brings about at once is told after the timers, as in Bun,
 // whose setImmediate() runs before the next look; under a load of events they have a turn after each 64.
 N.tick = () => {
+  if (N.due.length) { N.due.shift()(); return 0; }
   if (turns > 0 && N.served()) { turns--; return 0; }
   turns = 0;
-  let live = N.holds(), ms = -1;
+  const ends = N.children();
+  if (ends > 0) return 0;
+  if (ends === -2) { L.step(0); N.children(true); turns = Math.min(L.pending(), 64); return 0; }
+  let live = N.holds() || N.held.n > 0 || ends < 0, ms = -1;
   for (const w of watchers) if (w.over()) watchers.delete(w); else if (w.ref) live = true;
   if (N.signals) N.signals();
   const wait = timer(live);
   if (wait === 0 && N.moreTimers()) return 0;
   if (wait < 0 && !live && !L.pending()) return -1;
   if (wait >= 0) ms = Math.ceil(wait);
-  if (!watchers.size && !N.listens() && ms <= 0 && !L.pending()) return 0;
-  // a child can end and leave its pipes open to another one, so it is asked from time to time
+  if (ends < 0) ms = 0;
+  else if (!watchers.size && !N.conn.size && !N.awaits.size && !N.held.n && !N.listens() && ms <= 0 && !L.pending()) return 0;
   for (const w of watchers) { const f = w.fds(); for (const fd of f) L.watch(fd); const most = f.length ? 50 : 3; if (ms < 0 || ms > most) ms = most; }
   L.step(L.pending() ? 0 : ms < 0 || ms > 1000 ? 1000 : ms);
+  if (ends < 0) N.children(true);
   turns = Math.min(L.pending(), 64);
   for (const w of watchers) w.check();
   return 0;
 };
+// the property `process` as it is now: asking this way does not make it, so a program that never used it ends without it
+const processNow = () => { N.lazy(); try { return Object.getOwnPropertyDescriptor(G, "process"); } finally { N.lazy(N.lazies); } };
 // an error nobody caught: true when the program takes it
-N.uncaught = e => { if (N.graphError?.(e, "uncaughtException")) return true; const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
+N.uncaught = e => { if (N.graphError?.(e, "uncaughtException")) return true; const p = processNow(); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
 G.reportError = function reportError(e) { N.throwOut(e); };
 N.ticks = [];
 N.drain = () => { while (N.ticks.length) { const t = N.ticks.shift(); N.context(t.ctx); try { t.f(...t.a); } catch (e) { if (!N.uncaught(e)) throw e; } } N.context(undefined); };
 N.shown = new Set();    // classes of the library whose methods are printed, as Bun does with those of the web
-N.rejected = e => { if (N.graphError?.(e, "unhandledRejection")) return true; const p = Object.getOwnPropertyDescriptor(G, "process"); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
+N.rejected = (e, promise) => { if (N.graphError?.(e, "unhandledRejection")) return true; const p = processNow(); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, promise); return true; } return false; };
 // the program has come to its end: the exit code
-N.finish = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
+N.finish = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
 // what an error that nobody caught prints, and the last line of a program that had one
 N.report = e => { if (N.cls(e) === 3 || e instanceof Error) return N.inspect(e); const o = e !== null && (typeof e === "object" || typeof e === "function"); return (o ? "error" : "error: " + String(e)) + "\n" + (typeof e === "string" ? e : N.inspect(e)) + "\n"; };
 N.footer = () => "\nBun v" + Bun.version + " (" + ({ linux: "Linux", darwin: "macOS", win32: "Windows" }[process.platform] ?? process.platform) + " " + (process.arch === "arm64" && process.platform === "darwin" ? "Silicon" : process.arch) + ")\n";
-N.ending = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode = code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
+N.ending = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode = code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
 
 // ---- "paths" and "baseUrl" of the tsconfig.json above a file: where a name could be
 const configs = new Map();
@@ -169,6 +188,25 @@ const config = (file, deep) => {
 };
 const above = dir => { if (configs.has(dir)) return configs.get(dir); let r = config(dir + (dir === "/" ? "" : "/") + "tsconfig.json", 0); if (!r) { const up = N.sys.path(0, 1, dir); r = up === dir ? null : above(up); } configs.set(dir, r); return r; };
 // the lines bje_configure reads (bun/jsparse.cx) for a file of the folder DIR
+// `import defer`: a namespace like TARGET, whose module runs (WAKE) when somebody first asks for one of its names
+N.deferred = (target, wake) => {
+  const named = k => typeof k === "string" && k !== "then";
+  return new Proxy(target, {
+    get(t, k) { if (named(k)) wake(); return Reflect.get(t, k); },
+    has(t, k) { if (named(k)) wake(); return Reflect.has(t, k); },
+    getOwnPropertyDescriptor(t, k) { if (named(k)) wake(); return Reflect.getOwnPropertyDescriptor(t, k); },
+    defineProperty(t, k, d) { if (named(k)) wake(); return Reflect.defineProperty(t, k, d); },
+    deleteProperty(t, k) { if (named(k)) wake(); return Reflect.deleteProperty(t, k); },
+    ownKeys(t) { wake(); return Reflect.ownKeys(t); },
+    set() { throw new TypeError("Attempted to assign to readonly property."); },
+  });
+};
+N.whenAll = (all, v) => Promise.all(all).then(() => v);
+N.noSource = path => new SyntaxError("Source phase import object is not defined for module '" + path + "'");
+N.tsconfig = above;
+let globs;
+N.metaGlob = (...a) => (globs ??= N.load("metaglob")(N, G)).replace(...a);
+N.metaGlobFn = meta => { meta.glob = (globs ??= N.load("metaglob")(N, G)).glob; };
 N.lang = dir => { const l = above(dir)?.lang ?? {}; let s = "dev=" + (G.process.env.NODE_ENV === "production" ? 0 : 1) + "\n"; for (const k in l) s += k + "=" + l[k] + "\n"; return s; };
 N.paths = (from, name) => {
   const c = above(from), out = [];
@@ -181,14 +219,32 @@ N.paths = (from, name) => {
   return out;
 };
 
-N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = f => { const s = P.stat(f, true); return typeof s !== "number" && (s[2] & 61440) === 32768 && (win || P.access(f, 1) === 0); }; if (c === "") return null; const cwd = o.cwd ?? process.cwd(); if (c.includes("/")) { const f = P.path(0, 5, cwd, c); return ok(f) ? f : null; } for (const d of String(o.PATH ?? process.env.PATH ?? "").split(win ? ";" : ":")) { if (d === "") continue; const f = P.path(win ? 1 : 0, 4, P.path(win ? 1 : 0, 5, cwd, d), c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; } return null; };
+N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = f => { const s = P.stat(f, true); return typeof s !== "number" && (s[2] & 61440) === 32768 && (win || P.access(f, 1) === 0); }; if (c === "") return null; const cwd = o.cwd ?? process.cwd(); if (c.includes("/") || win && c.includes("\\")) { const f = P.path(win ? 1 : 0, 5, cwd, c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; return null; } for (const d of String(o.PATH ?? process.env.PATH ?? "").split(win ? ";" : ":")) { if (d === "") continue; const f = P.path(win ? 1 : 0, 4, P.path(win ? 1 : 0, 5, cwd, d), c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; } return null; };
 // the code of -e and -p names the modules without asking for them
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
-let more, jar, rare;
+let shell;
+N.shellPart = () => shell ??= N.load("shell")(N, G);
+N.shellFile = (file, text, zero) => {
+  // `bun FILE.sh ARGS` and `bun exec SCRIPT`
+  const bad = e => { console.error(`error: Failed to run ${text === undefined ? zero.slice(zero.lastIndexOf("/") + 1) : "script " + file}: ${e?.message ?? e}`); process.exitCode = 1; };
+  try { N.shellPart().runFile(text ?? N.readText(file), [zero, ...(text === undefined ? process.argv.slice(2) : [])]).then(code => { process.exitCode = code; }, bad); } catch (e) { bad(e); }
+};
 let archives, graphs, images;
 N.graphs = () => graphs ??= N.load("graph")(N, G);
 N.own = () => () => {};    // js/graph.js: what was opened in the context of a graph is closed with it
 N.silent = () => false;
+let more, jar, rare, cloning, kin, channel, tty;
+N.kin = () => kin ??= N.load("child")(N, G);
+N.channelOf = () => undefined;    // js/child.js: that of a child
+N.fdStream = fd => { N.kin(); return N.inputOf(fd); };
+N.ipc = () => channel ??= N.load("ipc")(N, G);
+N.terminals = () => tty ??= N.load("term")(N, G);
+{ // started by Bun.spawn with `ipc`, or by fork()
+  let fd, clones = false, worker = false;
+  for (const e of N.sys.env()) if (e.startsWith("NODE_CHANNEL_FD=")) fd = +e.slice(16); else if (e === "NODE_CHANNEL_SERIALIZATION_MODE=advanced") clones = true; else if (e.startsWith("NODE_UNIQUE_ID=")) worker = true;
+  if (fd >= 0) { N.parent = [fd, clones]; N.sys.cloexec(fd); if (worker) N.startWorker = () => N.ipc().mine.worker(); }
+}
+N.clone = () => cloning ??= N.load("clone")(N, G);
 N.archives = () => archives ??= N.load("archive")(N, G);
 N.images = () => images ??= N.load("image")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
@@ -197,4 +253,6 @@ N.wrap = () => wrapped ??= N.load("wrap")(N, G);    // the helpers of lowered de
 N.cookies = () => jar ??= N.load("cookie")(N, G);
 N.extra = () => more ??= N.load("extra")(N, G);
 late(["navigator", "self", "escape", "unescape", "SuppressedError", "DisposableStack", "AsyncDisposableStack", "addEventListener", "removeEventListener", "dispatchEvent"], () => N.extra().out);
-if (N.testing) N.builtin("bun:test");    // its names are global in a test file
+N.startWorker?.();
+for (const k of listed) if (!(k in N.lazies) && Object.hasOwn(G, k)) { const d = Object.getOwnPropertyDescriptor(G, k); if (d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(G, k, d); } }
+if (N.testing) N.builtin("bun:test");    // its names stand for themselves in the files of `bun test` (N.testNames)

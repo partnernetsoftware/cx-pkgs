@@ -14,8 +14,8 @@ const at = v => { if (typeof v === "number") { if (v < 0) throw new TE("The time
 const sorted = l => l.toSorted((a, b) => a.startTime - b.startTime);
 class Performance extends EventTarget {
   constructor(k) { if (k !== KEY) throw new TE("Illegal constructor"); super(); }
-  get timeOrigin() { return start; } get onresourcetimingbufferfull() { return null; } set onresourcetimingbufferfull(v) {}
-  now() { return N.mono() - t0; }
+  get timeOrigin() { const c = N.fake; return c && c.origin !== undefined ? c.origin : start; } get onresourcetimingbufferfull() { return null; } set onresourcetimingbufferfull(v) {}
+  now() { const c = N.fake; return c && c.perf ? c.now : N.mono() - t0; }    // N.fake: the clock of bun:test while it stands in
   mark(n, o) { return add(new PerformanceMark(n, o)); }
   measure(n, a, b) {
     n = String(n);
@@ -42,5 +42,6 @@ class PerformanceObserver {
 }
 const out = { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceServerTiming, PerformanceTiming, Performance, PerformanceObserver, PerformanceObserverEntryList };
 for (const k of O.keys(out)) N.define(out[k].prototype, Symbol.toStringTag, { value: k, configurable: true });
-out.performance = new Performance(KEY);
+N.performance = out.performance = new Performance(KEY);    // kept for js/faketimers.js: a test may put another object on globalThis
+N.define(N.performance, "now", { value: Performance.prototype.now, writable: true, enumerable: true, configurable: true });    // its own, as in Bun
 return out;

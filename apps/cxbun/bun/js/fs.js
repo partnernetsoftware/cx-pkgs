@@ -19,10 +19,14 @@ const fdOf = fd => { if (typeof fd !== "number") throw coded(TE, "ERR_INVALID_AR
 const owner = (v, n) => { if (typeof v !== "number") throw N.codeError("ERR_INVALID_ARG_TYPE", n, "number", v); if (!Number.isInteger(v)) throw N.codeError("ERR_OUT_OF_RANGE", n, "an integer", v); if (v < -1 || v > 4294967295) throw N.codeError("ERR_OUT_OF_RANGE", n, ">= -1 && <= 4294967295", v); return v | 0; };
 const encOf = o => { const e = typeof o === "string" ? o : o?.encoding; if (e != null && e !== "buffer" && !Buffer.isEncoding(e)) throw coded(TE, "ERR_INVALID_ARG_VALUE", "encoding '" + e + "' is an invalid encoding"); return e; };
 const mode = (m, d) => m === undefined || m === null ? d : typeof m === "string" ? parseInt(m, 8) : m;
-const names = ["O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND"], bits = process.platform === "linux" ? [0, 1, 2, 64, 128, 512, 1024] : process.platform === "darwin" ? [0, 1, 2, 512, 2048, 1024, 8] : [0, 1, 2, 256, 1024, 512, 8];
-const constants = { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4, UV_FS_COPYFILE_EXCL: 1, S_IFMT: 61440, S_IFREG: 32768, S_IFDIR: 16384, S_IFCHR: 8192, S_IFBLK: 24576, S_IFIFO: 4096, S_IFLNK: 40960, S_IFSOCK: 49152, S_IRWXU: 448, S_IRUSR: 256, S_IWUSR: 128, S_IXUSR: 64, S_IRWXG: 56, S_IRGRP: 32, S_IWGRP: 16, S_IXGRP: 8, S_IRWXO: 7, S_IROTH: 4, S_IWOTH: 2, S_IXOTH: 1 };
-names.forEach((n, i) => { constants[n] = bits[i]; });
-const [RD, WR, RW, CR, EX, TR, AP] = bits;
+// the numbers of <fcntl.h> by system, in the order of ProcessBindingConstants.cpp
+const constants = { UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2, O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, UV_DIRENT_UNKNOWN: 0, UV_DIRENT_FILE: 1, UV_DIRENT_DIR: 2, UV_DIRENT_LINK: 3, UV_DIRENT_FIFO: 4, UV_DIRENT_SOCKET: 5, UV_DIRENT_CHAR: 6, UV_DIRENT_BLOCK: 7, S_IFMT: 61440, S_IFREG: 32768, S_IFDIR: 16384, S_IFCHR: 8192, ...process.platform !== "win32" && { S_IFBLK: 24576 }, S_IFIFO: 4096, S_IFLNK: 40960, ...process.platform !== "win32" && { S_IFSOCK: 49152 },
+  ...process.platform === "win32" ? { O_CREAT: 256, O_EXCL: 1024, UV_FS_O_FILEMAP: 536870912, O_TRUNC: 512, O_APPEND: 8 }
+    : process.platform === "darwin" ? { O_CREAT: 512, O_EXCL: 2048, UV_FS_O_FILEMAP: 0, O_NOCTTY: 131072, O_TRUNC: 1024, O_APPEND: 8, O_DIRECTORY: 1048576, O_NOFOLLOW: 256, O_SYNC: 128, O_DSYNC: 4194304, O_SYMLINK: 2097152, O_NONBLOCK: 4 }
+      : { O_CREAT: 64, O_EXCL: 128, UV_FS_O_FILEMAP: 0, O_NOCTTY: 256, O_TRUNC: 512, O_APPEND: 1024, O_DIRECTORY: process.arch === "arm64" ? 16384 : 65536, O_NOATIME: 262144, O_NOFOLLOW: process.arch === "arm64" ? 32768 : 131072, O_SYNC: 1052672, O_DSYNC: 4096, O_DIRECT: process.arch === "arm64" ? 65536 : 16384, O_NONBLOCK: 2048 },
+  ...process.platform !== "win32" && { S_IRWXU: 448 }, S_IRUSR: 256, S_IWUSR: 128, ...process.platform !== "win32" && { S_IXUSR: 64, S_IRWXG: 56, S_IRGRP: 32, S_IWGRP: 16, S_IXGRP: 8, S_IRWXO: 7, S_IROTH: 4, S_IWOTH: 2, S_IXOTH: 1 },
+  F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, UV_FS_COPYFILE_EXCL: 1, COPYFILE_EXCL: 1, UV_FS_COPYFILE_FICLONE: 2, COPYFILE_FICLONE: 2, UV_FS_COPYFILE_FICLONE_FORCE: 4, COPYFILE_FICLONE_FORCE: 4, EXTENSIONLESS_FORMAT_JAVASCRIPT: 0, EXTENSIONLESS_FORMAT_WASM: 1 };
+const { O_RDONLY: RD, O_WRONLY: WR, O_RDWR: RW, O_CREAT: CR, O_EXCL: EX, O_TRUNC: TR, O_APPEND: AP } = constants;
 const FLAGS = { r: RD, "rs": RD, "r+": RW, "rs+": RW, w: WR | CR | TR, wx: WR | CR | TR | EX, "w+": RW | CR | TR, "wx+": RW | CR | TR | EX, a: WR | CR | AP, ax: WR | CR | AP | EX, "a+": RW | CR | AP, "ax+": RW | CR | AP | EX, as: WR | CR | AP };
 const flags = (f, d) => { if (f === undefined || f === null) return d; if (typeof f === "number") return f; if (!(f in FLAGS)) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'flags' is invalid. Received '" + f + "'"); return FLAGS[f]; };
 
@@ -111,7 +115,26 @@ const fs = {
     if (typeof s === "number") { if (o?.force && (s === -Y.errno("ENOENT") || s === -Y.errno("ENOTDIR"))) return; fail(s, s === -Y.errno("ENOENT") ? "lstat" : "rm", p); }
     if ((s[2] & 61440) !== 16384) { const rc = Y.unlink(p); if (!(o?.force && rc === -Y.errno("ENOENT"))) ok(rc, "rm", p); return; }
     if (!o?.recursive) { const e = coded(Error, "ERR_FS_EISDIR", "Path is a directory: rm returned EISDIR (is a directory) " + p); e.name = "SystemError"; e.errno = Y.errno("EISDIR"); e.syscall = "rm"; e.path = p; throw e; }
-    for (const k of ok(Y.readdir(p), "rm", p)) fs.rmSync(path.join(p, k), { recursive: true, force: true });
+    // by the names in open directories, so that a tree whose paths are too long for the system leaves too
+    const below = (fd, at) => {
+      const l = ok(Y.readdir(fd, true), "rm", at);
+      for (let i = 0; i < l.length; i += 2) {
+        const k = l[i], q = path.join(at, k);
+        if (l[i + 1] !== 4) {
+          const rc = Y.unlinkat(fd, k, false);
+          if (rc === 0 || rc === -Y.errno("ENOENT")) continue;
+          if (l[i + 1] !== 0 || rc !== -Y.errno("EISDIR") && rc !== -Y.errno("EPERM")) fail(rc, "rm", q);
+        }
+        const sub = Y.opendirat(fd, k, true);
+        if (sub === -Y.errno("ENOENT")) continue;
+        ok(sub, "rm", q);
+        try { below(sub, q); } finally { Y.close(sub); }
+        const rc = Y.unlinkat(fd, k, true);
+        if (rc !== -Y.errno("ENOENT")) ok(rc, "rm", q);
+      }
+    };
+    const fd = ok(Y.opendirat(-1, p, true), "rm", p);
+    try { below(fd, p); } finally { Y.close(fd); }
     ok(Y.rmdir(p), "rm", p);
   },
   renameSync(a, b) { a = str(a); b = str(b); ok(Y.rename(a, b), "rename", a, b); },
@@ -158,7 +181,7 @@ const fs = {
       if (need) { kinds = new Map(); const n = []; for (let i = 0; i < l.length; i += 2) { n.push(l[i]); kinds.set(l[i], l[i + 1]); } l = n; }    // the kind comes with the name; a file system that does not say it is asked
       for (const k of l.sort((a, b) => a < b ? -1 : 1)) {
         const q = path.join(dir, k); let m = 0;
-        if (need) { const t = kinds.get(k); if (t) m = t << 12; else { const s = Y.stat(q, false); if (typeof s !== "number") m = s[2] & 61440; } }
+        if (need) { const t = kinds.get(k); if (t > 0) m = t << 12; else { const s = Y.stat(q, false); if (typeof s !== "number") m = s[2] & 61440; } }
         out.push(o?.withFileTypes ? new Dirent(plain(k), dir, m) : text2(rel ? rel + path.sep + k : k, e));
         if (o?.recursive && m === 16384) walk(q, rel ? rel + path.sep + k : k);
       }
@@ -212,7 +235,7 @@ fs.realpath.native = fs.realpath;
 fs.promises = promises;
 N.define(promises, "$data", { value: { kRef, kUnref, kFd, get FileHandle() { return handles ??= handleClass(); } } });
 // the streams over files are Bun's own text; they come when they are asked for
-const lazy = (k, get) => N.define(fs, k, { get, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+const lazy = (k, get) => N.define(fs, k, { get() { const v = get(); N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); return v; }, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 const streams = () => N.up("internal/fs/streams");
 const globs = () => N.up("internal/fs/glob");
 fs.globSync = function globSync(p, o) { return Array.from(globs().globSync(p, o ?? {})); };

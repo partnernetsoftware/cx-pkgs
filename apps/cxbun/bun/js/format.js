@@ -315,21 +315,99 @@ const xmlCompact = o => { if (o === undefined || o === null) return true; if (ty
 const XML = { parse(s, o) { return F.xml(typeof s === "object" && s !== null && N.cls(s) >= 19 && N.cls(s) <= 21 ? N.bytesOf(s) : String(s), xmlCompact(o), typeof s === "string"); }, stringify(v, r, s) { return xml(v, r, s); } };
 
 // ---- Markdown: the options as the bits of bun/md.cx
+const snake = k => k.replace(/[A-Z]/g, c => "_" + c.toLowerCase()), given = (o, k) => o[k] !== undefined ? o[k] : o[snake(k)];
+const noText = () => N.coded(TE, "ERR_INVALID_ARG_TYPE", "Expected a string or buffer to render");
+const input = v => { if (typeof v === "string") return v; if (v instanceof String) return String(v); if (v === null || typeof v !== "object" || !(N.cls(v) >= 19 && N.cls(v) <= 21)) throw noText(); return source(v); };
+const mdFlags = o => {
+  let f = 7;
+  if (o === undefined || o === null) return f;
+  if (typeof o !== "object" && typeof o !== "function") return f;
+  const a = o.autolinks, h = o.headings, obj = x => x !== null && typeof x === "object";
+  for (const k of Object.keys(MD)) { const v = given(o, k); if (v !== undefined) f = v ? f | MD[k] : f & ~MD[k]; }
+  if (a === true) f |= 56; else if (obj(a)) f |= (a.url ? 8 : 0) | (a.www ? 16 : 0) | (a.email ? 32 : 0);
+  if (h === true) f |= 192; else if (obj(h)) f |= (h.ids ? 64 : 0) | (h.autolink ? 128 : 0);
+  return f;
+};
 const MD = { tables: 1, strikethrough: 2, tasklists: 4, wikiLinks: 256, permissiveAtxHeaders: 512, noIndentedCodeBlocks: 1024, noHtmlBlocks: 2048, noHtmlSpans: 4096, tagFilter: 8192 };
 const markdown = {
-  html(s, o) {
-    let f = 7;
-    if (o) {
-      for (const k of Object.keys(MD)) if (o[k] !== undefined) f = o[k] ? f | MD[k] : f & ~MD[k];
-      const a = o.autolinks, h = o.headings;
-      if (a === true) f |= 56; else if (a) f |= (a.url ? 8 : 0) | (a.www ? 16 : 0) | (a.email ? 32 : 0);
-      if (h === true) f |= 192; else if (h) f |= (h.ids ? 64 : 0) | (h.autolink ? 192 : 0);
+  html(s) { return F.md(input(s), mdFlags(arguments[1])); },
+  ansi(s, theme) { notYet("Bun.markdown.ansi"); },
+  render(s, callbacks, options) {
+    const on = {};
+    if (callbacks !== undefined && callbacks !== null) for (const k of CALLS) { const f = callbacks[k]; if (typeof f === "function") on[k] = f; }
+    const f = mdFlags(options), L = F.mdread(input(s), f), stack = [{ type: 0, n: 0, made: [] }], out = [stack[0].made];
+    let depth = 0;
+    const put = (fn, text, ...meta) => { const r = fn(text, ...meta); if (r !== undefined && r !== null) out.at(-1).push(`${r}`); };
+    // what nobody asked for has no text of its own: it goes to the one around it
+    const enter = e => { stack.push(e); if (e.fn) out.push(e.made = []); };
+    const leave = (...meta) => { const e = stack.pop(); if (!e.fn) return; out.pop(); put(e.fn, e.made.join(""), ...meta); };
+    for (let i = 0; i < L.length;) {
+      const what = L[i], type = L[i + 1];
+      if (what === 66) {    // a block
+        const up = stack.at(-1), e = { type, data: L[i + 2], lang: L[i + 3], n: 0, at: type === 4 ? up.n++ : 0, fn: on[BLOCK[type]] };
+        if (type === 2 || type === 3) depth++;
+        enter(e); i += 4;
+      } else if (what === 98) {
+        const e = stack.at(-1), up = stack.at(-2), d = e.data, deep = Math.max(depth - 1, 0);
+        if (!e.fn) leave();
+        else if (type === 6) leave(L[i + 2] ? { level: d, id: L[i + 3] } : { level: d });
+        else if (type === 2 || type === 3) leave({ ordered: type === 3, start: type === 3 ? d : undefined, depth: deep });
+        else if (type === 7) e.lang ? leave({ language: e.lang }) : leave();
+        else if (type === 14 || type === 15) leave({ align: ALIGN[d & 3] });
+        else if (type === 4) { const ol = up.type === 3; leave({ index: e.at, depth: deep, ordered: ol, start: ol ? up.data : undefined, checked: d & 255 ? (d & 255) !== 32 : undefined }); }
+        else leave();
+        if (type === 2 || type === 3) depth--;
+        i += 4;
+      } else if (what === 83) { enter({ type: -1, n: 0, href: L[i + 3], title: L[i + 4], fn: on[SPAN[type]] }); i += 5; }
+      else if (what === 115) {
+        const e = stack.at(-1);
+        if (type === 2) leave({ href: e.href, title: e.title || undefined });
+        else if (type === 3) leave(e.title ? { src: e.href, title: e.title } : { src: e.href });
+        else leave();
+        i += 2;
+      } else { const t = L[i + 2]; if (on.text && (type === 0 || type > 3)) put(on.text, t); else out.at(-1).push(t); i += 3; }
     }
-    if (s === undefined) throw new TE("Expected a string or buffer to render");
-    return F.md(source(s), f);
+    return stack[0].made.join("");
   },
-  render() { notYet("Bun.markdown.render"); }, ansi() { notYet("Bun.markdown.ansi"); }, react() { notYet("Bun.markdown.react"); },
+  react(s, components, options) {
+    const as = {};
+    if (components !== undefined && components !== null) for (const k of TAGS) { const c = components[k]; if (c !== undefined && c !== null && c !== "" && typeof c !== "boolean") as[k] = c; }
+    const v = options?.reactVersion, old = typeof v === "number" && (v | 0) <= 18, kind = Symbol.for(old ? "react.element" : "react.transitional.element");
+    const make = (tag, props) => ({ $$typeof: kind, type: Object.hasOwn(as, tag) ? as[tag] : tag, key: null, ref: null, props });
+    const L = F.mdread(input(s), mdFlags(options)), top = [], stack = [{ list: top }];
+    for (let i = 0; i < L.length;) {
+      const what = L[i], type = L[i + 1];
+      if (what === 66) { stack.push({ list: [], data: L[i + 2], lang: L[i + 3] }); i += 4; }
+      else if (what === 98) {
+        const { list, data: d, lang } = stack.pop(), p = {};
+        if (type === 6) { if (L[i + 2]) p.id = L[i + 3]; }
+        else if (type === 3) p.start = d;
+        else if (type === 4) { if (d & 255) p.checked = (d & 255) !== 32; }
+        else if (type === 7) { if (lang) p.language = lang; }
+        else if ((type === 14 || type === 15) && d & 3) p.align = ALIGN[d & 3];
+        if (type !== 5) p.children = list;
+        stack.at(-1).list.push(make(type === 6 ? "h" + (d >= 1 && d <= 5 ? d : 6) : BTAG[type], p));
+        i += 4;
+      } else if (what === 83) { stack.push({ list: [], href: L[i + 3], title: L[i + 4] }); i += 5; }
+      else if (what === 115) {
+        const { list, href, title } = stack.pop(), p = {};
+        if (type === 2 || type === 3) { p[type === 2 ? "href" : "src"] = href; if (title) p.title = title; }
+        else if (type === 6) p.target = href;
+        if (type !== 3) p.children = list;
+        else { const alt = list.filter(x => typeof x === "string").join(""); if (alt || (list.length === 1 && typeof list[0] === "string")) p.alt = alt; }
+        stack.at(-1).list.push(make(STAG[type], p));
+        i += 2;
+      } else { stack.at(-1).list.push(type === 2 ? make("br", {}) : L[i + 2]); i += 3; }
+    }
+    return { $$typeof: kind, type: Symbol.for("react.fragment"), key: null, ref: null, props: { children: top } };
+  },
 };
+for (const [k, n] of [["html", 1], ["ansi", 2], ["render", 3], ["react", 3]]) Object.defineProperty(markdown[k], "length", { value: n, configurable: true });
+// by the numbers of BMD_B_, BMD_S_ and BMD_ALIGN_ in bun/md.cx
+const BLOCK = [, "blockquote", "list", "list", "listItem", "hr", "heading", "code", "html", "paragraph", "table", "thead", "tbody", "tr", "th", "td"], SPAN = ["emphasis", "strong", "link", "image", "codespan", "strikethrough"];
+const BTAG = ["div", "blockquote", "ul", "ol", "li", "hr", "h6", "pre", "html", "p", "table", "thead", "tbody", "tr", "th", "td"], STAG = ["em", "strong", "a", "img", "code", "del", "a"], ALIGN = [undefined, "left", "center", "right"];
+const CALLS = ["heading", "paragraph", "blockquote", "code", "list", "listItem", "hr", "table", "thead", "tbody", "tr", "th", "td", "html", "strong", "emphasis", "link", "image", "codespan", "strikethrough", "text"];
+const TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote", "ul", "ol", "li", "pre", "hr", "html", "table", "thead", "tbody", "tr", "th", "td", "em", "strong", "a", "img", "code", "del", "math", "u", "br"];
 
 const color = (v, as = "css") => {
   if (as === "ansi") as = "ansi-16m";
