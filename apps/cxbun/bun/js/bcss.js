@@ -304,7 +304,7 @@ function flat(text) {
   return nested ? Buffer.from(out, "latin1").toString() : text;
 }
 // the text of the sheets in ORDER; URLS(sheet): what stands in each url(); MINI: 1 white space, 2 syntax; SAY(sheet, status)
-function print(list, { urls, mini, lower, say, bundle = true, legal = true }) {
+function print(list, { urls, mini, lower, say, bundle = true, legal = true, size }) {
   const ws = mini & 1, css = (t, s) => { const r = B.css(lower ? flat(t) : t, mini); if (r[0]) { say(s, r[0]); return ""; } return r[1]; }, last = (a, b) => { if (!a || !b || a.external !== undefined || b.external !== undefined) return 0; let n = 0; a.c.forEach((x, i) => { if (x.anon && b.c[i]?.anon === x.anon) n = i + 1; }); return n; };
   let out = "", gap = false;
   const notes = [];
@@ -320,6 +320,7 @@ function print(list, { urls, mini, lower, say, bundle = true, legal = true }) {
     if (code && after) { let n = levels(after); code = code.trimEnd(); while (n--) code = code.slice(0, code.lastIndexOf("}")).trimEnd(); if (!ws) code += "\n"; }
     if (e.sheet && !ws && bundle) out += (gap ? "\n" : "") + "/* " + e.sheet.pretty.replace(/\*\//g, "*\\/") + " */\n";
     if (code) gap = true;
+    if (size && e.sheet) size(e.sheet, Buffer.byteLength(code), code);
     out += code;
   });
   if (out && !out.endsWith("\n")) out += "\n";

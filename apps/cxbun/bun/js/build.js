@@ -6,7 +6,10 @@ const fs = N.builtin("fs"), relative = N.builtin("path").posix.relative;
 const coded = (m, code = "ERR_INVALID_ARG_TYPE") => { const e = new TypeError(m); N.define(e, "code", { value: code, writable: true, configurable: true, enumerable: false }); return e; };
 const isObj = v => v !== null && typeof v === "object", isFn = v => typeof v === "function", isText = v => typeof v === "string" || v instanceof String;
 const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
-const hashOf = data => { let h = G.Bun.hash.wyhash(data), s = ""; for (let i = 0; i < 8; i++) { s += ALPHABET[Number(h & 31n)]; h >>= 5n; } return s; };
+const hashOf = data => spelled(G.Bun.hash.wyhash(data)), contentHash = data => { const b = Buffer.from(data), n = Buffer.alloc(8); n.writeUInt32LE(b.length); return spelled(G.Bun.hash.xxHash64(Buffer.concat([n, b]))); };
+// `[hash]` is 8 letters, `[hash13]` all 64 bits
+const spelled = h => { let s = "", rest = 0; for (let i = 0; i < 8; i++) { const v = Number(h & 255n); s += ALPHABET[v & 31]; rest |= v >> 5 << 3 * i; h >>= 8n; } for (let i = 0; i < 5; i++) { s += ALPHABET[rest & 31]; rest >>= 5; } return s; };
+const hashIn = (hash, n) => hash.slice(0, n === undefined ? 8 : Math.max(1, Math.min(13, +n)));
 
 // ---- what went wrong while modules were looked for
 const unresolved = (m, kind, spec) => { const e = N.buildMessage(m), p = e.position; for (const [k, v] of O.entries({ name: "ResolveMessage", specifier: spec, importKind: kind, referrer: "", code: kind === "require-call" || kind === "require-resolve" ? "MODULE_NOT_FOUND" : "ERR_MODULE_NOT_FOUND" })) N.define(e, k, { value: v, writable: true, configurable: true, enumerable: false }); void p; O.setPrototypeOf(e, ResolveMessage); return e; };
@@ -99,7 +102,10 @@ function read(o) {
   if (v !== undefined && v !== null) { if (!isObj(v)) throw coded("loader must be an object"); for (const k of O.keys(v)) { if (k[0] !== "." || k.length < 2) throw coded("loader extensions must start with a dot"); if (!KNOWN.includes(String(v[k]))) throw coded("Expected loader to be one of " + KNOWN.join(", ")); c.loader[k] = String(v[k]); } }
   if (isObj(o.jsx)) { const j = o.jsx, l = c.jsx = {}; if (j.runtime) l.jsx = j.runtime === "classic" ? "classic" : "automatic"; if (j.factory) l.factory = String(j.factory); if (j.fragment) l.fragment = String(j.fragment); if (j.importSource) l.source = String(j.importSource); if (j.development !== undefined) l.dev = +!!j.development; if (j.sideEffects) c.jsxEffects = true; }
   c.treeShaking = flag(o, "treeShaking") ?? true;
-  c.metafile = o.metafile;
+  v = o.metafile;
+  if (typeof v === "boolean" || v === undefined || v === null) c.metafile = !!v; else if (isText(v)) { c.metafile = true; c.metafileJson = String(v); } else if (isObj(v)) { c.metafile = true; c.metafileJson = pick(v, "json"); c.metafileMarkdown = pick(v, "markdown"); } else throw coded("Expected metafile to be a boolean, string, or object with json/markdown paths");
+  c.absPaths = strings(o, "absPaths");
+  if (c.absPaths.some(x => !["code", "log", "metafile"].includes(x))) throw coded('absPaths can only contain "code", "log", "metafile"');
   c.throw = flag(o, "throw") ?? true;
   c.files = isObj(o.files) ? o.files : undefined;
   c.tsconfig = pick(o, "tsconfig");
@@ -153,6 +159,7 @@ const given = (m, level) => { const t = isText(m) ? { text: String(m) } : { text
 const tests = (r, s) => { if (r.global || r.sticky) r.lastIndex = 0; return r.test(s); };
 
 // ---- one build
+const WITH_NAME = { binary: "bytes" };
 const KINDS = [, "import-statement", "require-call", "dynamic-import", "require-resolve", "url-token"], RESOLVE_KIND = [, "import", "require", "import", "require", "import"];
 const NO_FALLBACK = new Set(["fs", "child_process", "async_hooks", "cluster", "dgram", "diagnostics_channel", "dns", "http2", "inspector", "module", "perf_hooks", "readline", "repl", "tls", "trace_events", "v8", "vm", "wasi", "worker_threads", "fs/promises", "dns/promises", "readline/promises", "util/types", "path/posix", "path/win32", "stream/promises", "stream/web", "stream/consumers", "timers/promises", "assert/strict", "inspector/promises", "test", "test/reporters", "sqlite"]);
 let bcss;
@@ -175,7 +182,7 @@ function configOf(c) {
 }
 const helpers = all => { const t = B.part("bunrt"); return all ? t : t.slice(0, t.indexOf("//#preload")); };
 async function bundle(c, plug) {
-  const logs = plug.said.slice(), errors = () => logs.some(m => m.level === "error"), texts = [], modules = new Map(), list = [], assets = new Map();
+  const logs = plug.said.slice(), errors = () => logs.some(m => m.level === "error"), texts = [], modules = new Map(), list = [], assets = new Map(), recs = [], aims = [], absCode = c.absPaths?.includes("code"), absMeta = c.absPaths?.includes("metafile");
   const R = N.load("resolve")(N, G)({ target: c.target === "macro" ? "bun" : c.target, conditions: c.conditions, external: c.external, packages: c.packages, mainFields: c.mainFields, cwd: c.cwd });
   const preload = c.splitting && c.target === "browser" && c.format === "esm" && c.modulePreload !== false;
   const bits = (c.minify.whitespace ? 1 : 0) | (c.minify.syntax ? 2 : 0) | (c.minify.identifiers ? 4 : 0) | (c.treeShaking ? 0 : 8) | (c.splitting ? 16 : 0) | (c.ignoreMarks ? 32 : 0) | ((c.marks ?? !c.minify.whitespace) ? 0 : 64) | (preload ? 128 : 0) | (/\[hash\]/.test(c.naming.entry ?? "") ? 256 : 0) | (c.splitRequire !== false && c.target === "bun" ? 512 : 0) | (c.foldChunks === false ? 1024 : 0);
@@ -190,8 +197,11 @@ async function bundle(c, plug) {
   const add = (path, pretty, ns, text, lang, flags, dir) => {
     const r = B.add(b, path, pretty, ns, text, lang, flags, (/\.[mc]js$/.test(path) ? langOf(dir) : langOf(dir)) + lines);
     texts[r[0]] = text;
+    recs[r[0]] = r[1];
+    aims[r[0]] = [];
     return r;
   };
+  const aim = (n, i, to, text, pure) => { aims[n][i] = [to, text]; B.target(b, n, i, to, text, pure); };
   try {
     {   // the helpers: file 0
       const q = c.target === "bun" ? "export var __require = import.meta.require;\n" : c.target === "node" ? 'import { createRequire } from "node:module";\nexport var __require = /* @__PURE__ */ createRequire(import.meta.url);\n' : 'export var __require = /* @__PURE__ */ (x =>\n  typeof require !== "undefined" ? require :\n  typeof Proxy !== "undefined" ? new Proxy(x, {\n    get: (a, b) => (typeof require !== "undefined" ? require : a)[b]\n  }) : x\n)(function (x) {\n  if (typeof require !== "undefined") return require.apply(this, arguments)\n  throw Error(\'Dynamic require of "\' + x + \'" is not supported\')\n});\n';
@@ -218,19 +228,23 @@ async function bundle(c, plug) {
       }
       return null;
     };
+    const assetNames = [], ASSET = "cxasset" + Buffer.from(G.crypto.getRandomValues(new Uint8Array(6))).toString("hex") + "K", assetMarks = new RegExp(ASSET + "(\\d{6})", "g");
     const asset = (path, data) => {
-      const name = naming(c.naming.asset ?? "[name]-[hash].[ext]", path, hashOf(data), extOf(path).slice(1));
-      if (!assets.has(name)) assets.set(name, { name, data, kind: "asset", loader: "file", hash: hashOf(data), type: mimeOf(path), source: path });
-      return (c.publicPath || "./") + name;
+      const hash = contentHash(data), name = naming(c.naming.asset ?? "[name]-[hash].[ext]", path, hash, extOf(path).slice(1));
+      if (!assets.has(name)) assets.set(name, { name, data, kind: "asset", loader: "file", hash: hash.slice(0, 8), type: mimeOf(path), source: path });
+      if (c.publicPath) return c.publicPath + name;
+      if (!assetNames.includes(name)) assetNames.push(name);
+      return ASSET + String(assetNames.indexOf(name)).padStart(6, "0");    // how it is reached depends on the file that asks
     };
     const naming = (t, path, hash, ext) => {
       const p = /^(.*\/)?([^/]*)$/.exec(path), stem = p[2].replace(/\.[^.]*$/, ""), dir = c.root ? relative(c.root, dirOf(path)) : "";
-      return t.replace(/\[(dir|name|hash|ext|target)\]/g, (m, k) => k === "dir" ? dir.replace(/\.\.\//g, "_.._/") || "." : k === "name" ? stem : k === "hash" ? hash : k === "ext" ? ext : c.target).replace(/^\.\//, "").replace(/\/\.\//g, "/");
+      return t.replace(/\[(dir|name|hash|ext|target)(\d*)\]/g, (m, k, n) => n && k !== "hash" ? m : k === "dir" ? dir.replace(/\.\.\//g, "_.._/") || "." : k === "name" ? stem : k === "hash" ? hashIn(hash, n || undefined) : k === "ext" ? ext : c.target).replace(/^\.\//, "").replace(/\/\.\//g, "/");
     };
     // reads a module that was found and gives its number
     const todo = [];
     const load = async (to, type, entry) => {
       type ??= to.loader;
+      if (type === (c.loader[extOf(to.path)] ?? LOADERS[extOf(to.path)] ?? "file")) type = undefined;
       const ns = to.ns ?? "file", id = ns + "\0" + to.path + "\0" + (to.suffix ?? "") + "\0" + (type ?? "");
       if (modules.has(id)) return modules.get(id);
       let text, loader = type ?? c.loader[extOf(to.path)] ?? LOADERS[extOf(to.path)] ?? "file", data;
@@ -256,11 +270,15 @@ async function bundle(c, plug) {
       }
       text ??= data.toString("utf8");
       if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-      const facts = ns === "file" ? R.facts(to.path) : { type: 0, pure: false }, pretty = (ns === "file" ? shown(to.path) : ns === "dataurl" ? to.path : ns + ":" + to.path) + (to.suffix ?? ""), dir = ns === "file" ? dirOf(to.path) : c.cwd;
+      const facts = ns === "file" ? R.facts(to.path) : { type: 0, pure: false }, pretty = (ns === "file" ? absCode ? to.path : shown(to.path) : ns === "dataurl" ? to.path : ns + ":" + to.path) + (to.suffix ?? ""), dir = ns === "file" ? dirOf(to.path) : c.cwd;
       let flags = facts.type | (facts.pure || to.pure ? 2 : 0) | (entry ? 16 : 0), lang = SCRIPT[loader] ?? 0, value, r;
       list.push(null);
       const n = list.length - 1;
       where.loader = loader;
+      where.entry = entry;
+      where.type = type;
+      where.suffix = to.suffix ?? "";
+      where.pretty = pretty;
       where.size = data?.length ?? Buffer.byteLength(text);
       if (!SCRIPT[loader]) {
         flags |= 1;
@@ -301,9 +319,9 @@ async function bundle(c, plug) {
       const ns = to.ns ?? "file", id = ns + "\0" + to.path + "\0" + (to.suffix ?? "");
       if (sheets.has(id)) return sheets.get(id);
       const text = to.text ?? (ns === "dataurl" ? fromData(to.path) : fs.readFileSync(to.path)).toString("utf8").replace(/^\ufeff/, ""), dir = ns === "file" ? dirOf(to.path) : c.cwd;
-      const s = new (CSS().Sheet)(to.path, (ns === "file" ? shown(to.path) : to.path) + (to.suffix ?? ""), text, to.loader === "local-css" || to.loader !== "global-css" && /\.module\.css$/.test(to.path));
+      const s = new (CSS().Sheet)(to.path, (ns === "file" ? absCode ? to.path : shown(to.path) : to.path) + (to.suffix ?? ""), text, to.loader === "local-css" || to.loader !== "global-css" && /\.module\.css$/.test(to.path));
       sheets.set(id, s);
-      Object.assign(s, { ns, links: [], files: [], others: new Map(), composed: [], id: "css:" + id });
+      Object.assign(s, { ns, size: Buffer.byteLength(text), tail: to.suffix ?? "", links: [], files: [], others: new Map(), composed: [], id: "css:" + id });
       const where = (o, l) => ({ file: ns === "file" ? to.path : ns + ":" + to.path, source: text, offset: Buffer.from(text).subarray(0, o).toString().length, length: l });
       const bad = (t, o, l) => logs.push(N.buildMessage({ text: t, ...where(o, l) }));
       for (const e of s.errors) if (e.warning) logs.push(N.buildMessage({ text: e.text, ...where(e.offset, e.length), level: "warn" }, "warn")); else bad(e.text, e.offset, e.length);
@@ -351,16 +369,16 @@ async function bundle(c, plug) {
       for (const k of s.composes) if (!k.from) { for (const n of k.names) if (!s.names.get(n)) bad('The name "' + n + '" never appears in "' + s.pretty + '" as a CSS modules locally scoped class name. Note that "composes" only works with single class selectors.', k.offset, 8); } else { const o = s.others.get(k.from.url); if (o) for (const n of k.names) if (!o.names.has(n)) logs.push(N.buildMessage({ text: 'The name "' + n + '" never appears in "' + o.pretty + '"' + (o.local && o.names.size ? ' as a CSS modules locally scoped class name. Note that "composes" only works with single class selectors.' : ""), file: o.path, source: o.source, offset: 0, length: 0 })); }
       return s;
     };
-    const cssText = first => CSS().print(CSS().order(first), { urls: s => s.files, mini: +!!(c.minify.whitespace || c.minify.syntax || c.minify.identifiers), lower: c.target === "browser", say: (s, rc) => logs.push(N.buildMessage({ text: rc === 2 || !s ? "This style sheet needs more of CSS than is supported yet" : "Invalid CSS syntax", file: s?.path ?? "", source: s?.source ?? "", offset: 0, length: 0 })) });
+    const cssText = (first, sizes) => CSS().print(CSS().order(first), { size: sizes && ((s, n, code) => sizes.push([s, n, code])), urls: s => s.files, mini: +!!(c.minify.whitespace || c.minify.syntax || c.minify.identifiers), lower: c.target === "browser", say: (s, rc) => logs.push(N.buildMessage({ text: rc === 2 || !s ? "This style sheet needs more of CSS than is supported yet" : "Invalid CSS syntax", file: s?.path ?? "", source: s?.source ?? "", offset: 0, length: 0 })) });
     // the style sheets that the modules below N import, in their order
     const cssBelow = n => { const seen = new Set(), out = [], go = n => { if (n < 0 || seen.has(n)) return; seen.add(n); const w = list[n]; if (w.sheet) { out.push(w.sheet); return; } for (const t of w.to ?? []) if (t !== undefined) go(t); }; go(n); return out; };
     let nothing = new Map();
-    const off = (path) => { let n = nothing.get(path); if (n === undefined) { const r = add(path, "(disabled):" + path, "disabled", "", 0, 32, c.cwd); n = r[0]; list[n] = { path, ns: "disabled", loader: "js", size: 0 }; nothing.set(path, n); } return n; };
+    const off = (path) => { let n = nothing.get(path); if (n === undefined) { const r = add(path, "(disabled):" + path, "disabled", "", 0, 32, c.cwd); n = r[0]; list[n] = { path, ns: "disabled", loader: "js", size: 0, pretty: "(disabled):" + path, suffix: "" }; nothing.set(path, n); } return n; };
     const drain = async () => {
       while (todo.length) {
         const [n, i, [kind, path, offset, length, type, tries], dir] = todo.shift(), from = list[n];
         try {
-          if (path === "bun:wrap") { B.target(b, n, i, 0); continue; }
+          if (path === "bun:wrap") { aim(n, i, 0); continue; }
           let to = plug.resolve.length ? await resolvePlugin(path, from.path, from.ns, KINDS[kind], dir) : null, loader = type === undefined ? undefined : WITH[type];
           if (!to) {
             to = from.ns !== "file" && !R.isPath(path) && plug.load.some(h => h.ns !== "file") && /^[\w-]+:/.test(path) && plug.load.some(h => h.ns === path.slice(0, path.indexOf(":"))) ? { path: path.slice(path.indexOf(":") + 1), ns: path.slice(0, path.indexOf(":")) } : null;
@@ -368,14 +386,14 @@ async function bundle(c, plug) {
           }
           if (!to) {
             const pkg = !R.isPath(path) && path[0] !== "#";
-            if (tries && kind !== 1 && (kind !== 3 || tries === 2 || true) || kind === 4) { B.target(b, n, i, -1, path); continue; }
+            if (tries && kind !== 1 && (kind !== 3 || tries === 2 || true) || kind === 4) { aim(n, i, -1, path); continue; }
             logs.push(unresolved(placed('Could not resolve: "' + path + '"' + (pkg ? '. Maybe you need to "bun install"?' : ""), n, offset, length), KINDS[kind], path));
-            B.target(b, n, i, -1, path);
-          } else if (to.external !== undefined) B.target(b, n, i, -1, to.external, to.builtin === true);
-          else if (to.builtin) { if (kind === 1) B.target(b, n, i, off(to.builtin === true ? path : to.builtin)); else B.target(b, n, i, -2, path); }
-          else if (to.disabled) B.target(b, n, i, off(shown(to.disabled)));
-          else if (kind === 4) B.target(b, n, i, -1, to.path);
-          else { const t = await load(to, loader, false); (from.to ??= [])[i] = t; B.target(b, n, i, t); }
+            aim(n, i, -1, path);
+          } else if (to.external !== undefined) aim(n, i, -1, to.external, to.builtin === true);
+          else if (to.builtin) aim(n, i, -2, path, c.format === "esm");
+          else if (to.disabled) aim(n, i, off(shown(to.disabled)));
+          else if (kind === 4) aim(n, i, -1, to.path);
+          else { const t = await load(to, loader, false); (from.to ??= [])[i] = t; aim(n, i, t); }
         } catch (e) {
           if (e?.missing) { logs.push(unresolved(placed('Could not resolve: "' + path + '"', n, offset, length), KINDS[kind], path)); continue; }
           if (e?.code === "ENOENT" || e?.code === "EISDIR") { logs.push(N.buildMessage(placed("Cannot read file \"" + (e.path ?? path) + "\": " + e.code, n, offset, length))); continue; }
@@ -399,7 +417,13 @@ async function bundle(c, plug) {
     if (!errors()) for (const f of unfit) f();
     const say = () => { let last; for (const [text, file, offset, length, warning, note] of B.said(b)) { const m = offset < 0 ? { text } : placed(text, file, offset, length); if (note && last) { (last.notes ??= []).push(m); continue; } last = m; m.level = warning ? "warn" : "error"; logs.push(N.buildMessage(m, m.level)); } };
     if (errors() || B.said(b).length) { say(); if (errors()) return { outputs: [], logs, ok: false }; logs.length = plug.said.length; }
-    const [ok, chunks, salt] = B.link(b);
+    {   // one file as two types
+      const met = new Map();
+      for (const w of list) if (w?.loader) { if (!met.has(w.pretty)) met.set(w.pretty, new Set()); met.get(w.pretty).add(w.type); }
+      list.forEach((w, i) => { if (w?.type !== undefined && met.get(w.pretty).size > 1) { const k = WITH_NAME[w.type] ?? w.type; w.ending = " with { type: '" + k + "' }" + w.suffix; w.was = w.pretty; } });
+      list.forEach((w, i) => { if (w?.ending) { w.pretty = w.pretty.slice(0, w.pretty.length - w.suffix.length) + w.ending; B.pretty(b, i, w.pretty); } });
+    }
+    const [ok, chunks, salt, facts] = B.link(b);
     say();
     if (!ok || errors()) return { outputs: [], logs, ok: false };
     // the names of chunks: from what is in them, and in those they load
@@ -407,7 +431,7 @@ async function bundle(c, plug) {
       const w = list[how ? entry : chunks[0][0]], template = how === 1 ? c.naming.entry ?? "[dir]/[name].[ext]" : c.naming.chunk ?? "[name]-[hash].[ext]";
       return { text: c.bytecode ? text.replace(/^\/\/ @bun( @bun-cjs)?\n/, "// @bun @bytecode$1\n") : text, template, from: w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), loads: loads.filter((x, i) => i % 2) };
     });
-    plan.forEach((p, i) => { const met = [i]; for (const m of met) for (const k of plan[m].loads) if (!met.includes(k)) met.push(k); p.hash = hashOf(met.length === 1 && chunks.length === 1 ? p.text : chunks[i][2].map(f => list[f].path).join("\0") + "\0" + met.map(m => plan[m].text.replace(marks, "") + "\0" + plan[m].template).join("\0") + "\0" + c.publicPath); });
+    plan.forEach((p, i) => { const met = [i]; for (const m of met) for (const k of plan[m].loads) if (!met.includes(k)) met.push(k); p.hash = hashOf(met.length === 1 && chunks.length === 1 ? p.text.replace(assetMarks, (m, n) => assetNames[+n]) : chunks[i][2].map(f => list[f].path).join("\0") + "\0" + met.map(m => plan[m].text.replace(marks, "").replace(assetMarks, (m, n) => assetNames[+n]) + "\0" + plan[m].template).join("\0") + "\0" + c.publicPath); });
     for (const p of plan) p.name = naming(p.template, p.from, p.hash, "js");
     if (c.outfile !== undefined && plan.length === 1) plan[0].name = c.outfile;
     const same = new Map();
@@ -420,22 +444,75 @@ async function bundle(c, plug) {
       return { outputs: [], logs, ok: false };
     }
     const chunkOf = new Map(chunks.map((x, i) => [x[3] ? x[0] : -1 - i, i])), pathTo = (from, to) => { if (c.publicPath) return c.publicPath + to; const r = relative(dirOf("/" + from), "/" + to); return r[0] === "." ? r : "./" + r; };
+    const sheetsOut = [];
     for (let i = 0; i < chunks.length; i++) {
-      const [entry, , files, how] = chunks[i], w = list[entry], { name, hash } = plan[i], data = plan[i].text.replace(marks, (m, kind, n) => { const k = kind === "P" || kind === "I" ? +n : chunkOf.get(+n); return kind === "P" || kind === "F" ? pathTo(name, plan[k].name) : plan[k].hash; });
+      const [entry, , files, how] = chunks[i], w = list[entry], { name, hash } = plan[i], filled = t => t.replace(marks, (m, kind, n) => { const k = kind === "P" || kind === "I" ? +n : chunkOf.get(+n); return kind === "P" || kind === "F" ? pathTo(name, plan[k].name) : hashIn(plan[k].hash, /\[hash(\d+)\]/.exec(plan[k].template)?.[1]); }).replace(assetMarks, (m, n) => pathTo(name, assetNames[+n])), data = filled(plan[i].text);
       const own = how ? cssBelow(entry) : [];
-      const o = { name, data, kind: how === 1 ? "entry-point" : "chunk", loader: how ? w.loader : "js", hash, type: MIME[".js"], entry, files };
+      const o = { name, data, kind: how === 1 ? "entry-point" : "chunk", loader: how ? w.loader : "js", hash: hashIn(hash), type: MIME[".js"], entry, files, chunk: i, filled };
       if (!(w.sheet && plug.load.length)) outputs.push(o);
-      if (own.length) { const t = cssText(own), h = hashOf(t), f = naming(c.naming.entry ?? "[dir]/[name].[ext]", w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), h, "css"); if (!outputs.some(x => x.name === f && x.data === t)) outputs.push({ name: f, data: t, kind: "asset", loader: "css", hash: h, type: MIME[".css"] }); }
+      if (own.length) { const sizes = [], raw = cssText(own, sizes), h = hashOf(raw.replace(assetMarks, (m, n) => assetNames[+n])), f = naming(c.naming.entry ?? "[dir]/[name].[ext]", w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), h, "css"), t = raw.replace(assetMarks, (m, n) => pathTo(f, assetNames[+n])); o.css = f; if (!sheetsOut.some(x => x.name === f && x.data === t)) sheetsOut.push({ name: f, data: t, kind: "asset", loader: "css", hash: hashIn(h), type: MIME[".css"], sizes, of: i }); }
     }
-    for (const [e, s] of styles) { const t = cssText([s]), h = hashOf(t); outputs.push({ name: c.outfile ?? naming(c.naming.entry ?? "[dir]/[name].[ext]", e.path, h, "css"), data: t, kind: "asset", loader: "css", hash: h, type: MIME[".css"] }); }
+    outputs.push(...sheetsOut);
+    for (const [e, s] of styles) { const sizes = [], raw = cssText([s], sizes), h = hashOf(raw.replace(assetMarks, (m, n) => assetNames[+n])), name = c.outfile ?? naming(c.naming.entry ?? "[dir]/[name].[ext]", e.path, h, "css"); outputs.push({ name, data: raw.replace(assetMarks, (m, n) => pathTo(name, assetNames[+n])), kind: "asset", loader: "css", hash: hashIn(h), type: MIME[".css"], sizes, sheet: s }); }
     if (errors()) return { outputs: [], logs, ok: false };
     for (const a of assets.values()) outputs.push(a);
-    return { outputs, logs, ok: true, count: list.length - 1 - nothing.size + [...sheets.values()].filter(s => !list.some(w => w?.sheet === s)).length, list };
+    let meta;
+    if (c.metafile) {
+      const outDir = c.outdir === undefined ? c.cwd : c.outdir[0] === "/" ? c.outdir : join(c.cwd, c.outdir), outPath = n => absMeta ? join(outDir, n) : "./" + n;
+      const keyOf = w => absMeta && w.ns === "file" ? w.path + (w.ending ?? w.suffix) : w.pretty, sheetKey = s => absMeta && s.ns === "file" ? s.path + s.tail : s.pretty, typeOf = l => ["json", "toml", "text"].includes(l) ? { type: l } : undefined;
+      const inputs = [], seen = new Set(), put = f => { if (!seen.has(f.path)) { seen.add(f.path); inputs.push(f); } };
+      const putSheet = s => {
+        if (seen.has(s)) return;
+        seen.add(s);
+        for (const l of s.links) if (l?.sheet) putSheet(l.sheet);
+        for (const o of s.composed) putSheet(o);
+        put({ path: sheetKey(s), bytes: s.size, format: "css", imports: [...s.imports.map((r, i) => ({ path: s.links[i]?.sheet ? sheetKey(s.links[i].sheet) : s.links[i]?.external ?? r.url, original: r.url, kind: "import-rule", external: !s.links[i]?.sheet })), ...s.urls.map((u, i) => ({ path: u.url, kind: "url-token", external: /^(https?:|\/\/|#|data:)/.test(u.url) }))] });
+      };
+      const order = list.map((w, i) => i).filter(i => i && (facts[3 * i] && (facts[3 * i + 1] || list[i].ns === "disabled" || list[i].sheet || list[i].asset !== undefined))).sort((a, b) => facts[3 * a] - facts[3 * b]), first = entries.map(e => list.findIndex(w => w?.entry && w.path === e.path && w.ns === (e.ns ?? "file"))).filter(i => i > 0);
+      for (const [, s] of styles) putSheet(s);
+      for (const i of [...first, ...order]) {
+        const w = list[i], imports = [];
+        if (seen.has(w)) continue;
+        seen.add(w);
+        if (w.sheet) { putSheet(w.sheet); continue; }
+        let helper = false;
+        recs[i].forEach(([kind, path], k) => {
+          const [to, text] = aims[i][k] ?? [-1, path];
+          if (to === 0) { helper = true; return; }
+          if (to < 0) { if ((kind === 2 || kind === 4) && c.format !== "cjs" && c.target !== "bun") helper = true; imports.push({ path: text ?? path, kind: KINDS[kind], original: path, external: true }); return; }
+          const t = list[to], own = c.splitting && (kind === 3 || kind === 2) ? chunkOf.get(to) : undefined, apart = own !== undefined && (kind === 3 || chunks[own][3] === 2);
+          imports.push({ path: apart ? outPath(plan[own].name) : keyOf(t), kind: KINDS[kind], original: path, entryPoint: apart ? keyOf(t) : undefined, external: apart, with: typeOf(t.loader) });
+        });
+        if (helper) imports.push({ path: "bun:wrap", kind: "import-statement" });
+        put({ path: keyOf(w), bytes: w.size, imports, format: SCRIPT[w.loader] ? [undefined, "esm", "cjs"][facts[3 * i + 2]] : w.loader === "json" ? "json" : undefined });
+      }
+      const all = outputs.map(o => {
+        const m = { path: outPath(o.name), bytes: Buffer.byteLength(o.data), inputs: [], imports: [], exports: [] };
+        if (o.chunk !== undefined) {
+          const [entry, text, files, how, loads, pieces, gives] = chunks[o.chunk], buf = Buffer.from(plan[o.chunk].text), moved = buf.length - Buffer.byteLength(text), sum = new Map();
+          for (const f of c.splitting ? files : [...files, ...list.keys()].filter(f => f && (files.includes(f) || list[f].sheet && facts[3 * f])).sort((a, b) => facts[3 * a] - facts[3 * b])) sum.set(f, 0);
+          for (let k = 0; k < pieces.length; k += 3) sum.set(pieces[k], (sum.get(pieces[k]) ?? 0) + Buffer.byteLength(o.filled(buf.subarray(pieces[k + 1] + moved, pieces[k + 2] + moved).toString())));
+          for (const [f, n] of sum) if (f && (n || !c.splitting)) m.inputs.push([list[f].sheet ? sheetKey(list[f].sheet) : keyOf(list[f]), n]);
+          for (let k = 0; k < loads.length; k += 2) m.imports.push({ path: outPath(plan[loads[k + 1]].name), kind: KINDS[loads[k]] });
+          if (how) { m.exports = gives; m.entryPoint = keyOf(list[entry]); }
+          if (o.css !== undefined) m.cssBundle = outPath(o.css);
+        } else if (o.sizes) {
+          for (const [s, , code] of o.sizes) m.inputs.push([sheetKey(s), Buffer.byteLength(code.replace(assetMarks, (m, n) => pathTo(o.name, assetNames[+n])))]);
+          if (o.sheet) { m.entryPoint = sheetKey(o.sheet); m.exports = ["default", ...o.sheet.names.keys()].sort(); if (m.exports.length === 1) m.exports = ["default"]; } else { const [entry, , , how, , , gives] = chunks[o.of]; if (how) { m.exports = gives; m.entryPoint = list[entry].sheet ? sheetKey(list[entry].sheet) : keyOf(list[entry]); } }
+        } else {
+          const w = list.find(w => w?.asset !== undefined && w.path === o.source), s = absMeta ? o.source : shown(o.source);
+          m.inputs.push([w ? keyOf(w) : s, m.bytes]);
+        }
+        return m;
+      });
+      meta = N.load("metafile")(N, G).json({ inputs, outputs: all });
+    }
+    return { outputs, logs, ok: true, meta, count: list.length - 1 - nothing.size + [...sheets.values()].filter(s => !list.some(w => w?.sheet === s)).length, list };
   } finally { B.close(b); }
 }
 // `--no-bundle`: each file is only translated
 async function single(c) {
-  const logs = [], outputs = [], shown = f => { const r = relative(c.cwd, f); return r === "" ? f : r; };
+  const logs = [], outputs = [], minputs = [], moutputs = [], absMeta = c.absPaths?.includes("metafile"), shown = f => { const r = relative(c.cwd, f); return r === "" ? f : r; };
   const lines = configOf({ ...c, single: true }) + "marks=" + +(c.marks ?? !c.minify.whitespace) + "\ntrim=1\n";
   let root;
   const files = c.entrypoints.map(e => join(e[0] === "/" ? e : c.cwd + "/" + e));
@@ -443,13 +520,14 @@ async function single(c) {
   if (c.root) root = join(c.root[0] === "/" ? c.root : c.cwd + "/" + c.root);
   for (let i = 0; i < files.length; i++) {
     const path = files[i], loader = c.loader[extOf(path)] ?? LOADERS[extOf(path)] ?? "file";
-    let data, out;
+    let data, out, imports = [], exports = [];
     try { data = fs.readFileSync(path); } catch { logs.push(N.buildMessage('Could not find the entry point "' + c.entrypoints[i] + '"')); continue; }
     const text = data.toString("utf8").replace(/^\ufeff/, "");
     let ext = "js";
     if (SCRIPT[loader]) {
       const lang = (() => { let l = N.lang(dirOf(path)); if (c.production) l += "dev=0\n"; for (const k in c.jsx ?? {}) l += k + "=" + c.jsx[k] + "\n"; return l; })();
-      const [rc, t, said] = N.pile(text, SCRIPT[loader], lang + lines);
+      const [rc, t, said, asked, given] = N.pile(text, SCRIPT[loader] | (c.metafile ? 16 : 0), lang + lines);
+      if (c.metafile) { imports = asked.filter(x => x[1] !== "bun:wrap").map(x => ({ path: x[1], kind: x[0], external: true })); exports = given; }
       const at = o => /[^\0-\x7f]/.test(text) ? Buffer.from(text).subarray(0, o).toString().length : o;
       for (const [m, o, n, ...notes] of said) { void notes; logs.push(N.buildMessage({ text: m, file: path, source: text, offset: at(o), length: n })); }
       if (rc) { if (!said.length) logs.push(N.buildMessage({ text: "Syntax Error", file: path, source: text, offset: 0, length: 0 })); continue; }
@@ -458,12 +536,13 @@ async function single(c) {
       else {
         const used = [];
         out = out.replace(/^import \{ ([^}]*) \} from "bun:wrap";\n?|^import\{([^}]*)\}from"bun:wrap";?\n?/m, (m, a, b) => { used.push(...(a ?? b).split(",").map(x => x.trim())); return ""; });
-        if (used.length) { const fn = "__helpers_" + hashOf(path), body = helpers().replace(/^export /gm, ""); out = (c.minify.whitespace ? "var{" + used.map(x => x.replace(" as ", ":")).join(",") + "}=" + fn + "();" : "var { " + used.map(x => x.replace(" as ", ": ")).join(", ") + " } = " + fn + "();\n") + out.replace(/\n*$/, "\n") + "function " + fn + "() {\n" + body + "\nreturn { " + used.map(x => x.split(" as ")[0]).join(", ") + " };\n}\n"; }
+        if (used.length) { const fn = "__helpers_" + hashOf(path).slice(0, 8), body = helpers().replace(/^export /gm, ""); out = (c.minify.whitespace ? "var{" + used.map(x => x.replace(" as ", ":")).join(",") + "}=" + fn + "();" : "var { " + used.map(x => x.replace(" as ", ": ")).join(", ") + " } = " + fn + "();\n") + out.replace(/\n*$/, "\n") + "function " + fn + "() {\n" + body + "\nreturn { " + used.map(x => x.split(" as ")[0]).join(", ") + " };\n}\n"; }
       }
     } else if (isCss(loader)) {
       const s = new (CSS().Sheet)(path, shown(path), text, false);
       for (const e of s.errors) logs.push(N.buildMessage({ text: e.text, file: path, source: text, offset: e.offset, length: e.length }));
       const [rc, t] = B.css(text.replace(/\/\*(?!!)[^]*?\*\//g, " "), !!(c.minify.whitespace || c.minify.syntax));
+      imports = s.imports.map(x => ({ path: x.url, kind: "import-rule", external: true }));
       if (rc) { if (!s.errors.length) logs.push(N.buildMessage({ text: rc === 2 ? "This style sheet needs more of CSS than is supported yet" : "Invalid CSS syntax", file: path, source: text, offset: 0, length: 0 })); continue; }
       out = t;
       ext = "css";
@@ -477,13 +556,15 @@ async function single(c) {
     else { out = data; ext = extOf(path).slice(1); }
     if (typeof out === "string" && ext === "js") out = (c.banner ? c.banner + "\n" : "") + out + (c.footer ? c.footer + "\n" : "");
     const dir = relative(root, dirOf(path)), stem = baseOf(path).replace(/\.[^.]*$/, "");
-    const name = c.outfile ?? (c.naming.entry ?? "[dir]/[name].[ext]").replace(/\[(dir|name|hash|ext|target)\]/g, (m, k) => ({ dir: dir || ".", name: stem, hash: hashOf(out), ext, target: c.target })[k]).replace(/^\.\//, "").replace(/\/\.\//g, "/");
-    outputs.push({ name, data: out, kind: "chunk", loader, hash: hashOf(out), type: MIME["." + ext] });
+    const name = c.outfile ?? (c.naming.entry ?? "[dir]/[name].[ext]").replace(/\[(dir|name|hash|ext|target)(\d*)\]/g, (m, k, n) => n && k !== "hash" ? m : ({ dir: dir || ".", name: stem, hash: hashIn(contentHash(out), n || undefined), ext, target: c.target })[k]).replace(/^\.\//, "").replace(/\/\.\//g, "/");
+    outputs.push({ name, data: out, kind: "chunk", loader, hash: hashIn(contentHash(out)), type: MIME["." + ext] });
+    if (c.metafile) { const k = absMeta ? path : shown(path), n = Buffer.byteLength(out); minputs.push({ path: k, bytes: data.length, imports: [], bare: true }); moutputs.push({ path: absMeta ? join(c.outdir === undefined ? c.cwd : c.outdir[0] === "/" ? c.outdir : join(c.cwd, c.outdir), name) : "./" + name, bytes: n, inputs: [[k, n]], imports, exports, entryPoint: k }); }
   }
-  return { outputs, logs, ok: !logs.some(m => m.level === "error"), count: files.length };
+  const meta = c.metafile ? N.load("metafile")(N, G).json({ inputs: minputs, outputs: moutputs }) : undefined;
+  return { outputs, meta, logs, ok: !logs.some(m => m.level === "error"), count: files.length };
 }
 const artifacts = (c, r) => r.outputs.map(x => {
-  const path = c.outdir !== undefined ? join(c.outdir[0] === "/" ? c.outdir : c.cwd + "/" + c.outdir, x.name) : "./" + x.name;
+  const path = c.outdir !== undefined ? join(c.outdir[0] === "/" ? c.outdir : c.cwd + "/" + c.outdir, x.name) : x.as ?? "./" + x.name;
   if (c.outdir !== undefined) { fs.mkdirSync(dirOf(path), { recursive: true }); fs.writeFileSync(path, x.data); }
   return new BuildArtifact(key, { ...x, path, written: c.outdir !== undefined });
 });
@@ -498,7 +579,9 @@ function build(config) {
       if (plug.said.some(m => m.level === "error")) fault = new AggregateError(plug.said, "Bundle failed");
       else {
         const r = await bundle(c, plug);
+        if (r.ok && r.meta !== undefined) for (const [name, kind, loader] of [[c.metafileJson, "metafile-json", "json"], [c.metafileMarkdown, "metafile-markdown", "file"]]) if (name !== undefined) r.outputs.push({ name, as: name, kind, loader, data: kind === "metafile-json" ? r.meta : N.load("metafile")(N, G).markdown(r.meta), type: loader === "json" ? MIME[".json"] : "text/markdown", hash: null });
         result = { outputs: r.ok ? artifacts(c, r) : [], success: r.ok, logs: r.logs };
+        if (r.ok && r.meta !== undefined) { const set = value => N.define(result, "metafile", { value, writable: true, configurable: true, enumerable: true }), self = result; N.define(self, "metafile", { get() { const value = JSON.parse(r.meta); N.define(self, "metafile", { value, writable: true, configurable: true, enumerable: true }); return value; }, set, configurable: true, enumerable: true }); }
         if (!r.ok && c.throw) fault = new AggregateError(r.logs, "Bundle failed");
       }
     } catch (e) { if (!plug.end.length && !plug.done.length) throw e; fault = e; result = undefined; }
@@ -520,7 +603,7 @@ function build(config) {
 // ---- `bun build`
 const USAGE = "error: Missing entrypoints. What would you like to bundle?\n\nUsage:\n  $ bun build <entrypoint> [...<entrypoints>] [...flags]  \n\nTo see full documentation:\n  $ bun build --help\n";
 const sized = n => n < 512 ? n + " bytes" : n < 1e6 ? (n / 1000).toFixed(2) + " KB" : (n / 1e6).toFixed(2) + " MB";
-const WORDS = { "--outdir": 1, "--outfile": 1, "--target": 1, "--format": 1, "--external": 2, "-e": 2, "--packages": 1, "--define": 2, "-d": 2, "--loader": 2, "-l": 2, "--sourcemap": 3, "--entry-naming": 1, "--chunk-naming": 1, "--asset-naming": 1, "--root": 1, "--banner": 1, "--footer": 1, "--public-path": 1, "--conditions": 2, "--drop": 2, "--drop-labels": 2, "--env": 1, "--main-fields": 2, "--metafile": 3, "--metafile-md": 3, "--jsx-runtime": 1, "--jsx-factory": 1, "--jsx-fragment": 1, "--jsx-import-source": 1, "--legal-comments": 1, "--tree-shaking": 1, "--feature": 2, "--global-name": 1, "--tsconfig-override": 1, "--tsconfig-raw": 1, "--line-limit": 1, "--min-chunk-size": 1, "--extension-order": 2, "--cwd": 1, "--config": 3, "--env-file": 2, "--allow-unresolved": 2, "--bytecode-depth": 1 };
+const WORDS = { "--outdir": 1, "--outfile": 1, "--target": 1, "--format": 1, "--external": 2, "-e": 2, "--packages": 1, "--define": 2, "-d": 2, "--loader": 2, "-l": 2, "--sourcemap": 3, "--entry-naming": 1, "--chunk-naming": 1, "--asset-naming": 1, "--root": 1, "--banner": 1, "--footer": 1, "--public-path": 1, "--conditions": 2, "--drop": 2, "--drop-labels": 2, "--env": 1, "--main-fields": 2, "--metafile": 3, "--metafile-md": 3, "--abs-paths": 1, "--jsx-runtime": 1, "--jsx-factory": 1, "--jsx-fragment": 1, "--jsx-import-source": 1, "--legal-comments": 1, "--tree-shaking": 1, "--feature": 2, "--global-name": 1, "--tsconfig-override": 1, "--tsconfig-raw": 1, "--line-limit": 1, "--min-chunk-size": 1, "--extension-order": 2, "--cwd": 1, "--config": 3, "--env-file": 2, "--allow-unresolved": 2, "--bytecode-depth": 1 };
 const fail = m => { process.stderr.write(m.endsWith("\n") ? m : m + "\n"); process.exitCode = 1; };
 async function cli(argv) {
   const o = {}, entry = [], list = {}, started = Date.now();
@@ -545,8 +628,9 @@ async function cli(argv) {
     target: o["--target"] ?? (o["--bytecode"] ? "bun" : "browser"), format: o["--format"] ?? (o["--bytecode"] ? "cjs" : "esm"), bytecode: !!o["--bytecode"], external: [...list["--external"] ?? [], ...list["-e"] ?? []].flatMap(x => x.split(",")), packages: o["--packages"] ?? "bundle",
     minify: { whitespace: all || !!o["--minify-whitespace"], syntax: all || !!o["--minify-syntax"] || !!o["--minify-restructure"], restructure: !!o["--minify-restructure"], identifiers: all || !!o["--minify-identifiers"], keepNames: !!o["--keep-names"] }, naming: { entry: o["--entry-naming"], chunk: o["--chunk-naming"], asset: o["--asset-naming"] },
     define: {}, loader: {}, conditions: (list["--conditions"] ?? []).flatMap(x => x.split(",")), root: o["--root"], banner: o["--banner"] ?? "", footer: o["--footer"] ?? "", publicPath: o["--public-path"] ?? "", env: o["--env"] ?? "disable", drop: list["--drop"] ?? [], dropLabels: (list["--drop-labels"] ?? []).flatMap(x => x.split(",")), features: list["--feature"] ?? [], splitting: !!o["--splitting"], modulePreload: !o["--no-module-preload"], splitRequire: !o["--no-split-require"],
-    sourcemap: o["--sourcemap"] === true ? "linked" : o["--sourcemap"] ?? "none", treeShaking: o["--tree-shaking"] !== "false", ignoreMarks: !!o["--ignore-dce-annotations"], marks: o["--emit-dce-annotations"] ? true : undefined, mainFields: list["--main-fields"]?.flatMap(x => x.split(",")), cwd: process.cwd(), entrypoints: entry, plugins: [], production: prod, nodeEnv: prod ? "production" : undefined, metafile: o["--metafile"],
+    sourcemap: o["--sourcemap"] === true ? "linked" : o["--sourcemap"] ?? "none", treeShaking: o["--tree-shaking"] !== "false", ignoreMarks: !!o["--ignore-dce-annotations"], marks: o["--emit-dce-annotations"] ? true : undefined, mainFields: list["--main-fields"]?.flatMap(x => x.split(",")), cwd: process.cwd(), entrypoints: entry, plugins: [], production: prod, nodeEnv: prod ? "production" : undefined, metafile: o["--metafile"] !== undefined || o["--metafile-md"] !== undefined, absPaths: (o["--abs-paths"] ?? "").split(",").filter(x => x),
   };
+  for (const x of c.absPaths) if (!["code", "log", "metafile"].includes(x)) return fail('error: --abs-paths can only contain "code", "log", "metafile"');
   for (const d of [...list["--define"] ?? [], ...list["-d"] ?? []]) { const m = /^([^=:]+)[=:]([^]*)$/.exec(d); if (!m) return fail("error: define must be key=value"); c.define[m[1]] = m[2]; }
   for (const d of [...list["--loader"] ?? [], ...list["-l"] ?? []]) for (const x of d.split(",")) { const m = /^(\.[^:]*):(.+)$/.exec(x) ?? /^():(.+)$/.exec(x); if (!m) return fail("error: loader must be .ext:name"); c.loader[m[1]] = m[2]; }
   const j = c.jsx = {};
@@ -562,6 +646,11 @@ async function cli(argv) {
   r.logs.forEach((m, i) => { if (m.level === "error" && i) process.stderr.write("\n"); if (m.level === "error") show(m); });
   if (!r.ok) { process.exitCode = 1; return; }
   if (!toFile && r.outputs.length > 1) { fail("error: cannot write multiple output files without an output directory"); return; }
+  if (r.meta !== undefined) for (const [k, name] of [["--metafile", "meta.json"], ["--metafile-md", "meta.md"]]) {
+    if (o[k] === undefined) continue;
+    const f = o[k] === true || o[k] === "" ? name : o[k];
+    try { fs.writeFileSync(f, k === "--metafile" ? r.meta : N.load("metafile")(N, G).markdown(r.meta)); } catch (e) { return fail("error: " + e.code + ": could not open " + k.slice(2) + " " + JSON.stringify(f)); }
+  }
   if (!toFile) process.stdout.write(r.outputs[0].data);
   else {
     artifacts(c, r);
