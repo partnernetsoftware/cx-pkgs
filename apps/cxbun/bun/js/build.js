@@ -72,6 +72,9 @@ function read(o) {
   if (c.bytecode && c.format === "iife") throw coded("format must be 'cjs' or 'esm' when bytecode is true.");
   c.splitting = flag(o, "splitting") ?? false;
   c.modulePreload = flag(o, "modulePreload") ?? true;
+  c.splitRequire = flag(o, "splitRequire") ?? true;
+  if (process.execArgv.includes("--expose-internals") || N.testing) c.foldChunks = flag(o, "foldChunksForTesting") ?? true;
+  if (Number(o.minChunkSize) > 0 && !c.splitting) throw coded("minChunkSize requires splitting to be true.", "ERR_INVALID_ARG_TYPE");
   v = o.minify;
   if (v === true) c.minify = { whitespace: true, syntax: true, identifiers: true };
   else if (isObj(v)) c.minify = { whitespace: flag(v, "whitespace"), syntax: flag(v, "syntax"), identifiers: flag(v, "identifiers"), keepNames: flag(v, "keepNames"), restructure: flag(v, "restructure") };
@@ -89,6 +92,7 @@ function read(o) {
   c.publicPath = pick(o, "publicPath") ?? "";
   v = o.naming;
   if (isText(v)) c.naming.entry = String(v); else if (isObj(v)) c.naming = { entry: pick(v, "entry"), chunk: pick(v, "chunk"), asset: pick(v, "asset") }; else if (v) throw coded("Expected naming to be a string or an object");
+  c.naming.chunk ??= "chunk-[hash].[ext]";
   v = o.define;
   if (v !== undefined && v !== null) { if (!isObj(v)) throw coded("define must be an object"); for (const k of O.keys(v)) { if (!isText(v[k])) throw coded('define "' + k + '" must be a JSON string'); c.define[k] = String(v[k]); } }
   v = o.loader;
@@ -159,7 +163,7 @@ const fragment = s => s?.includes("#") ? s.slice(s.indexOf("#")) : "";
 const fromData = u => { const at = u.indexOf(","), head = u.slice(5, at), body = u.slice(at + 1); let b; const t = Buffer.from(body); if (!body.includes("%")) b = t; else { const out = []; for (let i = 0; i < t.length; i++) { const h = t[i] === 37 ? t.subarray(i + 1, i + 3).toString("latin1") : ""; if (/^[0-9a-f]{2}$/i.test(h)) { out.push(parseInt(h, 16)); i += 2; } else out.push(t[i]); } b = Buffer.from(out); } return /;\s*base64\s*$/i.test(head) ? Buffer.from(b.toString("latin1"), "base64") : b; };
 // the lines that bjv_new (bun/jsvisit.cx) reads
 function configOf(c) {
-  const base = ["ws=" + +!!c.minify.whitespace, "syntax=" + +!!c.minify.syntax, "restructure=" + +!!c.minify.restructure, "target=" + c.target, "shake=" + +c.treeShaking, "runtime=1", "keep=" + +!!c.minify.keepNames, "inline=" + +!!(c.minify.syntax && (!c.single || c.target === "bun")), "idents=" + +!!(c.single && c.minify.identifiers), "imports=1"];
+  const base = ["split=" + +!!c.splitting, "ws=" + +!!c.minify.whitespace, "syntax=" + +!!c.minify.syntax, "restructure=" + +!!c.minify.restructure, "target=" + c.target, "shake=" + +c.treeShaking, "runtime=1", "keep=" + +!!c.minify.keepNames, "inline=" + +!!(c.minify.syntax && (!c.single || c.target === "bun")), "idents=" + +!!(c.single && c.minify.identifiers), "imports=1"];
   const env = c.nodeEnv ?? "production", plain = { "process.env.NODE_ENV": JSON.stringify(env), "process.env.BUN_ENV": JSON.stringify(env) };
   plain["process.browser"] = c.target === "browser" ? "true" : "false";
   const defines = {}, one = s => s.replace(/\n/g, " ");
@@ -174,7 +178,7 @@ async function bundle(c, plug) {
   const logs = plug.said.slice(), errors = () => logs.some(m => m.level === "error"), texts = [], modules = new Map(), list = [], assets = new Map();
   const R = N.load("resolve")(N, G)({ target: c.target === "macro" ? "bun" : c.target, conditions: c.conditions, external: c.external, packages: c.packages, mainFields: c.mainFields, cwd: c.cwd });
   const preload = c.splitting && c.target === "browser" && c.format === "esm" && c.modulePreload !== false;
-  const bits = (c.minify.whitespace ? 1 : 0) | (c.minify.syntax ? 2 : 0) | (c.minify.identifiers ? 4 : 0) | (c.treeShaking ? 0 : 8) | (c.splitting ? 16 : 0) | (c.ignoreMarks ? 32 : 0) | ((c.marks ?? !c.minify.whitespace) ? 0 : 64) | (preload ? 128 : 0) | (/\[hash\]/.test(c.naming.entry ?? "") ? 256 : 0);
+  const bits = (c.minify.whitespace ? 1 : 0) | (c.minify.syntax ? 2 : 0) | (c.minify.identifiers ? 4 : 0) | (c.treeShaking ? 0 : 8) | (c.splitting ? 16 : 0) | (c.ignoreMarks ? 32 : 0) | ((c.marks ?? !c.minify.whitespace) ? 0 : 64) | (preload ? 128 : 0) | (/\[hash\]/.test(c.naming.entry ?? "") ? 256 : 0) | (c.splitRequire !== false && c.target === "bun" ? 512 : 0) | (c.foldChunks === false ? 1024 : 0);
   const b = B.open({ esm: 0, cjs: 1, iife: 2 }[c.format], { browser: 98, bun: 117, node: 110, macro: 117 }[c.target], bits, c.banner, c.footer);
   if (b < 0) throw new Error("Too many builds at once");
   const roots = c.entrypoints, outputs = [];
@@ -380,6 +384,7 @@ async function bundle(c, plug) {
       }
     };
     const entries = [];
+    if (c.splitting && c.format !== "esm") { logs.push(N.buildMessage('Code splitting is currently only supported when format is set to "esm"')); return { outputs: [], logs, ok: false }; }
     for (const e of roots) {
       let to = plug.resolve.length ? await resolvePlugin(e, "", "", "entry-point-build", c.cwd) : null;
       if (to?.external !== undefined) { logs.push(N.buildMessage('The entry point "' + e + '" cannot be marked as external')); continue; }
@@ -402,7 +407,7 @@ async function bundle(c, plug) {
       const w = list[how ? entry : chunks[0][0]], template = how === 1 ? c.naming.entry ?? "[dir]/[name].[ext]" : c.naming.chunk ?? "[name]-[hash].[ext]";
       return { text: c.bytecode ? text.replace(/^\/\/ @bun( @bun-cjs)?\n/, "// @bun @bytecode$1\n") : text, template, from: w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), loads: loads.filter((x, i) => i % 2) };
     });
-    plan.forEach((p, i) => { const met = [i]; for (const m of met) for (const k of plan[m].loads) if (!met.includes(k)) met.push(k); p.hash = hashOf(met.length === 1 ? p.text : met.map(m => plan[m].text.replace(marks, "") + "\0" + plan[m].template).join("\0") + "\0" + c.publicPath); });
+    plan.forEach((p, i) => { const met = [i]; for (const m of met) for (const k of plan[m].loads) if (!met.includes(k)) met.push(k); p.hash = hashOf(met.length === 1 && chunks.length === 1 ? p.text : chunks[i][2].map(f => list[f].path).join("\0") + "\0" + met.map(m => plan[m].text.replace(marks, "") + "\0" + plan[m].template).join("\0") + "\0" + c.publicPath); });
     for (const p of plan) p.name = naming(p.template, p.from, p.hash, "js");
     if (c.outfile !== undefined && plan.length === 1) plan[0].name = c.outfile;
     const same = new Map();
@@ -535,10 +540,11 @@ async function cli(argv) {
   const few = (k, l, what) => { if (o[k] !== undefined && !l.includes(o[k])) { fail(what(o[k])); return true; } return false; };
   if (few("--target", ["browser", "bun", "node"], v => "error: Invalid target: \"" + v + "\". Must be one of: browser, node, bun")) return;
   if (few("--format", ["esm", "cjs", "iife"], v => "error: Invalid format - must be esm, cjs, or iife")) return;
+  if (Number(o["--min-chunk-size"]) > 0 && !o["--splitting"]) return fail("error: --min-chunk-size requires --splitting");
   const prod = !!o["--production"], all = !!o["--minify"] || prod, c = {
     target: o["--target"] ?? (o["--bytecode"] ? "bun" : "browser"), format: o["--format"] ?? (o["--bytecode"] ? "cjs" : "esm"), bytecode: !!o["--bytecode"], external: [...list["--external"] ?? [], ...list["-e"] ?? []].flatMap(x => x.split(",")), packages: o["--packages"] ?? "bundle",
     minify: { whitespace: all || !!o["--minify-whitespace"], syntax: all || !!o["--minify-syntax"] || !!o["--minify-restructure"], restructure: !!o["--minify-restructure"], identifiers: all || !!o["--minify-identifiers"], keepNames: !!o["--keep-names"] }, naming: { entry: o["--entry-naming"], chunk: o["--chunk-naming"], asset: o["--asset-naming"] },
-    define: {}, loader: {}, conditions: (list["--conditions"] ?? []).flatMap(x => x.split(",")), root: o["--root"], banner: o["--banner"] ?? "", footer: o["--footer"] ?? "", publicPath: o["--public-path"] ?? "", env: o["--env"] ?? "disable", drop: list["--drop"] ?? [], dropLabels: (list["--drop-labels"] ?? []).flatMap(x => x.split(",")), features: list["--feature"] ?? [], splitting: !!o["--splitting"], modulePreload: !o["--no-module-preload"],
+    define: {}, loader: {}, conditions: (list["--conditions"] ?? []).flatMap(x => x.split(",")), root: o["--root"], banner: o["--banner"] ?? "", footer: o["--footer"] ?? "", publicPath: o["--public-path"] ?? "", env: o["--env"] ?? "disable", drop: list["--drop"] ?? [], dropLabels: (list["--drop-labels"] ?? []).flatMap(x => x.split(",")), features: list["--feature"] ?? [], splitting: !!o["--splitting"], modulePreload: !o["--no-module-preload"], splitRequire: !o["--no-split-require"],
     sourcemap: o["--sourcemap"] === true ? "linked" : o["--sourcemap"] ?? "none", treeShaking: o["--tree-shaking"] !== "false", ignoreMarks: !!o["--ignore-dce-annotations"], marks: o["--emit-dce-annotations"] ? true : undefined, mainFields: list["--main-fields"]?.flatMap(x => x.split(",")), cwd: process.cwd(), entrypoints: entry, plugins: [], production: prod, nodeEnv: prod ? "production" : undefined, metafile: o["--metafile"],
   };
   for (const d of [...list["--define"] ?? [], ...list["-d"] ?? []]) { const m = /^([^=:]+)[=:]([^]*)$/.exec(d); if (!m) return fail("error: define must be key=value"); c.define[m[1]] = m[2]; }
