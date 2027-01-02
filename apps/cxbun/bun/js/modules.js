@@ -64,6 +64,7 @@ late(["URL", "URLSearchParams"], () => N.builtin("url"));
 let rewriterAll;
 late(["HTMLRewriter"], () => rewriterAll ??= N.load("rewriter")(N, G));
 let patternAll;
+late(["alert", "confirm", "prompt"], () => N.load("small")(N, G));
 late(["URLPattern"], () => patternAll ??= N.load("urlpattern")(N, G));
 const bun = () => N.load("bun")(N, G);
 let bunAll;

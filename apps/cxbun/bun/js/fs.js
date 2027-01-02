@@ -105,7 +105,7 @@ const fs = {
   rmSync(p, o) {
     p = str(p);
     const s = Y.stat(p, false);
-    if (typeof s === "number") { if (o?.force) return; fail(s, "lstat", p); }
+    if (typeof s === "number") { if (o?.force && (s === -Y.errno("ENOENT") || s === -Y.errno("ENOTDIR"))) return; fail(s, s === -Y.errno("ENOENT") ? "lstat" : "rm", p); }
     if ((s[2] & 61440) !== 16384) { const rc = Y.unlink(p); if (!(o?.force && rc === -Y.errno("ENOENT"))) ok(rc, "rm", p); return; }
     if (!o?.recursive) { const e = coded(Error, "ERR_FS_EISDIR", "Path is a directory: rm returned EISDIR (is a directory) " + p); e.name = "SystemError"; e.errno = Y.errno("EISDIR"); e.syscall = "rm"; e.path = p; throw e; }
     for (const k of ok(Y.readdir(p), "rm", p)) fs.rmSync(path.join(p, k), { recursive: true, force: true });
@@ -137,7 +137,10 @@ const fs = {
   chmodSync(p, m) { p = str(p); ok(Y.chmod(p, mode(m, 0)), "chmod", p); }, lchownSync() {}, chownSync(p, u, g) { p = str(p); ok(Y.chown(p, owner(u, "uid"), owner(g, "gid")), "chown", p); }, fchmodSync(fd, m) { ok(Y.fchmod(fdOf(fd), mode(m, 0) & 0o7777), "fchmod"); }, fchownSync() {},
   truncateSync(p, n = 0) { if (typeof p === "number") return fs.ftruncateSync(p, n); p = str(p); const fd = ok(Y.open(p, RW, 0), "open", p); try { ok(Y.truncate(fd, n), "truncate", p); } finally { Y.close(fd); } },
   ftruncateSync(fd, n = 0) { ok(Y.truncate(fdOf(fd), n), "ftruncate"); }, fsyncSync(fd) { ok(Y.fsync(fdOf(fd)), "fsync"); }, fdatasyncSync(fd) { ok(Y.fsync(fdOf(fd)), "fdatasync"); },
-  utimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a), time(m)), "utime", p); }, lutimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a), time(m), true), "lutime", p); },
+  utimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a, "atime"), time(m, "mtime")), "utime", p); }, lutimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a, "atime"), time(m, "mtime"), true), "lutime", p); },
+  futimesSync(fd, a, m) { fdOf(fd); a = time(a, "atime"); m = time(m, "mtime"); ok(Y.utimes(inHand(fd, "futime"), a, m), "futime"); },
+  // the kind of the file system and the count of its files stay 0: sys.fs does not say them
+  statfsSync(p, o) { p = str(p); const [bsize, frsize, blocks, bfree, bavail] = ok(Y.statfs(p), "statfs", p), r = { type: 0, bsize, frsize, blocks, bfree, bavail, files: 0, ffree: 0 }; if (o?.bigint) for (const k in r) r[k] = BigInt(r[k]); return r; },
   mkdtempSync(p, o) {
     p = str(p);
     const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -163,7 +166,9 @@ const fs = {
   watch() { throw new Error("fs.watch is not in cxbun yet"); }, watchFile() { throw new Error("fs.watchFile is not in cxbun yet"); }, unwatchFile() {},
 };
 fs.realpathSync.native = fs.realpathSync;
-const time = t => t instanceof Date ? t.getTime() / 1000 : typeof t === "string" ? +t : t;
+const time = (t, n) => { if (t === undefined) throw coded(TE, "ERR_INVALID_ARG_TYPE", n + " is required"); const v = t instanceof Date ? t.getTime() / 1000 : typeof t === "string" ? +t : t; if (typeof v !== "number" || !isFinite(v)) throw coded(TE, "ERR_INVALID_ARG_TYPE", n + " must be a number or a Date"); return v < 0 ? Date.now() / 1000 : v; };
+// a file that is open, as a name: times and owners are set through it
+const inHand = (fd, call) => { ok(Y.stat(fdOf(fd)), call); return (process.platform === "linux" ? "/proc/self/fd/" : "/dev/fd/") + fd; };
 const text2 = (s, e) => e && e !== "utf8" && e !== "utf-8" ? (b => e === "buffer" ? b : b.toString(e))(Buffer.from(Y.nameBytes(s))) : plain(s);
 const kFd = Symbol("kFd"), kRef = Symbol("kRef"), kUnref = Symbol("kUnref");
 let handles;
@@ -202,6 +207,14 @@ N.define(promises, "$data", { value: { kRef, kUnref, kFd, get FileHandle() { ret
 // the streams over files are Bun's own text; they come when they are asked for
 const lazy = (k, get) => N.define(fs, k, { get, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 const streams = () => N.up("internal/fs/streams");
+const globs = () => N.up("internal/fs/glob");
+fs.globSync = function globSync(p, o) { return Array.from(globs().globSync(p, o ?? {})); };
+fs.glob = function glob(p, o, cb) { if (typeof o === "function") { cb = o; o = undefined; } if (typeof cb !== "function") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"callback\" argument must be of type function. Received " + N.received(cb)); Array.fromAsync(globs().glob(p, o ?? {})).then(r => process.nextTick(cb, null, r), e => process.nextTick(cb, e)); };
+promises.glob = async function* glob(p, o) { yield* new (globs().Glob)(p, o).glob(); };
+promises.lchmod ??= async function lchmod(_path, _mode) { throw N.codeError("ERR_METHOD_NOT_IMPLEMENTED", "lchmod()"); };
+fs._toUnixTimestamp = function _toUnixTimestamp(t, name = "time") { if (typeof t === "string" && +t == t) return +t; if (isFinite(t)) return t < 0 ? Date.now() / 1000 : t; if (t instanceof Date) return t.getTime() / 1000; throw N.codeError("ERR_INVALID_ARG_TYPE", name, "number or Date", t); };
+fs.mkdtempDisposableSync = function mkdtempDisposableSync(p, o) { const d = fs.mkdtempSync(p, o), full = path.resolve(d), remove = () => { fs.rmSync(full, { recursive: true, force: true }); }; return { path: d, remove, [Symbol.dispose]: remove }; };
+promises.mkdtempDisposable = async function mkdtempDisposable(p, o) { const d = await promises.mkdtemp(p, o), full = path.resolve(d), remove = async () => { await promises.rm(full, { recursive: true, force: true }); }; return { path: d, remove, [Symbol.asyncDispose]: remove }; };
 for (const k of ["ReadStream", "WriteStream"]) { lazy(k, () => streams()[k]); lazy("File" + k, () => streams()[k]); }
 fs.createReadStream = function createReadStream(p, o) { return new fs.ReadStream(p, o); };
 fs.createWriteStream = function createWriteStream(p, o) { return new fs.WriteStream(p, o); };

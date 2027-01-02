@@ -61,4 +61,31 @@ const mmap = function mmap(path) {
     return new Uint8Array(b);
   } finally { fs.closeSync(fd); }
 };
-return { ArrayBufferSink, mmap };
+// questions at the terminal; the answer is read byte by byte, so that what follows it stays for others
+const ask = s => N.write(1, s), one = new Uint8Array(1);
+const byte = () => { for (;;) { const n = N.sys.read(0, one, 0, 1, -1); if (n === -11) { N.sys.poll([0], 50); continue; } if (n === -4) continue; return n > 0 ? one[0] : -1; } };
+const line = a => { for (let b; (b = byte()) !== 10;) { if (b < 0) return null; a.push(b); } return a; };
+const alert = function (m) { ask(arguments.length && m !== U ? String(m) + " [Enter] " : "Alert [Enter] "); line([]); };
+const confirm = function (m) {
+  ask(arguments.length && m !== U ? String(m) + " [y/N] " : "Confirm [y/N] ");
+  let b = byte();
+  if (b === 10 || b < 0) return false;
+  if (b === 13) { b = byte(); if (b === 10 || b < 0) return false; }
+  else if (b === 121 || b === 89) { b = byte(); if (b === 10) return true; if (b < 0) return false; if (b === 13) { b = byte(); if (b === 10) return true; if (b < 0) return false; } }
+  while ((b = byte()) >= 0) if (b === 10 || b === 13) break;
+  return false;
+};
+const prompt = function (m, d) {
+  ask(arguments.length && m !== U ? String(m) + " " : "Prompt ");
+  if (arguments.length > 1) ask("[" + String(d) + "] ");
+  const a = [], b = byte(), none = arguments.length > 1 ? d : null;
+  if (b < 0) return null;
+  if (b === 10) return none;
+  a.push(b);
+  if (b === 13) { const c = byte(); if (c < 0) return null; if (c === 10) return none; a.push(c); }
+  if (!line(a)) return null;
+  if (a[a.length - 1] === 13) a.pop();
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(a));
+};
+N.define(prompt, "length", { value: 1, configurable: true });
+return { ArrayBufferSink, mmap, alert, confirm, prompt };
