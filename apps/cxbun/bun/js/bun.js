@@ -38,6 +38,7 @@ class BunFile extends Blob {
   [N.copy]() { return new BunFile(this.#p, this.type, this.#a, this.#b); }
   where_() { return this.#p; } range_() { return [this.#a, this.#b ?? Infinity]; }
   [stored]() { const p = this.#p, b = N.bytesOf(fs().readFileSync(p)); return this.#a || this.#b !== undefined ? b.subarray(this.#a, this.#b) : b; }
+  stream(n) { const p = this.#p; if (typeof p === "number" && !this.#a && this.#b === undefined) { const s = Y.stat(p); if (p === 0 || typeof s !== "number" && (s[2] & 0o170000) !== 0o100000) return N.fdStream(p); } return super.stream(n); }
   get size() { try { const s = (typeof this.#p === "number" ? fs().fstatSync(this.#p) : fs().statSync(this.#p)).size; return Math.max(0, Math.min(s, this.#b ?? s) - this.#a); } catch { return 0; } }
   get name() { return typeof this.#p === "string" ? this.#p : undefined; } get lastModified() { try { return Math.trunc(fs().statSync(this.#p).mtimeMs); } catch { return 0; } }
   async exists() { try { return typeof this.#p === "number" || fs().statSync(this.#p).isFile(); } catch { return false; } }

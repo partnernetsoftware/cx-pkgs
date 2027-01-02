@@ -33,7 +33,8 @@ const sigName = n => N.sigName(n) ?? (n > 0 && n < 32 && process.platform === "l
 const FROM = Symbol("source");    // of a stream: a WeakMap of this engine would keep every stream there ever was
 class Source {
   q = []; size = 0; total = 0; ended = false; error = null; wait = null; held = false; refd = true; reading = false; began = false;
-  constructor(fd, eager) { this.eager = eager; Y.nonblock(fd, 1); this.id = X.open(fd); N.conn.set(this.id, (k, n, b) => this.came(n, b)); if (eager) this.more(); }
+  constructor(fd, eager) { this.eager = eager; this.start(fd); if (eager) this.more(); }
+  start(fd) { Y.nonblock(fd, 1); this.id = X.open(fd); N.conn.set(this.id, (k, n, b) => this.came(n, b)); }
   more() { if (!this.reading && this.id) { this.reading = true; X.read(this.id); } }
   came(n, b) {
     this.reading = false;
@@ -67,6 +68,33 @@ class Source {
     return s;
   }
 }
+// a descriptor that others have too, as the input of the program: it stays as it is, so the loop says when there is something
+// and one read takes it. While it is paused nothing is taken: what comes then is for who reads the descriptor next.
+const room = Buffer.allocUnsafeSlow(65536);
+class Input extends Source {
+  paused = false; asks = 0;
+  start(fd) { this.fd = fd; }
+  more() {
+    if (this.reading || this.ended || this.paused) return;
+    this.reading = true;
+    const n = ++this.asks, look = () => { if (this.reading && n === this.asks) this.look(); }, s = Y.stat(this.fd);
+    if (typeof s !== "number" && (s[2] & 0o170000) !== 0o100000) { N.awaits.set(this.fd, look); if (X.watch(this.fd) >= 0) return; N.awaits.delete(this.fd); }
+    N.due.push(look);    // a file, which the loop does not watch
+  }
+  look() { const k = Y.read(this.fd, room, 0, room.length, -1); if (k === -Y.errno("EAGAIN") || k === -Y.errno("EINTR")) { this.reading = false; this.more(); } else this.came(k, k > 0 ? Buffer.from(room.subarray(0, k)) : undefined); }
+  still() { if (this.reading) { this.reading = false; N.awaits.delete(this.fd); } }
+  flow(on) { if (on !== this.paused) return; this.paused = !on; if (!on) this.still(); else if (this.wait) this.more(); this.hold(); }
+  close() { this.still(); this.ended = true; this.hold(); }
+  hold() { const on = this.wait !== null && this.refd && !this.ended && !this.paused; if (on !== this.held) { this.held = on; N.held.n += on ? 1 : -1; } }
+  stream() {
+    const s = super.stream(), q = this, get = s.getReader;
+    N.define(s, "$bunNativePtr", { value: { updateRef(on) { q.refd = on; q.hold(); }, setFlowing(on) { q.flow(on); } } });
+    N.define(s, "getReader", { value: N.named("getReader", function () { const r = get.apply(this, arguments); q.flow(true); return r; }), writable: true, configurable: true });
+    return s;
+  }
+}
+let input;    // that of the program is one stream for all who ask
+N.inputOf = fd => fd === 0 ? input ??= new Input(0, false).stream() : new Input(fd, false).stream();
 // the handle that internal/streams/native-readable of Bun's text reads from; undefined when the stream has been used
 N.nativeOf = s => {
   const q = s?.[FROM];

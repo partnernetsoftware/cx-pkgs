@@ -221,6 +221,7 @@ let more, jar, rare, cloning, kin, channel, tty;
 N.kin = () => kin ??= N.load("child")(N, G);
 N.channelOf = () => undefined;    // js/child.js: that of a child
 N.killRest = () => kin?.stopAll() ?? 0;
+N.fdStream = fd => { N.kin(); return N.inputOf(fd); };
 N.ipc = () => channel ??= N.load("ipc")(N, G);
 N.terminals = () => tty ??= N.load("term")(N, G);
 { // started by Bun.spawn with `ipc`, or by fork()
