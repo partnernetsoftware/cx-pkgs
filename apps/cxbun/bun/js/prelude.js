@@ -338,7 +338,7 @@ const DP = {
   getTime() { return T(this); }, valueOf() { return T(this); },
   setTime(t) { T(this); N.setPrim(this, clipT(+t)); return N.prim(this); },
   getTimezoneOffset() { const t = T(this); return t !== t ? NaN : -N.offset(t) / 60; },
-  toISOString() { const t = T(this); if (t !== t) throw new RangeError("Invalid Date"); const c = civil(t); return year(c[0]) + "-" + two(c[1] + 1) + "-" + two(c[2]) + "T" + two(c[3]) + ":" + two(c[4]) + ":" + two(c[5]) + "." + String(c[6]).padStart(3, "0") + "Z"; },
+  toISOString() { const t = T(this); if (t !== t) throw new RangeError("Invalid Date"); return N.iso(t); },
   toJSON() { const t = this.valueOf(); return typeof t === "number" && !isFinite(t) ? null : this.toISOString(); },
   toUTCString() { const t = T(this); if (t !== t) return "Invalid Date"; const c = civil(t); return DN[c[7]] + ", " + two(c[2]) + " " + MN[c[1]] + " " + String(c[0]).padStart(4, "0") + " " + two(c[3]) + ":" + two(c[4]) + ":" + two(c[5]) + " GMT"; },
   toDateString() { const t = T(this); if (t !== t) return "Invalid Date"; const c = civil(local(t)); return DN[c[7]] + " " + MN[c[1]] + " " + two(c[2]) + " " + String(c[0]).padStart(4, "0"); },
@@ -362,10 +362,11 @@ N.define(N.DateProto, "toGMTString", { value: DP.toUTCString, writable: true, co
 
 // ---- URI coding
 const utf8 = s => { const b = []; for (const c of s) { const p = c.codePointAt(0); if (p >= 0xd800 && p < 0xe000) throw new URIError("String contained an illegal UTF-16 sequence."); if (p < 128) b.push(p); else if (p < 2048) b.push(192 | p >> 6, 128 | p & 63); else if (p < 65536) b.push(224 | p >> 12, 128 | p >> 6 & 63, 128 | p & 63); else b.push(240 | p >> 18, 128 | p >> 12 & 63, 128 | p >> 6 & 63, 128 | p & 63); } return b; };
-const enc = keep => s => { s = String(s); let o = ""; for (const c of s) if (keep.includes(c)) o += c; else for (const b of utf8(c)) o += "%" + (b < 16 ? "0" : "") + b.toString(16).toUpperCase(); return o; };
-const AN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()", RES = ";/?:@&=+$,#";
+const enc = all => s => { const r = N.percent(`${s}`, all); if (r === undefined) throw new URIError("String contained an illegal UTF-16 sequence."); return r; };
+const RES = ";/?:@&=+$,#";
 const dec = keep => s => {
-  s = String(s);
+  s = `${s}`;
+  if (!s.includes("%")) return s;
   let o = "";
   for (let i = 0; i < s.length; i++) {
     if (s[i] !== "%") { o += s[i]; continue; }
@@ -381,7 +382,7 @@ const dec = keep => s => {
   }
   return o;
 };
-give(G, { Iterator, AggregateError, Reflect, Date, encodeURIComponent: enc(AN), encodeURI: enc(AN + RES), decodeURIComponent: dec(""), decodeURI: dec(RES) });
+give(G, { Iterator, AggregateError, Reflect, Date, encodeURIComponent: enc(false), encodeURI: enc(true), decodeURIComponent: dec(""), decodeURI: dec(RES) });
 G.global = G;
 hide(G);
 
@@ -462,7 +463,7 @@ N.tick = force => {
 
 // ---- console: the printer is loaded when something is printed that is not a text
 // what a text adds to the length of a line: its bytes, if it is not all Latin-1. A line is one for all arguments (carry)
-N.size = s => { if (!/[^\0-\xff]/.test(s)) return s.length; let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 128 ? 1 : c < 2048 || c >= 0xd800 && c < 0xe000 ? 2 : 3; } return n; };
+N.size = s => { if (N.wide(s)) return 2 * s.length; if (!/[^\0-\xff]/.test(s)) return s.length; let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 128 ? 1 : c < 2048 || c >= 0xd800 && c < 0xe000 ? 2 : 3; } return n; };
 const show = (v, o) => { if (typeof v === "string") { o.carry += N.size(v); return v; } return typeof v === "object" && N.cls(v) === 6 ? N.prim(v) : N.inspect(v, o); };
 let indent = "";
 const line = (a, level) => { const how = { carry: 0, indent: indent.length / 2, level }; let o = "", i = 0; if (a.length > 1 && typeof a[0] === "object" && N.cls(a[0]) === 6 && N.prim(a[0]).includes("%")) a[0] = N.prim(a[0]); if (a.length && typeof a[0] === "string" && a[0].includes("%") && a.length > 1) { how.carry = N.size(a[0]); a = format(a, how); o = a[0]; i = 1; } for (; i < a.length; i++) o += (i ? " " : "") + (i === a.length - 1 && typeof a[i] === "object" && N.cls(a[i]) === 6 ? N.inspect(a[i], how) : show(a[i], how)); return o; };

@@ -1,5 +1,5 @@
 // Bun.build and `bun build`: options, plugins, loaders, names of files, what is given back. The bundler itself is
-// bun/jsbundle.cx. After src/runtime/api/JSBundler.rs and src/js/builtins/BundlerPlugin.ts of Bun 1.5.0 (MIT).
+// bun/jsbuild.cx. After src/runtime/api/JSBundler.rs and src/js/builtins/BundlerPlugin.ts of Bun 1.5.0 (MIT).
 const O = Object, B = N.bundle, P = N.sys, join = (...a) => P.path(0, 4, ...a), dirOf = f => P.path(0, 1, f), baseOf = f => f.slice(f.lastIndexOf("/") + 1);
 N.pilePart();
 const fs = N.builtin("fs"), relative = N.builtin("path").posix.relative;
@@ -58,9 +58,9 @@ function rootOf(l) {
   return sep < 0 ? "." : it ? it.slice(0, n + 1) : l[0].slice(0, sep + 1);
 }
 // ---- options of Bun.build
-const pick = (o, k, list, what) => { const v = o[k]; if (v === undefined || v === null || v === false || v === "") return undefined; if (!isText(v)) throw coded(what ?? k + " must be a string"); if (list && !list.includes(String(v))) throw coded('"' + k + '" must be one of ' + list.map(x => "'" + x + "'").join(", ").replace(/, ([^,]*)$/, " or $1") + ", got '" + v + "'".slice(0)); return String(v); };
+const pick = (o, k, list, what) => { const v = o[k]; if (v === undefined || v === null || v === false || v === "") return undefined; if (!isText(v)) throw coded(what ?? (list ? k + " must be a string" : 'The "' + k + '" property must be of type string, got ' + typeof v)); if (list && !list.includes(String(v))) throw coded(k + " must be one of " + list.map(x => '"' + x + '"').join(", ")); return String(v); };
 const flag = (o, k) => { const v = o[k]; return v === undefined || v === null ? undefined : !!v; };
-const strings = (o, k) => { const v = o[k]; if (v === undefined || v === null || v === false) return []; if (!Array.isArray(v)) throw coded("Expected " + k + " to be an array"); return v.map(x => { if (!isText(x)) throw coded("Expected " + k + " to be an array of strings"); return String(x); }); };
+const strings = (o, k) => { if (!o) throw coded("Expected conditions to be an array of strings"); const v = o[k]; if (v === undefined || v === null || v === false) return []; if (!Array.isArray(v)) throw coded(k + " must be an array"); return v.map(String); };
 function read(o) {
   if (!isObj(o)) throw coded("Expected a config object to be passed to Bun.build");
   const c = { minify: {}, naming: {}, cwd: process.cwd(), define: {}, loader: {} };
@@ -71,14 +71,14 @@ function read(o) {
   if (c.bytecode && c.target !== "bun") throw coded("target must be 'bun' when bytecode is true");
   c.plugins = [];
   if (o.plugins !== undefined && o.plugins !== null) {
-    if (!Array.isArray(o.plugins)) throw coded("Expected plugins to be an array");
+    if (!Array.isArray(o.plugins)) throw coded("plugins must be an array");
     for (const p of o.plugins) { if (!p) continue; if (!isObj(p) && !isFn(p)) throw coded("Expected plugin to be an object"); if (!isText(p.name) || p.name === "") throw coded("Expected plugin to have a name"); if (!isFn(p.setup)) throw coded("Expected plugin to have a setup() function"); c.plugins.push(p); }
   }
   c.outdir = pick(o, "outdir");
   c.banner = pick(o, "banner") ?? "";
   c.footer = pick(o, "footer") ?? "";
   let v = o.sourcemap;
-  if (v === true) c.sourcemap = c.outdir ? "linked" : "inline"; else c.sourcemap = pick(o, "sourcemap", ["none", "inline", "external", "linked"]) ?? "none";
+  if (v === true) c.sourcemap = c.outdir ? "linked" : "inline"; else c.sourcemap = pick(o, "sourcemap", ["none", "linked", "inline", "external"]) ?? "none";
   c.env = o.env === undefined || o.env === null || o.env === false ? "disable" : o.env === true ? "inline" : String(o.env);
   if (c.env !== "inline" && c.env !== "disable" && !c.env.includes("*")) throw coded("env must be 'inline', 'disable', or a string with a '*' character");
   c.packages = pick(o, "packages", ["bundle", "external"]) ?? "bundle";
@@ -93,11 +93,12 @@ function read(o) {
   if (v === true) c.minify = { whitespace: true, syntax: true, identifiers: true };
   else if (isObj(v)) c.minify = { whitespace: flag(v, "whitespace"), syntax: flag(v, "syntax"), identifiers: flag(v, "identifiers"), keepNames: flag(v, "keepNames"), restructure: flag(v, "restructure") };
   else if (v) throw coded("Expected minify to be a boolean or an object");
-  if (!Array.isArray(o.entrypoints) || !o.entrypoints.length) throw coded("Expected entrypoints to be an array of strings");
-  c.entrypoints = o.entrypoints.map(x => { if (!isText(x)) throw coded("Expected entrypoints to be an array of strings"); return String(x); });
+  if (o.entrypoints !== undefined && o.entrypoints !== null && !Array.isArray(o.entrypoints)) throw coded("entrypoints must be an array");
+  if (!o.entrypoints?.length) throw coded("Expected entrypoints to be an array of strings");
+  c.entrypoints = o.entrypoints.map(String);
   c.ignoreMarks = flag(o, "ignoreDCEAnnotations") ?? false;
   c.marks = flag(o, "emitDCEAnnotations");
-  c.conditions = o.conditions === undefined || o.conditions === null ? [] : isText(o.conditions) ? [String(o.conditions)] : strings(o, "conditions");
+  c.conditions = o.conditions === undefined || o.conditions === null ? [] : isText(o.conditions) ? [String(o.conditions)] : Array.isArray(o.conditions) ? o.conditions.map(String) : strings(null);
   c.root = pick(o, "root");
   c.external = strings(o, "external");
   c.drop = strings(o, "drop");
@@ -111,13 +112,16 @@ function read(o) {
   v = o.define;
   if (v !== undefined && v !== null) { if (!isObj(v)) throw coded("define must be an object"); for (const k of O.keys(v)) { if (!isText(v[k])) throw coded('define "' + k + '" must be a JSON string'); c.define[k] = String(v[k]); } }
   v = o.loader;
-  if (v !== undefined && v !== null) { if (!isObj(v)) throw coded("loader must be an object"); for (const k of O.keys(v)) { if (k[0] !== "." || k.length < 2) throw coded("loader extensions must start with a dot"); if (!KNOWN.includes(String(v[k]))) throw coded("Expected loader to be one of " + KNOWN.join(", ")); c.loader[k] = String(v[k]); } }
-  if (isObj(o.jsx)) { const j = o.jsx, l = c.jsx = {}; if (j.runtime) l.jsx = j.runtime === "classic" ? "classic" : "automatic"; if (j.factory) l.factory = String(j.factory); if (j.fragment) l.fragment = String(j.fragment); if (j.importSource) l.source = String(j.importSource); if (j.development !== undefined) l.dev = +!!j.development; if (j.sideEffects) c.jsxEffects = true; }
+  if (v !== undefined && v !== null) { if (!isObj(v)) throw coded("loader must be an object"); for (const k of O.keys(v)) { if (k[0] !== "." || k.length < 2) throw coded("loader property names must be file extensions, such as '.txt'"); if (!KNOWN.includes(String(v[k]))) throw coded('loader must be one of "js", "jsx", "ts", "tsx", "css", "file", "json", "toml", "wasm", "napi", "base64", "dataurl", "binary", "empty", "copy", "text", "html"'); c.loader[k] = String(v[k]); } }
+  if (o.jsx && !isObj(o.jsx)) throw coded("jsx must be an object");
+  if (isObj(o.jsx) && o.jsx.runtime !== undefined && !["classic", "automatic", "preserve", "react", "react-jsx", "react-jsxdev"].includes(String(o.jsx.runtime))) throw coded("Invalid jsx.runtime: '" + o.jsx.runtime + "'. Must be one of: 'classic', 'automatic', 'preserve', 'react', 'react-jsx', or 'react-jsxdev'");
+  if (isObj(o.jsx)) { const j = o.jsx, l = c.jsx = {}; if (j.runtime) l.jsx = j.runtime === "classic" || j.runtime === "react" ? "classic" : "automatic"; if (j.factory) l.factory = String(j.factory); if (j.fragment) l.fragment = String(j.fragment); if (j.importSource) l.source = String(j.importSource); if (j.development !== undefined) l.dev = +!!j.development; if (j.sideEffects) c.jsxEffects = true; }
   c.treeShaking = flag(o, "treeShaking") ?? true;
   v = o.metafile;
   if (typeof v === "boolean" || v === undefined || v === null) c.metafile = !!v; else if (isText(v)) { c.metafile = true; c.metafileJson = String(v); } else if (isObj(v)) { c.metafile = true; c.metafileJson = pick(v, "json"); c.metafileMarkdown = pick(v, "markdown"); } else throw coded("Expected metafile to be a boolean, string, or object with json/markdown paths");
   c.absPaths = strings(o, "absPaths");
   if (c.absPaths.some(x => !["code", "log", "metafile"].includes(x))) throw coded('absPaths can only contain "code", "log", "metafile"');
+  if (o.throw !== undefined && o.throw !== null && typeof o.throw !== "boolean") throw coded('The "throw" property must be of type boolean, got ' + typeof o.throw);
   c.throw = flag(o, "throw") ?? true;
   c.files = isObj(o.files) ? o.files : undefined;
   c.tsconfig = pick(o, "tsconfig");
@@ -464,7 +468,7 @@ async function bundle(c, plug) {
       const own = how ? cssBelow(entry) : [];
       const o = { name, data, kind: how === 1 ? "entry-point" : "chunk", loader: how ? w.loader : "js", hash: hashIn(hash), type: MIME[".js"], entry, files, chunk: i, filled };
       if (!(w.sheet && plug.load.length)) outputs.push(o);
-      if (own.length) { const sizes = [], raw = cssText(own, sizes), h = hashOf(raw.replace(assetMarks, (m, n) => assetNames[+n])), f = naming(c.naming.entry ?? "[dir]/[name].[ext]", w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), h, "css"), t = raw.replace(assetMarks, (m, n) => pathTo(f, assetNames[+n])); o.css = f; if (!sheetsOut.some(x => x.name === f && x.data === t)) sheetsOut.push({ name: f, data: t, kind: "asset", loader: "css", hash: hashIn(h), type: MIME[".css"], sizes, of: i }); }
+      if (own.length) { const sizes = [], raw = cssText(own, sizes), h = hashOf(raw.replace(assetMarks, (m, n) => assetNames[+n])), f = naming(c.naming.entry ?? "[dir]/[name].[ext]", w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), h, "css"), t = raw.replace(assetMarks, (m, n) => pathTo(f, assetNames[+n])); o.css = f; if (!sheetsOut.some(x => x.name === f && x.data === t)) sheetsOut.push({ name: f, data: t, kind: "asset", loader: w.loader, hash: hashIn(h), type: MIME[".css"], sizes, of: i }); }
     }
     outputs.push(...sheetsOut);
     for (const [e, s] of styles) { const sizes = [], raw = cssText([s], sizes), h = hashOf(raw.replace(assetMarks, (m, n) => assetNames[+n])), name = c.outfile ?? naming(c.naming.entry ?? "[dir]/[name].[ext]", e.path, h, "css"); outputs.push({ name, data: raw.replace(assetMarks, (m, n) => pathTo(name, assetNames[+n])), kind: "asset", loader: "css", hash: hashIn(h), type: MIME[".css"], sizes, sheet: s }); }

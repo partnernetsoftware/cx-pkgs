@@ -17,7 +17,7 @@ N.builtin = name => {
   return m;
 };
 const only = new Set(["test"]);    // found with `node:` alone
-N.bunLacks = has => "$ FFI FetchSession Image RedisClient S3Client SQL Terminal WebView build diff isStandaloneExecutable openInEditor password postgres readableStreamToFormData redis s3 secrets sql".split(" ").filter(k => !Object.prototype.propertyIsEnumerable.call(has, k));
+N.bunLacks = has => "$ FFI FetchSession RedisClient S3Client SQL Terminal WebView build diff isStandaloneExecutable openInEditor password postgres readableStreamToFormData redis s3 secrets sql".split(" ").filter(k => !Object.prototype.propertyIsEnumerable.call(has, k));
 N.isBuiltin = name => Object.hasOwn(makers, bare(name)) && !only.has(name);
 N.builtinNames = () => Object.keys(makers);
 let printer;
@@ -95,7 +95,8 @@ N.httpParser = () => { library(); return N.httpParser(); };
 N.up = name => { library(); return N.up(name); };
 N.codeError = (...a) => { library(); return N.codeError(...a); };
 let nodePrinter;
-N.nodeInspect = (v, o) => (nodePrinter ??= N.up("internal/util/inspect").inspect)(v, o);
+N.nodeInspect = (v, o) => N.nodeInspect.real()(v, o);
+N.nodeInspect.real = () => nodePrinter ??= N.up("internal/util/inspect").inspect;
 const equality = () => N.load("equal")(N, G);
 N.equals = (...a) => { equality(); return N.equals(...a); };
 N.matchObject = (...a) => { equality(); return N.matchObject(...a); };
@@ -120,7 +121,9 @@ N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.r
 N.holds = N.listens = () => false;
 // One event, or else one timer and a look at what came. What an event brings about at once is told after the timers, as in Bun,
 // whose setImmediate() runs before the next look; under a load of events they have a turn after each 64.
+N.flushes = new Set();    // connections with something to send when the program has had its turn
 N.tick = () => {
+  if (N.flushes.size) { const l = [...N.flushes]; N.flushes.clear(); for (const c of l) { c.queued = false; c.flushes(); } return 0; }
   if (N.due.length) { N.due.shift()(); return 0; }
   if (turns > 0 && N.served()) { turns--; return 0; }
   turns = 0;
@@ -155,7 +158,7 @@ N.rejected = (e, promise) => { if (N.graphError?.(e, "unhandledRejection")) retu
 // the program has come to its end: the exit code
 N.finish = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
 // what an error that nobody caught prints, and the last line of a program that had one
-N.report = e => { if (N.cls(e) === 3 || e instanceof Error) return N.inspect(e); const o = e !== null && (typeof e === "object" || typeof e === "function"); return (o ? "error" : "error: " + String(e)) + "\n" + (typeof e === "string" ? e : N.inspect(e)) + "\n"; };
+N.report = e => { if (N.cls(e) === 3 || e instanceof Error) return N.inspect(e); const o = e !== null && (typeof e === "object" || typeof e === "function"); return (o ? "error" : "error: " + String(e)) + "\n" + (typeof e === "string" ? e : N.inspect(e, { thrown: true })) + "\n"; };
 N.footer = () => "\nBun v" + Bun.version + " (" + ({ linux: "Linux", darwin: "macOS", win32: "Windows" }[process.platform] ?? process.platform) + " " + (process.arch === "arm64" && process.platform === "darwin" ? "Silicon" : process.arch) + ")\n";
 N.ending = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode = code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
 
@@ -237,7 +240,7 @@ N.shellFile = (file, text, zero) => {
   const bad = e => { console.error(`error: Failed to run ${text === undefined ? zero.slice(zero.lastIndexOf("/") + 1) : "script " + file}: ${e?.message ?? e}`); process.exitCode = 1; };
   try { N.shellPart().runFile(text ?? N.readText(file), [zero, ...(text === undefined ? process.argv.slice(2) : [])]).then(code => { process.exitCode = code; }, bad); } catch (e) { bad(e); }
 };
-let archives, graphs;
+let archives, graphs, images;
 N.graphs = () => graphs ??= N.load("graph")(N, G);
 N.own = () => () => {};    // js/graph.js: what was opened in the context of a graph is closed with it
 N.silent = () => false;
@@ -254,6 +257,7 @@ N.terminals = () => tty ??= N.load("term")(N, G);
 }
 N.clone = () => cloning ??= N.load("clone")(N, G);
 N.archives = () => archives ??= N.load("archive")(N, G);
+N.images = () => images ??= N.load("image")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
 let wrapped;
 N.wrap = () => wrapped ??= N.load("wrap")(N, G);    // the helpers of lowered decorators

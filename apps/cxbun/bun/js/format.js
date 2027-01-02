@@ -301,7 +301,7 @@ const lines = (who, v, start, end) => {
   const clip = (x, or) => typeof x === "number" && x >= 0 ? Math.min(Math.trunc(x), v.length) : or;
   end = clip(end, v.length); start = Math.min(clip(start, 0), end);
   if (bytes && start === 0 && end > 2 && v[0] === 0xef && v[1] === 0xbb && v[2] === 0xbf) start = 3;
-  const s = bytes ? N.decode(v, 0, start, end) : start === 0 && end === v.length ? v : v.slice(start, end), r = N.jsonLines(s);
+  const s = bytes ? N.decode(v, 0, start, end) : start === 0 && end === v.length ? v : v.slice(start, end), r = N.jsonLines(s, bytes);
   r[1] = start + (bytes ? N.utf8Length(s.slice(0, r[1])) : r[1]);
   return r;
 };
@@ -329,9 +329,41 @@ const mdFlags = o => {
   return f;
 };
 const MD = { tables: 1, strikethrough: 2, tasklists: 4, wikiLinks: 256, permissiveAtxHeaders: 512, noIndentedCodeBlocks: 1024, noHtmlBlocks: 2048, noHtmlSpans: 4096, tagFilter: 8192 };
+// a terminal says in COLORFGBG which colours it has; 7 and 15 are white
+const light = () => { const m = /(?:^|;)\+?0*(\d+)$/.exec(G.process.env.COLORFGBG ?? ""); return m !== null && (m[1] === "7" || m[1] === "15"); };
+// `bun FILE.md`
+N.mdLimit = n => F.mdlimit(n);
+N.mdFile = file => {
+  const P = G.process, env = P.env, tty = !!P.stdout.isTTY, fs = N.builtin("fs"), path = N.builtin("path");
+  let s;
+  try { s = N.readText(file); } catch (e) { P.stderr.write("error: " + (e?.message ?? e) + "\n"); P.exitCode = 1; return; }
+  const colors = env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== "0" && env.FORCE_COLOR !== "false" || (/^(?:0|false|no|)$/.test(env.NO_COLOR ?? "") && tty);
+  const columns = /^\+?\d+$/.test(env.COLUMNS ?? "") && +env.COLUMNS > 0 && +env.COLUMNS < 65536 ? +env.COLUMNS : P.stdout.columns || 80;
+  const term = env.TERM ?? "", dumb = term.toLowerCase() === "dumb";
+  const kitty = colors && tty && !dumb && (env.KITTY_WINDOW_ID !== undefined || env.GHOSTTY_RESOURCES_DIR !== undefined || /kitty|ghostty/.test(term) || /^(?:wezterm|ghostty)$/i.test(env.TERM_PROGRAM ?? ""));
+  const show = remote => P.stdout.write(F.mdansi(s, columns, colors | (colors && tty) << 1 | kitty << 2 | light() << 3, path.dirname(path.resolve(file)), remote));
+  const far = new Set();
+  if (kitty && s.includes("![")) for (const m of s.matchAll(/!\[[^\]]*\]\(\s*<?(https?:\/\/[^\s>)]+)/g)) far.add(m[1]);
+  if (!far.size) { show(); return; }
+  // kitty reads files: what is elsewhere is loaded first, and stays, since nobody says when it has been read
+  Promise.all([...far].map(async u => {
+    try {
+      const r = await G.fetch(u), b = r.status === 200 ? new Uint8Array(await r.arrayBuffer()) : undefined;
+      if (!b?.length) return [];
+      const f = path.join(N.builtin("os").tmpdir(), "bun-md-" + Math.random().toString(16).slice(2) + (/\.(?:png|jpe?g|gif|webp)$/.exec(u)?.[0].replace("jpeg", "jpg") ?? ".bin"));
+      fs.writeFileSync(f, b, { flag: "wx", mode: 0o600 });
+      return [u, f];
+    } catch { return []; }
+  })).then(l => show(l.flat()));
+};
 const markdown = {
   html(s) { return F.md(input(s), mdFlags(arguments[1])); },
-  ansi(s, theme) { notYet("Bun.markdown.ansi"); },
+  ansi(s, t) {
+    s = input(s);
+    if (t === null || typeof t !== "object" && typeof t !== "function") t = {};
+    const flag = (k, or) => t[k] === undefined || t[k] === null ? or : !!t[k], colors = flag("colors", true), links = flag("hyperlinks", false), kitty = flag("kittyGraphics", false), l = flag("light"), c = t.columns;
+    return F.mdansi(s, c === undefined || c === null ? 80 : Math.min(Math.max(Math.trunc(+c) || 0, 0), 65535), colors | links << 1 | kitty << 2 | (l ?? light()) << 3);
+  },
   render(s, callbacks, options) {
     const on = {};
     if (callbacks !== undefined && callbacks !== null) for (const k of CALLS) { const f = callbacks[k]; if (typeof f === "function") on[k] = f; }

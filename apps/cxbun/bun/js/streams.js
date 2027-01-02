@@ -249,7 +249,7 @@ const all = async (s, how) => {
   for (;;) { const { value, done } = await d.read(); if (done) break; parts.push(typeof value === "string" ? G.Buffer.from(value) : value instanceof ArrayBuffer || ArrayBuffer.isView(value) ? N.bytesOf(value) : bad(value)); }
   const b = join(parts);
   if (how === "text") return new TextDecoder().decode(b);
-  if (how === "json") return JSON.parse(new TextDecoder().decode(b));
+  if (how === "json") return N.parseBytes(new TextDecoder().decode(b));
   if (how === "blob") return new Blob([b]);
   const u = new Uint8Array(b.length); u.set(b);
   return how === "buffer" ? u.buffer : u;

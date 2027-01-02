@@ -20,24 +20,30 @@ class Blob {
   [stored]() { return this.#b; }
   [N.copy]() { return new Blob([this.#b], { type: this.#type }); }
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
-  async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
+  async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return N.parseBytes(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } const all = this[stored](), r = new Blob([all.slice(a, b)], { type: t }), n = Math.trunc(a) || 0; r.#from = this.#from + Math.min(all.length, n < 0 ? Math.max(0, all.length + n) : n); return r; }
+  image(o) { return new (N.images().Image)(this, o); }
   stream(n) { const s = new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); (N.fileOf ??= new WeakMap).set(s, this); return s; }
-  [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (this instanceof File && this.name !== undefined) l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this.#from) l.push(offsetOf(this.#from)); if (this instanceof File && this.lastModified) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
+  [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (typeof this.name === "string") l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this.#from) l.push(offsetOf(this.#from)); if (this instanceof File && this.lastModified) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
 }
 N.hide(Blob.prototype);
 N.define(Blob.prototype, Symbol.toStringTag, { value: "Blob", configurable: true });
-class File extends Blob { #n; #m; constructor(parts, name, o) { if (arguments.length < 2) throw new TE("Not enough arguments"); super(parts, o); this.#n = String(name); const m = o?.lastModified; this.#m = m === undefined ? Date.now() : +m || 0; } get name() { return this.#n; } get lastModified() { return this.#m; } get webkitRelativePath() { return ""; } [N.copy]() { return new File([this], this.#n, { type: this.type, lastModified: this.#m }); } }
+class File extends Blob { #n; #m; constructor(parts, name, o) { if (arguments.length < 2) throw new TE("Not enough arguments"); super(parts, o); this.#n = String(name); const m = o?.lastModified; this.#m = m === undefined ? Date.now() : +m || 0; } get name() { return this.#n; } set name(v) { this.#n = String(v); } get lastModified() { return this.#m; } get webkitRelativePath() { return ""; } [N.copy]() { return new File([this], this.#n, { type: this.type, lastModified: this.#m }); } }
 N.hide(File.prototype);
 N.define(File.prototype, Symbol.toStringTag, { value: "File", configurable: true });
 const MIME = { txt: "text/plain;charset=utf-8", html: "text/html;charset=utf-8", css: "text/css;charset=utf-8", js: "text/javascript;charset=utf-8", mjs: "text/javascript;charset=utf-8", ts: "text/javascript;charset=utf-8", tsx: "text/javascript;charset=utf-8", jsx: "text/javascript;charset=utf-8", json: "application/json;charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml", webp: "image/webp", ico: "image/x-icon", wasm: "application/wasm", pdf: "application/pdf", zip: "application/zip", gz: "application/gzip", xml: "text/xml", md: "text/markdown", csv: "text/csv", mp4: "video/mp4", mp3: "audio/mpeg", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", toml: "application/toml", yaml: "text/yaml", yml: "text/yaml" };
 // a file that is read when it is asked for
+// the answer of a read comes in a later turn of the loop, as from a thread
+const slowly = async f => { let v, e, bad = false; try { v = f(); } catch (x) { bad = true; e = x; } await new Promise(ok => G.setImmediate(ok)); if (bad) throw e; return v; };
 class BunFile extends Blob {
   #p; #a; #b;
   constructor(p, type, a = 0, b) { super([], { type }); this.#p = p; this.#a = a; this.#b = b; }
   [N.copy]() { return new BunFile(this.#p, this.type, this.#a, this.#b); }
   where_() { return this.#p; } range_() { return [this.#a, this.#b ?? Infinity]; }
   [stored]() { const p = this.#p, b = N.bytesOf(fs().readFileSync(p)); return this.#a || this.#b !== undefined ? b.subarray(this.#a, this.#b) : b; }
+  // a pipe or a terminal is read while the loop goes on
+  async #read(f) { const p = this.#p; if (typeof p !== "number" || this.#a || this.#b !== undefined) return slowly(() => f(this[stored]())); const s = Y.stat(p); if (typeof s === "number" || (s[2] & 0o170000) === 0o100000) return slowly(() => f(this[stored]())); const all = []; for await (const c of N.fdStream(p)) all.push(c); return f(N.bytesOf(N.builtin("buffer").Buffer.concat(all))); }
+  text() { return this.#read(textOf); } bytes() { return this.#read(b => b.slice()); } arrayBuffer() { return this.#read(b => b.slice().buffer); } json() { return this.#read(b => JSON.parse(textOf(b))); }
   stream(n) { const p = this.#p; if (typeof p === "number" && !this.#a && this.#b === undefined) { const s = Y.stat(p); if (p === 0 || typeof s !== "number" && (s[2] & 0o170000) !== 0o100000) return N.fdStream(p); } return super.stream(n); }
   get size() { try { const s = (typeof this.#p === "number" ? fs().fstatSync(this.#p) : fs().statSync(this.#p)).size; return Math.max(0, Math.min(s, this.#b ?? s) - this.#a); } catch { return 0; } }
   get name() { return typeof this.#p === "string" ? this.#p : undefined; } get lastModified() { try { return Math.trunc(fs().statSync(this.#p).mtimeMs); } catch { return 0; } }
@@ -133,12 +139,12 @@ const whole = s => typeof s?.bytes === "function" ? s.bytes() : (async () => { c
 const Bun = {
   version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 9) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
   file, write, spawn: { spawn(...a) { return N.kin().spawn(...a); } }.spawn, spawnSync: { spawnSync(...a) { return N.kin().spawnSync(...a); } }.spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: (c, o) => N.which(String(c), o ?? {}),
-  sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: () => N.sys.gc(), shrink() {}, generateHeapSnapshot(format, encoding) { N.builtin("bun:jsc"); return N.heapSnapshot(format, encoding); },
+  sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: N.sys.gc, shrink() {}, generateHeapSnapshot(format, encoding) { N.builtin("bun:jsc"); return N.heapSnapshot(format, encoding); },
   deepEquals: (a, b, strict) => N.equals(a, b, !!strict, false, true), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),
   semver: { satisfies: (v, r) => native.satisfies(`${v}`, `${r}`), order(a, b) { const r = native.order(a = `${a}`, b = `${b}`); if (typeof r !== "number") throw new Error("Invalid SemVer: " + (r === "left" ? a : b) + "\n"); return r; } },
   resolveSync: (s, from) => N.resolve(from instanceof String ? String(from) : from, s), resolve: async (s, from) => N.resolve(from instanceof String ? String(from) : from, s), peek: Object.assign(p => { const s = N.promiseState(p); return s === undefined || s[0] === 0 ? p : s[1]; }, { status: p => ["pending", "fulfilled", "rejected"][N.promiseState(p)?.[0] ?? 1] }),
   concatArrayBuffers(a, max = Infinity, u8) { const b = join(a.map(N.bytesOf)).slice(0, max); return u8 ? b : b.buffer; }, allocUnsafe: n => new U8(n), indexOfLine(b, at = 0) { return N.bytesOf(b).indexOf(10, at); }, unsafe: { gcAggressionLevel: () => 0, arrayBufferToString: b => textOf(N.bytesOf(b)), mimallocDump() {} },
-  readableStreamToText: async s => textOf(await whole(s)), readableStreamToBytes: whole, readableStreamToArrayBuffer: async s => (await whole(s)).buffer, readableStreamToJSON: async s => JSON.parse(textOf(await whole(s))), readableStreamToBlob: async s => new Blob([await whole(s)]), readableStreamToArray: async s => { const a = []; for await (const b of s) a.push(b); return a; },
+  readableStreamToText: async s => textOf(await whole(s)), readableStreamToBytes: whole, readableStreamToArrayBuffer: async s => (await whole(s)).buffer, readableStreamToJSON: async s => N.parseBytes(textOf(await whole(s))), readableStreamToBlob: async s => new Blob([await whole(s)]), readableStreamToArray: async s => { const a = []; for await (const b of s) a.push(b); return a; },
   get stdout() { return file(1); }, get stderr() { return file(2); }, get stdin() { return file(0); }, jest: () => N.builtin("bun:test"), embeddedFiles: [],
 };
 const t0 = N.mono();
@@ -146,6 +152,7 @@ let formats, cron;
 N.define(Bun, "cron", { get: () => cron ??= N.load("cron")(N, G), enumerable: true, configurable: true });    // js/cron.js
 N.define(Bun, "udpSocket", { get: () => N.udpPart().udpSocket, enumerable: true, configurable: true });
 let small; for (const k of ["ArrayBufferSink", "mmap"]) N.define(Bun, k, { get: () => (small ??= N.load("small")(N, G))[k], enumerable: true, configurable: true });
+N.fmtPart = () => formats ??= N.load("format")(N, G);
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi", "sliceAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
 if (!Bun.dns) {
   const dns = { async lookup(h, o) { return N.socketPart().bunLookup(h, o); } };
@@ -165,8 +172,10 @@ N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurab
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });
 N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurable: true });
 N.define(Bun, "ModuleGraph", { get: () => N.graphs().ModuleGraph, enumerable: true, configurable: true });
+N.define(Bun, "Image", { get: () => N.images().Image, enumerable: true, configurable: true });
 N.define(Bun, "Archive", { get: () => N.archives().Archive, enumerable: true, configurable: true });
 for (const k of ["CSRF", "FileSystemRouter"]) N.define(Bun, k, { get: () => N.more()[k], enumerable: true, configurable: true });
+for (const [k, x] of [["sql", "default"], ["postgres", "default"], ["SQL", "SQL"]]) N.define(Bun, k, { get: () => N.up("bun:sql")[x], set(value) { N.define(Bun, k, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 N.define(Bun, "serve", { get: () => N.servePart().serve, enumerable: true, configurable: true });
 for (const k of ["listen", "connect"]) N.define(Bun, k, { get: () => N.socketPart()[k], enumerable: true, configurable: true });
 N.define(Bun, Symbol.toStringTag, { value: "Bun", configurable: true });

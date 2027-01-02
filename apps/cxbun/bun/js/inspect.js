@@ -7,7 +7,8 @@ const CHAIN = 1000;
 const nameOf = o => { for (let p = o, n = 0; p && n < CHAIN; p = Object.getPrototypeOf(p), n++) { const d = Object.getOwnPropertyDescriptor(p, "constructor"); if (d) { if (typeof d.value === "function" && d.value.name) return d.value.name; if (d.value !== undefined) break; } } const t = o[Symbol.toStringTag]; return typeof t === "string" && t ? t : "Object"; };
 const className = o => { const t = o[Symbol.toStringTag], n = nameOf(o); return n === "Object" && typeof t === "string" && t ? t : n; };
 const objectName = o => { const n = className(o); return n !== "Object" ? n : Object.getPrototypeOf(o) === null ? "[Object: null prototype]" : ""; };
-const errorHead = e => { const n = String(e.name ?? "Error"), m = String(e.message ?? ""); return n === "Error" && m ? "error: " + m : n + ": " + m; };
+const said = (e, k, d) => { try { return String(e[k] ?? d); } catch { return d; } };    // an error is printed whatever its getters do
+const errorHead = e => { const n = said(e, "name", "Error"), m = said(e, "message", ""); return n === "Error" && m ? "error: " + m : n + ": " + m; };
 // the lines of the program around the place an error is from, with the place marked
 const frame = N.frame = e => {
   const m = typeof e.stack === "string" ? /\n    at (?:[^\n]*\()?(\/[^\n]*?|[A-Za-z]:[^\n]*?):(\d+):(\d+)\)?(?:\n|$)/.exec(e.stack) : null, t = m ? N.readText(m[1]) : undefined;
@@ -18,6 +19,7 @@ const frame = N.frame = e => {
   for (let i = from; i <= n; i++) o += String(i).padStart(width) + " | " + l[i - 1] + "\n";
   return o + " ".repeat(width + 3 + c - 1) + "^\n";
 };
+const paint = (s, style) => { const I = N.nodeInspect.real(), c = I.colors[I.styles[style]]; return c ? "\x1b[" + c[0] + "m" + s + "\x1b[" + c[1] + "m" : s; };    // stylize of the options a custom inspect function gets
 const iterators = ["Map Iterator", "Set Iterator"], MAPS = Object.getPrototypeOf(new Map().entries()), SETS = Object.getPrototypeOf(new Set().values());
 const builtinProtos = new Set([Object.prototype, Array.prototype, Function.prototype, Error.prototype]);
 function inspect(v, opt, old) {
@@ -25,6 +27,7 @@ function inspect(v, opt, old) {
   const max = opt?.depth === null || opt?.depth === Infinity ? Infinity : typeof opt?.depth === "number" ? opt.depth : 2;
   const single = opt?.compact === true || opt?.compact > 0 && typeof opt.compact === "number" && false, sorted = opt?.sorted;
   const seen = new Set();
+  let cap = max, outer, plain = !!opt?.thrown, had = false;    // how deep objects go, how deep errors go inside the properties of one, inspect.custom is not asked, an error is being printed
   let quoted = false;
   // with colors: what a value, a name and a comma look like
   const C = !!opt?.colors, R = "\x1b[0m", tint = (c, s) => C ? R + "\x1b[" + c + "m" + s + R : s, hue = (c, s) => C ? "\x1b[" + c + "m" + s + R : s, colon = C ? "\x1b[2m:\x1b[0m " : ": ", sayIn = (c, s) => { est += s.length; w(tint(c, s)); };
@@ -39,15 +42,22 @@ function inspect(v, opt, old) {
   const each = (o, f) => {
     const had = new Set();
     for (let p = o, n = 0; p && n < CHAIN; p = Object.getPrototypeOf(p), n++) {
+      if (p !== o && N.cls(o) === 1) break;
       if (p !== o) { const q = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (builtinProtos.has(p) || typeof q === "function" && !N.isCode(q) && !N.shown.has(q) && q !== WeakRef && q !== FinalizationRegistry) break; }
-      let ks = N.ownKeys(p);
+      if (N.vmBinding?.isContext(p)) { if (p !== o) break; n = CHAIN; }    // the global of node:vm shows its own
+      let ks = N.keysAsMade(p);
       if (sorted) ks = ks.slice().sort((a, b) => String(a) < String(b) ? -1 : 1);
       for (const k of ks) {
         if (had.has(k) || k === "constructor" && p !== o || k === "__proto__") continue;
-        const d = Object.getOwnPropertyDescriptor(p, k);
+        let d;
+        try { d = Object.getOwnPropertyDescriptor(p, k); } catch (e) { if (e instanceof ReferenceError) continue; throw e; }
+        if (p === o && !d.enumerable) had.add(k);
         if (!d.enumerable && !(p !== o && (d.get || d.set || !N.shown.has(p.constructor)) && k !== Symbol.toStringTag)) continue;
         if (p === o && N.cls(o) === 1 && typeof k === "string" && /^\d+$/.test(k)) continue;
         had.add(k);
+        // what cannot be read is left out: a name of a module before its time, a trap or a getter behind a Proxy
+        if (p !== o && N.proxied(p, 0) !== undefined) { try { d = { value: p === o ? o[k] : Reflect.get(p, k, o) }; } catch { continue; } }
+        else if (d.value === undefined && !d.get && !d.set) { try { d = { value: o[k] }; } catch { continue; } }
         const lib = p !== o && (N.shown.has(p.constructor) || N.shown.has(p));
         if (lib && typeof k === "string" && k.endsWith("_")) continue;
         f(k, lib && d.get || d.get && d.get === N.trusted ? { value: o[k] } : d);
@@ -74,7 +84,7 @@ function inspect(v, opt, old) {
   };
   // an element of React, as a tag
   const jsx = v => {
-    const t = v.type, bare = typeof t === "string", name = bare ? t : typeof t === "symbol" ? "" : (typeof t === "object" && t !== null) || typeof t === "function" ? (typeof t.name === "string" && t.name) || "NoName" : t === undefined && !("type" in v) ? "unknown" : String(t);
+    const t = v.type, bare = typeof t === "string", name = bare ? t : typeof t === "symbol" ? "" : (typeof t === "object" && t !== null) || typeof t === "function" ? typeof t === "function" && /^(?:(?:async\s+)?function\s*\*?|class)\s+(?!extends\b)[\w$]/.test(Function.prototype.toString.call(t)) && t.name || "NoName" : t === undefined && !("type" in v) ? "unknown" : String(t);
     const on = C ? "\x1b[" + (bare ? 32 : 36) + "m" : "", off = C ? R : "", line = n => { w("\n" + "  ".repeat(ind + n)); }, inner = x => { ind++; go(x); ind--; };
     say(off + "<" + on + name + off);
     if (v.key !== undefined && v.key !== null) { say(" key="); go(v.key); }
@@ -116,21 +126,30 @@ function inspect(v, opt, old) {
     const c = N.cls(v);
     if (v === G) { say("[Global Object]"); return; }
     if (N.domDepth >= 0) { const t = N.T ? N.T.part("snapdom").message(v, depth, x => inspect(x, { depth: max, compact: true })) : domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
-    if (typeof v === "object" && Object.hasOwn(v, "$$typeof") && REACT.includes(v.$$typeof)) { jsx(v); return; }
+    if (typeof v === "object" && Object.hasOwn(v, "$$typeof") && REACT.includes(v.$$typeof)) { if (seen.has(v)) { sayIn(36, "[Circular]"); return; } seen.add(v); try { jsx(v); } finally { seen.delete(v); } return; }
     const wait = N.timerText(v);
     if (wait) { est += wait.length; w(C ? wait.replace(/^(\w+) \(#(\d+)(.*)\)$/, (m, n, i, more) => tint(34, n) + " \x1b[2m(#" + hue(33, i) + "\x1b[2m" + more + ")" + R) : wait); return; }
     const short = N.eventText?.(v);
-    if (short) { const r = {}; for (const k of short[1]) r[k] = v[k]; if (seen.has(v)) { say("[Circular]"); return; } seen.add(v); w(short[0] + " "); go(r); seen.delete(v); return; }
+    if (short) { if (depth > cap) return exceeded(short[0]); const r = {}; for (const k of short[1]) r[k] = v[k]; if (seen.has(v)) { say("[Circular]"); return; } seen.add(v); w(short[0] + " "); go(r); seen.delete(v); return; }
     const j = N.jsonShown?.(v);
     if (j) { const was = quoted; quoted = true; go(j); quoted = was; return; }
-    const f = v[custom];
-    if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { stylize: x => x, depth: max, colors: C }, inspect); if (typeof r === "string") w(r); else go(r); return; }
+    const f = plain ? customOf(v) : v[custom];
+    if (typeof f === "function" && f !== inspect) {
+      const lib = N.isLib(f);
+      if (lib) {
+        const k = v[Symbol.toStringTag];
+        if (depth > cap) { if (k === "URL") return say("URL [Object]"); if (k === "Headers") { w("Headers "); return exceeded("Object"); } if (k === "URLSearchParams") return exceeded(k); }
+        if ((k === "URLSearchParams" || k === "Headers" || k === "FormData") && Object.hasOwn(v, "toJSON")) { const j = v.toJSON(), was = quoted; if (k !== "URLSearchParams") w(k + " "); quoted = true; go(j); quoted = was; return; }
+      }
+      const r = lib ? f.call(v, Math.max(0, cap - depth), { stylize: x => x, depth: max, colors: C }, inspect) : f.call(v, Math.max(0, cap - depth), { stylize: C ? paint : x => x, depth: max, colors: C }, N.nodeInspect.real()); if (typeof r === "string") w(lib && ind ? r.replace(/\n/g, "\n" + "  ".repeat(ind)) : r); else go(r);
+      return;
+    }
     if (c === 2) {
       const n = typeof v.name === "string" ? v.name : "";
       if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w(hue(36, "[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]")); return; }
       if (N.ctor(v) >= 2 || (N.isMock !== undefined && N.isMock(v))) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w(hue(36, "[class " + (n || "(anonymous)") + up + "]")); return; }
       const kind = ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][N.fnKind(v)];
-      w(hue(36, n && n !== kind ? "[" + kind + ": " + n + "]" : "[" + kind + "]"));
+      w(hue(36, n && n !== kind && (n[0] !== "[" || !N.isCode(v)) ? "[" + kind + ": " + n + "]" : "[" + kind + "]"));
       return;
     }
     if (c === 8) { const t = v.getTime(); sayIn(35, t !== t ? "Invalid Date" : v.toISOString()); return; }
@@ -140,8 +159,9 @@ function inspect(v, opt, old) {
     if (c === 6) { if (top && opt?.raw) w(N.prim(v)); else { est += N.prim(v).length; w(top && opt?.carry !== undefined ? "[String: " + quote(N.prim(v)) + "]" : tint(32, quote(N.prim(v)))); } return; }
     if (c === 7) { say("[Symbol: " + String(N.prim(v)) + "]"); return; }
     if (c >= 19 && c <= 21) {
+      const VIEWS = ["Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Float16", "Float32", "Float64", "BigInt64", "BigUint64"];
       const b = c === 20 ? v : N.bytesOf(v), n = b.length;
-      w((c === 21 ? "DataView" : className(v)) + "(" + n + ") ");
+      w((c === 21 ? "DataView" : c === 20 ? VIEWS[N.viewInfo(v, 0)] + "Array" : className(v)) + "(" + n + ") ");
       if (!n) { say("[]"); return; }
       let o = "[ ";
       for (let i = 0; i < n; i++) o += (i ? tint(2, ",") + " " : "") + tint(33, typeof b[i] === "bigint" ? b[i] + "n" : b[i]);
@@ -153,12 +173,13 @@ function inspect(v, opt, old) {
     try {
       if (c === 1 || c === 16) return array(v, c);
       if (c === 3 && v instanceof DOMException) { const o = Object.create(DOMException.prototype), all = { code: v.code, name: v.name, message: v.message, ...DOMException, toString: Error.prototype.toString }; for (const k of Object.keys(all)) N.define(o, k, { value: all[k], enumerable: true }); return go(o, top); }
-      if (c === 3) return error(v);
+      if (c === 3) return errors(v);
       if (c === 9 || c === 10) return map(v, c);
       if (c === 11) { const s = N.promiseState(v); w("Promise { "); if (s[0] === 0) w(tint(36, "<pending>")); else w(tint(36, s[0] === 2 ? "<rejected>" : "<resolved>")); w(" }"); return; }
       if (c === 17 || c === 18) { w(c === 17 ? "WeakMap {}" : "WeakSet {}"); return; }
-      if (depth > max) return exceeded(typeof v === "function" && v.name || "Object");
-      if (iterators.includes(v[Symbol.toStringTag]) && steps(v)) return;
+      const mark = v[Symbol.toStringTag];
+      if (iterators.includes(mark) && steps(v)) return;
+      if (depth > cap) { if (mark === "Generator") w("{}"); else exceeded(typeof mark === "string" && mark || "Object"); return; }
       if (!props(v, 0)) { const n = objectName(v); w((n ? n + " " : "") + "{}"); return; }
       depth--;
       if (single) { est += 2; w(" }"); } else { ind--; comma(); w("\n"); tab(); w("}"); est++; }
@@ -168,6 +189,7 @@ function inspect(v, opt, old) {
   const steps = v => {
     const types = N.builtin("util/types"), m = types.isMapIterator(v);
     if (!m && !types.isSetIterator(v)) return false;
+    if (depth > cap) { exceeded(m ? "MapIterator" : "SetIterator"); return true; }
     const next = (m ? MAPS : SETS).next;
     w(m ? "MapIterator { " : "SetIterator { ");
     ind++; depth++;
@@ -179,9 +201,9 @@ function inspect(v, opt, old) {
     return true;
   };
   const map = (v, c) => {
-    const n = v.size, name = className(v);
+    const n = typeof v.size === "number" ? v.size : 0, name = className(v);
     if (!n) { w(name + " {}"); return; }
-    if (depth > max) return exceeded(c === 9 ? "Map" : "Set");
+    if (depth > cap) return exceeded(c === 9 ? "Map" : "Set");
     if (single) { w(name + "(" + n + ") { "); } else w(name + "(" + n + ") {\n");
     ind++;
     depth++;
@@ -194,7 +216,7 @@ function inspect(v, opt, old) {
   };
   const array = (v, c) => {
     const n = v.length;
-    if (n && depth > max) { est += 11; w("[Array ...]"); return; }
+    if (n && depth > cap) { est += 11; w("[Array ...]"); return; }
     if (!n) { let any = false; each(v, () => { any = true; }); if (!any || true) { say("[]"); return; } }
     let nice = n > 10, i = 1, count = 1, hole = -1;
     ind++;
@@ -206,8 +228,11 @@ function inspect(v, opt, old) {
     if (0 in v) item(v[0]); else hole = 0;
     const sep = () => { comma(); if (!single && good()) { w("\n"); nice = true; tab(); } else space(); };
     const holes = k => { if (hole > 0) sep(); sayIn(2, k === 1 ? "empty item" : k + " x empty items"); hole = -1; };
+    const far = n > 1e6 ? Object.keys(v).map(Number).filter(k => k > 0 && k < n && Number.isInteger(k)) : null;    // long and mostly empty: from one element to the next
+    let at = 0;
     for (; i < n; i++) {
-      if (!(i in v)) { if (hole < 0) hole = i; continue; }
+      if (far) { const k = at < far.length ? far[at++] : n; if (k > i) { if (hole < 0) hole = i; i = k; if (i === n) break; } }
+      else if (!(i in v)) { if (hole < 0) hole = i; continue; }
       if (count >= 100) { comma(); if (single) space(); else { w("\n"); est = 0; tab(); } sayIn(2, "... " + (n - i) + " more items"); i = n; hole = -1; break; }
       count++;
       if (hole >= 0) holes(i - hole);
@@ -220,24 +245,70 @@ function inspect(v, opt, old) {
     depth--;
     if (!single && (nice)) { est = ind * 2; w("\n"); tab(); w("]"); est = ind * 2 + 1; } else { good(); say(" ]"); }
   };
-  const error = e => {
-    if (N.unfound.has(e)) { w("error: " + N.unfound.get(e)); return; }
-    // an AggregateError is its errors
-    if (e instanceof AggregateError && Array.isArray(e.errors) && e.errors.length) {
-      for (const x of e.errors) if (N.cls(x) === 3) error(x); else { w(primitive(x) ? "error: " + String(x) + "\n" : "error\n"); go(x); w("\n"); }
-      return;
+  // inspect.custom as it can be found without running anything of the program
+  const customOf = v => { for (let p = v, n = 0; p && n < CHAIN; p = Object.getPrototypeOf(p), n++) { const d = Object.getOwnPropertyDescriptor(p, custom); if (d) return typeof d.value === "function" && N.isLib(d.value) ? d.value : undefined; } };
+  const limit = () => outer ?? max, more = () => tint(36, "[Error ...]");
+  // print_errorlike_object of Bun's VirtualMachine.rs: an AggregateError is its errors, and itself only where those are too deep
+  const errors = e => {
+    let list;
+    if (N.cls(e) === 3 && e instanceof AggregateError) try { list = e.errors; } catch {}
+    if (Array.isArray(list)) {
+      const past = depth + 1 > limit();
+      if (past) error(e);
+      const d = depth;
+      for (const x of list) {
+        const err = N.cls(x) === 3;
+        if (err && seen.has(x)) { w(tint(36, "[Circular]") + "\n"); continue; }
+        if (past) { w(more() + "\n"); continue; }
+        const at = out.length;
+        depth = d + 1;
+        if (err) seen.add(x);
+        try { errors(x); } catch (r) { if (!(r instanceof RangeError)) throw r; out = out.slice(0, at); w(more() + "\n"); } finally { depth = d; if (err) seen.delete(x); }
+      }
+      if (list.length || past) return;
     }
-    w(opt?.level === "warn" ? errorHead(e).replace(/^error: /, "warn: ") : frame(e) + errorHead(e));
-    const round = e.cause !== undefined && seen.has(e.cause), text = typeof e.code === "string", ks = Object.keys(e).filter(k => k !== "stack" && k !== "message" && k !== "name" && !(text && k === "code") && !(k === "cause" && !round && N.cls(e.cause) === 3));
-    if (text) ks.push("code");
-    const wide = Math.max(...ks.map(k => k.length), Object.hasOwn(e, "name") && ks.length ? 4 : 0);
-    ks.forEach((k, i) => { w("\n " + k.padStart(wide) + ": "); go(e[k]); if (!(text && i === ks.length - 1)) w(","); });
-    if (ks.length) w("\n");
-    const st = typeof e.stack === "string" ? e.stack : "", at = st.indexOf("\n    at ");
-    if (at >= 0) w("\n" + st.slice(at + 1).split("\n").map(l => "      " + l.trim()).join("\n") + "\n");
-    if (!round && N.cls(e.cause) === 3) { w("\n"); go(e.cause); }
+    error(e);
   };
-  go(v, true);
+  const error = e => {
+    if (N.cls(e) !== 3) { const was = plain; w(primitive(e) ? "error: " + String(e) + "\n" : "error\n"); plain = true; go(e); plain = was; w("\n"); return; }
+    if (N.unfound.has(e)) { w("error: " + N.unfound.get(e)); return; }
+    w(opt?.level === "warn" ? errorHead(e).replace(/^error: /, "warn: ") : frame(e) + errorHead(e));
+    const before = had, text = typeof e.code === "string", fields = N.ownKeys(e).filter(k => Object.getOwnPropertyDescriptor(e, k).enumerable), rest = [], nameOfKey = k => typeof k === "symbol" ? k.description ?? "" : k;
+    const wide = Math.min(10, Math.max(0, ...fields.map(k => nameOfKey(k).length)));
+    let any = false, cause = false;
+    const field = (k, x) => { any = true; w("\n " + nameOfKey(k).padStart(wide) + ": "); x(); };
+    had = true;
+    for (const k of fields) {
+      if (k === "message" || k === "name" || k === "stack" || text && k === "code") continue;
+      const x = e[k], err = N.cls(x) === 3, round = err && (x === e || seen.has(x));
+      if (k === "cause" && err) cause = true;
+      if (err && !before && !round) { rest.push(x); continue; }
+      field(k, () => {
+        const was = [cap, outer, plain];
+        outer = limit(); depth++; cap = depth; plain = true;
+        try { if (C && typeof x === "string") { w(R + "\x1b[32m"); go(x); w(R); } else go(x); } finally { depth--; [cap, outer, plain] = was; }
+        w(",");
+      });
+    }
+    if (text) field("code", () => go(e.code));
+    const why = cause ? undefined : Object.getOwnPropertyDescriptor(e, "cause")?.value;
+    if (N.cls(why) === 3) { if (why === e || seen.has(why)) field("cause", () => w(tint(36, "[Circular]") + ",")); else rest.push(why); }
+    if (any) w("\n");
+    const st = typeof e.stack === "string" ? e.stack : "", at = st.indexOf("\n    at ");
+    if (at < 0 && ks.length && e.cause === undefined) w("\n");    // the line between the properties and no frames
+    if (at >= 0) w("\n" + st.slice(at + 1).split("\n").map(l => "      " + l.trim()).join("\n") + "\n");
+    const d = depth;
+    for (const x of rest) {
+      w("\n");
+      if (d + 1 > limit()) { w(more()); continue; }
+      const from = out.length;
+      depth = d + 1;
+      seen.add(x);
+      try { error(x); } catch (r) { if (!(r instanceof RangeError)) throw r; out = out.slice(0, from); w(more()); } finally { depth = d; seen.delete(x); }
+    }
+    had = before;
+  };
+  if (opt?.thrown) { try { go(v, true); } catch { w("[threw while printing]"); } } else   go(v, true);
   if (opt?.carry !== undefined) opt.carry = est;
   if (opt?.raw && N.cls(v) === 3 && out.endsWith("\n")) return out.slice(0, -1);
   return out;

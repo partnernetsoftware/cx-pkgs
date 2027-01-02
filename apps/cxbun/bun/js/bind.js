@@ -200,7 +200,7 @@ file("ModuleGraph.cpp", { jsFunctionModuleGraphFrameOfFrame: f => f, jsFunctionM
 file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Y.isatty(fd | 0), setRawMode: (fd, on) => Math.abs(N.terminals().setRawMode(fd, on)), getWindowSize(fd, out) { const s = Y.ttySize(fd); if (typeof s === "number") return false; out[0] = s[0]; out[1] = s[1]; return true; }, rawModeStateSize: 64 }) });
 file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.listeners(t, k) : [], countEventListeners: (t, k) => N.listeners ? N.listeners(t, k).length : 0 });
 file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.fake ? N.fake.now : N.mono() });    // the clock of the timers: bun:test's while it stands in
-file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });
+file("jsc_hooks.bind.ts", { hotReloadGeneration: () => -1 });
 file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => k === "watch" || k === "watchFile" ? N.watchPart()[k] : N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
 const sock = (name, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => N.socketPart()[k], enumerable: true, configurable: true }); };
 sock("node_net_binding.bind.ts", "newDetachedSocket", "doConnect");
@@ -245,4 +245,12 @@ file("node_crypto_binding.cpp", { createNodeCryptoBinding: () => { N.cryptoPart(
 Object.defineProperty(out, "node_crypto_binding.bind.ts:crypto", { get: () => { N.cryptoPart(); return N.cryptoRest; }, enumerable: true });
 for (const k of ["NativeZlib", "NativeBrotli", "NativeZstd", "crc32"]) Object.defineProperty(out, "node_zlib_binding.bind.ts:" + k, { get: () => N.zipPart()[k], enumerable: true });
 file("Crypto.bind.ts", { timingSafeEqual: (a, b) => { N.cryptoPart(); return N.timingSafeEqual(a, b); } });
+
+// ---- bun:sqlite: bun/jssql.cx
+N.sqliteOpened = n => { N.own?.(() => N.sqliteGraphGone(n)); };
+let sqlite;
+file("JSSQLStatement.cpp", { createJSSQLStatementConstructor: () => sqlite ??= [N.sqliteNative(Uint8Array.prototype, G.Buffer.prototype), N.fieldTuple()] });
+let pg, my;
+O.defineProperty(out, "postgres.bind.ts:binding", { get: () => pg ??= N.load("postgres")(N, G), enumerable: true, configurable: true });
+O.defineProperty(out, "mysql.bind.ts:binding", { get: () => my ??= N.load("mysql")(N, G), enumerable: true, configurable: true });
 return out;
