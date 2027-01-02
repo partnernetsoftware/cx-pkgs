@@ -143,6 +143,7 @@ const xml = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;"
 const junit = (outfile, cwd) => {
   const files = [];    // {name, cases: [], tests, failures, skipped, time, assertions}
   let cur = null;
+  const told = e => e !== null && typeof e === "object" && e.told === true ? e : { told: true, message: (e !== null && typeof e === "object" && "message" in e ? String(e.message) : String(e)).split("\n")[0], type: e !== null && typeof e === "object" && e.name ? String(e.name) : "Error", text: T.showError(e).replace(/\x1b\[[0-9;]*m/g, "") };
   const fileOf = path => { const name = P.relative(cwd, path).split(P.sep).join("/"); if (!cur || cur.name !== name) { cur = { name, suites: new Map(), list: [], tests: 0, failures: 0, skipped: 0, time: 0, assertions: 0 }; files.push(cur); } return cur; };
   const j = {
     add(s, basic, ms) {
@@ -150,6 +151,10 @@ const junit = (outfile, cwd) => {
       for (let q = s.scope; q && q.parent; q = q.parent) scopes.unshift(q.name);
       f.list.push({ scopes, name: s.entry ? s.entry.name ?? "(unnamed)" : "(unnamed)", basic, ms, assertions: s.expects, result: s.result, failures: s.failures ?? [], line: s.entry?.line ?? 0 });
     },
+    // the cases as another program of this run can take them (js/testjobs.js)
+    dump() { for (const f of files) for (const c of f.list) c.failures = c.failures.map(told); return files.map(f => ({ name: f.name, list: f.list })); },
+    take(l) { for (const f of l) { fileOf(P.join(cwd, f.name)).list.push(...f.list); } },
+    unfinished(path, name, message, ms) { fileOf(path).list.push({ scopes: [], name, basic: "fail", ms, assertions: 0, result: "fail", failures: [{ told: true, message, type: "", text: message }], line: 0 }); },
     unhandled(path, e) { if (!path) return; fileOf(path).list.push({ scopes: [], name: "(unhandled error)", basic: "fail", ms: 0, assertions: 0, result: "fail", failures: [e], line: 0 }); },
     write() {
       let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", tt = 0, tf = 0, ts = 0, ta = 0, time = 0, body = "";
@@ -160,7 +165,7 @@ const junit = (outfile, cwd) => {
         t += ">\n";
         if (c.basic === "skip") t += pad + "  <skipped />\n";
         else if (c.basic === "todo") t += pad + "  <skipped message=\"TODO\" />\n";
-        else if (c.failures.length) for (const e of c.failures) { const m = e !== null && typeof e === "object" && "message" in e ? String(e.message) : String(e), n = e !== null && typeof e === "object" && e.name ? String(e.name) : "Error"; t += pad + "  <failure message=\"" + xml(m.split("\n")[0]) + "\" type=\"" + xml(n) + "\">" + xml(T.showError(e).replace(/\x1b\[[0-9;]*m/g, "")) + "</failure>\n"; }
+        else if (c.failures.length) for (const x of c.failures) { const e = told(x); t += pad + "  <failure message=\"" + xml(e.message) + "\" type=\"" + xml(e.type) + "\">" + xml(e.text) + "</failure>\n"; }
         else t += pad + "  <failure type=\"AssertionError\" />\n";
         return t + pad + "</testcase>\n";
       };
@@ -196,6 +201,8 @@ N.testMain = async (args, pre) => {
   const e = G.process.env;
   T.ran = () => ran(t0);
   const o = parse(args), opt = T.opt;
+  // one file of a run with --isolate or --parallel: this program was started for it alone
+  const task = G.process.env.CXBUN_TEST_JOB === undefined ? undefined : T.part("testjobs").task(), home = G.process.cwd();
   if (o.environment !== undefined && !envNames.includes(o.environment)) fail("--environment expects 'node', 'jsdom' or 'happy-dom', received " + quote(o.environment));
   // --globals of Vitest is a boolean, and the globals are always defined here
   if (o.globals === true || o.globals === "" || o.globals === "true" || o.globals === "false") o.globals = undefined;
@@ -229,11 +236,18 @@ N.testMain = async (args, pre) => {
   const ignore = (o.ignore ?? []).map(p => { const g = new G.Bun.Glob(p); return { text: p, match: s => g.match(s) }; });
   if (o.concurrentGlob) opt.concurrentGlob = o.concurrentGlob.map(p => new G.Bun.Glob(p));
 
-  N.write(1, T.colors && G.process.stdout.isTTY ? "\x1b[0m\x1b[1mbun test \x1b[0m\x1b[2mv" + N.version + " (" + N.revision.slice(0, 9) + ")\x1b[0m\n" : "bun test v" + N.version + " (" + N.revision.slice(0, 9) + ")\n");
+  // --parallel is at least one program for each file, each on its own; the value is how many run at a time
+  let jobs = 0;
+  if (o.parallel !== undefined) {
+    jobs = o.parallel === true ? N.builtin("os").availableParallelism() : Number(o.parallel);
+    if (!/^\d+$/.test(o.parallel === true ? "1" : o.parallel) || jobs < 1) fail("--parallel expects a positive integer: '" + o.parallel + "'");
+  }
+  if (!task) N.write(1, T.colors && G.process.stdout.isTTY ? "\x1b[0m\x1b[1mbun test \x1b[0m\x1b[2mv" + N.version + " (" + N.revision.slice(0, 9) + ")\x1b[0m" + (jobs > 0 ? " \x1b[1;2m" + jobs + "\u00d7 PARALLEL\x1b[0m" : "") + "\n" : "bun test v" + N.version + " (" + N.revision.slice(0, 9) + ")" + (jobs > 0 ? " " + jobs + "x PARALLEL" : "") + "\n");
 
   // the files
   let files = [], searched = 0;
-  const pos = o.positionals;
+  const pos = task ? [] : o.positionals;
+  if (task) o.filesFrom = o.shard = o.changed = undefined;
   if (o.filesFrom) {
     // every line is a path, never a filter; the lines join the paths of the command line
     const typed = pos.length;
@@ -247,7 +261,8 @@ N.testMain = async (args, pre) => {
     if (filter !== undefined) { err("<r><red>error<r>: <b>" + filter + "<r> is a filter, and --files-from can't be combined with filters. To pass the file or folder of that name, write <b>./" + filter + "<r>\n"); N.exit(1); }
   }
   const scans = T.part("testscan"), scanner = scans.make(cwd, ignore);
-  if (pos.some(looksLikePath)) {
+  if (task) scanner.take = () => [task.file];
+  else if (pos.some(looksLikePath)) {
     // one of the arguments is a path, so all of them are paths and none is a filter; one of several that is not found is no error
     for (const a of pos) if (!scanner.scan(a) && pos.length === 1) { err("Test filter <b>" + quote(a) + "<r> had no matches" + (opt.agent ? " in --cwd=" + quote(cwd) : "") + "\n"); N.exit(1); }
   } else {
@@ -276,11 +291,19 @@ N.testMain = async (args, pre) => {
       if (!files.length) quiet = true;
     }
   }
+  const count = Math.min(jobs, files.length), apart = !task && files.length > 0 && (count > 1 || o.isolate === true || o.isolate === "true");
+  if (!task) { if (jobs > 0) T.part("testjobs").ids(1); else { G.process.env.VITEST_POOL_ID = G.process.env.VITEST_WORKER_ID = "1"; } }
   if (opt.randomize && files.length > 1) { T.random = T.part("testmore").prng(opt.seed); for (let i = files.length - 1; i > 0; i--) { const j = T.random.below(i + 1); [files[i], files[j]] = [files[j], files[i]]; } }
   if (opt.randomize) { T.random ??= T.part("testmore").prng(opt.seed); T.shuffle = a => { for (let i = 0; i < a.length - 1; i++) { const j = i + T.random.below(a.length - i); [a[i], a[j]] = [a[j], a[i]]; } }; }
 
   let none = false;
-  if (!files.length && !quiet) {
+  if (apart) {
+    const J = T.part("testjobs"), flags = [...pre.flatMap(p => ["--preload", p]), ...args];
+    if (o.randomize && o.seed === undefined) flags.push("--seed=" + opt.seed);
+    if (count > 1) await J.parallel(flags, home, files, count, cwd, o.parallelDelay !== undefined ? number("--parallel-delay", o.parallelDelay, 0) : Math.max(0, parseInt(e.BUN_TEST_PARALLEL_SCALE_MS ?? "5", 10) || 0));
+    else await J.serial(flags, home, files);
+    summary(o, T.sum.files, t0);
+  } else if (!files.length && !quiet) {
     none = true;
     if (!pos.length) {
       if (opt.agent) err("<r><red>error<r><d>:<r> 0 test files matching **{.test,.spec,_test_,_spec_}.{js,ts,jsx,tsx} in --cwd=" + quote(cwd) + "\n");
@@ -317,6 +340,7 @@ N.testMain = async (args, pre) => {
     let pending = o.preload.length > 0;    // the preloads have not run yet
     // With --isolate Bun reads the preloads again for every file; here that is done for the files that have an environment.
     const again = pending && !!o.isolate ? () => { T.preloadAgain(); preloads(true, true); } : undefined;
+    if (task) { T.part("testjobs").begin(task); opt.isolate = false; }
     for (const found of files) {
       // a file is loaded by its real path: one that was found twice, or through two links, is counted and loaded once
       let file = found;
@@ -324,14 +348,15 @@ N.testMain = async (args, pre) => {
       T.sum.files++;
       const ev = envOf(file);
       if (pending && !ev) { pending = false; preloads(false); }
-      for (let k = 0; k < opt.rerun; k++) {
+      for (let k = task ? task.run : 0; k < (task ? task.run + 1 : opt.rerun); k++) {
         const rel = P.relative(cwd, file).split(P.sep).join("/");
         T.flushOut();
         // with dots, --only-failures or an agent that reads, the heading waits until the file has something to say
         T.heading = T.pretty("<r>\n" + (T.gha() ? "::group::" : "") + rel + ":" + (opt.rerun > 1 ? " <d>(run #" + (k + 1) + ")<r>\n" : "\n"));
+        if (task && task.captured) T.heading = null;    // the other side writes it
         if (!opt.dots && !opt.onlyFailures && !opt.agent) T.beforePrint();
         let noEnv = null;    // why the file has no environment
-        if (ev) { N.main = file; try { ev.load(k > 0, pending ? () => { pending = false; preloads(true); } : k === 0 ? again : undefined); } catch (x) { noEnv = { x }; } }
+        if (ev) { N.main = file; try { ev.load(k > (task ? task.run : 0), pending ? () => { pending = false; preloads(true); } : k === 0 ? again : undefined); } catch (x) { noEnv = { x }; } }
         const f = T.begin(file);
         f.concurrentFile = !!opt.concurrentGlob && opt.concurrentGlob.some(g => g.match(rel) || g.match(file));
         N.main = file;
@@ -366,12 +391,13 @@ N.testMain = async (args, pre) => {
         // a task that was queued when the last step ended still belongs to this file: an error of it is told here
         await new Promise(ok => T.real.setImmediate(ok));
         await new Promise(ok => T.real.setImmediate(ok));
-        if (T.gha()) { T.flushOut(); T.err("<r>\n::endgroup::\n"); }
+        if (T.gha() && !(task && task.captured)) { T.flushOut(); T.err("<r>\n::endgroup::\n"); }
         if (ev && k + 1 === opt.rerun) ev.teardown();
         if (opt.isolate) T.part("testmore").isolate?.();
       }
     }
     for (const f of T.atRunEnd) await f();
+    if (task) { T.part("testjobs").finish(false); return 0; }
     summary(o, T.sum.files, t0);
   }
   T.flushOut();

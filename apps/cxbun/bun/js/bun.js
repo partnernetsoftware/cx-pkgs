@@ -95,7 +95,6 @@ const spawn = (a, o) => {
   N.define(p, "w_", { value: C.follow(r, (k, b) => (k === 1 ? p.stdout : p.stderr).push_(b), (code, sig) => { clearTimeout(t); p.exitCode = code; p.signalCode = sig; q.onExit?.(p, code, sig, undefined); end.resolve(code ?? 128 + N.sigNo(sig)); }) });
   const t = q.timeout > 0 ? setTimeout(() => p.kill(q.killSignal), q.timeout) : undefined;
   if (q.signal) { if (q.signal.aborted) p.kill(q.killSignal); else q.signal.addEventListener("abort", () => p.kill(q.killSignal), { once: true }); }
-  if (N.spawned) N.spawned(p);    // bun test ends what a test that ran out of time has left running
   return p;
 };
 

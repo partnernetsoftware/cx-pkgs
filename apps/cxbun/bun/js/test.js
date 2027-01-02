@@ -498,7 +498,8 @@ T.preloadAgain = () => { for (const k in preload) if (k !== "beforeAll" || prelo
 const isFail = r => r.startsWith("fail");
 const label = s => { const e = s.entry, n = e ? e.name ?? "(unnamed)" : "(unnamed)"; let o = ""; const p = []; for (let q = s.scope; q && q.parent; q = q.parent) if (q.name !== "") p.unshift(q.name); for (const x of p) o += T.colors ? " \x1b[0m" + x + "\x1b[2m >" : " " + x + " >"; return o + (T.colors ? "\x1b[0m\x1b[1m " + n + "\x1b[0m" : " " + n); };
 const status = { pass: ["(pass)", "<r><green>\u2713<r>"], fail: ["(fail)", "<r><red>\u2717<r>"], skip: ["(skip)", "<r><yellow>\u00bb<r>"], todo: ["(todo)", "<r><magenta>\u270e<r>"] };
-const report = (s, ms) => {
+const report = (s, ms) => { reportTo(s, ms); if (T.mark) raw(T.mark); };    // T.mark: see js/testjobs.js
+const reportTo = (s, ms) => {
   const r = s.result, e = s.entry, sum = T.sum;
   const basic = r === "pass" ? "pass" : r === "skip" ? "skip" : r === "todo" ? "todo" : r === "label" ? "label" : "fail";
   if (basic === "label") { sum.label++; return; }
@@ -542,14 +543,12 @@ const never = () => new Promise(() => {});
 
 // The processes a test has started and not seen end are ended when the test runs out of time. Not in a
 // concurrent group: there nobody knows whose they are.
-const dangling = new Set();
-N.spawned = p => { const s = T.cur; if (!s || !s.single || !F || F.phase !== "execution") return; dangling.add(p); p.exited.then(() => dangling.delete(p), () => dangling.delete(p)); };
+// s.before: the processes that ran already when the test began.
 N.spawnLimit = t => { const s = T.cur; if (!s || !s.single || !s.deadline || !F || F.phase !== "execution") return t; const left = Math.max(1, Math.ceil(s.deadline - N.mono())); if (t > 0 && t <= left) return t; s.cut = true; return left; };
 const killDangling = s => {
   let n = s.cut ? 1 : 0;
   s.cut = false;
-  for (const p of dangling) { try { if (p.exitCode === null && p.signalCode === null) { p.kill(9); n++; } } catch {} }
-  dangling.clear();
+  if (s.before !== undefined) n += N.sys.endChildren(s.before);
   if (n > 0) { T.beforePrint(); err("<d>killed " + n + " dangling process" + (n !== 1 ? "es" : "") + "<r>\n"); }
 };
 const resolved = Promise.resolve();
@@ -659,7 +658,7 @@ const runSeq = async (g, s, single) => {
     s.attempt++;
     s.result = "pending"; s.expects = 0; s.assertions = null; s.deferred = []; s.extra = []; s.pending = 0; s.late = false; s.failures = undefined; s.threw = false;    // s.ctx, the context of Vitest, stays for the retries and the repeats
     s.start = N.mono();
-    if (single) dangling.clear();
+    if (single) s.before = N.sys.children();
     if (e) for (const f of T.atTestStart) f(s);
     const chain = s.chain = s.base.slice();    // hooks that a test adds belong to this attempt
     let i = 0;
@@ -760,8 +759,10 @@ T.caught = e => {
   // the listeners of process are asked first only while a test or a hook of Vitest's flavour runs; what they throw is the runner's
   const first = f => { if (!T.vitestEntry || busy) return false; busy = true; try { return f(); } catch (x) { T.caught(x); return true; } finally { busy = false; } };
   let busy = false;
-  N.uncaught = e => { if (first(() => a(e))) return true; T.sync = true; try { return T.caught(e); } finally { T.sync = false; } };
-  N.rejected = (e, p) => first(() => b(e, p)) || T.caught(e);
+  // an error of the runner itself while it tells another one is told too, and the run goes on
+  const taken = e => { try { return T.caught(e); } catch (x) { T.sum.errors++; try { raw("error: " + String(x?.stack ?? x) + "\n"); } catch { raw("error: an error that can not be shown\n"); } return true; } };
+  N.uncaught = e => { if (first(() => a(e))) return true; T.sync = true; try { return taken(e); } finally { T.sync = false; } };
+  N.rejected = (e, p) => first(() => b(e, p)) || taken(e);
 }
 
 // The loop has nothing left to wait for and the run is not over: something waits for what can never come.
