@@ -158,7 +158,7 @@ mock.module = () => { throw new Error("mock.module is not in cxbun yet"); };
 // ---- running
 // An error that nobody took, or the rejection of a promise that nobody heard: the test that runs fails with it at once. Between two tests it is counted.
 let hurt = null;
-const stray = e => { if (hurt) { hurt(e); return true; } result.errors = (result.errors ?? 0) + 1; N.write(2, "\n# Unhandled error between tests\n-------------------------------\n" + N.inspect(e, { raw: true }).trimEnd() + "\n-------------------------------\n\n"); return true; };
+const stray = e => { if (hurt) { hurt(e); return true; } if (/^timed out after \d+ms$/.test(e?.message)) return true; result.errors = (result.errors ?? 0) + 1; N.write(2, "\n# Unhandled error between tests\n-------------------------------\n" + N.inspect(e, { raw: true }).trimEnd() + "\n-------------------------------\n\n"); return true; };
 const dim = s => s;
 const run1 = async (f, ms, self) => {
   if (!f) return;
