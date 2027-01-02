@@ -97,7 +97,7 @@ return named({
   noInline() {}, isRope: v => N.sys.rope(v), memoryUsage: memory, noFTL() {}, noOSRExitFuzzing() {}, numberOfDFGCompiles: () => 0, optimizeNextInvocation() {}, releaseWeakRefs() {}, reoptimizationRetryCount: () => 0,
   setRandomSeed(n) { N.seed(Number(n)); }, startRemoteDebugger() { throw new Error("bun:jsc.startRemoteDebugger is not in cxbun yet"); }, totalCompileTime: () => 0, getProtectedObjects: () => [],
   generateHeapSnapshotForDebugging: () => snapshot("GCDebugging"), profile, codeCoverageForFile() {}, setTimeZone: zone,
-  serialize() { throw new Error("bun:jsc.serialize is not in cxbun yet"); }, deserialize() { throw new Error("bun:jsc.deserialize is not in cxbun yet"); },
+  serialize: (...a) => N.clone().jsc.serialize(...a), deserialize: (...a) => N.clone().jsc.deserialize(...a),
   estimateShallowMemoryUsageOf: v => N.footprint?.(v) ?? (v !== null && typeof v === "object" ? 64 : 0), percentAvailableMemoryInUse: () => process.memoryUsage().rss / N.builtin("os").totalmem(),
   describe: jscDescribe, describeArray: v => "<Butterfly: " + address(v) + ">", setTimezone: zone,
 });

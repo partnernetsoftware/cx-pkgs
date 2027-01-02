@@ -1,0 +1,28 @@
+// import.meta.glob(), import paths of any spelling, import.meta itself and what is left of import.meta.hot
+import { relative } from "node:path";
+import space from "./metaglob/\u00e9/it's a b.json";
+const say = async (what, o) => { for (const k in o) if (typeof o[k] === "function") o[k] = await o[k](); console.log(what, o); };
+console.log(space, Object.keys(import.meta), import.meta.file, typeof import.meta.glob);
+await say("lazy", import.meta.glob("./metaglob/dir/*.ts"));
+await say("eager", import.meta.glob(["./metaglob/dir/*.ts", "!**/b.ts"], { eager: true, import: "name" }));
+await say("base", (import.meta).glob("./*.ts", { base: "./metaglob\\dir", import: "default" }));
+await say("raw", import.meta.glob("./metaglob/assets/*", { query: "?raw", import: "default", eager: true }));
+const url = import.meta.glob("./metaglob/assets/*", { as: "url" });
+for (const k in url) console.log(k, relative(import.meta.dir, await url[k]()));
+await say("odd names", import.meta.glob("./metaglob/é/*", { eager: true, import: "default" }));
+console.log(Object.keys(import.meta.glob("./metaglob/dir/*.js", { eager: true })));
+console.log((Object => Object.keys(import.meta.glob("./metaglob/dir/a.ts", { eager: true, import: "name" })))({ keys: o => globalThis.Object.values(o) }));
+console.log(require("./metaglob/plain.cjs"));
+const column = (f) => { try { return f(); } catch (e) { return [e.name, e.message, /metaglob\.js:(\d+:\d+)/.exec(e.stack)?.[1]]; } };
+const variable = "x";
+console.log(column(() => import.meta.glob()));
+console.log(column(() => import.meta.glob("./a" + variable)));
+console.log(column(() => import.meta.glob(["./a", ...variable])));
+console.log(column(() => import.meta.glob("./a", { eager: variable })));
+console.log(column(() => import.meta.glob("./a", import.meta.glob("./b"))));
+if (import.meta.hot) console.log("hot"); else console.log("not hot", import.meta.hot, import.meta.hot?.accept(1), import.meta.hot.data);
+import.meta.hot.accept("./x", () => {});
+const T = new Bun.Transpiler({ loader: "ts" });
+for (const s of ['import x from "./é\\\\b.js";x', 'import "./日本😀"', "import x from './it\\'s `.js';x", 'import x from "a\\"b";x', "import x from `a`;x", 'import {"é\\\\" as c, "\\u{1f600}" as d} from "x";c+d', 'const a=1;export {a as "x\\"y", a as "é"}', "if(import.meta.hot){a()}", "y=import.meta.hot.data.z"]) console.log(T.transformSync(s));
+import.meta.dir = "own";
+console.log(Object.keys(import.meta), import.meta);

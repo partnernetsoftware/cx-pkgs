@@ -70,6 +70,7 @@ function settings(host, mode, tls, idle, connection, life) {
     if (tls === null || typeof tls !== "object" && typeof tls !== "function") throw arg("tls must be a boolean or an object");
     r.tls = secure().settings(tls, false);
     r.name = (r.tls.name ?? "").replace(/^\[(.*:.*)\]$/, "$1").replace(/^([\da-f]*:[\da-f:.]*)%.*$/i, "$1");    // an IPv6 address without brackets and zone
+    if (r.tls.name !== undefined) r.tls.name = r.name;
     r.verifies = r.tls.reject && mode >= MODES.CA;
   }
   if (tls !== null && typeof tls === "object") {
