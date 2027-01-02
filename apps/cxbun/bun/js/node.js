@@ -105,9 +105,11 @@ const tarTools = {
   readTar(data, o = {}) { return N.tar.log(data, (o.macos ? 16 : o.windows ? 32 : 0) + (o.npm ? 8 : 0) + (o.stream ? 4 : 0) + ["none", "all", "odd", "otherThanFiles"].indexOf(o.skip ?? "none"), o.pieceSize ?? 0, !!o.lateEnd); },
   writeTar(files, names, contents, o = {}) { const b = N.tar.writeRaw(files.flatMap(f => [f.size, f.given, f.perm, f.mtime]), names, contents, !!o.windows, o.writeSize ?? 8192, o.finish ?? true, o.gzipLevel === undefined); return o.gzipLevel === undefined ? b : N.bytesOf(G.Bun.gzipSync(new Uint8Array(b), { level: o.gzipLevel })).slice().buffer; },
 };
-M["bun:internal-for-testing"] = () => ({ ...tarTools, up: N.up, isASANEnabled: () => false, timerInternals: { timerClockMs: () => Math.floor(N.mono()), monotonicNowMs: () => N.mono(), setNextTimerId() {} }, setSocketOptions: (s, k, n) => { s = s._socket ?? s; N.socketOptions(s[N.up("internal/http").kHandle] ?? s._handle ?? s[Symbol.for("::bunternal::")] ?? s, k, n); }, socketFaultInjection: { available: () => false }, decodeURIComponentSIMD: v => N.cookies().decode(v), lowercaseHeaderNameSIMD: s => { s = String(s); return /[A-Z]/.test(s) ? s.replace(/[A-Z]+/g, x => x.toLowerCase()) : s; }, xxHash3ForTesting: (v, s) => G.Bun.hash.xxHash3(v, s) });
+M["bun:internal-for-testing"] = () => ({ ...tarTools, setSyntheticAllocationLimitForTesting(n) { const was = N.synthetic(); N.synthetic = () => n; return was; }, up: N.up, isASANEnabled: () => false, timerInternals: { timerClockMs: () => Math.floor(N.mono()), monotonicNowMs: () => N.mono(), setNextTimerId() {} }, setSocketOptions: (s, k, n) => { s = s._socket ?? s; N.socketOptions(s[N.up("internal/http").kHandle] ?? s._handle ?? s[Symbol.for("::bunternal::")] ?? s, k, n); }, socketFaultInjection: { available: () => false }, decodeURIComponentSIMD: v => N.cookies().decode(v), lowercaseHeaderNameSIMD: s => { s = String(s); return /[A-Z]/.test(s) ? s.replace(/[A-Z]+/g, x => x.toLowerCase()) : s; }, xxHash3ForTesting: (v, s) => G.Bun.hash.xxHash3(v, s) });
 M.child_process = () => N.load("child")(N, G);
-M.url = () => N.load("url")(N, G);
+M.url = () => { const u = N.load("url")(N, G); N.define(u, "URLPattern", { get: () => G.URLPattern, set(v) { N.define(u, "URLPattern", { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true }); return u; };
+// the longest text, which tests make shorter
+N.synthetic = () => { const n = +process.env.BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT; return n > 0 ? n : 2147483647; };
 M.buffer = () => N.load("buffer")(N, G);
 M.fs = () => N.load("fs")(N, G);
 M["fs/promises"] = () => N.builtin("fs").promises;

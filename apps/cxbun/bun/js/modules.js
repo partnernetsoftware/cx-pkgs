@@ -28,7 +28,7 @@ late(["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader
 late(["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming", "PerformanceServerTiming", "PerformanceTiming", "PerformanceObserver", "PerformanceObserverEntryList"], () => N.load("perf")(N, G));
 late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G));
 // what Bun answers when one of its classes is called without `new`: [classes of the web], [its own]
-const WEB = new Set("AbortController BroadcastChannel ByteLengthQueuingStrategy CloseEvent CompressionStream CountQueuingStrategy CustomEvent DOMException DecompressionStream ErrorEvent Event EventTarget FormData Headers MessageEvent ReadableStream ReadableStreamBYOBReader ReadableStreamDefaultReader TextDecoderStream TextEncoder TextEncoderStream TransformStream URL URLSearchParams WebSocket WritableStream WritableStreamDefaultWriter Worker".split(" "));
+const WEB = new Set("AbortController BroadcastChannel ByteLengthQueuingStrategy CloseEvent CompressionStream CountQueuingStrategy CustomEvent DOMException DecompressionStream ErrorEvent Event EventTarget FormData Headers MessageEvent ReadableStream ReadableStreamBYOBReader ReadableStreamDefaultReader TextDecoderStream TextEncoder TextEncoderStream TransformStream URL URLPattern URLSearchParams WebSocket WritableStream WritableStreamDefaultWriter Worker".split(" "));
 const OURS = new Set("Blob BlockList Crypto CryptoHasher FileSystemRouter Glob HTMLRewriter RedisClient Request Response S3Client SocketAddress Terminal TextDecoder Transpiler".split(" ")), SHUT = new Set("AbortSignal CryptoKey Performance PerformanceEntry SubtleCrypto".split(" "));
 N.needsNew = f => { const n = f.name, t = WEB.has(n) ? "Use `new " + n + "(...)` instead of `" + n + "(...)`" : OURS.has(n) ? n + " constructor cannot be invoked without 'new'" : SHUT.has(n) ? "Illegal constructor" : ""; if (t) throw N.coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", t); if (n === "MessageChannel") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_REQUIRED", "Use `new MessageChannel(...)` instead of `MessageChannel(...)`"); if (n === "MessagePort") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"); if (n === "File" || n === "Script") throw new TypeError("Class constructor " + n + " cannot be invoked without 'new'"); };
 // options as they were given: what somebody has put on Object.prototype is not among them
@@ -61,6 +61,8 @@ late(["CompressionStream", "DecompressionStream"], () => N.zipPart());
 N.cryptoPart = () => cryptoAll ??= N.load("crypto")(N, G);
 late(["crypto", "Crypto", "SubtleCrypto", "CryptoKey"], () => N.cryptoPart());
 late(["URL", "URLSearchParams"], () => N.builtin("url"));
+let patternAll;
+late(["URLPattern"], () => patternAll ??= N.load("urlpattern")(N, G));
 const bun = () => N.load("bun")(N, G);
 let bunAll;
 late(["Bun", "Blob", "File"], () => bunAll ??= bun());
