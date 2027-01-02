@@ -81,7 +81,8 @@ const tag = (o, n) => N.define(o, Symbol.toStringTag, { value: n, configurable: 
     N.fnProto(k, p);
   });
 }
-give(G, { Function, eval(s) { if (typeof s !== "string") return s; let f; try { f = N.eval("(" + s + "\n)"); } catch (e) { if (!(e instanceof SyntaxError)) throw e; N.eval(s, true); } return f; } });
+give(G, { Function, eval(s) { if (typeof s !== "string") return s; return N.script(s); } });
+N.evalIs(G.eval);
 // ---- iterator helpers
 function Iterator() { if (new.target === undefined || new.target === Iterator) throw new TE("Iterator cannot be constructed directly"); }
 Iterator.prototype = N.IterProto;
