@@ -3,8 +3,8 @@ class A { #x = 1; #m() { return 5; } get #g() { return 1; } set #s(v) {} static 
 for (const o of [new A, {}, null, undefined, 5, "s", A]) for (const k of Object.getOwnPropertyNames(A).filter(k => typeof A[k] === "function" && k !== "prototype")) T(k + " " + (o === A ? "A" : typeof o), () => A[k](o));
 class B extends (class { constructor(o) { return o; } }) { #y = 1; static g(o) { return o.#y; } }
 const q = {}; new B(q); T("stamp", () => B.g(q)); T("frozen", () => B.g(new B(Object.freeze({}))));
-class B extends Promise { #h; [Symbol("a")]; constructor() { super(() => {}); this.#h = 3; } get h() { return this.#h; } }
-console.log(new B().h);
+class B2 extends Promise { #h; [Symbol("a")]; constructor() { super(() => {}); this.#h = 3; } get h() { return this.#h; } }
+console.log(new B2().h);
 class C extends Promise { #h; constructor() { let r; super(a => { r = a; }); this.#h = 3; } static get [Symbol.species]() { return Promise; } get h() { return this.#h; } }
 console.log(new C().h);
 class D { static { this.q = o => o.#z; } #z = 4; }
