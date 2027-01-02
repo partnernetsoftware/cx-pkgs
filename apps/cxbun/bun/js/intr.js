@@ -273,6 +273,7 @@ I.notImplementedIssueFn = (n, what) => () => { throw I.notImplementedIssue(n, wh
 const natives = N.natives = N.load("bind")(N, G);
 const native = (file, name) => { const f = natives[file + ":" + name]; if (f !== undefined) return f; const g = function () { throw new Error("cxbun: " + name + " (" + file + ") is not there yet"); }; N.define(g, "name", { value: name, configurable: true }); return g; };
 I.$newCppFunction = I.$newRustFunction = I.$bindgen = (file, name) => native(file, name);
+I.$Array = N.Array;
 I.$cpp = I.$rust = (file, name) => native(file, name)();
 
 // ---- the modules. Those in `ours` are written for cxbun; every other name is a file of src/js.
@@ -284,6 +285,7 @@ const load = N.up = name => {
   const meta = O.create(I);
   meta.require = need;
   const ns = N.upText(name, meta);
+  if (name === "bun:sql") O.defineProperty(ns.SQL ?? ns.default.SQL, "prototype", { writable: false, configurable: false });    // a builtin function has none until the file gives it one
   return m.exports = O.hasOwn(ns, "default") ? ns.default : ns;
 };
 const need = name => { if (name[0] === ".") name = name.replace(/^(\.\.?\/)+/, "").replace(/^bun\/(.*)\.ts$/, "bun:$1"); const v = name.startsWith("internal/") || name.startsWith("internal:") ? undefined : N.builtin(name); return v !== undefined ? v : load(name); };

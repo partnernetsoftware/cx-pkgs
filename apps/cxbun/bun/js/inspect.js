@@ -235,6 +235,7 @@ function inspect(v, opt, old) {
     ks.forEach((k, i) => { w("\n " + k.padStart(wide) + ": "); go(e[k]); if (!(text && i === ks.length - 1)) w(","); });
     if (ks.length) w("\n");
     const st = typeof e.stack === "string" ? e.stack : "", at = st.indexOf("\n    at ");
+    if (at < 0 && ks.length && e.cause === undefined) w("\n");    // the line between the properties and no frames
     if (at >= 0) w("\n" + st.slice(at + 1).split("\n").map(l => "      " + l.trim()).join("\n") + "\n");
     if (!round && N.cls(e.cause) === 3) { w("\n"); go(e.cause); }
   };
