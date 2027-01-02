@@ -1,4 +1,4 @@
-// The ciphers of node:crypto over bun/jscipher.cx: blocks that are not full yet, padding, and the tags of GCM. The names, numbers and
+// The ciphers of node:crypto over bun/jspk.cx: blocks that are not full yet, padding, and the tags of GCM. The names, numbers and
 // errors are those of Bun 1.5.0.
 const C = N.ciphers, B = G.Buffer, U = undefined, TE = TypeError, { data, keyBytes, coded } = N.cryptoParts, E = N.codeError;
 const AES = 0, DES = 1, BF = 2, RC2 = 3, RC4 = 4, MODES = ["ecb", "cbc", "ctr", "cfb", "ofb", "gcm"], GCM = 5;

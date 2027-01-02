@@ -5,7 +5,7 @@ const bad = m => { const e = new TypeError(m); N.define(e, "code", { value: "ERR
 
 // ---- errors: M has text, and when a place is known file, source, offset (in characters), length
 const place = m => { if (m.offset === undefined) return null; const a = m.source.lastIndexOf("\n", m.offset - 1) + 1, b = m.source.indexOf("\n", m.offset), lineText = m.source.slice(a, b < 0 ? undefined : b).replace(/\r$/, ""); let line = 1; for (let i = m.source.indexOf("\n"); i >= 0 && i < m.offset; i = m.source.indexOf("\n", i + 1)) line++; return { lineText, file: m.file, namespace: "file", line, column: m.column ?? m.offset - a + 1, length: m.length ?? 0, offset: m.offset }; };
-const drawn = (m, kind) => { const p = place(m); if (!p) return kind + ": " + m.text; const n = p.line + " | "; return n + p.lineText + "\n" + " ".repeat(n.length + p.column - 1) + "^\n" + kind + ": " + m.text + "\n" + " ".repeat(kind === "note" ? 3 : 4) + "at " + p.file + ":" + p.line + ":" + p.column; };
+const drawn = (m, kind) => { const p = place(m); if (!p) return kind + ": " + m.text; const n = p.line + " | "; return n + p.lineText + "\n" + " ".repeat(n.length + p.column - 1) + "^\n" + kind + ": " + m.text + "\n" + " ".repeat(kind === "error" ? 4 : 3) + "at " + p.file + ":" + p.line + ":" + p.column; };
 const messages = new WeakMap(), of = e => { const m = messages.get(e); if (!m) throw new TypeError("Illegal invocation"); return m; };
 class BuildMessage extends Error {
   constructor(k, m, level = "error") {

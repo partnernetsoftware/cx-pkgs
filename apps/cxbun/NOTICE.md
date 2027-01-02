@@ -128,6 +128,9 @@ that one file, unlike the rest of this directory; each example is one row there,
 and its HTML unchanged but for the escapes of a vector field. `tests/vectors/md-compare*.txt`
 holds generated inputs and the answers of Bun 1.5.0.
 
+`bun/color.cx` holds what were once twenty modules (colours, tokens, selectors, values, rules): the paragraphs below name its
+parts one after the other, and all of them are under the MPL 2.0.
+
 `bun/color.cx` is derived from `src/css_jsc/color_js.rs`, `src/css/values/color.rs`,
 `color_generated.rs`, `calc.rs`, `angle.rs`, `percentage.rs`, `number.rs`, and the units of
 `length.rs` and `time.rs`, and from the tokenizer,
@@ -142,43 +145,43 @@ under the MPL 2.0, and say so at their top, unlike the rest of this directory; t
 asks nothing of the files beside them or of a program built with them, beyond these two files
 staying available in source under it. The float functions and the float printing in
 `bun/color.cx` are written here from the mathematics and are taken from no C library.
-`bun/csstok.cx` is the tokenizer and the block reader that were in `bun/color.cx`, moved out
-for the style sheet parts to share, and `bun/cssel.cx` is derived from `src/css/selectors`
+`bun/color.cx` is the tokenizer and the block reader that were in `bun/color.cx`, moved out
+for the style sheet parts to share, and `bun/color.cx` is derived from `src/css/selectors`
 (`parser.rs`, `selector.rs`, `builder.rs`), `src/css/rules/style.rs` and `mangle.rs`, and the
 nth and identifier code of `src/css/css_parser.rs`; the selector code of Lightning CSS in turn
 follows the `selectors` crate of the Servo project, also under the MPL 2.0. Both files are
 kept under the MPL 2.0 like the two above and say so at their top.
-`bun/csstl.cx` is derived from `src/css/properties/custom.rs` (`TokenList`, `Variable`,
+`bun/color.cx` is derived from `src/css/properties/custom.rs` (`TokenList`, `Variable`,
 `EnvironmentVariable`, `UnresolvedColor`) and the token writers of `src/css/css_parser.rs`,
-`bun/cssrule.cx` from `src/css/declaration.rs`, `src/css/properties/prefix_handler.rs`, the
+`bun/color.cx` from `src/css/declaration.rs`, `src/css/properties/prefix_handler.rs`, the
 rule minifier of `src/css/rules/mod.rs`, `rules/style.rs` and the rule body parser of
 `src/css/css_parser.rs`, and `bun/cssprop.cx` is generated from
 `src/css/properties/property_table.rs`. All three follow Lightning CSS through Bun, are kept
 under the MPL 2.0 and say so at their top.
-`bun/csscalc.cx` is derived from `src/css/values/calc.rs`, `length.rs` and `percentage.rs`,
-and the size values and their handler in `bun/cssrule.cx` from `src/css/properties/size.rs`;
-`bun/csscalc.cx` is kept under the MPL 2.0 as well and says so at its top.
-`bun/cssmq.cx` is derived from `src/css/media_query.rs`, `values/ratio.rs` and
-`values/resolution.rs`, and the `@media` rules in `bun/cssrule.cx` from `src/css/rules/media.rs`,
-`rules/mod.rs` and `rules/mangle.rs`; `bun/cssmq.cx` is kept under the MPL 2.0 as well and
-says so at its top. `bun/csssup.cx` is derived from `src/css/rules/supports.rs` and is kept
-under the MPL 2.0 as well. The `@layer` rules in `bun/cssrule.cx` follow
+`bun/color.cx` is derived from `src/css/values/calc.rs`, `length.rs` and `percentage.rs`,
+and the size values and their handler in `bun/color.cx` from `src/css/properties/size.rs`;
+`bun/color.cx` is kept under the MPL 2.0 as well and says so at its top.
+`bun/color.cx` is derived from `src/css/media_query.rs`, `values/ratio.rs` and
+`values/resolution.rs`, and the `@media` rules in `bun/color.cx` from `src/css/rules/media.rs`,
+`rules/mod.rs` and `rules/mangle.rs`; `bun/color.cx` is kept under the MPL 2.0 as well and
+says so at its top. The part of `bun/color.cx` named for it (csssup) is derived from `src/css/rules/supports.rs` and is kept
+under the MPL 2.0 as well. The `@layer` rules in `bun/color.cx` follow
 `src/css/rules/layer.rs` and `rules/mangle.rs`, the `@container` rules there and their conditions in
-`bun/cssmq.cx` follow `src/css/rules/container.rs`, the `@page` rules `src/css/rules/page.rs`. `bun/cssbox.cx` and the handler of margin, padding and inset in `bun/cssrule.cx` are derived from
-`src/css/properties/margin_padding.rs`; `bun/cssbox.cx` is kept under the MPL 2.0 as well and says so at its top. `bun/cssfont.cx` and the font handler in
-`bun/cssrule.cx` are derived from `src/css/properties/font.rs`; `bun/cssfont.cx` is under the MPL 2.0 as well. `bun/cssxform.cx` is derived from
-`src/css/properties/transform.rs` and `src/css/values/angle.rs` and is under the MPL 2.0 as well. `bun/csstrans.cx` is derived from `src/css/properties/transition.rs`,
+`bun/color.cx` follow `src/css/rules/container.rs`, the `@page` rules `src/css/rules/page.rs`. `bun/color.cx` and the handler of margin, padding and inset in `bun/color.cx` are derived from
+`src/css/properties/margin_padding.rs`; `bun/color.cx` is kept under the MPL 2.0 as well and says so at its top. `bun/color.cx` and the font handler in
+`bun/color.cx` are derived from `src/css/properties/font.rs`; `bun/color.cx` is under the MPL 2.0 as well. `bun/color.cx` is derived from
+`src/css/properties/transform.rs` and `src/css/values/angle.rs` and is under the MPL 2.0 as well. `bun/color.cx` is derived from `src/css/properties/transition.rs`,
 `src/css/values/easing.rs` and `src/css/values/time.rs` and is under the MPL 2.0 as well; the color-scheme
-code in `bun/cssrule.cx` is derived from `src/css/properties/ui.rs`. `bun/cssbg.cx` and the background handler in `bun/cssrule.cx` are derived from
+code in `bun/color.cx` is derived from `src/css/properties/ui.rs`. `bun/color.cx` and the background handler in `bun/color.cx` are derived from
 `src/css/properties/background.rs`, `src/css/values/gradient.rs`, `src/css/values/image.rs`, `src/css/values/position.rs` and the image part of
-`src/css/small_list.rs`; `bun/cssbg.cx` is under the MPL 2.0 as well. `bun/cssborder.cx` and the border handler in `bun/cssrule.cx` are derived from
+`src/css/small_list.rs`; `bun/color.cx` is under the MPL 2.0 as well. `bun/color.cx` and the border handler in `bun/color.cx` are derived from
 `src/css/properties/border.rs`, and the border-radius part of both from `src/css/properties/border_radius.rs` and
-`src/css/values/size.rs`; `bun/cssborder.cx` is under the MPL 2.0 as well. `bun/cssflex.cx` and the flex handler in `bun/cssrule.cx` are derived from
-`src/css/properties/flex.rs`; `bun/cssflex.cx` is under the MPL 2.0 as well. `bun/cssalign.cx` and the alignment handler in `bun/cssrule.cx` are derived from
-`src/css/properties/align.rs`; `bun/cssalign.cx` is under the MPL 2.0 as well. `bun/cssmisc.cx` is derived from
+`src/css/values/size.rs`; `bun/color.cx` is under the MPL 2.0 as well. `bun/color.cx` and the flex handler in `bun/color.cx` are derived from
+`src/css/properties/flex.rs`; `bun/color.cx` is under the MPL 2.0 as well. `bun/color.cx` and the alignment handler in `bun/color.cx` are derived from
+`src/css/properties/align.rs`; `bun/color.cx` is under the MPL 2.0 as well. `bun/color.cx` is derived from
 `src/css/values/alpha.rs`, `src/css/values/ratio.rs`, `src/css/values/size.rs` and the `AspectRatio` and `BoxSizing` types of
-`src/css/properties/size.rs`, and is under the MPL 2.0 as well. `bun/cssshadow.cx` is derived from
-`src/css/properties/box_shadow.rs` and the `TextShadow` type of `src/css/properties/text.rs`, and is under the MPL 2.0 as well. The cut of a repeated rule in `bun/cssrule.cx` follows
+`src/css/properties/size.rs`, and is under the MPL 2.0 as well. The part of `bun/color.cx` named for it (cssshadow) is derived from
+`src/css/properties/box_shadow.rs` and the `TextShadow` type of `src/css/properties/text.rs`, and is under the MPL 2.0 as well. The cut of a repeated rule in `bun/color.cx` follows
 `src/bundler/linker_context/findDuplicateCSSRules.rs`, which is Bun's own (MIT).
 `tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
 the MPL 2.0 notice itself (its tests are those of Lightning CSS); the vector file is under
@@ -189,6 +192,14 @@ generated inputs and the answers of Bun 1.5.0.
 `tests/vectors/color.vectors.tsv` is derived from `test/js/bun/css/color.test.ts` and
 `__snapshots__/color.test.ts.snap`, which are Bun's own; `tests/vectors/color-compare*.txt`
 and `calc-compare*.txt` hold generated inputs and the answers of Bun 1.5.0.
+
+The linker in `bun/jsbuild.cx` is derived from `src/bundler` (`LinkerContext.rs`, `linker_context/`, `Chunk.rs`) and the
+renamer of `src/js_printer`, whose design is that of [esbuild](https://github.com/evanw/esbuild) (MIT License, Copyright
+(c) 2020 Evan Wallace); parts of `bun/jsvisit.cx` from `src/js_parser/visit/mangle_stmts.rs` and `substitute.rs`.
+`bun/js/bunrt.js` is derived from `src/runtime.js` and `src/bundler/ParseTask.rs`, `bun/js/build.js` from
+`src/runtime/api/JSBundler.rs`, `src/js/builtins/BundlerPlugin.ts` and `src/runtime/cli/build_command.rs`,
+`bun/js/bcss.js` from `findImportedFilesInCSSOrder.rs` and `src/css/css_modules.rs`, `bun/js/metafile.js` from
+`src/bundler/linker_context/MetafileBuilder.rs`.
 
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
@@ -302,7 +313,7 @@ OF THE POSSIBILITY OF SUCH DAMAGE.
 
 `bun/jsroots.cx` holds Bun's `packages/bun-usockets/root_certs.der`, which Bun makes from `certdata.txt` of
 [Mozilla NSS](https://hg.mozilla.org/projects/nss) (Mozilla Public License 2.0).
-`bun/jsbrotli.cx`, `bun/jszstd.cx` and `bun/jslz.cx` are written from RFC 7932 and RFC 8878 and are not ports.
+`bun/jszstd.cx`, `bun/jszstd.cx` and `bun/jszstd.cx` are written from RFC 7932 and RFC 8878 and are not ports.
 `bun/brdict.cx` is the static dictionary of RFC 7932, appendix A, taken from the text of the RFC
 (Copyright (c) 2016 IETF Trust and the persons identified as the document authors).
 

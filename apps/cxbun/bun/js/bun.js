@@ -170,6 +170,8 @@ if (!Bun.dns) {
   N.define(Bun, "dns", { value: dns, enumerable: true, configurable: true });
 }
 for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync", "zstdCompressSync", "zstdDecompressSync", "zstdCompress", "zstdDecompress"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
+N.define(Bun, "build", { value: function build(config) { return N.buildPart().build(config); }, writable: true, enumerable: true, configurable: true });
+N.define(Bun, Symbol.for("cxbun.build"), { value: a => N.buildPart().cli(a), enumerable: false, configurable: true });
 N.define(Bun, "Transpiler", { get: () => N.pilePart().Transpiler, enumerable: true, configurable: true });
 N.define(Bun, "password", { get: () => { const value = N.load("password")(N, G); N.define(Bun, "password", { value, writable: true, enumerable: true, configurable: true }); return value; }, set(value) { N.define(Bun, "password", { value, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7", "randomUUIDv5"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });

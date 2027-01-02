@@ -7,11 +7,301 @@
 #pragma cx use tar
 #pragma cx use zipread
 #pragma cx use zipend
-#pragma cx use zipdec
+#pragma cx use crypto.sha1
+#pragma cx use crypto.aes
 
 #define A(i) ((i) < argc ? argv[i] : JX_UNDEF)
 #define OBJ(o) JX_MK(JT_OBJ, o)
 #define NUM(i) jx_dbl(A(i))
+/* What is around and in the contents of a zip entry and that nothing else here has: the encryption of PKZIP and of WinZip
+ * (cipher.rs), and DEFLATE with a window of 64 KiB (deflate64.rs). */
+
+static unsigned int zd_table[256];
+static void zd_crc_init(void) {
+    for (unsigned int i = 0; i < 256; i = i + 1) {
+        unsigned int c = i;
+        for (int k = 0; k < 8; k = k + 1) c = (c >> 1) ^ ((c & 1) * 0xedb88320u);
+        zd_table[i] = c;
+    }
+}
+typedef struct { unsigned int a, b, c; } zd_keys;
+static void zd_update(zd_keys *k, unsigned char byte) {
+    k->a = zd_table[(k->a ^ byte) & 255] ^ (k->a >> 8);
+    k->b = (k->b + (k->a & 255)) * 134775813u + 1;
+    k->c = zd_table[(k->c ^ (k->b >> 24)) & 255] ^ (k->c >> 8);
+}
+static void zd_decrypt(zd_keys *k, const unsigned char *in, unsigned char *out, long n) {
+    for (long i = 0; i < n; i = i + 1) {
+        unsigned int low = (k->c & 0xffff) | 2;
+        unsigned char byte = (unsigned char)(in[i] ^ (((low * (low ^ 1)) & 0xffff) >> 8));
+        out[i] = byte;
+        zd_update(k, byte);
+    }
+}
+
+typedef struct { cs_sha1_t inner, outer; } zd_hmac;
+static void zd_hmac_init(zd_hmac *h, const unsigned char *key, long n) {
+    unsigned char block[64], digest[20];
+    if (n > 64) {
+        cs_sha1(key, n, digest);
+        key = digest;
+        n = 20;
+    }
+    for (int pass = 0; pass < 2; pass = pass + 1) {
+        for (int i = 0; i < 64; i = i + 1) block[i] = (unsigned char)((pass ? 0x5c : 0x36) ^ (i < n ? key[i] : 0));
+        cs_sha1_init(pass ? &h->outer : &h->inner);
+        cs_sha1_update(pass ? &h->outer : &h->inner, block, 64);
+    }
+}
+static void zd_hmac_end(const zd_hmac *h, cs_sha1_t *inner, unsigned char out[20]) {
+    cs_sha1_t outer = h->outer;
+    cs_sha1_final(inner, out);
+    cs_sha1_update(&outer, out, 20);
+    cs_sha1_final(&outer, out);
+}
+static void zd_pbkdf2(const unsigned char *password, long pn, const unsigned char *salt, long sn, unsigned char *out, long n) {
+    zd_hmac h;
+    zd_hmac_init(&h, password, pn);
+    for (unsigned int block = 1; n > 0; block = block + 1) {
+        unsigned char u[20], t[20], number[4];
+        cs_sha1_t s = h.inner;
+        number[0] = (unsigned char)(block >> 24);
+        number[1] = (unsigned char)(block >> 16);
+        number[2] = (unsigned char)(block >> 8);
+        number[3] = (unsigned char)block;
+        cs_sha1_update(&s, salt, sn);
+        cs_sha1_update(&s, number, 4);
+        zd_hmac_end(&h, &s, u);
+        memcpy(t, u, 20);
+        for (int i = 1; i < 1000; i = i + 1) {
+            s = h.inner;
+            cs_sha1_update(&s, u, 20);
+            zd_hmac_end(&h, &s, u);
+            for (int k = 0; k < 20; k = k + 1) t[k] = t[k] ^ u[k];
+        }
+        memcpy(out, t, n < 20 ? n : 20);
+        out = out + 20;
+        n = n - 20;
+    }
+}
+
+/* The n encrypted bytes at p into out, which can be 0 to try the password only.  cipher: 1, or the length of an AES key; check: the
+ * two bytes of which one ends the header of PKZIP.  0, 1 another password, 2 damaged or another password */
+int zd_unlock(int cipher, unsigned int check, const unsigned char *password, long pn, const unsigned char *p, long n, unsigned char *out) {
+    if (!zd_table[1]) zd_crc_init();
+    if (cipher == 1) {
+        zd_keys k;
+        unsigned char head[12];
+        k.a = 0x12345678u;
+        k.b = 0x23456789u;
+        k.c = 0x34567890u;
+        for (long i = 0; i < pn; i = i + 1) zd_update(&k, password[i]);
+        zd_decrypt(&k, p - 12, head, 12);
+        if (head[11] != (check & 255) && head[11] != ((check >> 8) & 255)) return 1;
+        if (out) zd_decrypt(&k, p, out, n);
+        return 0;
+    }
+    unsigned char derived[66], code[20], counts[16 * 64], stream[16 * 64];
+    cs_aes_key key;
+    zd_hmac h;
+    int salt = cipher / 2;
+    zd_pbkdf2(password, pn, p - 2 - salt, salt, derived, 2 * cipher + 2);
+    if (memcmp(derived + 2 * cipher, p - 2, 2) != 0) return 1;
+    if (!out) return 0;
+    if (cipher == 24 ? cs_aes_init_192(&key, derived) : cs_aes_init(&key, derived, cipher)) return 2;
+    zd_hmac_init(&h, derived + cipher, cipher);
+    cs_sha1_update(&h.inner, p, n);
+    unsigned long long count = 0;
+    memset(counts, 0, sizeof(counts));
+    for (long at = 0; at < n; at = at + 16 * 64) {
+        long len = n - at < 16 * 64 ? n - at : 16 * 64;
+        long blocks = (len + 15) / 16;
+        for (long b = 0; b < blocks; b = b + 1) {
+            count = count + 1;
+            for (int k = 0; k < 8; k = k + 1) counts[16 * b + k] = (unsigned char)(count >> (8 * k));
+        }
+        cs_aes_encrypt_blocks(&key, counts, stream, blocks);
+        for (long i = 0; i < len; i = i + 1) out[at + i] = p[at + i] ^ stream[i];
+    }
+    zd_hmac_end(&h, &h.inner, code);
+    unsigned int apart = 0;
+    for (int i = 0; i < 10; i = i + 1) apart = apart | (code[i] ^ p[n + i]);
+    return apart ? 2 : 0;
+}
+
+/* ---- Deflate64 ---- */
+
+typedef struct { unsigned short counts[16], symbols[320]; } zd_code;
+typedef struct { const unsigned char *p; long n; unsigned long long at; } zd_bits;    /* at: in bits */
+
+static unsigned int zd_peek(const zd_bits *b) {
+    long at = (long)(b->at >> 3);
+    unsigned long long v = 0;
+    for (int i = 0; i < 5; i = i + 1)
+        if (at + i < b->n) v = v | ((unsigned long long)b->p[at + i] << (8 * i));
+    return (unsigned int)(v >> (b->at & 7));
+}
+static unsigned int zd_take(zd_bits *b, int count) {
+    unsigned int v = zd_peek(b) & ((1u << count) - 1);
+    b->at = b->at + count;
+    return v;
+}
+/* how many codes of the greatest length are unused, -1 when there are too few */
+static long zd_set(zd_code *c, const unsigned char *lens, int n) {
+    unsigned short next[17];
+    long unused = 1;
+    memset(c->counts, 0, sizeof(c->counts));
+    for (int i = 0; i < n; i = i + 1) c->counts[lens[i]] = c->counts[lens[i]] + 1;
+    c->counts[0] = 0;
+    next[1] = 0;
+    for (int len = 1; len < 16; len = len + 1) {
+        unused = 2 * unused - c->counts[len];
+        if (unused < 0) return -1;
+        next[len + 1] = next[len] + c->counts[len];
+    }
+    for (int i = 0; i < n; i = i + 1)
+        if (lens[i]) {
+            c->symbols[next[lens[i]]] = (unsigned short)i;
+            next[lens[i]] = next[lens[i]] + 1;
+        }
+    return unused;
+}
+static int zd_symbol(const zd_code *c, zd_bits *b) {
+    unsigned int next = zd_peek(b);
+    unsigned int code = 0;
+    unsigned int first = 0;
+    unsigned int index = 0;
+    for (int len = 1; len < 16; len = len + 1) {
+        unsigned int count = c->counts[len];
+        code = code | ((next >> (len - 1)) & 1);
+        if (code - first < count) {
+            b->at = b->at + len;
+            return c->symbols[index + code - first];
+        }
+        index = index + count;
+        code = code << 1;
+        first = (first + count) << 1;
+    }
+    return -1;
+}
+static int zd_base(int index, int group_bits, int *extra) {
+    int group = index >> group_bits;
+    int place = index & ((1 << group_bits) - 1);
+    *extra = group ? group - 1 : 0;
+    return group ? ((1 << group_bits) + place) << *extra : place;
+}
+static const char *zd_codes(zd_bits *b, zd_code *lengths, zd_code *distances) {
+    static const unsigned char order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+    unsigned char lens[320];
+    int nl = 257 + (int)zd_take(b, 5);
+    int nd = 1 + (int)zd_take(b, 5);
+    int nc = 4 + (int)zd_take(b, 4);
+    memset(lens, 0, sizeof(lens));
+    for (int i = 0; i < nc; i = i + 1) lens[order[i]] = (unsigned char)zd_take(b, 3);
+    if (zd_set(distances, lens, 19) != 0) return "invalid code lengths set";
+    memset(lens, 0, sizeof(lens));
+    int at = 0;
+    while (at < nl + nd) {
+        int s = zd_symbol(distances, b);
+        int len = s;
+        int count = 1;
+        if (s == 16) {
+            len = at ? lens[at - 1] : -1;
+            count = 3 + (int)zd_take(b, 2);
+        } else if (s == 17) {
+            len = 0;
+            count = 3 + (int)zd_take(b, 3);
+        } else if (s == 18) {
+            len = 0;
+            count = 11 + (int)zd_take(b, 7);
+        }
+        if (len < 0 || count > nl + nd - at) return "invalid bit length repeat";
+        while (count) {
+            lens[at] = (unsigned char)len;
+            at = at + 1;
+            count = count - 1;
+        }
+    }
+    if (!lens[256]) return "invalid code -- missing end-of-block";
+    long unused = zd_set(lengths, lens, nl);
+    int longest = 0;
+    for (int i = 0; i < nl; i = i + 1) if (lens[i] > longest) longest = lens[i];
+    if (unused < 0 || (unused > 0 && longest > 1)) return "invalid literal/lengths set";
+    return zd_set(distances, lens + nl, nd) < 0 ? "invalid distances set" : 0;
+}
+
+/* The length of what comes out, which ends at cap; *used bytes of the input.  0 in *why, or what is wrong: "" for an input that ends */
+long zd_inflate64(const unsigned char *in, long n, unsigned char *out, long cap, long *used, const char **why) {
+    zd_code *codes = (zd_code *)malloc(2 * (long)sizeof(zd_code));
+    zd_bits b;
+    long made = 0;
+    int last = 0;
+    b.p = in;
+    b.n = n;
+    b.at = 0;
+    *why = 0;
+    while (!last && !*why && made < cap) {
+        last = (int)zd_take(&b, 1);
+        int type = (int)zd_take(&b, 2);
+        if (type == 3) *why = "invalid block type";
+        else if (type == 0) {
+            b.at = (b.at + 7) & ~7ull;
+            unsigned int len = zd_take(&b, 16);
+            unsigned int other = zd_take(&b, 16);
+            long at = (long)(b.at >> 3);
+            if (at > n) break;
+            if ((len ^ other) != 0xffff) *why = "invalid stored block lengths";
+            else {
+                long m = (long)len;
+                if (m > cap - made) m = cap - made;
+                if (m > n - at) { b.at = ~0ull >> 1; break; }
+                memcpy(out + made, in + at, m);
+                made = made + m;
+                b.at = b.at + 8ull * len;
+            }
+        } else {
+            if (type == 1) {
+                unsigned char lens[288];
+                for (int i = 0; i < 288; i = i + 1) lens[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+                zd_set(&codes[0], lens, 288);
+                memset(lens, 5, 32);
+                zd_set(&codes[1], lens, 32);
+            } else *why = zd_codes(&b, &codes[0], &codes[1]);
+            while (!*why && made < cap && (b.at >> 3) <= (unsigned long long)n) {
+                int s = zd_symbol(&codes[0], &b);
+                int extra;
+                if (s >= 0 && s < 256) {
+                    out[made] = (unsigned char)s;
+                    made = made + 1;
+                    continue;
+                }
+                if (s == 256) break;
+                if (s < 0 || s > 285) { *why = "invalid literal/length code"; break; }
+                long len = s == 285 ? 3 : 3 + zd_base(s - 257, 2, &extra);
+                if (s == 285) extra = 16;
+                len = len + zd_take(&b, extra);
+                s = zd_symbol(&codes[1], &b);
+                if (s < 0) { *why = "invalid distance code"; break; }
+                long distance = 1 + zd_base(s, 1, &extra);
+                distance = distance + zd_take(&b, extra);
+                if (distance > made) { *why = "invalid distance too far back"; break; }
+                if (len > cap - made) len = cap - made;
+                for (; len > 0; len = len - 1) {
+                    out[made] = out[made - distance];
+                    made = made + 1;
+                }
+            }
+        }
+        if (b.at > 8ull * n) break;
+    }
+    free(codes);
+    if (b.at > 8ull * n) *why = "";
+    else if (!*why && !last && made < cap) *why = "";
+    *used = (long)((b.at + 7) >> 3);
+    if (*used > n) *used = n;
+    return made;
+}
+
 #if defined(_WIN32)
 #define ON_WINDOWS 1
 #else

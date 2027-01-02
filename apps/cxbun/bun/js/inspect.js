@@ -296,7 +296,7 @@ function inspect(v, opt, old) {
     if (N.cls(why) === 3) { if (why === e || seen.has(why)) field("cause", () => w(tint(36, "[Circular]") + ",")); else rest.push(why); }
     if (any) w("\n");
     const st = typeof e.stack === "string" ? e.stack : "", at = st.indexOf("\n    at ");
-    if (at < 0 && ks.length && e.cause === undefined) w("\n");    // the line between the properties and no frames
+    if (at < 0 && fields.length && e.cause === undefined) w("\n");    // the line between the properties and no frames
     if (at >= 0) w("\n" + st.slice(at + 1).split("\n").map(l => "      " + l.trim()).join("\n") + "\n");
     const d = depth;
     for (const x of rest) {

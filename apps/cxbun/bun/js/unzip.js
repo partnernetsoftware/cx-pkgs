@@ -1,4 +1,4 @@
-// Bun.Archive: zip archives, over bun/zipread.cx and bun/zipdec.cx. What is chosen and refused follows Bun's src/archive/zip;
+// Bun.Archive: zip archives, over bun/zipread.cx and bun/jsarch.cx. What is chosen and refused follows Bun's src/archive/zip;
 // what js/archive.js has for tarballs, the disk and the patterns, comes in H.
 const H = N.disk, U = undefined, U8 = Uint8Array, F = N.zipFile, fs = N.builtin("fs"), path = N.builtin("path"), Y = N.sys;
 const TO = 0, KIND = 1, PERM = 2, METHOD = 3, CRC = 4, CIPHER = 5, CHECK = 6, SIZE = 7, PACKED = 8, AT = 9, TIME = 10, LOCAL = 11, INDEX = 12;

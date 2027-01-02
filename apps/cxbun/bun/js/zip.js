@@ -135,7 +135,7 @@ class NativeZlib {
   }
 }
 
-// ---- the handles of Brotli and Zstandard over bun/jsbrotli.cx and bun/jszstd.cx: the rules of NativeBrotli.rs and
+// ---- the handles of Brotli and Zstandard over bun/jszstd.cx: the rules of NativeBrotli.rs and
 // NativeZstd.rs. K is the codec: its modes, its kinds of flush, and what init, a write and reset do with the state.
 const BR = N.brotli, ZS = N.zstd;
 const BROTLI = { "-1": "FORMAT_EXUBERANT_NIBBLE", "-2": "FORMAT_RESERVED", "-3": "FORMAT_EXUBERANT_META_NIBBLE", "-4": "FORMAT_SIMPLE_HUFFMAN_ALPHABET", "-5": "FORMAT_SIMPLE_HUFFMAN_SAME",
