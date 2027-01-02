@@ -392,10 +392,9 @@ async function cmd(it, env, n, io) {
   } finally { for (const x of shuts) if (typeof x === "function") { it.stops.delete(x); x(); } else shut(x); }
 }
 // Starts a command: io is what it has as 0, 1 and 2, a descriptor, SAME (ours) or NONE (nothing). Gives its pid; ended(code) is
-// told once. N.child is the first form of js/child.js; where it is not, N.kin() is Bun.spawn.
-const SAME = -1, NONE = -2, own = (N.builtin("child_process"), N.child);
+// told once.
+const SAME = -1, NONE = -2;
 function begin(argv, env, cwd, io, ended) {
-  if (own) { const c = own.launch({ argv, env, cwd, io }); own.follow(c, () => {}, (code, sig, no) => { ended(code ?? 128 + no); }); return c.pid; }
   const p = N.kin().spawn({ cmd: argv, env, cwd, stdio: io.map(f => f === SAME ? "inherit" : f === NONE ? "ignore" : f) });
   p.exited.then(ended);
   return p.pid;

@@ -197,11 +197,11 @@ file("node/NodeTimers.cpp", { functionSetImmediate: (...a) => setImmediate(...a)
 file("TestEnvironment.cpp", { jsFunctionHasReadOnlyBuiltins: () => false, jsFunctionTestEnvironmentModuleOfLastingRealm: () => undefined });
 file("NodeModuleModule.cpp", { createStreamIterEnabledFlag: () => false });
 file("ModuleGraph.cpp", { jsFunctionModuleGraphFrameOfFrame: f => f, jsFunctionModuleGraphOfFrame: () => undefined, jsFunctionIsFrameOfStoppedModuleGraph: () => false });
-file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Number.isInteger(fd) && fd >= 0 && fd <= 2147483647 && Y.isatty(fd), setRawMode: () => Y.errno("ENOTTY"), getWindowSize: () => false, rawModeStateSize: 64 }) });
+file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Number.isInteger(fd) && fd >= 0 && fd <= 2147483647 && Y.isatty(fd), setRawMode: (fd, on) => Math.abs(N.terminals().setRawMode(fd, on)), getWindowSize(fd, out) { const s = Y.ttySize(fd); if (typeof s === "number") return false; out[0] = s[0]; out[1] = s[1]; return true; }, rawModeStateSize: 64 }) });
 file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.listeners(t, k) : [], countEventListeners: (t, k) => N.listeners ? N.listeners(t, k).length : 0 });
 file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.mono() });
 file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });
-file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
+file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => k === "watch" || k === "watchFile" ? N.watchPart()[k] : N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
 const sock = (name, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => N.socketPart()[k], enumerable: true, configurable: true }); };
 sock("node_net_binding.bind.ts", "newDetachedSocket", "doConnect");
 sock("socket_body.bind.ts", "getBytesRead", "hasPendingRead");
@@ -210,6 +210,10 @@ sock("SocketAddress.bind.ts", "SocketAddress");
 sock("socket_body.bind.ts", "upgradeDuplexToTLS", "upgradeTLSDeferred", "checkServerIdentityInHandshake", "releaseHeldFlight", "firstFlightBeforeFin", "usePsk", "isNamedPipeSocket");
 sock("dns_internals.bind.ts", "ChannelWrap", "globalChannel", "preferAsyncStack", "setConnectResultOrder", "getRuntimeDefaultResultOrderOption", "getaddrinfo", "getnameinfo");
 sock("answer_jsc.bind.ts", "canonicalizeIP");
+for (const k of ["getFd", "connect", "disconnect", "bufferSize", "dgramGetSockNameFd", "dgramNewSocketFd", "dgramBindFd", "dgramAdoptFd", "dgramCloseFd", "dgramListenFd", "dgramGuessHandleType"]) O.defineProperty(out, "udp_socket.bind.ts:" + k, { get: () => N.udpPart().raw[k], enumerable: true, configurable: true });
+const sockets = k => (...a) => N.wsPart() && N.wsNatives[k](...a);
+file("WebSocket.bind.ts", Object.fromEntries(["createWebSocket", "createWebSocketOverStream", "detach", "feed", "remoteAddress", "sendFrame", "setRef", "streamClosed"].map(k => [k, sockets(k)])));
+file("node_http_binding.bind.ts", { upgradeSocketToWebSocket() {}, closedWithAllDataSent: () => false, sendWebSocketFrame: () => 0 });    // a WebSocket of `ws` in a server goes over the stream of node:net
 let defaultCiphers = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
 file("rare_data.bind.ts", { getTLSDefaultCiphers: () => defaultCiphers, setTLSDefaultCiphers(s) { defaultCiphers = s; } });
 const secured = (name, of, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => of(N.secure ?? N.load("secure")(N, G))[k], enumerable: true, configurable: true }); };
@@ -229,6 +233,8 @@ file("NodeVM.cpp", { "Bun::createNodeVMBinding": () => N.load("vm")(N, G), jsFun
 file("NodeV8.cpp", { "Bun::createNodeV8Binding": () => ({ isStringOneByteRepresentation: s => !/[^\0-\xff]/.test(s), startGCProfiler: () => 1, stopGCProfiler: () => [], discardGCProfiler() {} }) });
 file("NodeHTTP.cpp", { createNodeHTTPInternalBinding: () => ({ drainMicrotasks() {} }) });
 file("node/NodeTimers.cpp", { functionSetImmediate: G.setImmediate });
+for (const k of ["onInternalMessageChild", "onInternalMessagePrimary", "setRef", "channelIgnoreOneDisconnectEventListener", "sendHelperPrimary", "clusterRawBind", "clusterValidateFd", "clusterCloseHandle"]) file("node_cluster_binding.bind.ts", { [k]: (...a) => N.ipc().natives[k](...a) });
+file("streams/BunStreamConsumers.cpp", { jsFunctionTransferToNativeReadableStream: s => N.nativeOf?.(s) });
 file("Worker.bind.ts", { postMessageToParent() {} });
 O.defineProperty(out, "Worker.bind.ts:binding", { get: () => { G.MessagePort; return N.workerBinding; }, enumerable: true });
 file("SSLConfig.bind.ts", { protocolVersionCode: n => ({ "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 })[n] ?? 0 });
@@ -237,6 +243,6 @@ N.maxHTTPHeader = () => maxHeader;
 N.httpParser = () => parser ??= N.load("http")(N, G);
 file("node_crypto_binding.cpp", { createNodeCryptoBinding: () => { N.cryptoPart(); return N.cryptoBinding; } });
 Object.defineProperty(out, "node_crypto_binding.bind.ts:crypto", { get: () => { N.cryptoPart(); return N.cryptoRest; }, enumerable: true });
-for (const k of ["NativeZlib", "crc32"]) Object.defineProperty(out, "node_zlib_binding.bind.ts:" + k, { get: () => N.zipPart()[k], enumerable: true });
+for (const k of ["NativeZlib", "NativeBrotli", "NativeZstd", "crc32"]) Object.defineProperty(out, "node_zlib_binding.bind.ts:" + k, { get: () => N.zipPart()[k], enumerable: true });
 file("Crypto.bind.ts", { timingSafeEqual: (a, b) => { N.cryptoPart(); return N.timingSafeEqual(a, b); } });
 return out;

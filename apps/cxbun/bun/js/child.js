@@ -1,120 +1,395 @@
-// Other processes: node:child_process, Bun.spawn and Bun.spawnSync over N.sys.spawn. N.watch is the part of the loop that waits for descriptors and children.
-const Y = N.sys, { Buffer } = N.builtin("buffer"), EventEmitter = N.builtin("events"), TE = TypeError;
-const coded = N.coded;
-const INHERIT = -1, NUL = -2, PIPE = -3;
+// Other processes: Bun.spawn and Bun.spawnSync over the natives of jssys.cx and the loop (N.net). node:child_process is Bun's
+// own text over Bun.spawn. The rules, the order of the checks and the messages follow src/runtime/api/bun: js_bun_spawn_bindings.rs,
+// subprocess.rs, spawn/stdio.rs, subprocess/Writable.rs and Readable.rs.
+const Y = N.sys, X = N.net, O = Object, TE = TypeError, { Buffer } = N.builtin("buffer"), coded = N.coded;
+const INHERIT = -1, NUL = -2;
+const bad = m => coded(TE, "ERR_INVALID_ARG_TYPE", m);
+const win = process.platform === "win32";
 const envList = e => { const a = []; for (const k in e) if (e[k] !== undefined) a.push(k + "=" + e[k]); return a; };
-const find = (cmd, env, cwd) => cmd.includes("/") || process.platform === "win32" ? cmd : N.which(cmd, { PATH: env?.PATH ?? process.env.PATH, cwd }) ?? cmd;
-// one child: {argv, env, cwd, io: [0, 1, 2]}; io: INHERIT, NUL, PIPE or a descriptor
-function launch(o) {
-  const argv = o.argv.map(String);
-  for (const a of argv) if (a.includes("\0")) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'args' must be a string without null bytes. Received " + N.inspect(a));
-  const exe = find(argv[0], o.env, o.cwd), r = Y.spawn([exe, ...argv.slice(1)], envList(o.env ?? process.env), o.cwd === undefined ? undefined : String(o.cwd), ...o.io);
-  if (typeof r === "number") { const e = N.sysError(r, "posix_spawn", argv[0]); if (e.code === "ENOENT" && exe === argv[0] && !exe.includes("/")) { e.message = "Executable not found in $PATH: \"" + argv[0] + "\""; delete e.syscall; } throw e; }
-  const [h, pid, fin, fout, ferr] = r;
-  return { h, pid, in: fin, out: fout, err: ferr };
-}
-const exitOf = h => Y.wait(h);
-const chunk = Buffer.alloc(65536);
-const readSome = fd => { const n = Y.read(fd, chunk, 0, chunk.length, -1); if (n <= 0) { Y.close(fd); return null; } return Buffer.from(chunk.subarray(0, n)); };
-const feed = (fd, b) => { let at = 0; while (at < b.length) { const k = Y.write(fd, b, at, Math.min(4096, b.length - at), -1); if (k < 0) break; at += k; } };
-// run to the end, here and now
-function runSync(o) {
-  const c = launch(o), got = { [c.out]: [], [c.err]: [] }, t0 = N.mono();
-  let open = [c.out, c.err].filter(f => f >= 0), timedOut = false, over = false, end, input = o.input, at = 0, size = 0;
-  if (c.in >= 0 && !input?.length) { Y.close(c.in); c.in = -1; }
-  const kill = () => { Y.kill(c.pid, o.killSignal ?? 15); };
-  while (open.length || end === undefined) {
-    if (c.in >= 0) { const k = Y.write(c.in, input, at, Math.min(4096, input.length - at), -1); at = k < 0 ? input.length : at + k; if (at >= input.length) { Y.close(c.in); c.in = -1; } }
-    if (open.length) for (const fd of Y.poll(open, c.in >= 0 ? 0 : 20)) { const b = readSome(fd); if (b === null) open = open.filter(f => f !== fd); else { got[fd].push(b); size += b.length; if (o.maxBuffer !== undefined && size > o.maxBuffer && !over) { over = true; kill(); } } }
-    else N.sleep(1);
-    end ??= exitOf(c.h);
-    if (end !== undefined && open.length && !Y.poll(open, 30).length) break;    // a grandchild holds the pipe
-    if (o.timeout > 0 && !timedOut && N.mono() - t0 > o.timeout) { timedOut = true; kill(); }
-  }
-  for (const fd of open) Y.close(fd);
-  if (c.in >= 0) Y.close(c.in);
-  return { pid: c.pid, code: end[1] ? null : end[0], signal: end[1] ? N.sigName(end[1]) : null, signo: end[1], out: c.out >= 0 ? Buffer.concat(got[c.out]) : null, err: c.err >= 0 ? Buffer.concat(got[c.err]) : null, timedOut, over };
-}
-// watch a child from the loop
-function follow(c, onData, onExit) {
-  const fds = new Map();
-  if (c.out >= 0) fds.set(c.out, 1);
-  if (c.err >= 0) fds.set(c.err, 2);
-  const w = { ref: true, fds: () => [...fds.keys()], ready(fd) { const k = fds.get(fd), b = readSome(fd); if (b === null) fds.delete(fd); onData(k, b); }, check() { if (w.done) return true; const e = exitOf(c.h); if (e === undefined) return false; w.done = true; onExit(e[1] ? null : e[0], e[1] ? N.sigName(e[1]) : null, e[1]); return true; }, over: () => w.done && !fds.size };
-  N.watch(w);
-  return w;
-}
-N.child = { launch, runSync, follow, feed, INHERIT, NUL, PIPE };
+// what Bun lets a child have when nobody says more: the environment that this process was started with
+const first = Y.env().filter(e => !/^NODE_CHANNEL_(?:FD|SERIALIZATION_MODE)=/.test(e));
+// a handler of the program runs where it was given; what it throws is an error nobody caught
+const within = (ctx, f, ...a) => { const was = N.context(); N.context(ctx); try { return f(...a); } catch (e) { N.throwOut(e); } finally { N.context(was); } };
 
-// ---- node:child_process
-const way = (v, i) => { if (v === undefined || v === null || v === "pipe" || v === "overlapped") return PIPE; if (v === "inherit") return INHERIT; if (v === "ignore") return NUL; if (typeof v === "number") return v; if (typeof v?.fd === "number") return v.fd; if (v === "ipc") throw new Error("stdio \"ipc\" is not in cxbun yet"); throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'stdio' is invalid. Received " + N.inspect(v)); };
-const io = s => { if (typeof s === "string") s = [s, s, s]; s ??= []; return [0, 1, 2].map(i => way(s[i], i)); };
-const shellOf = (cmd, args, o) => { if (!o.shell) return [cmd, ...args]; const line = [cmd, ...args].join(" "); return process.platform === "win32" ? [typeof o.shell === "string" ? o.shell : process.env.comspec ?? "cmd.exe", "/d", "/s", "/c", line] : [typeof o.shell === "string" ? o.shell : "/bin/sh", "-c", line]; };
-const norm = (cmd, args, o) => { if (typeof cmd !== "string") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"file\" argument must be of type string. Received " + N.received(cmd)); if (cmd === "") throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'file' cannot be empty. Received ''"); if (!Array.isArray(args)) { if (args != null && typeof args === "object") o = args; args = []; } o = { ...o }; if (o.cwd instanceof URL) o.cwd = N.builtin("url").fileURLToPath(o.cwd); return [args, o]; };
-const dec = (b, e) => b === null ? null : e && e !== "buffer" ? b.toString(e) : b;
-function spawnSync(cmd, args, o) {
-  [args, o] = norm(cmd, args, o);
-  const s = io(o.stdio);
-  let r;
-  try { r = runSync({ argv: shellOf(cmd, args, o), env: o.env, cwd: o.cwd, io: s, input: o.input === undefined ? undefined : typeof o.input === "string" ? Buffer.from(o.input) : N.bytesOf(o.input), timeout: o.timeout, killSignal: N.sigNo(o.killSignal), maxBuffer: o.maxBuffer }); } catch (e) { if (e.errno === undefined) throw e; e.syscall = "spawnSync " + cmd; e.spawnargs = args; return { error: e, status: null, signal: null, output: null, pid: 0, stdout: null, stderr: null }; }
-  const out = dec(r.out, o.encoding), err = dec(r.err, o.encoding), a = { pid: r.pid, output: [null, out, err], stdout: out, stderr: err, status: r.code, signal: r.signal };
-  if (r.timedOut || r.over) a.error = Object.assign(new Error("spawnSync " + cmd + (r.over ? " ENOBUFS" : " ETIMEDOUT")), { code: r.over ? "ENOBUFS" : "ETIMEDOUT", syscall: "spawnSync " + cmd, path: cmd, spawnargs: args });
-  return a;
+// ---- signals
+const SIGS = "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS".split(" ").map(s => "SIG" + s);
+const sigNo = (v, zero) => {
+  if (v === undefined || v === null) return 15;
+  if (typeof v === "number") {
+    if (v === 0 && !zero) throw coded(TE, "ERR_UNKNOWN_SIGNAL", "Unknown signal: 0");
+    if (v !== v || v < 0) throw bad("Invalid signal: must be >= 0");
+    if (v >= 32) throw bad("Invalid signal: must be < 32");
+    return Math.trunc(v);
+  }
+  if (typeof v !== "string") throw bad("Invalid signal: must be a string or an integer");
+  const i = SIGS.indexOf(v);
+  if (i < 0) throw bad("signal must be one of " + SIGS.slice(0, -1).map(s => "'" + s + "'").join(", ") + " or 'SIGSYS'");
+  const n = Y.signo(v);
+  return n > 0 ? n : i + 1;
+};
+const sigName = n => N.sigName(n) ?? (n > 0 && n < 32 && process.platform === "linux" ? SIGS[n - 1] : n);
+
+// ---- what a child writes. eager: it is read as it comes, whether somebody asks for it or not
+const FROM = Symbol("source");    // of a stream: a WeakMap of this engine would keep every stream there ever was
+class Source {
+  q = []; size = 0; total = 0; ended = false; error = null; wait = null; held = false; refd = true; reading = false; began = false;
+  constructor(fd, eager) { this.eager = eager; Y.nonblock(fd, 1); this.id = X.open(fd); N.conn.set(this.id, (k, n, b) => this.came(n, b)); if (eager) this.more(); }
+  more() { if (!this.reading && this.id) { this.reading = true; X.read(this.id); } }
+  came(n, b) {
+    this.reading = false;
+    if (n > 0) {
+      this.q.push(b); this.size += n; this.total += n;
+      this.onData?.(this.total);
+      if (this.eager && this.id) this.more();
+    } else { if (n < 0 && n !== -Y.errno("EIO") && n !== -Y.errno("ECONNRESET")) this.error = N.sysError(n, "read"); this.close(); }
+    this.tell();
+  }
+  close() { if (this.id) { N.conn.delete(this.id); X.close(this.id, 0); this.id = 0; } this.ended = true; this.hold(); }
+  hold() { const on = this.wait !== null && this.refd && !this.ended; if (on !== this.held) { this.held = on; N.held.n += on ? 1 : -1; } }
+  tell() { if (this.wait && (this.size || this.ended)) { const w = this.wait; this.wait = null; this.hold(); w(); } }
+  // all that is there, or what a caller has room for
+  take(max = Infinity) {
+    if (!this.size) return null;
+    let b;
+    if (max === Infinity) { b = this.q.length === 1 ? this.q[0] : Buffer.concat(this.q); this.q = []; this.size = 0; return b; }
+    b = this.q[0];
+    if (b.length > max) { this.q[0] = b.subarray(max); b = b.subarray(0, max); } else this.q.shift();
+    this.size -= b.length;
+    return b;
+  }
+  next() { if (this.size || this.ended) return undefined; if (!this.eager) this.more(); return new Promise(ok => { this.wait = ok; this.hold(); }); }
+  stream() {
+    const s = new ReadableStream({
+      pull: c => { const give = () => { const b = this.take(); if (b) c.enqueue(new Uint8Array(b.buffer, b.byteOffset, b.length)); if (this.ended) { if (this.error) c.error(this.error); else c.close(); } }, p = this.next(); return p ? p.then(give) : give(); },
+      cancel: () => { this.q = []; this.size = 0; this.close(); },
+    }, { highWaterMark: 0 });
+    N.define(s, FROM, { value: this, configurable: true });
+    return s;
+  }
 }
-const checked = (r, cmd, o) => { if (r.stderr?.length && !o.stdio) process.stderr.write(r.stderr); if (r.error) throw Object.assign(r.error, { status: r.status, signal: r.signal, output: r.output, stdout: r.stdout, stderr: r.stderr }); if (r.status !== 0) throw Object.assign(new Error("Command failed: " + cmd + (r.stderr?.length ? "\n" + r.stderr.toString() : "")), r); return r.stdout; };
-const execFileSync = (cmd, args, o) => { [args, o] = norm(cmd, args, o); return checked(spawnSync(cmd, args, o), [cmd, ...args].join(" "), o); };
-const execSync = (cmd, o = {}) => checked(spawnSync(cmd, [], { ...o, shell: o.shell ?? true }), cmd, o);
-// the ends of pipes, until streams are here: what most programs use of them
-class Output extends EventEmitter {
-  constructor() { super(); this.readable = true; this.destroyed = false; this.q = []; this.ended = false; this.flowing = false; }
-  setEncoding(e) { const D = N.builtin("string_decoder").StringDecoder; this.dec = new D(e); return this; }
-  on(n, f) { super.on(n, f); if (n === "data") this.resume(); return this; }
-  addListener(n, f) { return this.on(n, f); }
-  resume() { if (!this.flowing) { this.flowing = true; queueMicrotask(() => this.flush()); } return this; } pause() { this.flowing = false; return this; }
-  push(b) { this.q.push(b); if (this.flowing) this.flush(); }
-  flush() { while (this.flowing && this.q.length) { const b = this.q.shift(); if (b === null) { const t = this.dec?.end(); if (t) this.emit("data", t); this.ended = true; this.readable = false; this.emit("end"); this.emit("close"); this.onDone?.(); } else { const v = this.dec ? this.dec.write(b) : b; if (v.length) this.emit("data", v); } } }
-  pipe(to) { this.on("data", b => to.write(b)); this.on("end", () => { if (to !== process.stdout && to !== process.stderr) to.end?.(); }); return to; }
-  destroy() { this.destroyed = true; return this; } ref() { return this; } unref() { return this; } read() { const b = this.q[0]; if (b == null) return null; this.q.shift(); return b; }
-  async *[Symbol.asyncIterator]() { const wait = []; let end = false, wake; this.on("data", b => { wait.push(b); wake?.(); }); this.on("end", () => { end = true; wake?.(); }); for (;;) { while (wait.length) yield wait.shift(); if (end) return; await new Promise(ok => { wake = ok; }); } }
+// the handle that internal/streams/native-readable of Bun's text reads from; undefined when the stream has been used
+N.nativeOf = s => {
+  const q = s?.[FROM];
+  if (!q || s.locked) return undefined;
+  s.getReader();
+  delete s[FROM];
+  const done = end => { if (!q.size && q.ended) { if (q.error) { const e = q.error; q.error = null; throw e; } end[0] = true; return 0; } return q.take(65536); };
+  return { start: () => 0, drain: () => undefined, pull(view, end) { const p = q.next(); return p ? p.then(() => done(end)) : done(end); }, updateRef(on) { q.refd = on; q.hold(); }, cancel() { q.q = []; q.size = 0; q.close(); q.tell(); }, setFlowing() {}, onClose: undefined, onDrain: undefined };
+};
+
+// ---- what a child reads
+const SINK = Symbol("sink");
+const given = v => { if (typeof v === "string") return Buffer.from(v); if (N.viewInfo(v, 0) !== undefined || N.bufInfo(v, 0) !== undefined) return N.bytesOf(v); throw bad("write() expects a string, ArrayBufferView, or ArrayBuffer"); };
+class Pipe {
+  later = []; queued = false; ending = false; done = false; wait = null; sent = 0; since = 0; refd = true; held = false;
+  constructor(fd) { this.fd = fd; Y.nonblock(fd, 1); this.id = X.open(fd); N.conn.set(this.id, (k, n) => this.wrote(n)); }
+  hold() { const on = this.queued && this.refd; if (on !== this.held) { this.held = on; N.held.n += on ? 1 : -1; } }
+  write(b) {
+    if (this.done) return 0;
+    if (!b.length) return 0;
+    if (this.queued) { this.later.push(Buffer.from(b)); return this.promise(b.length); }
+    const k = X.send(this.id, b, 0, b.length);
+    if (k < 0) { this.close(); return 0; }
+    this.since += b.length;
+    if (k === b.length) return k;
+    X.queue(this.id, b, k, b.length - k);
+    this.queued = true; this.hold();
+    return this.promise(b.length);
+  }
+  promise(n) { this.sent += n; return (this.wait ??= Promise.withResolvers()).promise; }
+  wrote(n) {
+    this.queued = false;
+    if (n < 0) return this.close();
+    if (this.later.length) { const b = this.later.length === 1 ? this.later[0] : Buffer.concat(this.later); this.later = []; this.queued = true; X.queue(this.id, b, 0, b.length); return; }
+    this.hold();
+    this.settle();
+    if (this.ending) this.close();
+  }
+  settle() { const w = this.wait, n = this.sent; this.wait = null; this.sent = this.since = 0; w?.resolve(n); }
+  flush() { if (this.wait) return this.wait.promise; const n = this.since; this.since = 0; return n; }
+  end() { if (this.done) return 0; const n = this.flush(); if (this.queued) this.ending = true; else this.close(); return n; }
+  close() { if (this.done) return; this.done = true; N.conn.delete(this.id); X.close(this.id, 0); this.id = 0; this.queued = false; this.hold(); this.later = []; this.settle(); }
 }
-class Input extends EventEmitter {
-  constructor(fd) { super(); this.fd = fd; this.writable = true; this.destroyed = false; }
-  write(v, e, cb) { if (typeof e === "function") cb = e; if (this.fd < 0) return false; feed(this.fd, typeof v === "string" ? Buffer.from(v, typeof e === "string" ? e : undefined) : N.bytesOf(v)); if (cb) process.nextTick(cb); return true; }
-  end(v, e, cb) { if (typeof v === "function") { cb = v; v = undefined; } if (v !== undefined && v !== null) this.write(v, e); if (this.fd >= 0) { Y.close(this.fd); this.fd = -1; this.writable = false; process.nextTick(() => { this.emit("finish"); this.emit("close"); cb?.(); }); } return this; }
-  destroy() { return this.end(); } ref() { return this; } unref() { return this; } cork() {} uncork() {}
+class FileSink {
+  constructor(p) { N.define(this, SINK, { value: p }); }
+  close() { this[SINK].end(); }
+  flush() { const s = this[SINK]; return s.done ? true : s.flush(); }
+  end(e) { return this[SINK].end(); }
+  start(o) {}
+  write(v) { const b = given(v), s = this[SINK]; return s.done || s.ending ? true : s.write(b); }
+  ref() { const s = this[SINK]; s.refd = true; s.hold(); } unref() { const s = this[SINK]; s.refd = false; s.hold(); }
+  _getFd() { const s = this[SINK]; return s.done ? -1 : s.fd; }
 }
-class ChildProcess extends EventEmitter {
-  constructor() { super(); this.exitCode = null; this.signalCode = null; this.killed = false; this.connected = false; }
-  kill(s) { const n = N.sigNo(s); if (!this.pid || this.exitCode !== null || this.signalCode !== null) return false; const rc = Y.kill(this.pid, n); if (rc === 0 && n !== 0) this.killed = true; return rc === 0; }
-  ref() { if (this.w) this.w.ref = true; } unref() { if (this.w) this.w.ref = false; } [Symbol.dispose]() { if (!this.killed) this.kill(); } send() { throw new Error("IPC is not in cxbun yet"); } disconnect() {}
+O.defineProperty(FileSink, "length", { value: 0 });
+N.hide(FileSink.prototype);
+for (const k of ["close", "flush", "end", "start", "write", "ref", "unref", "_getFd"]) { const d = O.getOwnPropertyDescriptor(FileSink.prototype, k); delete FileSink.prototype[k]; d.enumerable = true; if (k === "end") d.value = N.named("end", function () { return this[SINK].end(); }); if (k === "start" || k === "flush") O.defineProperty(d.value, "length", { value: 1 }); N.define(FileSink.prototype, k, d); }
+N.define(FileSink.prototype, "sinkId", { value: 2, enumerable: true });
+N.define(FileSink.prototype, Symbol.toStringTag, { value: "FileSink", configurable: true });
+N.shown.add(FileSink);
+N.FileSink = FileSink; N.Pipe = Pipe;
+// a stream of the program, read for the child as it can take it
+const pump = async (s, p) => {
+  const r = s.getReader();
+  p.onEnd = () => { r.cancel().catch(() => {}); };
+  try { for (;;) { const { value, done } = await r.read(); if (done || p.done) break; const k = p.write(typeof value === "string" ? Buffer.from(value) : N.bytesOf(value)); if (typeof k === "object") await k; } } catch (e) { p.end(); p.onEnd = null; if (e !== undefined) throw e; return; }
+  p.onEnd = null;
+  p.end();
+};
+
+// ---- stdio. One of them: {t: "pipe" | "inherit" | "ignore" | "fd" | "path" | "bytes" | "stream" | "ipc" | "socket", ...}
+const name3 = ["stdin", "stdout", "stderr"];
+const way = (v, i, sync) => {
+  if (v === undefined) return { t: i < 3 ? i === 1 || i === 2 && sync ? "pipe" : i === 2 ? "inherit" : "ignore" : "ignore" };
+  if (v === null) return { t: "ignore" };
+  if (typeof v === "string") {
+    if (v === "pipe" || v === "overlapped") return { t: i === 0 && sync ? "ignore" : "pipe" };
+    if (v === "inherit" || v === "ignore" || v === "ipc") return { t: v };
+    if (v === "socket-fd") { if (i < 3) throw bad("stdio: 'socket-fd' is only supported at indices >= 3"); return { t: "socket" }; }
+    throw bad("stdio must be an array of 'inherit', 'pipe', 'ignore', Bun.file(pathOrFd), number, or null");
+  }
+  if (typeof v === "number") {
+    const n = Math.trunc(v);
+    if (!(n >= 0)) throw bad("file descriptor must be a positive integer");
+    if (n > 2147483647) throw bad("file descriptor must be a valid integer, received: " + v);
+    if (i === 0 && (n === 1 || n === 2)) throw bad("stdout and stderr cannot be used for stdin");
+    if ((i === 1 || i === 2) && n === 0) throw bad("stdin cannot be used for stdout or stderr");
+    return n === i ? { t: "inherit" } : { t: "fd", fd: n };
+  }
+  if (v instanceof Blob) {
+    const w = v.where_?.();
+    if (w !== undefined) return typeof w === "number" ? way(w, i, sync) : { t: "path", path: w };
+    if (i === 1 || i === 2) throw bad("Blobs are immutable, and cannot be used for stdout/stderr");
+    const b = bytes(v[N.stored]());
+    if (i > 2 && b.b) throw bad("Blob cannot be used for stdio[" + i + "] yet");
+    return b;
+  }
+  if (v instanceof ReadableStream) {
+    if (i > 2) throw bad("ReadableStream cannot be used for stdio[" + i + "] yet");
+    if (sync) throw bad("'" + name3[i] + "' ReadableStream cannot be used in sync mode");
+    if (i) return { t: "pipe" };
+    if (v.locked || N.streamState(v)?.dist) throw coded(TE, "ERR_INVALID_STATE", "'stdin' ReadableStream has already been used");
+    return { t: "stream", s: v };
+  }
+  if (v instanceof Response || v instanceof Request) {
+    if (i) throw bad((v instanceof Response ? "Response" : "Request") + " cannot be used for stdout/stderr");
+    if (v.bodyUsed) throw coded(TE, "ERR_BODY_ALREADY_USED", "Body already used");
+    return v.body ? way(v.body, i, sync) : { t: "ignore" };
+  }
+  if (N.viewInfo(v, 0) !== undefined || N.bufInfo(v, 0) !== undefined) { if (i === 1 || i === 2) throw bad("ArrayBufferView cannot be used for stdout/stderr yet"); return bytes(N.bytesOf(v)); }
+  throw bad("stdio must be an array of 'inherit', 'ignore', or null");
+};
+const bytes = b => b.length ? { t: "bytes", b: Buffer.from(b) } : { t: "ignore" };
+
+// ---- the options
+const noNull = (kind, n, s) => { if (s.includes("\0")) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The " + kind + " '" + n + "' must be a string without null bytes. Received " + JSON.stringify(s)); return s; };
+const wholeNo = (o, k, max) => {
+  const v = o[k];
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "number") throw bad("The \"" + k + "\" property must be of type number. Received " + typeof v);
+  if (v !== v) throw coded(RangeError, "ERR_OUT_OF_RANGE", "The value of \"" + k + "\" is out of range. It must be a non-negative integer. Received NaN");
+  if (v === Infinity && k === "timeout") return undefined;
+  if (v < 0 || v > max) throw coded(RangeError, "ERR_OUT_OF_RANGE", "The value of \"" + k + "\" is out of range. It must be >= 0 and <= " + max + ". Received " + v);
+  if (!Number.isInteger(v)) throw bad("The \"" + k + "\" property must be of type integer. Received number");
+  return v;
+};
+function options(a, b, sync) {
+  let list, o;
+  if (Array.isArray(a)) { list = a; o = b; } else if (a !== null && typeof a === "object") { o = a; list = o.cmd; if (list === undefined || list === null || typeof list !== "object" && typeof list !== "string") throw bad("cmd must be an array"); } else throw bad("cmd must be an array");
+  if (o === undefined || o === null || typeof o !== "object" && typeof o !== "function") o = {};
+  const r = { sync, argv0: undefined, cwd: undefined, env: undefined, ipc: undefined };
+  if (o.argv0 !== undefined && o.argv0 !== null) r.argv0 = noNull("property", "options.argv0", String(o.argv0));
+  if (o.cwd !== undefined && o.cwd !== null) { let c = o.cwd; if (c instanceof URL) c = N.builtin("url").fileURLToPath(c); c = noNull("property", "options.cwd", String(c)); if (c) r.cwd = c; }
+  if (!sync && typeof o.ipc === "function") {
+    r.ipc = o.ipc;
+    const s = o.serialization;
+    if (s !== undefined && s !== "json" && s !== "advanced") throw bad("serialization must be \"json\" or \"advanced\"");
+    r.advanced = s !== "json";
+  }
+  const sig = o.signal;
+  if (sig !== undefined && sig !== null) {
+    if (!(sig instanceof AbortSignal)) throw N.codeError("ERR_INVALID_ARG_TYPE", "signal", "AbortSignal", sig);
+    if (sig.aborted) throw aborted(sig);
+    r.signal = sig;
+  }
+  const fn = k => { const f = o[k]; if (f === undefined || f === null) return undefined; if (typeof f !== "function") throw bad(k + " must be a function or undefined"); return f; };
+  r.onDisconnect = fn("onDisconnect"); r.onExit = fn("onExit");
+  const env = o.env;
+  if (env !== undefined && env !== null) {
+    if (typeof env !== "object" && typeof env !== "function") throw bad("env must be an object");
+    r.env = [];
+    for (const k in env) { const v = env[k]; if (v === undefined) continue; const s = String(v); noNull("property", "options.env['" + k + "']", k); if (s.includes("\0")) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The property 'options.env['" + k + "']' must be a string without null bytes. Received \"" + s + "\""); r.env.push(k + "=" + s); if (k === "PATH" || win && k.toUpperCase() === "PATH") r.path = s; }
+  } else { r.env = first.slice(); r.path = (first.find(e => win ? /^path=/i.test(e) : e.startsWith("PATH=")) ?? "").slice(5); }
+  if (r.path === undefined || r.path === "") r.path = win ? process.env.PATH : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  if (typeof list === "string") r.argv = [...list]; else { if (typeof list[Symbol.iterator] !== "function" && list.length === undefined) throw bad("cmd must be an array"); r.argv = Array.from(list); }
+  if (!r.argv.length) throw bad("cmd must not be empty");
+  r.argv[0] = noNull("argument", "args[0]", String(r.argv[0]));
+  r.file = find(r.argv[0], r.path, r.cwd);
+  for (let i = 1; i < r.argv.length; i++) r.argv[i] = noNull("argument", "args[" + i + "]", String(r.argv[i]));
+  const s = o.stdio;
+  let l = [o.stdin, o.stdout, o.stderr];
+  if (s !== undefined && s !== null) { if (!Array.isArray(s)) throw bad("stdio must be an array"); l = s.slice(); while (l.length < 3) l.push(undefined); for (let i = 0; i < l.length; i++) l[i] = l[i] === undefined && i > 2 ? null : l[i]; r.io = l.map((v, i) => way(v, i, sync)); } else { const e = {}; for (const i of [0, 2, 1]) e[i] = way(l[i], i, sync); r.io = [e[0], e[1], e[2]]; }
+  r.lazy = !!o.lazy && !sync; r.flags = o.detached ? 1 : 0;
+  r.uid = wholeNo(o, "uid", 4294967295); r.gid = wholeNo(o, "gid", 4294967295);
+  r.timeout = wholeNo(o, "timeout", Number.MAX_SAFE_INTEGER);
+  r.hasTimeout = r.timeout !== undefined;
+  r.sig = sigNo(o.killSignal);
+  if (typeof o.maxBuffer === "number" && o.maxBuffer > 0 && o.maxBuffer < Infinity && r.io.some((w, i) => (i === 1 || i === 2) && w.t === "pipe")) r.most = Math.trunc(o.maxBuffer);
+  else if (o.maxBuffer === 0 && r.io.some((w, i) => i && w.t === "pipe")) r.most = 0;
+  if (o.terminal !== undefined && o.terminal !== null) { if (sync) throw bad("terminal option is only supported for Bun.spawn, not Bun.spawnSync"); r.term = N.terminals().forSpawn(o.terminal); r.flags |= 3; }
+  return r;
 }
-function spawn(cmd, args, o) {
-  [args, o] = norm(cmd, args, o);
-  const p = new ChildProcess(), argv = shellOf(cmd, args, o), s = io(o.stdio);
-  p.spawnfile = argv[0]; p.spawnargs = argv; p.stdin = p.stdout = p.stderr = null;
+const aborted = s => { const e = coded(Error, "ABORT_ERR", "The operation was aborted"); N.define(e, "name", { value: "AbortError", writable: true, configurable: true }); if (s.reason !== undefined) N.define(e, "cause", { value: s.reason, writable: true, configurable: true }); return e; };
+function find(cmd, path, cwd) {
+  if (cmd.includes("/") || win && /[\\:]/.test(cmd)) return cmd;
+  const f = cmd === "" ? null : N.which(cmd, { PATH: path, cwd });
+  if (f) return f;
+  const e = coded(Error, "ENOENT", "Executable not found in $PATH: \"" + cmd + "\"");
+  N.define(e, "code", { value: "ENOENT", enumerable: true, writable: true, configurable: true });
+  if (cmd) e.path = cmd;
+  e.errno = -Y.errno("ENOENT");
+  throw e;
+}
+const failed = (rc, r) => N.sysError(rc, "posix_spawn", r.argv[0]);
+// makes the descriptors, starts the child, and closes what only the child needs. r.ends[i]: our end of the pipe with number i
+function launch(r) {
+  const fds = [], close = [], ends = r.ends = [];
+  const no = rc => { for (const f of ends) if (f >= 0) Y.close(f); throw failed(rc, r); };
+  try {
+    const pair = (i, out, sock) => { const p = Y.pipe(sock ? 1 : 0); if (typeof p === "number") no(p); const [mine, its] = sock || out ? p : [p[1], p[0]]; ends[i] = mine; close.push(its); fds[i] = its; };
+    if (r.term) fds[0] = fds[1] = fds[2] = r.term.slave();
+    r.io.forEach((w, i) => {
+      if (r.term && i < 3) return;
+      switch (w.t) {
+        case "pipe": case "socket": pair(i, i > 0, i > 2); break;
+        case "stream": case "bytes": pair(i, false, i > 2); break;
+        case "inherit": fds[i] = i < 3 ? INHERIT : i; break;
+        case "fd": fds[i] = w.fd; break;
+        case "path": { const f = Y.open(w.path, (i === 0 ? 0 : i < 3 ? 1 : 2) | (win ? 256 : process.platform === "darwin" ? 512 : 64), 0o664); if (f < 0) no(f); close.push(f); fds[i] = f; break; }
+        default: fds[i] = i < 3 ? NUL : INHERIT;    // above 2: closed
+      }
+      if (w.t === "ipc" && r.ipc && i > 2) r.at ??= i;
+    });
+    const env = r.env;
+    if (r.ipc) { const i = r.at ?? fds.length; pair(i, true, true); r.chan = ends[i]; ends[i] = undefined; env.push("NODE_CHANNEL_FD=" + i, "NODE_CHANNEL_SERIALIZATION_MODE=" + (r.advanced ? "advanced" : "json")); }
+    const c = Y.launch(r.file, [r.argv0 ?? r.argv[0], ...r.argv.slice(1)], env, r.cwd, fds, r.flags, r.uid, r.gid);
+    if (typeof c === "number") { if (r.chan >= 0) Y.close(r.chan); no(c); }
+    return c;
+  } finally { for (const f of close) Y.close(f); }
+}
+
+// ---- what a child used
+const use = Symbol("usage");
+class ResourceUsage {
+  constructor(u) { N.define(this, use, { value: u }); }
+  get contextSwitches() { const u = this[use]; return { __proto__: null, voluntary: u[3], involuntary: u[4] }; }
+  get cpuTime() { const u = this[use], user = BigInt(Math.round(u[0])), system = BigInt(Math.round(u[1])); return { __proto__: null, user, system, total: user + system }; }
+  get maxRSS() { return this[use][2]; }
+  get messages() { return { __proto__: null, sent: 0, received: 0 }; } get ops() { return { __proto__: null, in: 0, out: 0 }; }
+  get shmSize() { return 0; } get signalCount() { return 0; } get swapCount() { return 0; }
+}
+N.hide(ResourceUsage.prototype);
+for (const k of O.getOwnPropertyNames(ResourceUsage.prototype)) if (k !== "constructor") N.define(ResourceUsage.prototype, k, { enumerable: true });
+N.define(ResourceUsage.prototype, Symbol.toStringTag, { value: "ResourceUsage", configurable: true });
+N.shown.add(ResourceUsage);
+
+function spawnSync(a, b) {
+  const r = options(a, b, true), [h, pid] = launch(r), e = r.ends, io = r.io;
+  for (let i = 3; i < e.length; i++) if (e[i] >= 0) { if (io[i].t === "bytes") Y.write(e[i], io[i].b, 0, io[i].b.length, -1); }
+  const q = Y.runSync(h, e[0] ?? -1, io[0].b, e[1] ?? -1, e[2] ?? -1, r.timeout ?? 0, r.sig, r.most === 0 ? 1 : r.most ?? 0), v = { exitCode: q[1] ? null : q[0] };
+  for (let i = 3; i < e.length; i++) if (e[i] >= 0) Y.close(e[i]);
+  if (q[1]) v.signalCode = sigName(q[1]);
+  v.stdout = q[2]; v.stderr = q[3];
+  for (const k of ["stdout", "stderr"]) if (v[k]) v[k] = Buffer.from(v[k]);
+  v.success = q[0] === 0 && !q[1];
+  v.resourceUsage = new ResourceUsage(q.slice(6));
+  if (r.hasTimeout) v.exitedDueToTimeout = !!q[4];
+  if (r.most !== undefined) v.exitedDueToMaxBuffer = !!q[5];
+  v.pid = pid;
+  return v;
+}
+
+// ---- a child that runs beside the program
+const K = Symbol("child"), kids = new Map();    // by the handle of the native side
+const me = p => { const k = p?.[K]; if (!k) throw new TE("Expected this to be instanceof Subprocess"); return k; };
+const hold = k => { const on = k.ref && !k.over; if (on !== k.held) { k.held = on; N.held.n += on ? 1 : -1; } };
+class Subprocess {
+  constructor(k) { N.define(this, K, { value: k }); }
+  get connected() { return !!me(this).chan?.open; }
+  disconnect() { const k = me(this); k.chan?.disconnect(); }
+  get exitCode() { return me(this).code; }
+  get exited() { const k = me(this); return k.exited ??= k.over ? Promise.resolve(k.code ?? 128 + k.signo) : (k.end = Promise.withResolvers()).promise; }
+  kill(s) { const k = me(this), n = sigNo(s, true); stop(k, n); }
+  get killed() { return me(this).over; }
+  get pid() { return me(this).pid; }
+  get readable() { return this.stdout; }
+  ref() { const k = me(this); k.ref = true; hold(k); }
+  resourceUsage() { const u = me(this).usage; return u && new ResourceUsage(u); }
+  send(m) {
+    const k = me(this);
+    return N.ipc().send(k.chan, arguments, false, k.over ? "Subprocess.send() cannot be used after the process has exited." : "Subprocess.send() can only be used if an IPC channel is open.");
+  }
+  get signalCode() { return me(this).sig; }
+  get stderr() { return output(me(this), 2); }
+  get stdin() { const k = me(this); return k.r.term ? null : k.sink; }
+  get stdio() { const k = me(this); return [null, null, null, ...k.r.io.slice(3).map((w, i) => k.r.ends[i + 3] ?? null)]; }
+  get stdout() { return output(me(this), 1); }
+  get terminal() { return me(this).r.term?.shown; }
+  unref() { const k = me(this); k.ref = false; hold(k); }
+  get writable() { return this.stdin; }
+  [Symbol.asyncDispose]() { const k = me(this); if (k.over) return undefined; stop(k, k.r.sig); return this.exited; }
+}
+delete Subprocess.prototype.constructor;
+N.define(Subprocess.prototype, Symbol.asyncDispose, { enumerable: true });
+for (const k of O.getOwnPropertyNames(Subprocess.prototype)) if (k !== "constructor") N.define(Subprocess.prototype, k, { enumerable: true });
+N.define(Subprocess.prototype, Symbol.toStringTag, { value: "Subprocess", configurable: true });
+N.shown.add(Subprocess.prototype);
+N.channelOf = p => p?.[K]?.chan;
+const output = (k, i) => { if (k.r.term) return null; const s = k.src[i]; if (s) return k.out[i] ??= s.stream(); const w = k.r.io[i]; return w.t === "fd" ? w.fd : undefined; };
+const stop = (k, n) => { if (k.over) return; if (k.gone) return; const rc = Y.kill(k.pid, n); if (rc < 0 && rc !== -Y.errno("ESRCH")) throw N.sysError(rc, "kill"); };
+// a child that is stopped for its time, its output or its signal: nobody waits for what others may still write into its pipes
+const halt = k => { if (k.over || k.gone) return; k.halted = true; stop(k, k.r.sig); };
+function spawn(a, b) {
+  const r = options(a, b, false);
   let c;
-  try { c = launch({ argv, env: o.env, cwd: o.cwd, io: s }); } catch (e) { if (e.errno === undefined) throw e; e.syscall = "spawn " + argv[0]; e.spawnargs = argv.slice(1); if (s[1] === PIPE) p.stdout = new Output(); if (s[2] === PIPE) p.stderr = new Output(); if (s[0] === PIPE) p.stdin = new Input(-1); p.stdio = [p.stdin, p.stdout, p.stderr]; process.nextTick(() => { p.exitCode = e.errno; p.emit("error", e); p.emit("close", e.errno, null); }); return p; }
-  p.pid = c.pid;
-  let left = 1;
-  const close = () => { if (--left === 0) p.emit("close", p.exitCode, p.signalCode); };
-  if (c.in >= 0) p.stdin = new Input(c.in);
-  for (const [fd, k] of [[c.out, "stdout"], [c.err, "stderr"]]) if (fd >= 0) { left++; const q = p[k] = new Output(); q.onDone = close; }
-  p.stdio = [p.stdin, p.stdout, p.stderr];
-  p.w = follow(c, (k, b) => { p[k === 1 ? "stdout" : "stderr"].push(b); }, (code, sig) => { p.exitCode = code; p.signalCode = sig; clearTimeout(timer); p.emit("exit", code, sig); for (const q of [p.stdout, p.stderr]) if (q && !q.flowing) q.resume(); close(); });
-  const timer = o.timeout > 0 ? setTimeout(() => p.kill(o.killSignal), o.timeout) : undefined;
-  if (o.signal) { const stop = () => { p.kill(o.killSignal); const e = new Error("The operation was aborted", { cause: o.signal.reason }); e.name = "AbortError"; e.code = "ABORT_ERR"; p.emit("error", e); }; if (o.signal.aborted) process.nextTick(stop); else o.signal.addEventListener("abort", stop, { once: true }); }
-  process.nextTick(() => p.emit("spawn"));
+  try { c = launch(r); } catch (e) { r.term?.failed(); throw e; }
+  const k = { r, h: c[0], pid: c[1], code: null, sig: null, signo: 0, over: false, gone: null, idle: 0, ref: true, held: false, src: [], out: [], sink: undefined, exited: null, end: null, usage: undefined, ctx: N.context() }, p = k.p = new Subprocess(k), io = r.io, e = r.ends;
+  kids.set(k.h, k);
+  hold(k);
+  for (const i of [1, 2]) if (e[i] >= 0) { const s = k.src[i] = new Source(e[i], !r.lazy || r.most !== undefined); if (r.most !== undefined) s.onData = n => { if (n > r.most && !k.full) { k.full = true; halt(k); } }; }
+  if (e[0] >= 0) {
+    const q = k.pipe = new Pipe(e[0]);
+    if (io[0].t === "pipe") k.sink = new FileSink(q);
+    else if (io[0].t === "bytes") { q.write(io[0].b); q.end(); } else pump(io[0].s, q);
+  }
+  io.forEach((w, i) => { if (i > 2 && w.t === "bytes") { const q = new Pipe(e[i]); q.write(w.b); q.end(); e[i] = undefined; } });
+  if (r.term) r.term.started(p);
+  if (r.timeout > 0) { k.timer = setTimeout(() => halt(k), Math.min(r.timeout, 2147483647)); k.timer.unref(); }
+  if (r.signal) { k.stop = () => halt(k); r.signal.addEventListener("abort", k.stop, { once: true }); }
+  if (r.ipc) k.chan = N.ipc().open(r.chan, r.advanced, { target: p, message: (m, h) => within(k.ctx, r.ipc, m, p, h), closed: () => { if (r.onDisconnect) within(k.ctx, r.onDisconnect, true); } });
   return p;
 }
-function execFile(cmd, args, o, cb) {
-  if (typeof args === "function") { cb = args; args = []; o = {}; } else if (typeof o === "function") { cb = o; o = {}; }
-  [args, o] = norm(cmd, args, o);
-  const p = spawn(cmd, args, o), out = [], err = [], e = o.encoding === undefined ? "utf8" : o.encoding;
-  let bad = null;
-  p.stdout?.on("data", b => out.push(b)); p.stderr?.on("data", b => err.push(b)); p.on("error", x => { bad = x; });
-  p.on("close", (code, sig) => { const a = dec(Buffer.concat(out), e), b = dec(Buffer.concat(err), e); if (!bad && (code !== 0 || sig)) { const line = [cmd, ...args].join(" "); bad = Object.assign(new Error("Command failed: " + line + "\n" + b), { code, killed: p.killed, signal: sig, cmd: line }); } cb?.(bad, a, b); });
-  return p;
+// the children that have ended: one of them is told when all that it wrote has been read. 1: told, 0: none waits, -1: some wait
+const ended = new Set();
+N.children = looked => {
+  if (looked) { if (!X.pending()) for (const k of ended) k.idle++; return 0; }
+  const l = kids.size ? Y.reap() : undefined;
+  if (l) for (const q of l) { const k = kids.get(q[0]); if (k) { k.gone = q; k.idle = k.turns = 0; kids.delete(q[0]); ended.add(k); } }
+  if (!ended.size) return 0;
+  let young = false;
+  for (const k of ended) { if (k.idle >= 2 || ++k.turns > 5000) { ended.delete(k); finish(k); return 1; } if (k.turns < 5) young = true; }
+  return young ? -2 : -1;
+};
+function finish(k) {
+  const q = k.gone, r = k.r;
+  k.over = true;
+  k.code = q[2] ? null : q[1]; k.signo = q[2]; k.sig = q[2] ? sigName(q[2]) : null; k.usage = q.slice(3);
+  hold(k);
+  if (k.timer) clearTimeout(k.timer);
+  if (k.stop) r.signal.removeEventListener("abort", k.stop);
+  if (k.halted) for (const s of k.src) if (s && !s.ended) { s.close(); s.tell(); }
+  if (k.pipe && !k.pipe.done) { k.pipe.onEnd?.(); k.pipe.close(); }
+  r.term?.ended(k.p);
+  k.end?.resolve(k.code ?? 128 + k.signo);
+  N.due.unshift(() => { if (r.onExit) within(k.ctx, r.onExit, k.p, k.code, k.sig, undefined); k.chan?.finish(); });    // who waits for `exited` goes on before
 }
-const exec = (cmd, o, cb) => { if (typeof o === "function") { cb = o; o = {}; } return execFile(cmd, [], { ...o, shell: o?.shell ?? true }, cb); };
-for (const f of [exec, execFile]) N.define(f, Symbol.for("nodejs.util.promisify.custom"), { value: (...a) => new Promise((ok, bad) => f(...a, (e, stdout, stderr) => e ? bad(Object.assign(e, { stdout, stderr })) : ok({ stdout, stderr }))) });
-return { ChildProcess, spawn, spawnSync, exec, execSync, execFile, execFileSync, fork() { throw new Error("child_process.fork is not in cxbun yet"); } };
+return { spawn, spawnSync, stopAll() { let n = 0; for (const k of kids.values()) if (Y.kill(k.pid, 15) === 0) n++; return n; } };

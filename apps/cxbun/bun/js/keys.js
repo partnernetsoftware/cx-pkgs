@@ -6,7 +6,7 @@ const coded = (C, code, m, more) => {
   const p = more ? null : /^error:[0-9a-f]+:([^:]+):([^:]+):(\w+)$/i.exec(m);
   if (!p && !more) return N.coded(C, code, m);
   const e = new C(m);
-  if (p) { e.library = p[1]; e.function = p[2]; e.reason = p[3]; } else for (const k in more) e[k] = more[k];
+  if (p) { e.library = p[1]; e.function = p[2]; e.reason = p[3]; } else for (const k of Object.keys(more ?? {})) e[k] = more[k];
   e.code = code;
   return e;
 };

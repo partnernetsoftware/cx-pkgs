@@ -17,7 +17,7 @@ function equals(a, b, strict, seen = []) {
   if (c !== cls(b) && !(c === 0 || cls(b) === 0 ? false : false)) return false;
   for (const [x, y] of seen) if (x === a && y === b) return true;
   seen = [...seen, [a, b]];
-  if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) && !(a instanceof Uint8Array && b instanceof Uint8Array)) return false;    // Bun: a Buffer is strictly equal to a Uint8Array of the same bytes
   if (c === 19) return cls(b) === 19 && N.compare(a, b) === 0;
   if (c === 20 || c === 21) { if (N.viewInfo(a, 0) !== N.viewInfo(b, 0) || a.byteLength !== b.byteLength) return false; if (N.viewInfo(a, 0) < 7) return N.compare(a, b) === 0; for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false; return true; }
   if (c === 8) return Object.is(a.getTime(), b.getTime());

@@ -88,8 +88,19 @@ const puny = s => {
   return o;
 };
 const dot1 = s => s === "." || /^%2e$/i.test(s), dot2 = s => /^(\.|%2e)(\.|%2e)$/i.test(s), drive = s => /^[a-z][:|]$/i.test(s);
+// most URLs are written as they are kept: http, a plain host, no dots to follow in the path and nothing to escape
+const PLAIN = /^(https?:)\/\/([a-z\d-]+(?:\.[a-z\d-]+)*)(?::(\d{1,5}))?(\/[\w~!$&'()*+,;=:@.\/-]*)?(?:\?([^"#<>'\0-\x20\x7f-\uffff]*))?(?:#([^ "<>`\0-\x1f\x7f-\uffff]*))?$/, V4 = /^(?:(?:\d|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])(?:\.(?!$)|$)){4}$/;
+const quick = s => {
+  const m = PLAIN.exec(s);
+  if (!m) return null;
+  const c = m[2].charCodeAt(m[2].lastIndexOf(".") + 1), p = m[4] ?? "/", n = m[3] === undefined ? "" : String(+m[3]);
+  if (c < 58 && c !== 45 && !V4.test(m[2]) || n !== "" && +n > 65535 || p.includes("/.")) return null;
+  return { protocol: m[1], username: "", password: "", host: m[2], port: n === SPECIAL[m[1]] ? "" : n, path: p === "/" ? [""] : p.slice(1).split("/"), opaque: null, query: m[5] ?? null, hash: m[6] ?? null };
+};
 // the record of a text, null when it is no URL
 const parse = (s, base) => {
+  const plain = quick(s);
+  if (plain) return plain;
   s = s.replace(/^[\0-\x20]+|[\0-\x20]+$/g, "").replace(/[\t\n\r]/g, "");
   const u = { protocol: "", username: "", password: "", host: null, port: "", path: [], opaque: null, query: null, hash: null };
   let i = s.indexOf("#");
@@ -151,6 +162,7 @@ const relative = (u, t, b, q, setPath) => { for (const k of ["username", "passwo
 const pathOf = u => u.opaque !== null ? u.opaque : u.path.length ? "/" + u.path.join("/") : "";
 const href = (u, noHash) => { const p = pathOf(u); return u.protocol + (u.host !== null ? "//" + (u.username || u.password ? u.username + (u.password ? ":" + u.password : "") + "@" : "") + u.host + (u.port ? ":" + u.port : "") : u.opaque === null && p.startsWith("//") ? "/." : "") + p + (u.query !== null ? "?" + u.query : "") + (u.hash !== null && !noHash ? "#" + u.hash : ""); };
 const wtf = v => String(v).toWellFormed();
+const clean = v => wtf(v).replace(/[\t\n\r]/g, "");
 const formDec = s => unpct(s.replace(/\+/g, " ")), formEnc = s => pct(s, FORM).replace(/%20/g, "+");
 class URLSearchParams {
   #a = []; #u = null;
@@ -195,18 +207,18 @@ class URL {
   }
   static canParse(s, base) { const b = base === undefined ? null : parse(wtf(base), null); return (base === undefined || b !== null) && parse(wtf(s), b) !== null; }
   static parse(s, base) { return URL.canParse(s, base) ? new URL(s, base) : null; }
-  static createObjectURL() { throw new Error("URL.createObjectURL is not in cxbun yet"); } static revokeObjectURL() {}
+  static createObjectURL(blob) { return G.Bun && N.objectURL.make(blob); } static revokeObjectURL(url) { if (!arguments.length) throw N.coded(TypeError, "ERR_MISSING_ARGS", "The \"url\" argument must be specified"); G.Bun && N.objectURL.drop(url); }
   get href() { return href(this.#u); } set href(v) { const u = parse(wtf(v), null); if (!u) throw bad(wtf(v)); this.#u = u; this.#s?.load(u.query ?? ""); }
   get origin() { const p = this.#u.protocol; if (p === "blob:") { const u = parse(pathOf(this.#u), null); return u && /^https?:$/.test(u.protocol) ? new URL(href(u)).origin : "null"; } return p in SPECIAL && p !== "file:" ? p + "//" + this.host : "null"; }
-  get protocol() { return this.#u.protocol; } set protocol(v) { const m = /^([a-z][a-z\d+.-]*)(:|$)/i.exec(wtf(v)); if (!m) return; const p = m[1].toLowerCase() + ":", u = this.#u; if (p in SPECIAL !== u.protocol in SPECIAL || p === "file:" && (u.username || u.port) || u.protocol === "file:" && u.host === "") return; u.protocol = p; if (u.port === SPECIAL[p]) u.port = ""; }
+  get protocol() { return this.#u.protocol; } set protocol(v) { const m = /^([a-z][a-z\d+.-]*)(:|$)/i.exec(clean(v)); if (!m) return; const p = m[1].toLowerCase() + ":", u = this.#u; if (p in SPECIAL !== u.protocol in SPECIAL || p === "file:" && (u.username || u.port) || u.protocol === "file:" && u.host === "") return; u.protocol = p; if (u.port === SPECIAL[p]) u.port = ""; }
   get username() { return this.#u.username; } set username(v) { if (this.#u.host) this.#u.username = pct(wtf(v), USER); } get password() { return this.#u.password; } set password(v) { if (this.#u.host) this.#u.password = pct(wtf(v), USER); }
-  get host() { return (this.#u.host ?? "") + (this.#u.port ? ":" + this.#u.port : ""); } set host(v) { if (this.#u.opaque !== null) return; v = wtf(v).split(/[\/?#\\]/)[0]; const m = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?/.exec(v), h = host(m[1], this.#u.protocol in SPECIAL); if (h === null || h === "" && this.#u.protocol in SPECIAL) return; this.#u.host = h; if (m[2]) this.port = m[2]; }
-  get hostname() { return this.#u.host ?? ""; } set hostname(v) { if (this.#u.opaque !== null) return; v = wtf(v).split(/[\/?#\\]/)[0]; if (v[0] !== "[" && v.includes(":")) return; const h = host(v, this.#u.protocol in SPECIAL); if (h !== null && !(h === "" && this.#u.protocol in SPECIAL)) this.#u.host = h; }
-  get port() { return this.#u.port; } set port(v) { v = wtf(v); if (!this.#u.host || this.#u.protocol === "file:") return; if (v === "") { this.#u.port = ""; return; } const m = /^\d+/.exec(v); if (!m || +m[0] > 65535) return; const p = String(+m[0]); this.#u.port = p === SPECIAL[this.#u.protocol] ? "" : p; }
-  get pathname() { return pathOf(this.#u); } set pathname(v) { const u = this.#u; if (u.opaque !== null) return; v = wtf(v).replace(/[?#]/g, c => pct(c, PATH)); if (u.protocol in SPECIAL && !/^[\/\\]/.test(v) || v && v[0] !== "/" && !(u.protocol in SPECIAL)) v = "/" + v; const t = parse(u.protocol + "//h" + v, null); if (t) u.path = t.path; }
-  get search() { return this.#u.query ? "?" + this.#u.query : ""; } set search(v) { v = wtf(v); this.#u.query = v === "" ? null : pct(v.replace(/^\?/, ""), this.#u.protocol in SPECIAL ? SQUERY : QUERY); this.#s?.load(this.#u.query ?? ""); }
+  get host() { return (this.#u.host ?? "") + (this.#u.port ? ":" + this.#u.port : ""); } set host(v) { if (this.#u.opaque !== null) return; v = clean(v).split(/[\/?#\\]/)[0]; const m = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?/.exec(v), h = host(m[1], this.#u.protocol in SPECIAL); if (h === null || h === "" && this.#u.protocol in SPECIAL) return; this.#u.host = h; if (m[2]) this.port = m[2]; }
+  get hostname() { return this.#u.host ?? ""; } set hostname(v) { if (this.#u.opaque !== null) return; v = clean(v).split(/[\/?#\\]/)[0]; if (v[0] !== "[" && v.includes(":")) return; const h = host(v, this.#u.protocol in SPECIAL); if (h !== null && !(h === "" && this.#u.protocol in SPECIAL)) this.#u.host = h; }
+  get port() { return this.#u.port; } set port(v) { v = clean(v); if (!this.#u.host || this.#u.protocol === "file:") return; if (v === "") { this.#u.port = ""; return; } const m = /^\d+/.exec(v); if (!m || +m[0] > 65535) return; const p = String(+m[0]); this.#u.port = p === SPECIAL[this.#u.protocol] ? "" : p; }
+  get pathname() { return pathOf(this.#u); } set pathname(v) { const u = this.#u; if (u.opaque !== null) return; v = clean(v).replace(/[?#]/g, c => pct(c, PATH)); if (u.protocol in SPECIAL && !/^[\/\\]/.test(v) || v && v[0] !== "/" && !(u.protocol in SPECIAL)) v = "/" + v; const t = parse(u.protocol + "//h" + v, null); if (t) u.path = t.path; }
+  get search() { return this.#u.query ? "?" + this.#u.query : ""; } set search(v) { v = clean(v); this.#u.query = v === "" ? null : pct(v.replace(/^\?/, ""), this.#u.protocol in SPECIAL ? SQUERY : QUERY); this.#s?.load(this.#u.query ?? ""); }
   get searchParams() { if (!this.#s) { this.#s = new URLSearchParams(this.#u.query ?? ""); this.#s.tie(t => { this.#u.query = t === "" ? null : t; }); } return this.#s; }
-  get hash() { return this.#u.hash ? "#" + this.#u.hash : ""; } set hash(v) { v = wtf(v); this.#u.hash = v === "" ? null : pct(v.replace(/^#/, ""), FRAG); }
+  get hash() { return this.#u.hash ? "#" + this.#u.hash : ""; } set hash(v) { v = clean(v); this.#u.hash = v === "" ? null : pct(v.replace(/^#/, ""), FRAG); }
   toString() { return this.href; } toJSON() { return this.href; }
   [Symbol.for("nodejs.util.inspect.custom")]() { const q = v => "'" + v + "'"; let o = "URL {\n"; for (const k of ["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search"]) o += "  " + k + ": " + q(this[k]) + ",\n"; const p = [...this.searchParams].map(([k, v]) => q(k) + " => " + q(v)).join(", "); return o + "  searchParams: URLSearchParams {" + (p ? " " + p + " " : "") + "},\n  hash: " + q(this.hash) + "\n}"; }
 }
@@ -216,7 +228,7 @@ for (const k of ["href", "origin", "protocol", "username", "password", "host", "
 N.define(URL.prototype, Symbol.toStringTag, { value: "URL", configurable: true });
 N.define(G, "URL", { value: URL, writable: true, configurable: true }); N.define(G, "URLSearchParams", { value: URLSearchParams, writable: true, configurable: true });
 const win = process.platform === "win32", coded = (E, c, m) => { return N.coded(E, c, m); };
-const fileURLToPath = (u, o) => { const w = o?.windows ?? win; if (typeof u === "string") u = new URL(u); else if (!(u instanceof URL)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string or an instance of URL. Received " + N.received(u)); if (u.protocol !== "file:") throw coded(TE, "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file"); if (/%2f/i.test(u.pathname) || w && /%5c/i.test(u.pathname)) throw coded(TE, "ERR_INVALID_FILE_URL_PATH", "File URL path must not include encoded " + (w ? "\\ or " : "") + "/ characters"); const p = unpct(u.pathname); if (w) { if (u.hostname) return "\\\\" + u.hostname + p.replace(/\//g, "\\"); return p.slice(1).replace(/\//g, "\\"); } if (u.hostname) throw coded(TE, "ERR_INVALID_FILE_URL_HOST", "File URL host must be \"localhost\" or empty on " + process.platform); return p; };
+const fileURLToPath = (u, o) => { const w = o?.windows ?? win; if (typeof u === "string") u = new URL(u); else if (!(u instanceof URL) && u?.href && u.protocol && u.auth === undefined && u.path === undefined && typeof u.pathname === "string") { if (u.protocol === "file:" && u.hostname !== "" && !w) throw coded(TE, "ERR_INVALID_FILE_URL_HOST", "File URL host must be \"localhost\" or empty on " + N.builtin("process").platform); u = new URL(u.href); } else if (!(u instanceof URL)) throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string or an instance of URL. Received " + N.received(u)); if (u.protocol !== "file:") throw coded(TE, "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file"); if (/%2f/i.test(u.pathname) || w && /%5c/i.test(u.pathname)) throw coded(TE, "ERR_INVALID_FILE_URL_PATH", "File URL path must not include encoded " + (w ? "\\ or " : "") + "/ characters"); const p = unpct(u.pathname); if (w) { if (u.hostname) return "\\\\" + u.hostname + p.replace(/\//g, "\\"); return p.slice(1).replace(/\//g, "\\"); } if (u.hostname) throw coded(TE, "ERR_INVALID_FILE_URL_HOST", "File URL host must be \"localhost\" or empty on " + process.platform); return p; };
 const pathToFileURL = (p, o) => { if (p instanceof String) p = String(p); if (typeof p !== "string") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string. Received " + N.received(p)); const w = o?.windows ?? win, P = N.builtin("path")[w ? "win32" : "posix"]; let r = P.resolve(p); if (/[\/\\]$/.test(p) && !r.endsWith(P.sep)) r += P.sep; if (w) r = "/" + r.replace(/\\/g, "/"); return new URL("file://" + r.replace(/%/g, "%25").replace(/\\/g, "%5C").replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/\t/g, "%09").replace(/\?/g, "%3F").replace(/#/g, "%23")); };
 function Url() { for (const k of ["protocol", "slashes", "auth", "host", "port", "hostname", "hash", "search", "query", "pathname", "path", "href"]) this[k] = null; }
 const legacy = (s, q, slashes) => {

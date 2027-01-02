@@ -108,7 +108,7 @@ const settings = (t, server, given) => {
 // Bun.serve and fetch take no other kinds of values for these
 const strict = t => { if (t !== null && typeof t === "object") for (const k of ["rejectUnauthorized", "requestCert"]) if (t[k] !== U && t[k] !== null && typeof t[k] !== "boolean") throw arg("TLSOptions." + k + " must be a boolean"); return t; };
 // the same settings for a host, when they name none; who: a check of the certificate in place of the usual one
-const aimed = (t, host, who) => O.assign(new Ready, t, { name: t.name ?? host, who: t.reject ? who : () => null });
+const aimed = (t, host, who) => O.assign(new Ready, t, { name: t.name ?? host, who: who ?? (t.reject ? who : () => null) });
 // whether a certificate is for this host: null, or the error that node:tls makes of it
 const identity = (c, host) => N.builtin("tls").checkServerIdentity(host, K.legacy(c)) ?? null;
 const named = (map, name) => { name = name.toLowerCase().replace(/\.$/, ""); let v = map.get(name); if (v !== U) return v;
