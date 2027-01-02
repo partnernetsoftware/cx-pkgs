@@ -1,0 +1,24 @@
+// require.cache, require.extensions, require.resolve, node:module, and the errors of names that are not found
+const fs = require("fs"), path = require("path"), Module = require("module");
+const dir = fs.realpathSync(fs.mkdtempSync(path.join(require("os").tmpdir(), "cxr-"))), f = n => path.join(dir, n);
+const clean = s => typeof s === "string" ? s.replaceAll(dir, "D").replaceAll(__filename, "ME").replaceAll("\\", "/").replace(/[A-Z]:\//g, "/") : Array.isArray(s) ? s.map(clean) : s;
+const q = (...a) => console.log(...a.map(clean)), put = (n, t) => { fs.mkdirSync(path.dirname(f(n)), { recursive: true }); fs.writeFileSync(f(n), t); };
+const t = g => { try { q(g()); } catch (e) { q(e.name, e.code, e.message, e.requireStack, e.importKind, e.specifier, e instanceof Error, Object.keys(e)); } };
+put("a/node_modules/p1/index.js", "module.exports='p1'"); put("b/node_modules/p2/index.js", ""); put("b/x.js", "");
+put("d.js", "globalThis.n=(globalThis.n||0)+1; module.exports={n:globalThis.n, parent:module.parent?.id, self:require.main===module, main:require.main?.id}");
+put("bad.js", "globalThis.bad=(globalThis.bad||0)+1; throw new Error('bad '+globalThis.bad)"); put("z.foo", "hi"); put("m.json", '{"a":1}');
+t(() => require.resolve("p1", { paths: [f("a")] })); t(() => require.resolve("p2", { paths: [f("a"), f("b")] })); t(() => require.resolve("./x", { paths: [f("b")] }));
+t(() => require.resolve("p3", { paths: [f("a")] })); t(() => require.resolve("fs", { paths: [] })); t(() => require.resolve("p1", { paths: "x" })); t(() => require.resolve("p1", { paths: [1] }));
+t(() => require("nope")); t(() => require("./nope")); t(() => require()); t(() => require("")); t(() => require.resolve(1)); t(() => require.resolve("nope"));
+q(module.id, module.parent, require.main === module, Object.keys(module), Object.keys(require), require.resolve.paths("fs"), require.resolve.paths("./x").length);
+const d = f("d.js"); q(require(d)); q(require(d) === require(d)); delete require.cache[d]; q(require(d), module.children.length);
+q(Object.keys(require.cache).includes(d), d in require.cache, require.cache[d].loaded, require.cache[d].id); require.cache[d].exports = 5; q(require(d)); require.cache[d] = undefined; q(require(d).n);
+t(() => require(f("bad.js"))); t(() => require(f("bad.js"))); q(require(f("m.json")));
+require.extensions[".foo"] = (m, n) => { m.exports = "foo:" + clean(n); }; q(require(f("z.foo"))); delete require.extensions[".foo"];
+const js = require.extensions[".js"]; require.extensions[".js"] = (m, n) => m._compile(fs.readFileSync(n, "utf8") + ";module.exports.more=1", n); delete require.cache[d]; q(require(d)); require.extensions[".js"] = js;
+const r = Module._resolveFilename; Module._resolveFilename = function (s, ...a) { return s === "virtual" ? d : r.call(this, s, ...a); }; q(require("virtual").more); Module._resolveFilename = r;
+const p = Module.prototype.require; Module.prototype.require = function (s) { return s === "hook" ? 1 : p.call(this, s); }; q(require("hook")); Module.prototype.require = p;
+const m = new Module(f("v.js")); m._compile("exports.k=__filename;exports.r=typeof require", f("v.js")); q(clean(m.exports.k), m.exports.r);
+q(Module._cache === require.cache, Module._extensions === require.extensions, Module._nodeModulePaths("/a/node_modules/b"), Module._resolveLookupPaths("./x", { filename: "/a/b.js" }), Module._findPath("x"));
+q(Module.createRequire(f("a/"))("p1")); t(() => Module.createRequire("x")); t(() => Module.createRequire()); t(() => new ResolveMessage());
+(async () => { try { await import("nope"); } catch (e) { q(e.name, e.code, e.message, e.importKind, String(e.requireStack)); } try { Bun.resolveSync("nope", dir); } catch (e) { q(e.code, e.message); } fs.rmSync(dir, { recursive: true }); })();

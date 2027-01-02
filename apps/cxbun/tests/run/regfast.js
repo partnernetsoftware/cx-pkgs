@@ -1,0 +1,11 @@
+// URLs of many shapes, and regular expressions: lastIndex, replacements, literals in loops, patterns that are not our own.
+const R=[];let seed=7;const rnd=n=>{seed=(seed*1103515245+12345)%2147483648;return seed%n};
+const parts=["http://","https://","HTTP://","ws://","http:/","a","b.c","1.2.3.4","1.2.3","256.1.1.1","01.2.3.4","0x7f.1","-a","A.b","localhost","a_b",":80",":443",":0080",":8080",":99999",":","/","/a","/..","/.","/.a","/a..","/%2e","/a b","//","/a;b=c,@:x","/~-_","?","?a=b&c","?'","?a%20b","?[]|^","#","#x","/é","@","\\","1.","a."];
+let h=0,o=[];for(let i=0;i<1200;i++){let s=parts[rnd(6)];for(let k=rnd(5)+1;k--;)s+=parts[5+rnd(parts.length-5)];let r;try{const u=new URL(s);r=[u.href,u.host,u.port,u.pathname,u.search,u.hash,u.origin].join(" ")}catch(e){r="bad"}o.push(s+" => "+r)}
+console.log(o.join("\n"));
+const t=(f)=>{try{console.log(JSON.stringify(f()))}catch(e){console.log(e.name,e.message)}};
+const S="aXbX\u{1f600}X";for(const r of [/X/,/X/g,/x/gi,/(?:)/g,/(?:)/gu,/X/y,/a/y,/(X)(y)?/,/(?<n>X)/g,/$/g,/^/gm,/X/gd])for(const b of ["-","$&!","","$1"]){t(()=>S.replace(r,b));t(()=>[r.lastIndex,r.test(S),r.lastIndex,r.exec(S),r.lastIndex,r.exec(S)?.index,r.exec(S)?.groups]);r.lastIndex=3;t(()=>[r.test(S),r.lastIndex]);r.lastIndex=99;t(()=>[r.exec(S),r.lastIndex]);r.lastIndex="1";t(()=>[r.exec(S),r.lastIndex]);r.lastIndex=-4;t(()=>[r.exec(S),r.lastIndex]);r.lastIndex=1.7;t(()=>[r.exec(S)?.index,r.lastIndex]);r.lastIndex=0}
+t(()=>Object.keys(/(a)b?/.exec("xa")));const fr=Object.freeze(/a/g);t(()=>fr.test("a"));t(()=>fr.test("b"));t(()=>"a".replace(fr,"b"));const fz=Object.freeze(/a/);t(()=>fz.test("a"));
+const my=/a/;my.exec=()=>null;t(()=>[my.test("a"),"a".replace(my,"b")]);class RR extends RegExp{exec(s){const m=super.exec(s);if(m)m[0]="ZZ";return m}};t(()=>["bab".replace(new RR("a"),"-"),new RR("a").test("a")]);
+t(()=>RegExp.prototype.test.call({exec(){return {}}},"a"));t(()=>RegExp.prototype.exec.call({},"a"));
+const a=()=>/x/g;console.log(a()===a(),a().lastIndex);const Was=RegExp;globalThis.RegExp=5;console.log(/q/i instanceof Was,/q/i.flags);const z=a();z.lastIndex=4;console.log(a().lastIndex);for(let i=0;i<400;i++)new Function("return /a"+i+"/")().test("a"+i)||console.log("bad");try{eval("/(/")}catch(e){console.log(e.name)}try{eval("/a/gg")}catch(e){console.log(e.name)}

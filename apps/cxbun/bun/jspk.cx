@@ -1,0 +1,1539 @@
+/* The arithmetic of public keys and of sealed records for js/tls.js and js/keys.js: RSA of up to 8192 bits, the curves P-256,
+ * P-384, P-521 and secp256k1, X25519, Ed25519, AES-GCM and ChaCha20-Poly1305.  Our own work, not a port.
+ *
+ * What touches a private key takes the same steps for every key of its size: Montgomery products without a branch on a limb, a
+ * window of four bits whose table is read whole, and the complete addition formulas of Renes, Costello and Batina (2016,
+ * algorithm 1).  A result made with the two primes of an RSA key is checked with the public exponent before it is given out. */
+#pragma cx module jspk
+#pragma cx use jsval
+#pragma cx use jsvm
+#pragma cx use jsbytes
+#pragma cx use jshash
+#pragma cx use sys.syscall
+#pragma cx use crypto.ct
+#pragma cx use crypto.aes
+#pragma cx use crypto.gcm
+#pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.ed25519sign
+
+#define A(i) ((i) < argc ? argv[i] : JX_UNDEF)
+#define OBJ(o) JX_MK(JT_OBJ, o)
+#define LONG(i) ((long)jx_dbl(A(i)))
+
+enum { PK_L = 344, PK_E = 19, PK_SPAN = 4096, PK_SIEVE = 65536 };     /* limbs of a modulus, of a coordinate; numbers tried in a row, bound of the small primes */
+
+/* ---- Montgomery products ---- */
+/* A limb has w bits: 28, or 24 for a modulus of more than 3528 bits.  So a whole column of products fits in 64 bits, and the loop
+ * that adds them up keeps nothing in memory. */
+typedef struct { int n, w; unsigned k, mask; unsigned m[PK_L], r2[PK_L]; } pk_mod;
+
+static void pk_load(unsigned *v, int n, const unsigned char *p, long len, int w) {
+    uint64_t c = 0;
+    int have = 0, i = 0;
+    while (i < n) {
+        while (have < w) { if (len > 0) c |= (uint64_t)p[--len] << have; have += 8; }
+        v[i++] = (unsigned)c & ((1U << w) - 1);
+        c >>= w; have -= w;
+    }
+}
+static void pk_store(const unsigned *v, int n, unsigned char *p, long len, int w) {
+    uint64_t c = 0;
+    int have = 0, i = 0;
+    while (len > 0) {
+        if (have < 8) { if (i < n) c |= (uint64_t)v[i++] << have; have += w; }
+        p[--len] = (unsigned char)c;
+        c >>= 8; have -= 8;
+    }
+}
+/* r = take ? a : r */
+static void pk_pick(unsigned *r, const unsigned *a, int n, unsigned take) { unsigned x = 0U - take; int i; for (i = 0; i < n; i++) r[i] = (r[i] & ~x) | (a[i] & x); }
+static unsigned pk_subn(unsigned *r, const unsigned *a, const unsigned *b, const pk_mod *M) {
+    unsigned c = 0, mask = M->mask; int i, n = M->n;
+    for (i = 0; i < n; i++) { unsigned d = a[i] - b[i] - c; r[i] = d & mask; c = d >> 31; }
+    return c;
+}
+static unsigned pk_addn(unsigned *r, const unsigned *a, const unsigned *b, const pk_mod *M) {
+    unsigned c = 0, mask = M->mask; int i, n = M->n, w = M->w;
+    for (i = 0; i < n; i++) { c += a[i] + b[i]; r[i] = c & mask; c >>= w; }
+    return c;
+}
+/* r = v + top * 2^(w n), less the modulus when it is not below it */
+static void pk_once(unsigned *r, const unsigned *v, unsigned top, const pk_mod *M) {
+    unsigned t[PK_L];
+    unsigned low = pk_subn(t, v, M->m, M), x = 0U - (top | (low ^ 1));
+    int i, n = M->n;
+    for (i = 0; i < n; i++) r[i] = (v[i] & ~x) | (t[i] & x);
+}
+/* a[0] b[n-1] + a[1] b[n-2] + ...: b is given at its last */
+static uint64_t pk_column(uint64_t c, const unsigned *a, const unsigned *b, int n) {
+    for (; n >= 8; n -= 8, a += 8, b -= 8)
+        c += (uint64_t)a[0] * b[0] + (uint64_t)a[1] * b[-1] + (uint64_t)a[2] * b[-2] + (uint64_t)a[3] * b[-3] + (uint64_t)a[4] * b[-4] + (uint64_t)a[5] * b[-5] + (uint64_t)a[6] * b[-6] + (uint64_t)a[7] * b[-7];
+    if (n >= 4) { c += (uint64_t)a[0] * b[0] + (uint64_t)a[1] * b[-1] + (uint64_t)a[2] * b[-2] + (uint64_t)a[3] * b[-3]; n -= 4; a += 4; b -= 4; }
+    if (n >= 2) { c += (uint64_t)a[0] * b[0] + (uint64_t)a[1] * b[-1]; n -= 2; a += 2; b -= 2; }
+    return n ? c + (uint64_t)a[0] * b[0] : c;
+}
+static void pk_mul(unsigned *r, const unsigned *a, const unsigned *b, const pk_mod *M) {
+    unsigned t[PK_L], q[PK_L];
+    const unsigned *m = M->m;
+    unsigned mask = M->mask, k = M->k;
+    int n = M->n, w = M->w, i;
+    uint64_t c = 0;
+    for (i = 0; i < n; i++) {
+        c = pk_column(c, a, b + i, i + 1);
+        c = pk_column(c, q, m + i, i);
+        q[i] = (unsigned)c * k & mask;
+        c = (c + (uint64_t)q[i] * m[0]) >> w;
+    }
+    for (i = 1; i < n; i++) {
+        c = pk_column(c, a + i, b + n - 1, n - i);
+        c = pk_column(c, q + i, m + n - 1, n - i);
+        t[i - 1] = (unsigned)c & mask;
+        c >>= w;
+    }
+    t[n - 1] = (unsigned)c & mask;
+    pk_once(r, t, (unsigned)(c >> w), M);
+}
+/* the same with a for b, in three quarters of the steps */
+static void pk_sqr(unsigned *r, const unsigned *a, const pk_mod *M) {
+    unsigned t[PK_L], q[PK_L];
+    const unsigned *m = M->m;
+    unsigned mask = M->mask, k = M->k;
+    int n = M->n, w = M->w, i;
+    uint64_t c = 0;
+    for (i = 0; i < n; i++) {
+        c += 2 * pk_column(0, a, a + i, (i + 1) / 2);
+        if (!(i & 1)) c += (uint64_t)a[i / 2] * a[i / 2];
+        c = pk_column(c, q, m + i, i);
+        q[i] = (unsigned)c * k & mask;
+        c = (c + (uint64_t)q[i] * m[0]) >> w;
+    }
+    for (i = 1; i < n; i++) {
+        c += 2 * pk_column(0, a + i, a + n - 1, (n - i) / 2);
+        if ((n - i) & 1) { int h = (n - 1 + i) / 2; c += (uint64_t)a[h] * a[h]; }
+        c = pk_column(c, q + i, m + n - 1, n - i);
+        t[i - 1] = (unsigned)c & mask;
+        c >>= w;
+    }
+    t[n - 1] = (unsigned)c & mask;
+    pk_once(r, t, (unsigned)(c >> w), M);
+}
+static void pk_dbl(unsigned *r, const unsigned *a, const pk_mod *M) { unsigned t[PK_L]; unsigned c = pk_addn(t, a, a, M); pk_once(r, t, c, M); }
+/* 0, or -1 for an even modulus or one of more than PK_L limbs */
+static int pk_setup(pk_mod *M, const unsigned char *p, long len) {
+    unsigned x = 1;
+    int i, bits, r;
+    while (len > 0 && !*p) { p++; len--; }
+    if (len <= 0 || len > 1024 || !(p[len - 1] & 1) || (len == 1 && *p == 1)) return -1;
+    for (bits = (int)len * 8; !(p[0] >> ((bits - 1) & 7) & 1); bits--) { }
+    M->w = bits <= 3528 ? 28 : 24;
+    M->mask = (1U << M->w) - 1;
+    M->n = (bits + M->w - 1) / M->w;
+    pk_load(M->m, M->n, p, len, M->w);
+    for (i = 0; i < 5; i++) x *= 2 - M->m[0] * x;
+    M->k = (0U - x) & M->mask;
+    /* R = 2^(w n). 2^(bits - 1) is below the modulus: double it up to 2 R, which stands for 2; its power w n stands for R */
+    r = M->w * M->n;
+    for (i = 0; i < M->n; i++) M->r2[i] = 0;
+    M->r2[(bits - 1) / M->w] = 1U << ((bits - 1) % M->w);
+    for (i = bits - 1; i <= r; i++) pk_dbl(M->r2, M->r2, M);
+    for (i = 30; !(r >> i & 1); i--) { }
+    while (--i >= 0) { pk_sqr(M->r2, M->r2, M); if (r >> i & 1) pk_dbl(M->r2, M->r2, M); }
+    return 0;
+}
+/* into the form of the products, from up to twice as many limbs as the modulus has */
+static void pk_enter(unsigned *r, const unsigned *low, const unsigned *high, const pk_mod *M) {
+    unsigned h[PK_L], t[PK_L], c;
+    pk_mul(r, low, M->r2, M);
+    if (!high) return;
+    pk_mul(h, high, M->r2, M);
+    pk_mul(h, h, M->r2, M);
+    c = pk_addn(t, r, h, M);
+    pk_once(r, t, c, M);
+}
+static void pk_leave(unsigned *r, const unsigned *a, const pk_mod *M) { unsigned one[PK_L]; int i; for (i = 0; i < M->n; i++) one[i] = 0; one[0] = 1; pk_mul(r, a, one, M); }
+/* r = a ^ e, both in the form of the products; e has ne limbs, and how many of them count is no secret */
+static int pk_power(unsigned *r, const unsigned *a, const unsigned *e, int ne, const pk_mod *M) {
+    int n = M->n, i, j, per = M->w / 4;
+    unsigned *t = (unsigned *)malloc(17L * n * 4), *x;
+    if (!t) return -1;
+    x = t + 16 * n;
+    for (i = 0; i < n; i++) x[i] = 0;
+    x[0] = 1;
+    pk_mul(t, x, M->r2, M);
+    for (i = 0; i < n; i++) x[i] = t[i];
+    if (ne == 1) {     /* as the public exponents are: no secret */
+        for (i = M->w - 1; i >= 0 && !(e[0] >> i & 1); i--) { }
+        for (; i >= 0; i--) { pk_sqr(x, x, M); if (e[0] >> i & 1) pk_mul(x, x, a, M); }
+        for (i = 0; i < n; i++) r[i] = x[i];
+        free(t);
+        return 0;
+    }
+    for (i = 1; i < 16; i++) pk_mul(t + i * n, t + (i - 1) * n, a, M);
+    for (i = per * ne - 1; i >= 0; i--) {
+        unsigned w = e[i / per] >> (4 * (i % per)) & 15, g[PK_L];
+        for (j = 0; j < 4; j++) pk_sqr(x, x, M);
+        for (j = 0; j < n; j++) g[j] = 0;
+        for (j = 0; j < 16; j++) pk_pick(g, t + j * n, n, ((unsigned)(j ^ (int)w) - 1) >> 31);
+        pk_mul(x, x, g, M);
+    }
+    for (i = 0; i < n; i++) r[i] = x[i];
+    cs_ct_wipe(t, 17L * n * 4);
+    free(t);
+    return 0;
+}
+
+/* ---- RSA ---- */
+/* out = base ^ exp mod m; all are bytes, the first is the highest */
+static int pk_expo(unsigned char *out, const unsigned char *base, long nb, const unsigned char *exp, long nx, const unsigned char *m, long nm) {
+    pk_mod *M = (pk_mod *)malloc(sizeof(pk_mod));
+    unsigned v[2 * PK_L], e[PK_L];
+    int rc = -1, ne;
+    while (nx > 1 && !*exp) { exp++; nx--; }
+    while (nb > 1 && !*base) { base++; nb--; }
+    if (M && nx <= 1024 && !pk_setup(M, m, nm) && 8 * nb <= 2L * M->n * M->w) {
+        ne = (int)((8 * nx + M->w - 1) / M->w);
+        if (ne > 1 && nx <= 4) { int bits = (int)nx * 8; while (!(exp[0] >> ((bits - 1) & 7) & 1)) bits--; if (bits <= M->w) ne = 1; }
+        pk_load(v, 2 * M->n, base, nb, M->w);
+        pk_load(e, ne, exp, nx, M->w);
+        pk_enter(v, v, v + M->n, M);
+        rc = pk_power(v, v, e, ne, M);
+        pk_leave(v, v, M);
+        pk_store(v, M->n, out, nm, M->w);
+    }
+    cs_ct_wipe(v, sizeof v); cs_ct_wipe(e, sizeof e);
+    if (M) { cs_ct_wipe(M, sizeof(pk_mod)); free(M); }
+    return rc;
+}
+typedef struct { const unsigned char *p; long n; } pk_span;
+/* s = c ^ d mod n by way of the primes: k is n, e, d, p, q, dp, dq, qi */
+static int pk_private(unsigned char *s, const unsigned char *c, const pk_span *k) {
+    long n = k[0].n, np = k[3].n, nq = k[4].n, i;
+    unsigned char *b;
+    unsigned *w;
+    pk_mod *P;
+    int rc, lp;
+    if (!np || !nq || !k[5].n || !k[6].n || !k[7].n) rc = pk_expo(s, c, n, k[2].p, k[2].n, k[0].p, n);
+    else {
+        b = (unsigned char *)malloc(np + nq); P = (pk_mod *)malloc(sizeof(pk_mod)); w = (unsigned *)malloc(6L * PK_L * 4);
+        rc = b && P && w ? pk_expo(b, c, n, k[5].p, k[5].n, k[3].p, np) | pk_expo(b + np, c, n, k[6].p, k[6].n, k[4].p, nq) : -1;
+        if (!rc && (pk_setup(P, k[3].p, np) || 8 * nq > (long)P->n * P->w || P->n > PK_L)) rc = -1;
+        if (!rc) {
+            unsigned *m1 = w, *m2 = w + PK_L, *h = w + 2 * PK_L, *out = w + 4 * PK_L, *q = w + 3 * PK_L, t[PK_L], low;
+            int j, v = P->w;
+            lp = P->n;
+            pk_load(m1, lp, b, np, v); pk_load(m2, lp, b + np, nq, v); pk_load(q, lp, k[4].p, nq, v);
+            pk_enter(m1, m1, 0, P); pk_enter(h, m2, 0, P);
+            low = pk_subn(m1, m1, h, P);
+            pk_addn(t, m1, P->m, P);
+            pk_pick(m1, t, lp, low);
+            pk_load(h, lp, k[7].p, k[7].n, v);
+            pk_mul(h, h, m1, P);     /* qi is not in the form of the products, so this leaves it */
+            for (i = 0; i < 2 * lp; i++) out[i] = i < lp ? m2[i] : 0;
+            for (i = 0; i < lp; i++) {
+                uint64_t x = 0;
+                for (j = 0; j < lp; j++) { x += (uint64_t)out[i + j] + (uint64_t)h[i] * q[j]; out[i + j] = (unsigned)x & P->mask; x >>= v; }
+                for (j = (int)i + lp; j < 2 * lp; j++) { x += out[j]; out[j] = (unsigned)x & P->mask; x >>= v; }
+            }
+            pk_store(out, 2 * lp, s, n, v);
+            cs_ct_wipe(t, sizeof t);
+        }
+        if (b) { cs_ct_wipe(b, np + nq); free(b); }
+        if (w) { cs_ct_wipe(w, 6L * PK_L * 4); free(w); }
+        if (P) { cs_ct_wipe(P, sizeof(pk_mod)); free(P); }
+    }
+    if (!rc) {
+        b = (unsigned char *)malloc(n);
+        rc = b ? pk_expo(b, s, n, k[1].p, k[1].n, k[0].p, n) : -1;
+        if (!rc && !cs_ct_eq(b, c, n)) rc = -2;
+        free(b);
+    }
+    if (rc) cs_ct_wipe(s, n);
+    return rc;
+}
+
+/* ---- curves ---- */
+typedef struct { unsigned x[PK_E], y[PK_E], z[PK_E]; } pk_point;
+typedef struct { int set, size, minus3; pk_mod p, n; unsigned b3[PK_E], b[PK_E]; pk_point g, *comb; int uses; } pk_curve;
+static pk_curve pk_curves[5];
+static const char *const pk_hex[5][5] = {     /* prime, b, x, y, order */
+    { "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+      "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+      "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+      "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+      "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" },
+    { "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+      "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+      "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+      "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973" },
+    { "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+      "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+      "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+      "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409" },
+    { "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f",
+      "0000000000000000000000000000000000000000000000000000000000000007",
+      "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8",
+      "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141" },
+    { "ffffffffffffffffffffffffffffffff000000000000000000000001",
+      "b4050a850c04b3abf54132565044b0b7d7bfd8ba270b39432355ffb4",
+      "b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21",
+      "bd376388b5f723fb4c22dfe6cd4375a05a07476444d5819985007e34",
+      "ffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3d" }
+};
+static int pk_digits(unsigned char *out, const char *s) {
+    int n = 0, i;
+    while (s[n]) n++;
+    for (i = 0; i < n; i++) { int c = s[i], d = c <= '9' ? c - '0' : c - 'a' + 10; out[i / 2] = (unsigned char)(i & 1 ? out[i / 2] << 4 | d : d); }
+    return n / 2;
+}
+static pk_curve *pk_find(int id) {
+    pk_curve *c;
+    unsigned char t[66];
+    int i;
+    if (id < 0 || id > 4) return 0;
+    c = &pk_curves[id];
+    if (c->set) return c;
+    c->size = pk_digits(t, pk_hex[id][0]);
+    pk_setup(&c->p, t, c->size);
+    pk_digits(t, pk_hex[id][4]);
+    pk_setup(&c->n, t, c->size);
+    c->minus3 = id != 3;
+    for (i = 1; i < 4; i++) {
+        unsigned *v = i == 1 ? c->b : i == 2 ? c->g.x : c->g.y;
+        pk_digits(t, pk_hex[id][i]);
+        pk_load(v, c->p.n, t, c->size, c->p.w);
+        pk_enter(v, v, 0, &c->p);
+    }
+    for (i = 0; i < c->p.n; i++) c->g.z[i] = 0;
+    c->g.z[0] = 1;
+    pk_enter(c->g.z, c->g.z, 0, &c->p);
+    pk_dbl(c->b3, c->b, &c->p);
+    { unsigned s[PK_L], k = pk_addn(s, c->b3, c->b, &c->p); pk_once(c->b3, s, k, &c->p); }
+    c->set = 1;
+    return c;
+}
+static void pk_fadd(unsigned *r, const unsigned *a, const unsigned *b, const pk_mod *M) { unsigned t[PK_E]; unsigned c = pk_addn(t, a, b, M); pk_once(r, t, c, M); }
+static void pk_fsub(unsigned *r, const unsigned *a, const unsigned *b, const pk_mod *M) {
+    unsigned t[PK_E], u[PK_E];
+    unsigned c = pk_subn(t, a, b, M);
+    int i;
+    pk_addn(u, t, M->m, M);
+    pk_pick(t, u, M->n, c);
+    for (i = 0; i < M->n; i++) r[i] = t[i];
+}
+/* r = a * x for the a of the curve, which is -3 or 0 */
+static void pk_fa(unsigned *r, const unsigned *x, const pk_curve *c) {
+    unsigned t[PK_E], z[PK_E];
+    int i;
+    for (i = 0; i < c->p.n; i++) z[i] = 0;
+    if (!c->minus3) { for (i = 0; i < c->p.n; i++) r[i] = 0; return; }
+    pk_fadd(t, x, x, &c->p); pk_fadd(t, t, x, &c->p); pk_fsub(r, z, t, &c->p);
+}
+static void pk_add(pk_point *r, const pk_point *a, const pk_point *b, const pk_curve *c) {
+    const pk_mod *M = &c->p;
+    unsigned t0[PK_E], t1[PK_E], t2[PK_E], t3[PK_E], t4[PK_E], t5[PK_E], x[PK_E], y[PK_E], z[PK_E];
+    int i;
+    pk_mul(t0, a->x, b->x, M); pk_mul(t1, a->y, b->y, M); pk_mul(t2, a->z, b->z, M);
+    pk_fadd(t3, a->x, a->y, M); pk_fadd(t4, b->x, b->y, M); pk_mul(t3, t3, t4, M); pk_fadd(t4, t0, t1, M); pk_fsub(t3, t3, t4, M);
+    pk_fadd(t4, a->x, a->z, M); pk_fadd(t5, b->x, b->z, M); pk_mul(t4, t4, t5, M); pk_fadd(t5, t0, t2, M); pk_fsub(t4, t4, t5, M);
+    pk_fadd(t5, a->y, a->z, M); pk_fadd(x, b->y, b->z, M); pk_mul(t5, t5, x, M); pk_fadd(x, t1, t2, M); pk_fsub(t5, t5, x, M);
+    pk_fa(z, t4, c); pk_mul(x, c->b3, t2, M); pk_fadd(z, x, z, M); pk_fsub(x, t1, z, M); pk_fadd(z, t1, z, M); pk_mul(y, x, z, M);
+    pk_fadd(t1, t0, t0, M); pk_fadd(t1, t1, t0, M); pk_fa(t2, t2, c); pk_mul(t4, c->b3, t4, M); pk_fadd(t1, t1, t2, M);
+    pk_fsub(t2, t0, t2, M); pk_fa(t2, t2, c); pk_fadd(t4, t4, t2, M); pk_mul(t0, t1, t4, M); pk_fadd(y, y, t0, M);
+    pk_mul(t0, t5, t4, M); pk_mul(x, t3, x, M); pk_fsub(x, x, t0, M); pk_mul(t0, t3, t1, M); pk_mul(z, t5, z, M); pk_fadd(z, z, t0, M);
+    for (i = 0; i < M->n; i++) { r->x[i] = x[i]; r->y[i] = y[i]; r->z[i] = z[i]; }
+}
+/* g = t[w], and every one of the sixteen is read */
+static void pk_choose(pk_point *g, const pk_point *t, unsigned w, int n) {
+    int j;
+    *g = t[0];
+    for (j = 1; j < 16; j++) { unsigned hit = ((unsigned)(j ^ (int)w) - 1) >> 31; pk_pick(g->x, t[j].x, n, hit); pk_pick(g->y, t[j].y, n, hit); pk_pick(g->z, t[j].z, n, hit); }
+}
+static void pk_times(pk_point *r, const pk_point *a, const unsigned *k, const pk_curve *c) {
+    pk_point *t = (pk_point *)malloc(16 * sizeof(pk_point)), v, g;
+    int n = c->p.n, i, j;
+    for (i = 0; i < PK_E; i++) v.x[i] = v.y[i] = v.z[i] = 0;
+    for (i = 0; i < n; i++) v.y[i] = c->g.z[i];     /* 0 : 1 : 0 */
+    if (!t) { *r = v; return; }
+    t[0] = v;
+    for (i = 1; i < 16; i++) pk_add(&t[i], &t[i - 1], a, c);
+    for (i = (c->size * 8 + 3) / 4 - 1; i >= 0; i--) {
+        unsigned w = k[i / 7] >> (4 * (i % 7)) & 15;
+        for (j = 0; j < 4; j++) pk_add(&v, &v, &v, c);
+        pk_choose(&g, t, w, n);
+        pk_add(&v, &v, &g, c);
+    }
+    *r = v;
+    cs_ct_wipe(t, 16 * sizeof(pk_point)); cs_ct_wipe(&g, sizeof g);
+    free(t);
+}
+/* r = k g. Who asks for a fourth time gets a table of g, 16 g, 256 g ..., so that only the additions are left */
+static void pk_base(pk_point *r, const unsigned *k, pk_curve *c) {
+    int nw = (c->size * 8 + 3) / 4, i, j, n = c->p.n;
+    pk_point v, g;
+    if (!c->comb && ++c->uses > 3 && (c->comb = (pk_point *)malloc((long)nw * 16 * sizeof(pk_point)))) {
+        pk_point *t = c->comb;
+        v = c->g;
+        for (i = 0; i < nw; i++, t += 16) {
+            for (j = 0; j < PK_E; j++) t[0].x[j] = t[0].y[j] = t[0].z[j] = 0;
+            for (j = 0; j < n; j++) t[0].y[j] = c->g.z[j];
+            for (j = 1; j < 16; j++) pk_add(&t[j], &t[j - 1], &v, c);
+            pk_add(&v, &t[15], &v, c);
+        }
+    }
+    if (!c->comb) { pk_times(r, &c->g, k, c); return; }
+    pk_choose(&v, c->comb, k[0] & 15, n);
+    for (i = 1; i < nw; i++) { pk_choose(&g, c->comb + 16L * i, k[i / 7] >> (4 * (i % 7)) & 15, n); pk_add(&v, &v, &g, c); }
+    *r = v;
+    cs_ct_wipe(&g, sizeof g);
+}
+/* r = u g + w q, in steps that depend on the numbers: for what is public */
+static void pk_both(pk_point *r, const unsigned *u, const unsigned *w, const pk_point *q, const pk_curve *c) {
+    pk_point *t = (pk_point *)malloc(32 * sizeof(pk_point)), v;
+    int i, j, k;
+    for (i = 0; i < PK_E; i++) v.x[i] = v.y[i] = v.z[i] = 0;
+    for (i = 0; i < c->p.n; i++) v.y[i] = c->g.z[i];
+    if (!t) { *r = v; return; }
+    for (k = 0; k < 2; k++) { t[16 * k] = v; for (i = 1; i < 16; i++) pk_add(&t[16 * k + i], &t[16 * k + i - 1], k ? q : &c->g, c); }
+    for (i = (c->size * 8 + 3) / 4 - 1; i >= 0; i--) {
+        unsigned a = u[i / 7] >> (4 * (i % 7)) & 15, b = w[i / 7] >> (4 * (i % 7)) & 15;
+        for (j = 0; j < 4; j++) pk_add(&v, &v, &v, c);
+        if (a) pk_add(&v, &v, &t[a], c);
+        if (b) pk_add(&v, &v, &t[16 + b], c);
+    }
+    *r = v;
+    free(t);
+}
+static int pk_zero(const unsigned *v, int n) { unsigned x = 0; int i; for (i = 0; i < n; i++) x |= v[i]; return x == 0; }
+/* r = a ^ -1 for a prime modulus, in the form of the products */
+static void pk_invert(unsigned *r, const unsigned *a, const pk_mod *M) {
+    unsigned e[PK_L], two[PK_L];
+    int i;
+    for (i = 0; i < M->n; i++) two[i] = 0;
+    two[0] = 2;
+    pk_subn(e, M->m, two, M);
+    pk_power(r, a, e, M->n, M);
+}
+/* x, and y when it is wanted, as plain numbers; -1 for the point at infinity */
+static int pk_affine(unsigned *x, unsigned *y, const pk_point *a, const pk_curve *c) {
+    unsigned i[PK_L], t[PK_L];
+    if (pk_zero(a->z, c->p.n)) return -1;
+    pk_invert(i, a->z, &c->p);
+    pk_mul(t, a->x, i, &c->p); pk_leave(x, t, &c->p);
+    if (y) { pk_mul(t, a->y, i, &c->p); pk_leave(y, t, &c->p); }
+    return 0;
+}
+static int pk_below(const unsigned *a, const pk_mod *M) { unsigned t[PK_L]; return (int)pk_subn(t, a, M->m, M); }
+/* y = the square root of t for P-224, whose prime is 1 mod 2^96 (Tonelli and Shanks; 11 is no square). For public numbers only:
+   the steps depend on t. What is no square gives a y that the caller's test refuses */
+static void pk_root224(unsigned *y, const unsigned *t, const pk_mod *M) {
+    unsigned e[PK_L], h[PK_L], one[PK_L], z[PK_L], b[PK_L], u[PK_L];
+    int n = M->n, i, m = 96, k;
+    for (i = 0; i < n; i++) e[i] = h[i] = one[i] = z[i] = 0;
+    for (i = 0; i < 128; i++) e[i / M->w] |= 1u << (i % M->w);         /* 2^128 - 1, the odd part of p - 1 */
+    for (i = 0; i < 127; i++) h[i / M->w] |= 1u << (i % M->w);         /* the half of it, rounded down */
+    one[0] = 1; z[0] = 11;
+    pk_enter(one, one, 0, M); pk_enter(z, z, 0, M);
+    pk_power(z, z, e, n, M);
+    pk_power(u, t, h, n, M);
+    pk_mul(y, u, t, M); pk_mul(b, y, u, M);
+    for (;;) {
+        unsigned d[PK_L], x[PK_L];
+        pk_fsub(d, b, one, M);
+        if (pk_zero(d, n)) return;
+        for (i = 0; i < n; i++) x[i] = b[i];
+        for (k = 0; k < m && !pk_zero(d, n); k++) { pk_mul(x, x, x, M); pk_fsub(d, x, one, M); }
+        if (k >= m) return;
+        for (i = 0; i < m - k - 1; i++) pk_mul(z, z, z, M);
+        pk_mul(y, y, z, M); pk_mul(z, z, z, M); pk_mul(b, b, z, M);
+        m = k;
+    }
+}
+/* reads 4 x y, or 2 or 3 and x; 0 when it is a point of the curve */
+static int pk_read(pk_point *r, const unsigned char *p, long len, const pk_curve *c) {
+    const pk_mod *M = &c->p;
+    unsigned l[PK_L], t[PK_L], y[PK_L];
+    int i, n = M->n, squeezed = len == 1 + c->size && (p[0] == 2 || p[0] == 3);
+    if (!squeezed && (len != 1 + 2 * c->size || p[0] != 4)) return -1;
+    pk_load(r->x, n, p + 1, c->size, M->w);
+    if (!pk_below(r->x, M)) return -1;
+    pk_enter(r->x, r->x, 0, M);
+    pk_mul(t, r->x, r->x, M); pk_mul(t, t, r->x, M); pk_fa(l, r->x, c); pk_fadd(t, t, l, M); pk_fadd(t, t, c->b, M);     /* x^3 + a x + b */
+    if (squeezed) {     /* every one of the other primes is 3 mod 4: the root is the power (p + 1) / 4 */
+        unsigned e[PK_L], one[PK_L], top;
+        for (i = 0; i < n; i++) one[i] = 0;
+        one[0] = 1;
+        top = pk_addn(e, M->m, one, M);
+        for (i = 0; i < n; i++) e[i] = e[i] >> 2 | ((i + 1 < n ? e[i + 1] : top) << (M->w - 2) & M->mask);
+        if (c->size == 28) pk_root224(y, t, M); else pk_power(y, t, e, n, M);
+        pk_leave(l, y, M);
+        if ((l[0] & 1) != (unsigned)(p[0] & 1)) { for (i = 0; i < n; i++) l[i] = 0; pk_fsub(y, l, y, M); }
+        for (i = 0; i < n; i++) r->y[i] = y[i];
+    } else {
+        pk_load(r->y, n, p + 1 + c->size, c->size, M->w);
+        if (!pk_below(r->y, M)) return -1;
+        pk_enter(r->y, r->y, 0, M);
+    }
+    pk_mul(l, r->y, r->y, M);
+    pk_fsub(l, l, t, M);
+    if (!pk_zero(l, n)) return -1;
+    for (i = 0; i < n; i++) r->z[i] = c->g.z[i];
+    return 0;
+}
+static int pk_write(unsigned char *out, const pk_point *a, const pk_curve *c) {
+    unsigned x[PK_L], y[PK_L];
+    if (pk_affine(x, y, a, c)) return -1;
+    out[0] = 4;
+    pk_store(x, c->p.n, out + 1, c->size, c->p.w); pk_store(y, c->p.n, out + 1 + c->size, c->size, c->p.w);
+    return 0;
+}
+/* the number a digest stands for */
+static void pk_digest(unsigned *v, const unsigned char *h, long n, const pk_curve *c) {
+    unsigned t[PK_L];
+    if (n > c->size) n = c->size;
+    pk_load(t, c->n.n, h, n, c->n.w);
+    pk_once(v, t, 0, &c->n);
+}
+/* a random number from 1 to the order less 1 */
+static int pk_secret(unsigned *k, const pk_curve *c) {
+    unsigned char t[66];
+    int i;
+    for (i = 0; i < 128; i++) {
+        if (sy_random(t, c->size)) return -1;
+        if (c->size == 66) t[0] &= 1;
+        pk_load(k, c->n.n, t, c->size, c->n.w);
+        if (pk_below(k, &c->n) && !pk_zero(k, c->n.n)) { cs_ct_wipe(t, sizeof t); return 0; }
+    }
+    return -1;
+}
+static int pk_sign(unsigned char *out, const unsigned *d, const unsigned char *h, long nh, pk_curve *c) {
+    const pk_mod *N = &c->n;
+    unsigned k[PK_L], r[PK_L], s[PK_L], e[PK_L], t[PK_L];
+    pk_point v;
+    int i, n = N->n, rc = -1;
+    for (i = 0; rc && i < 16; i++) {
+        unsigned carry;
+        if (pk_secret(k, c)) break;
+        pk_base(&v, k, c);
+        if (pk_affine(t, 0, &v, c)) continue;
+        pk_once(r, t, 0, N);
+        if (pk_zero(r, n)) continue;
+        pk_digest(e, h, nh, c);
+        pk_enter(s, r, 0, N); pk_mul(s, s, d, N);     /* r d */
+        carry = pk_addn(t, s, e, N); pk_once(s, t, carry, N);
+        pk_enter(k, k, 0, N); pk_invert(k, k, N);
+        pk_mul(s, s, k, N);
+        if (pk_zero(s, n)) continue;
+        pk_store(r, n, out, c->size, N->w); pk_store(s, n, out + c->size, c->size, N->w);
+        rc = 0;
+    }
+    cs_ct_wipe(k, sizeof k);
+    return rc;
+}
+static int pk_check(const pk_point *q, const unsigned char *h, long nh, const unsigned char *sig, const pk_curve *c) {
+    const pk_mod *N = &c->n;
+    unsigned r[PK_L], s[PK_L], e[PK_L], u[PK_L], t[PK_L];
+    pk_point a;
+    int n = N->n;
+    pk_load(r, n, sig, c->size, N->w); pk_load(s, n, sig + c->size, c->size, N->w);
+    if (pk_zero(r, n) || pk_zero(s, n) || !pk_below(r, N) || !pk_below(s, N)) return 0;
+    pk_digest(e, h, nh, c);
+    pk_enter(s, s, 0, N); pk_invert(s, s, N);
+    pk_mul(u, e, s, N); pk_mul(t, r, s, N);
+    pk_both(&a, u, t, q, c);
+    if (pk_affine(t, 0, &a, c)) return 0;
+    pk_once(u, t, 0, N);
+    pk_subn(t, u, r, N);
+    return pk_zero(t, n);
+}
+
+/* ---- X25519 (RFC 7748): ten limbs of 26 and 25 bits by turns, with a sign ---- */
+static void pk_fold(int *r, int64_t *h) {
+    int64_t c; int i, k;
+    for (k = 0; k < 2; k++) {
+        for (i = 0; i < 9; i++) { int w = i & 1 ? 25 : 26; c = (h[i] + (1L << (w - 1))) >> w; h[i + 1] += c; h[i] -= c * (1L << w); }
+        c = (h[9] + (1L << 24)) >> 25; h[0] += 19 * c; h[9] -= c * (1L << 25);
+    }
+    for (i = 0; i < 10; i++) r[i] = (int)h[i];
+}
+static void pk_fmul(int *r, const int *a, const int *b) {
+    int e[10], n[10], i;
+    int64_t h[10];
+    for (i = 0; i < 10; i++) { e[i] = 2 * a[i]; n[i] = 19 * b[i]; }
+    h[0] = (int64_t)a[0] * b[0] + (int64_t)e[1] * n[9] + (int64_t)a[2] * n[8] + (int64_t)e[3] * n[7] + (int64_t)a[4] * n[6] + (int64_t)e[5] * n[5] + (int64_t)a[6] * n[4] + (int64_t)e[7] * n[3] + (int64_t)a[8] * n[2] + (int64_t)e[9] * n[1];
+    h[1] = (int64_t)a[0] * b[1] + (int64_t)a[1] * b[0] + (int64_t)a[2] * n[9] + (int64_t)a[3] * n[8] + (int64_t)a[4] * n[7] + (int64_t)a[5] * n[6] + (int64_t)a[6] * n[5] + (int64_t)a[7] * n[4] + (int64_t)a[8] * n[3] + (int64_t)a[9] * n[2];
+    h[2] = (int64_t)a[0] * b[2] + (int64_t)e[1] * b[1] + (int64_t)a[2] * b[0] + (int64_t)e[3] * n[9] + (int64_t)a[4] * n[8] + (int64_t)e[5] * n[7] + (int64_t)a[6] * n[6] + (int64_t)e[7] * n[5] + (int64_t)a[8] * n[4] + (int64_t)e[9] * n[3];
+    h[3] = (int64_t)a[0] * b[3] + (int64_t)a[1] * b[2] + (int64_t)a[2] * b[1] + (int64_t)a[3] * b[0] + (int64_t)a[4] * n[9] + (int64_t)a[5] * n[8] + (int64_t)a[6] * n[7] + (int64_t)a[7] * n[6] + (int64_t)a[8] * n[5] + (int64_t)a[9] * n[4];
+    h[4] = (int64_t)a[0] * b[4] + (int64_t)e[1] * b[3] + (int64_t)a[2] * b[2] + (int64_t)e[3] * b[1] + (int64_t)a[4] * b[0] + (int64_t)e[5] * n[9] + (int64_t)a[6] * n[8] + (int64_t)e[7] * n[7] + (int64_t)a[8] * n[6] + (int64_t)e[9] * n[5];
+    h[5] = (int64_t)a[0] * b[5] + (int64_t)a[1] * b[4] + (int64_t)a[2] * b[3] + (int64_t)a[3] * b[2] + (int64_t)a[4] * b[1] + (int64_t)a[5] * b[0] + (int64_t)a[6] * n[9] + (int64_t)a[7] * n[8] + (int64_t)a[8] * n[7] + (int64_t)a[9] * n[6];
+    h[6] = (int64_t)a[0] * b[6] + (int64_t)e[1] * b[5] + (int64_t)a[2] * b[4] + (int64_t)e[3] * b[3] + (int64_t)a[4] * b[2] + (int64_t)e[5] * b[1] + (int64_t)a[6] * b[0] + (int64_t)e[7] * n[9] + (int64_t)a[8] * n[8] + (int64_t)e[9] * n[7];
+    h[7] = (int64_t)a[0] * b[7] + (int64_t)a[1] * b[6] + (int64_t)a[2] * b[5] + (int64_t)a[3] * b[4] + (int64_t)a[4] * b[3] + (int64_t)a[5] * b[2] + (int64_t)a[6] * b[1] + (int64_t)a[7] * b[0] + (int64_t)a[8] * n[9] + (int64_t)a[9] * n[8];
+    h[8] = (int64_t)a[0] * b[8] + (int64_t)e[1] * b[7] + (int64_t)a[2] * b[6] + (int64_t)e[3] * b[5] + (int64_t)a[4] * b[4] + (int64_t)e[5] * b[3] + (int64_t)a[6] * b[2] + (int64_t)e[7] * b[1] + (int64_t)a[8] * b[0] + (int64_t)e[9] * n[9];
+    h[9] = (int64_t)a[0] * b[9] + (int64_t)a[1] * b[8] + (int64_t)a[2] * b[7] + (int64_t)a[3] * b[6] + (int64_t)a[4] * b[5] + (int64_t)a[5] * b[4] + (int64_t)a[6] * b[3] + (int64_t)a[7] * b[2] + (int64_t)a[8] * b[1] + (int64_t)a[9] * b[0];
+    pk_fold(r, h);
+}
+static void pk_fload(int *r, const unsigned char *p) {
+    int64_t h[10]; int i, at = 0;
+    for (i = 0; i < 10; i++) { int w = i & 1 ? 25 : 26, j; uint64_t v = 0; for (j = 0; j < 5 && at / 8 + j < 32; j++) v |= (uint64_t)p[at / 8 + j] << (8 * j); h[i] = (int64_t)(v >> (at & 7) & ((1UL << w) - 1)); at += w; }
+    pk_fold(r, h);
+}
+static void pk_fstore(unsigned char *p, const int *a) {
+    int64_t h[10], c; int i, k, at = 0;
+    for (i = 0; i < 10; i++) h[i] = a[i];
+    /* to one number from 0 to 2^255 - 20: first add 2^255 - 19 twice, then take away what is over */
+    h[0] += 2 * (int64_t)((1 << 26) - 19);
+    for (i = 1; i < 10; i++) h[i] += 2 * (int64_t)((i & 1 ? 1 << 25 : 1 << 26) - 1);
+    for (k = 0; k < 2; k++) {
+        for (i = 0; i < 9; i++) { int w = i & 1 ? 25 : 26; c = h[i] >> w; h[i + 1] += c; h[i] &= (1L << w) - 1; }
+        c = h[9] >> 25; h[9] &= (1L << 25) - 1; h[0] += 19 * c;
+    }
+    for (c = 19, i = 0; i < 10; i++) c = (h[i] + c) >> (i & 1 ? 25 : 26);     /* 1 when it is 2^255 - 19 or more */
+    for (c *= 19, i = 0; i < 10; i++) { int w = i & 1 ? 25 : 26; c += h[i]; h[i] = c & ((1L << w) - 1); c >>= w; }
+    for (i = 0; i < 32; i++) p[i] = 0;
+    for (i = 0; i < 10; i++) { int w = i & 1 ? 25 : 26, j; uint64_t v = (uint64_t)h[i] << (at & 7); for (j = 0; j < 5 && at / 8 + j < 32; j++) p[at / 8 + j] |= (unsigned char)(v >> (8 * j)); at += w; }
+}
+/* -1 when the result is zero, as for a point of small order */
+static int pk_x25519(unsigned char *out, const unsigned char *key, const unsigned char *u) {
+    int x1[10], x2[10], z2[10], x3[10], z3[10], a[10], b[10], c[10], d[10], t[10], i, j;
+    unsigned char k[32], p[32];
+    unsigned was = 0, any = 0;
+    for (i = 0; i < 32; i++) { k[i] = key[i]; p[i] = u ? u[i] : (unsigned char)(i ? 0 : 9); }
+    k[0] &= 248; k[31] = (unsigned char)((k[31] & 127) | 64); p[31] &= 127;
+    pk_fload(x1, p);
+    for (i = 0; i < 10; i++) { x2[i] = i == 0; z2[i] = 0; x3[i] = x1[i]; z3[i] = i == 0; }
+    for (i = 254; i >= 0; i--) {
+        unsigned bit = k[i / 8] >> (i & 7) & 1;
+        int m = -(int)(bit ^ was);
+        was = bit;
+        for (j = 0; j < 10; j++) { int x = (x2[j] ^ x3[j]) & m, z = (z2[j] ^ z3[j]) & m; x2[j] ^= x; x3[j] ^= x; z2[j] ^= z; z3[j] ^= z; }
+        for (j = 0; j < 10; j++) { a[j] = x2[j] + z2[j]; b[j] = x2[j] - z2[j]; c[j] = x3[j] + z3[j]; d[j] = x3[j] - z3[j]; }
+        pk_fmul(d, d, a); pk_fmul(c, c, b);
+        pk_fmul(a, a, a); pk_fmul(b, b, b);
+        for (j = 0; j < 10; j++) { x3[j] = d[j] + c[j]; z3[j] = d[j] - c[j]; t[j] = a[j] - b[j]; }
+        pk_fmul(x3, x3, x3); pk_fmul(z3, z3, z3); pk_fmul(z3, z3, x1);
+        pk_fmul(x2, a, b);
+        { int64_t h[10]; for (j = 0; j < 10; j++) h[j] = a[j] + (int64_t)121665 * t[j]; pk_fold(c, h); }
+        pk_fmul(z2, t, c);
+    }
+    { int m = -(int)was; for (j = 0; j < 10; j++) { int x = (x2[j] ^ x3[j]) & m, z = (z2[j] ^ z3[j]) & m; x2[j] ^= x; z2[j] ^= z; } }
+    for (i = 0; i < 10; i++) t[i] = z2[i];       /* 1 / z2 = z2 ^ (2^255 - 21): all bits but the second and the fourth */
+    for (i = 253; i >= 0; i--) { pk_fmul(t, t, t); if (i != 2 && i != 4) pk_fmul(t, t, z2); }
+    pk_fmul(x2, x2, t);
+    pk_fstore(out, x2);
+    for (i = 0; i < 32; i++) any |= out[i];
+    cs_ct_wipe(k, sizeof k); cs_ct_wipe(x2, sizeof x2); cs_ct_wipe(z2, sizeof z2); cs_ct_wipe(x3, sizeof x3); cs_ct_wipe(z3, sizeof z3);
+    return any ? 0 : -1;
+}
+
+/* ---- for the library; each gives the bytes, or a negative number ---- */
+static jv p_power(jv self, int argc, jv *argv, jv newt) {    /* (base, exponent, modulus) */
+    long b, e, m; unsigned char *pb = jb_bytes(A(0), &b), *pe = jb_bytes(A(1), &e), *pm = jb_bytes(A(2), &m);
+    jx_obj *o = jb_buffer(0, m);
+    long n;
+    return pk_expo(jb_bytes(OBJ(o), &n), pb, b, pe, e, pm, m) ? jx_num(-1) : OBJ(o);
+}
+static jv p_rsa(jv self, int argc, jv *argv, jv newt) {    /* (block as long as n, n, e, d, p, q, dp, dq, qi) */
+    pk_span k[8]; long n, m; unsigned char *c = jb_bytes(A(0), &n);
+    jx_obj *o;
+    int i;
+    for (i = 0; i < 8; i++) { k[i].p = jb_bytes(A(i + 1), &k[i].n); while (k[i].n > 0 && !*k[i].p) { k[i].p++; k[i].n--; } }
+    if (n != k[0].n) return jx_num(-1);
+    o = jb_buffer(0, n);
+    i = pk_private(jb_bytes(OBJ(o), &m), c, k);
+    return i ? jx_num(i) : OBJ(o);
+}
+static jv p_point(jv self, int argc, jv *argv, jv newt) {    /* (curve, number or 1 for a new one, point or the base point): [point, number] */
+    pk_curve *c = pk_find((int)LONG(0));
+    long n, m; unsigned char *p; unsigned k[PK_L]; pk_point q; jx_obj *o; int rc;
+    if (!c) return jx_num(-1);
+    if (JX_ISNUM(A(1))) { if (pk_secret(k, c)) return jx_num(-1); o = jb_buffer(0, c->size); pk_store(k, c->n.n, jb_bytes(OBJ(o), &n), c->size, c->n.w); cs_ct_wipe(k, sizeof k); return OBJ(o); }
+    p = jb_bytes(A(1), &n);
+    if (n > c->size) return jx_num(-1);
+    pk_load(k, c->n.n, p, n, c->n.w);
+    if (!pk_below(k, &c->n) || pk_zero(k, c->n.n)) return jx_num(-1);
+    if (A(2) != JX_UNDEF) { p = jb_bytes(A(2), &n); if (pk_read(&q, p, n, c)) return jx_num(-2); pk_times(&q, &q, k, c); } else pk_base(&q, k, c);
+    cs_ct_wipe(k, sizeof k);
+    o = jb_buffer(0, 1 + 2 * c->size);
+    rc = pk_write(jb_bytes(OBJ(o), &m), &q, c);
+    return rc ? jx_num(-3) : OBJ(o);
+}
+static jv p_whole(jv self, int argc, jv *argv, jv newt) {    /* (curve, point in either form): the long form */
+    pk_curve *c = pk_find((int)LONG(0)); pk_point q; long n; unsigned char *p = jb_bytes(A(1), &n); jx_obj *o;
+    if (!c || pk_read(&q, p, n, c)) return jx_num(-1);
+    o = jb_buffer(0, 1 + 2 * c->size);
+    pk_write(jb_bytes(OBJ(o), &n), &q, c);
+    return OBJ(o);
+}
+static jv p_sign(jv self, int argc, jv *argv, jv newt) {    /* (curve, number, digest): r and s */
+    pk_curve *c = pk_find((int)LONG(0)); long n, nh; unsigned char *p = jb_bytes(A(1), &n), *h = jb_bytes(A(2), &nh); unsigned d[PK_L]; jx_obj *o; int rc;
+    if (!c || n > c->size) return jx_num(-1);
+    pk_load(d, c->n.n, p, n, c->n.w);
+    if (!pk_below(d, &c->n) || pk_zero(d, c->n.n)) return jx_num(-1);
+    o = jb_buffer(0, 2 * c->size);
+    rc = pk_sign(jb_bytes(OBJ(o), &n), d, h, nh, c);
+    cs_ct_wipe(d, sizeof d);
+    return rc ? jx_num(rc) : OBJ(o);
+}
+static jv p_verify(jv self, int argc, jv *argv, jv newt) {    /* (curve, point, digest, r and s) */
+    pk_curve *c = pk_find((int)LONG(0)); long n, nh, ns; unsigned char *p = jb_bytes(A(1), &n), *h = jb_bytes(A(2), &nh), *s = jb_bytes(A(3), &ns); pk_point q;
+    return jx_bool(c && ns == 2 * c->size && !pk_read(&q, p, n, c) && pk_check(&q, h, nh, s, c));
+}
+static jv p_x25519(jv self, int argc, jv *argv, jv newt) {    /* (32 bytes, those of the other or nothing) */
+    long n, m; unsigned char *k = jb_bytes(A(0), &n), *u = A(1) == JX_UNDEF ? 0 : jb_bytes(A(1), &m); jx_obj *o; int rc;
+    if (n != 32 || (u && m != 32)) return jx_num(-1);
+    o = jb_buffer(0, 32);
+    rc = pk_x25519(jb_bytes(OBJ(o), &n), k, u);
+    return rc ? jx_num(rc) : OBJ(o);
+}
+static jv p_ed(jv self, int argc, jv *argv, jv newt) {    /* (seed): the public key; (seed, message): the signature; (public key, message, signature) */
+    long n, m, s; unsigned char *k = jb_bytes(A(0), &n), *t = argc > 1 ? jb_bytes(A(1), &m) : 0, *g = argc > 2 ? jb_bytes(A(2), &s) : 0; jx_obj *o;
+    if (n != 32) return g ? JX_FALSE : jx_num(-1);
+    if (g) return jx_bool(s == 64 && cs_ed25519_verify(k, t, m, g) == 0);
+    o = jb_buffer(0, argc > 1 ? 64 : 32);
+    return (argc > 1 ? cs_ed25519_sign(k, t, m, jb_bytes(OBJ(o), &s)) : cs_ed25519_pubkey(k, jb_bytes(OBJ(o), &s))) ? jx_num(-1) : OBJ(o);
+}
+/* ---- sealed records ---- */
+static jv p_seal(jv self, int argc, jv *argv, jv newt) {    /* (0 AES-GCM or 1 ChaCha20, key, nonce, head, bytes, out, at): the sealed bytes and 16 more */
+    long nk, nn, na, n, no, at = LONG(6);
+    unsigned char *k = jb_bytes(A(1), &nk), *v = jb_bytes(A(2), &nn), *h = jb_bytes(A(3), &na), *p = jb_bytes(A(4), &n), *o = jb_bytes(A(5), &no);
+    if (nn != 12 || at < 0 || at + n + 16 > no || (LONG(0) && nk != 32)) return jx_num(-1);
+    return jx_num(LONG(0) ? cs_chacha20poly1305_seal(k, v, h, na, p, n, o + at, o + at + n) : cs_gcm_seal(k, nk, v, nn, h, na, p, n, o + at, o + at + n));
+}
+static jv p_open(jv self, int argc, jv *argv, jv newt) {    /* (..., sealed bytes, out): how many were opened, or a negative number */
+    long nk, nn, na, n, no;
+    unsigned char *k = jb_bytes(A(1), &nk), *v = jb_bytes(A(2), &nn), *h = jb_bytes(A(3), &na), *p = jb_bytes(A(4), &n), *o = jb_bytes(A(5), &no);
+    int rc;
+    n -= 16;
+    if (nn != 12 || n < 0 || n > no || (LONG(0) && nk != 32)) return jx_num(-1);
+    rc = LONG(0) ? cs_chacha20poly1305_open(k, v, h, na, p, n, o, p + n) : cs_gcm_open(k, nk, v, nn, h, na, p, n, o, p + n);
+    return jx_num(rc ? (double)rc : (double)n);
+}
+
+static jv p_aes(jv self, int argc, jv *argv, jv newt) {    /* (0 ECB, 1 CBC, 2 CTR; key, block, bytes, 1 to seal): the bytes; the block is left as the next call needs it */
+    cs_aes_key k; long nk, nb, n, i, j, mode = LONG(0); int seal = (int)LONG(4);
+    unsigned char *pk = jb_bytes(A(1), &nk), *b = jb_bytes(A(2), &nb), *p = jb_bytes(A(3), &n), *o, t[16];
+    jx_obj *r;
+    if ((nk == 24 ? cs_aes_init_192(&k, pk) : cs_aes_init(&k, pk, nk)) || (mode && nb != 16) || (mode < 2 && n % 16)) return jx_num(-1);
+    r = jb_buffer(0, n); o = jb_bytes(OBJ(r), &j);
+    for (i = 0; i < n; i += 16) {
+        if (mode == 2) {
+            cs_aes_encrypt_block(&k, b, t);
+            for (j = 0; j < 16 && i + j < n; j++) o[i + j] = p[i + j] ^ t[j];
+            for (j = 15; j >= 0 && !++b[j]; j--) { }
+        } else if (seal) {
+            for (j = 0; j < 16; j++) t[j] = mode ? p[i + j] ^ b[j] : p[i + j];
+            cs_aes_encrypt_block(&k, t, o + i);
+            if (mode) for (j = 0; j < 16; j++) b[j] = o[i + j];
+        } else {
+            cs_aes_decrypt_block(&k, p + i, t);
+            for (j = 0; j < 16; j++) { o[i + j] = mode ? t[j] ^ b[j] : t[j]; if (mode) b[j] = p[i + j]; }
+        }
+    }
+    cs_ct_wipe(&k, sizeof k);
+    return OBJ(r);
+}
+/* 1 when the odd number of M passes for a prime, for that many random bases */
+static int pk_prime(const pk_mod *M, int rounds) {
+    unsigned d[PK_L], one[PK_L], minus[PK_L], a[PK_L], x[PK_L];
+    unsigned char *t = (unsigned char *)malloc(4L * PK_L);
+    long rnd = (M->n * (long)M->w + 7) / 8;
+    int n = M->n, s = 0, i, j, ok = t != 0;
+    for (i = 0; i < n; i++) { d[i] = M->m[i]; x[i] = 0; }
+    x[0] = 1;
+    pk_mul(one, x, M->r2, M);
+    pk_subn(minus, M->m, one, M);
+    d[0] &= ~1U;
+    while (!(d[0] & 1)) { for (i = 0; i < n; i++) d[i] = d[i] >> 1 | (i + 1 < n ? d[i + 1] << (M->w - 1) & M->mask : 0); s++; }
+    while (ok && rounds-- > 0) {
+        if (rnd > 256) rnd = 256;
+        if (sy_random(t, rnd)) { ok = 0; break; }
+        pk_load(a, n, t, rnd, M->w);
+        pk_once(a, a, 0, M);
+        if (pk_zero(a, n)) continue;
+        if (pk_power(x, a, d, n, M)) { ok = 0; break; }
+        pk_subn(a, x, one, M);
+        if (pk_zero(a, n)) continue;
+        for (j = 0; j < s; j++) { pk_subn(a, x, minus, M); if (pk_zero(a, n)) break; pk_mul(x, x, x, M); }
+        if (j == s) ok = 0;
+    }
+    free(t);
+    return ok;
+}
+static jv p_isprime(jv self, int argc, jv *argv, jv newt) {    /* (number, rounds) */
+    long n; unsigned char *p = jb_bytes(A(0), &n); pk_mod *M; int ok;
+    while (n > 0 && !*p) { p++; n--; }
+    if (n < 1 || (n == 1 && *p < 4)) return jx_bool(n == 1 && *p > 1);
+    if (n > 1024) return jx_num(-1);
+    if (n < 4) {     /* too small for the random bases below */
+        unsigned v = 0, d;
+        for (ok = 0; ok < n; ok++) v = v << 8 | p[ok];
+        for (d = 2; d * d <= v; d++) if (v % d == 0) return jx_bool(0);
+        return jx_bool(1);
+    }
+    M = (pk_mod *)malloc(sizeof(pk_mod));
+    ok = M && !pk_setup(M, p, n) && pk_prime(M, (int)LONG(1));
+    free(M);
+    return jx_bool(ok);
+}
+/* whether the odd number of M, of more than 32 bits, passes for a prime with the base 2: squares and doublings only */
+static int pk_two(const pk_mod *M) {
+    unsigned one[PK_L], x[PK_L], y[PK_L], e[PK_L];
+    int n = M->n, w = M->w, i;
+    for (i = 0; i < n; i++) { e[i] = M->m[i]; x[i] = 0; }
+    e[0] &= ~1U;
+    x[0] = 1;
+    pk_mul(one, x, M->r2, M);
+    for (i = 0; i < n; i++) x[i] = one[i];
+    for (i = w * n - 1; i >= 0; i--) { pk_sqr(x, x, M); pk_dbl(y, x, M); pk_pick(x, y, n, e[i / w] >> (i % w) & 1); }
+    pk_subn(y, x, one, M);
+    return pk_zero(y, n);
+}
+/* 1 / a mod the prime p, for an a that p does not divide */
+static unsigned pk_inverse(unsigned a, unsigned p) {
+    long r = p, s = a % p, t = 0, u = 1;
+    while (s) { long q = r / s, v = r - q * s; r = s; s = v; v = t - q * u; t = u; u = v; }
+    return (unsigned)(t < 0 ? t + (long)p : t);
+}
+/* clears mark[k] for every k below PK_SPAN where the number b + k step has a divisor below top; if safe, also where twice it and one has */
+static void pk_strike(unsigned char *mark, const unsigned char *b, long n, uint64_t step, const unsigned char *sieve, int top, int safe) {
+    int p; long i;
+    for (i = 0; i < PK_SPAN; i++) mark[i] = 1;
+    for (p = 3; p < top; p += 2) {
+        uint64_t c = 0;
+        if (sieve[p] || step % (unsigned)p == 0) continue;
+        for (i = 0; i < (n & 3); i++) c = c << 8 | b[i];
+        for (; i < n; i += 4) c = (c << 32 | (unsigned)b[i] << 24 | (unsigned)b[i + 1] << 16 | (unsigned)b[i + 2] << 8 | b[i + 3]) % (unsigned)p;
+        c %= (unsigned)p;
+        uint64_t v = pk_inverse((unsigned)(step % (unsigned)p), (unsigned)p);
+        for (i = (long)(((unsigned)p - c) * v % (unsigned)p); i < PK_SPAN; i += p) mark[i] = 0;
+        if (safe) for (i = (long)(((unsigned)p + (unsigned)(p - 1) / 2 - c) * v % (unsigned)p); i < PK_SPAN; i += p) mark[i] = 0;
+    }
+}
+/* (bits, step, rest, safe): a random prime with its two highest bits set; with a step, one that leaves that rest (numbers below
+ * 2^31); if safe (64 bits or more), one that gives another prime when doubled and increased by one */
+static jv p_makeprime(jv self, int argc, jv *argv, jv newt) {
+    static unsigned char sieve[PK_SIEVE], mark[PK_SPAN];
+    long bits = LONG(0), n = (bits + 7) / 8, got, i, j; unsigned step = (unsigned)LONG(1), rest = (unsigned)LONG(2), low;
+    pk_mod *M; jx_obj *o; unsigned char *b, twice[1025]; int tries, safe = jx_truth(A(3)), rounds = bits < 64 ? 40 : bits < 308 ? 27 : bits < 476 ? 8 : bits < 1344 ? 5 : 4;     /* an error of at most 2^-80 for a random number */
+    if (bits < 16 || n > 1024) return jx_num(-1);
+    if (!step) { step = 2; rest = 1; }
+    if (!sieve[0]) { sieve[0] = sieve[1] = 1; for (i = 2; i * i < PK_SIEVE; i++) if (!sieve[i]) for (j = i * i; j < PK_SIEVE; j += i) sieve[j] = 1; }
+    M = (pk_mod *)malloc(sizeof(pk_mod)); o = jb_buffer(0, n); b = jb_bytes(OBJ(o), &got);
+    for (tries = 0; M && tries < 100000; tries++) {
+        uint64_t c; int small = 0;
+        for (i = 0; i < n; i += 256) if (sy_random(b + i, n - i > 256 ? 256 : n - i)) { free(M); return jx_num(-1); }
+        b[0] &= (unsigned char)(255 >> (8 * n - bits));
+        for (i = 0; i < 2; i++) { long at = 8 * n - bits + i; b[at / 8] |= (unsigned char)(128 >> (at & 7)); }
+        for (c = 0, i = 0; i < n; i++) c = (c << 8 | b[i]) % step;
+        low = (unsigned)((rest + (uint64_t)step - c) % step);     /* up to the next one with that rest */
+        for (c = low, i = n - 1; i >= 0 && c; i--) { c += b[i]; b[i] = (unsigned char)c; c >>= 8; }
+        if (c || !(b[n - 1] & 1)) continue;
+        if (bits >= 64) {     /* many from one beginning: what has a small divisor is struck out at once */
+            uint64_t stride = step & 1 ? 2 * (uint64_t)step : step, off = 0;
+            pk_strike(mark, b, n, stride, sieve, bits * 64 < PK_SIEVE ? (int)bits * 64 : PK_SIEVE, safe);
+            for (i = 0; i < PK_SPAN; i++, off += stride) {
+                if (!mark[i]) continue;
+                for (c = off, j = n - 1; j >= 0 && c; j--) { c += b[j]; b[j] = (unsigned char)c; c >>= 8; }
+                off = 0;
+                if (c || (8 * n - bits && b[0] >> (8 - (8 * n - bits))) || pk_setup(M, b, n)) break;
+                if (!pk_two(M)) continue;
+                if (safe) {
+                    for (c = 1, j = n - 1; j >= 0; j--) { c += 2 * b[j]; twice[j + 1] = (unsigned char)c; c >>= 8; }
+                    twice[0] = (unsigned char)c;
+                    if (pk_setup(M, twice, n + 1) || !pk_two(M) || !pk_prime(M, rounds) || pk_setup(M, b, n)) continue;
+                }
+                if (pk_prime(M, rounds)) { free(M); return OBJ(o); }
+            }
+            continue;
+        }
+        for (j = 3; j < 8192 && !small; j += 2) { if (sieve[j]) continue; for (c = 0, i = 0; i < n; i++) c = (c << 8 | b[i]) % (unsigned)j; if (!c && !(bits < 32)) small = 1; }
+        if (small || pk_setup(M, b, n)) continue;
+        if (pk_prime(M, 1) && pk_prime(M, bits < 512 ? 40 : 8)) { free(M); return OBJ(o); }
+    }
+    free(M);
+    return jx_num(-1);
+}
+
+static void pk_name(jx_obj *n, const char *name, jx_native f) { jx_def(n, jx_name(name), OBJ(jx_fn(name, f, 0)), JP_ALL); }
+void pk_natives(jx_obj *n) {
+    jx_obj *s = jx_new(JC_OBJECT, jx_p_object);
+    jx_def(n, jx_name("pk"), OBJ(s), JP_ALL);
+    pk_name(s, "power", p_power); pk_name(s, "rsa", p_rsa); pk_name(s, "point", p_point); pk_name(s, "whole", p_whole); pk_name(s, "sign", p_sign);
+    pk_name(s, "verify", p_verify); pk_name(s, "x25519", p_x25519); pk_name(s, "ed", p_ed); pk_name(s, "seal", p_seal); pk_name(s, "open", p_open); pk_name(s, "aes", p_aes); pk_name(s, "isPrime", p_isprime); pk_name(s, "prime", p_makeprime);
+}
+
+/* The keys that a quantum computer does not break: ML-KEM (FIPS 203) with k = 3 and 4, and ML-DSA (FIPS 204) at its three levels,
+ * for js/keys.js.  A private key is its seed, as in the RFCs on PKCS #8.  Our own work, not a port.
+ *
+ * What depends on a secret takes the same steps for every value: products are reduced by multiplying, never by a division, and a
+ * choice is made with a mask.  The loops that try again (rejected samples, a rejected signature) are those of the standards. */
+
+
+enum { PQ_N = 256, KQ = 3329, DQ = 8380417, PQ_R128 = 168, PQ_R256 = 136 };
+typedef unsigned pq_poly[PQ_N];
+
+static void pq_wipe(void *p, long n) { volatile unsigned char *q = (volatile unsigned char *)p; while (n-- > 0) *q++ = 0; }
+/* SHAKE of up to three pieces */
+static void pq_start(jk_sponge *s, int rate, const void *a, long an, const void *b, long bn, const void *c, long cn) {
+    jk_init(s);
+    jk_take(s, rate, (const unsigned char *)a, an);
+    if (bn) jk_take(s, rate, (const unsigned char *)b, bn);
+    if (cn) jk_take(s, rate, (const unsigned char *)c, cn);
+    jk_end(s, rate, 0x1f);
+}
+static void pq_shake(unsigned char *out, long n, const void *a, long an, const void *b, long bn, const void *c, long cn) {
+    jk_sponge s;
+    pq_start(&s, PQ_R256, a, an, b, bn, c, cn);
+    jk_give(&s, PQ_R256, out, n);
+    pq_wipe(&s, sizeof s);
+}
+static void pq_sha3(unsigned char *out, int size, const void *a, long an, const void *b, long bn) {
+    jk_sponge s;
+    int rate = 200 - 2 * size;
+    jk_init(&s);
+    jk_take(&s, rate, (const unsigned char *)a, an);
+    if (bn) jk_take(&s, rate, (const unsigned char *)b, bn);
+    jk_end(&s, rate, 6);
+    jk_give(&s, rate, out, size);
+    pq_wipe(&s, sizeof s);
+}
+/* numbers of W bits each, the lowest bit first */
+static void pq_pack(unsigned char *out, const unsigned *v, int w) {
+    uint64_t c = 0; int have = 0, i;
+    for (i = 0; i < PQ_N; i++) { c |= (uint64_t)v[i] << have; have += w; while (have >= 8) { *out++ = (unsigned char)c; c >>= 8; have -= 8; } }
+}
+static void pq_unpack(unsigned *v, const unsigned char *p, int w) {
+    uint64_t c = 0; int have = 0, i;
+    for (i = 0; i < PQ_N; i++) { while (have < w) { c |= (uint64_t)*p++ << have; have += 8; } v[i] = (unsigned)c & ((1U << w) - 1); c >>= w; have -= w; }
+}
+static unsigned pq_below(unsigned x, unsigned q) { x -= q; return x + (q & (0U - (x >> 31))); }   /* x < 2q, less q if it is not below */
+static int pq_rev(int x, int bits) { int r = 0; while (bits--) { r = r << 1 | (x & 1); x >>= 1; } return r; }
+
+/* ---- ML-KEM ---- */
+typedef struct { int k; unsigned char rho[32], h[32]; pq_poly a[16], t[4], s[4], y[4], u[4], e, v, m; unsigned char ek[1568], c[1568]; } pq_kem;
+static unsigned kq_zeta[128];
+static unsigned kq_div(unsigned x, unsigned *rest) { unsigned t = (unsigned)((uint64_t)x * 20642678 >> 36), r = x - t * KQ, one; r -= KQ; one = 1 - (r >> 31); r += KQ & (one - 1); *rest = r; return t + one; }   /* x < 2^25 */
+static unsigned kq_mul(unsigned a, unsigned b) { unsigned r; kq_div(a * b, &r); return r; }
+static void kq_ready(void) {
+    int i, j;
+    if (kq_zeta[0]) return;
+    for (i = 127; i >= 0; i--) { unsigned z = 1; for (j = pq_rev(i, 7); j > 0; j--) z = z * 17 % KQ; kq_zeta[i] = z; }
+}
+static void kq_ntt(unsigned *f) {
+    int len, at, j, i = 1;
+    for (len = 128; len >= 2; len >>= 1) for (at = 0; at < 256; at += 2 * len) { unsigned z = kq_zeta[i++]; for (j = at; j < at + len; j++) { unsigned t = kq_mul(z, f[j + len]); f[j + len] = pq_below(f[j] + KQ - t, KQ); f[j] = pq_below(f[j] + t, KQ); } }
+}
+static void kq_back(unsigned *f) {
+    int len, at, j, i = 127;
+    for (len = 2; len <= 128; len <<= 1) for (at = 0; at < 256; at += 2 * len) { unsigned z = kq_zeta[i--]; for (j = at; j < at + len; j++) { unsigned t = f[j]; f[j] = pq_below(t + f[j + len], KQ); f[j + len] = kq_mul(z, pq_below(f[j + len] + KQ - t, KQ)); } }
+    for (j = 0; j < 256; j++) f[j] = kq_mul(f[j], 3303);
+}
+/* r += a b, both transformed */
+static void kq_dot(unsigned *r, const unsigned *a, const unsigned *b) {
+    int i;
+    for (i = 0; i < 128; i++) {
+        unsigned g = kq_zeta[64 + i / 2], x0 = a[2 * i], x1 = a[2 * i + 1], y0 = b[2 * i], y1 = b[2 * i + 1], p;
+        if (i & 1) g = KQ - g;
+        p = kq_mul(kq_mul(x1, y1), g);
+        r[2 * i] = pq_below(r[2 * i] + pq_below(p + kq_mul(x0, y0), KQ), KQ);
+        r[2 * i + 1] = pq_below(r[2 * i + 1] + pq_below(kq_mul(x0, y1) + kq_mul(x1, y0), KQ), KQ);
+    }
+}
+static void kq_add(unsigned *r, const unsigned *a) { int i; for (i = 0; i < 256; i++) r[i] = pq_below(r[i] + a[i], KQ); }
+static void kq_matrix(pq_kem *w) {
+    jk_sponge s; unsigned char b[3], ix[2]; int i, j, n;
+    for (i = 0; i < w->k; i++) for (j = 0; j < w->k; j++) {
+        unsigned *p = w->a[i * w->k + j];
+        ix[0] = (unsigned char)j; ix[1] = (unsigned char)i;
+        pq_start(&s, PQ_R128, w->rho, 32, ix, 2, 0, 0);
+        for (n = 0; n < 256;) { unsigned x, y; jk_give(&s, PQ_R128, b, 3); x = b[0] | (b[1] & 15U) << 8; y = (unsigned)b[1] >> 4 | (unsigned)b[2] << 4; if (x < KQ) p[n++] = x; if (y < KQ && n < 256) p[n++] = y; }
+    }
+}
+static void kq_noise(unsigned *f, const unsigned char *seed, int nr) {
+    unsigned char b[128], x = (unsigned char)nr; int i;
+    pq_shake(b, 128, seed, 32, &x, 1, 0, 0);
+    for (i = 0; i < 256; i++) { unsigned v = (unsigned)b[i / 2] >> (i & 1 ? 4 : 0); f[i] = pq_below((v & 1) + (v >> 1 & 1) + KQ - (v >> 2 & 1) - (v >> 3 & 1), KQ); }
+    pq_wipe(b, sizeof b);
+}
+static void kq_small(unsigned *f, int d) { unsigned r; int i; for (i = 0; i < 256; i++) f[i] = kq_div((f[i] << d) + KQ / 2, &r) & ((1U << d) - 1); }
+static void kq_large(unsigned *f, int d) { int i; for (i = 0; i < 256; i++) f[i] = (f[i] * KQ + (1U << (d - 1))) >> d; }
+static void kq_zero(unsigned *f) { int i; for (i = 0; i < 256; i++) f[i] = 0; }
+/* the key of a seed d || z: w->ek, w->s, w->h */
+static void kq_key(pq_kem *w, int k, const unsigned char *seed) {
+    unsigned char g[64], x = (unsigned char)k; int i, j;
+    kq_ready();
+    w->k = k;
+    pq_sha3(g, 64, seed, 32, &x, 1);
+    memcpy(w->rho, g, 32);
+    kq_matrix(w);
+    for (i = 0; i < k; i++) { kq_noise(w->s[i], g + 32, i); kq_ntt(w->s[i]); }
+    for (i = 0; i < k; i++) { kq_noise(w->t[i], g + 32, k + i); kq_ntt(w->t[i]); for (j = 0; j < k; j++) kq_dot(w->t[i], w->a[i * k + j], w->s[j]); pq_pack(w->ek + 384 * i, w->t[i], 12); }
+    memcpy(w->ek + 384 * k, w->rho, 32);
+    pq_sha3(w->h, 32, w->ek, 384 * k + 32, 0, 0);
+    pq_wipe(g, sizeof g);
+}
+/* the public key in w->ek, read; 0 when a number in it is too large */
+static int kq_open(pq_kem *w, int k) {
+    int i, j;
+    kq_ready();
+    w->k = k;
+    for (i = 0; i < k; i++) { pq_unpack(w->t[i], w->ek + 384 * i, 12); for (j = 0; j < 256; j++) if (w->t[i][j] >= KQ) return 0; }
+    memcpy(w->rho, w->ek + 384 * k, 32);
+    pq_sha3(w->h, 32, w->ek, 384 * k + 32, 0, 0);
+    kq_matrix(w);
+    return 1;
+}
+static long kq_seal(pq_kem *w, const unsigned char *m, const unsigned char *r) {
+    int k = w->k, i, j, du = k == 4 ? 11 : 10, dv = k == 4 ? 5 : 4;
+    for (i = 0; i < k; i++) { kq_noise(w->y[i], r, i); kq_ntt(w->y[i]); }
+    for (i = 0; i < k; i++) {
+        kq_zero(w->u[i]);
+        for (j = 0; j < k; j++) kq_dot(w->u[i], w->a[j * k + i], w->y[j]);
+        kq_back(w->u[i]);
+        kq_noise(w->e, r, k + i);
+        kq_add(w->u[i], w->e);
+        kq_small(w->u[i], du);
+        pq_pack(w->c + 32 * du * i, w->u[i], du);
+    }
+    kq_zero(w->v);
+    for (j = 0; j < k; j++) kq_dot(w->v, w->t[j], w->y[j]);
+    kq_back(w->v);
+    kq_noise(w->e, r, 2 * k);
+    kq_add(w->v, w->e);
+    for (i = 0; i < 256; i++) w->m[i] = (0U - (m[i / 8] >> (i & 7) & 1U)) & ((KQ + 1) / 2);
+    kq_add(w->v, w->m);
+    kq_small(w->v, dv);
+    pq_pack(w->c + 32 * du * k, w->v, dv);
+    return 32 * (du * k + dv);
+}
+static void kq_unseal(pq_kem *w, const unsigned char *c, unsigned char *m) {
+    int k = w->k, i, du = k == 4 ? 11 : 10, dv = k == 4 ? 5 : 4;
+    kq_zero(w->e);
+    for (i = 0; i < k; i++) { pq_unpack(w->u[i], c + 32 * du * i, du); kq_large(w->u[i], du); kq_ntt(w->u[i]); kq_dot(w->e, w->s[i], w->u[i]); }
+    kq_back(w->e);
+    pq_unpack(w->v, c + 32 * du * k, dv);
+    kq_large(w->v, dv);
+    for (i = 0; i < 256; i++) w->v[i] = pq_below(w->v[i] + KQ - w->e[i], KQ);
+    kq_small(w->v, 1);
+    for (i = 0; i < 32; i++) m[i] = 0;
+    for (i = 0; i < 256; i++) m[i / 8] |= (unsigned char)(w->v[i] << (i & 7));
+}
+static jv q_out(const void *p, long n) { return OBJ(jb_buffer(p, n)); }
+static jv q_kemkey(jv self, int argc, jv *argv, jv newt) {     /* (k, seed of 64 bytes): the public key */
+    long n, k = LONG(0); unsigned char *seed = jb_bytes(A(1), &n); pq_kem *w; jv r;
+    if ((k != 3 && k != 4) || n != 64 || !(w = (pq_kem *)malloc(sizeof(pq_kem)))) return JX_FALSE;
+    kq_key(w, (int)k, seed);
+    r = q_out(w->ek, 384 * k + 32);
+    pq_wipe(w, sizeof(pq_kem)); free(w);
+    return r;
+}
+static jv q_kemseal(jv self, int argc, jv *argv, jv newt) {    /* (k, public key, 32 random bytes): what is sent, and then the 32 bytes of the secret; false for a wrong key */
+    long n, mn, k = LONG(0), c; unsigned char *ek = jb_bytes(A(1), &n), *m = jb_bytes(A(2), &mn), g[64]; pq_kem *w; jv r = JX_FALSE;
+    if ((k != 3 && k != 4) || n != 384 * k + 32 || (mn != 32 && mn != 0) || !(w = (pq_kem *)malloc(sizeof(pq_kem)))) return JX_FALSE;
+    memcpy(w->ek, ek, (unsigned long)n);
+    if (kq_open(w, (int)k)) {
+        if (!mn) r = JX_TRUE;      /* only asked whether the key is one */
+        else {
+            unsigned char *out; long got;
+            pq_sha3(g, 64, m, 32, w->h, 32);
+            c = kq_seal(w, m, g + 32);
+            r = OBJ(jb_buffer(0, c + 32));
+            out = jb_bytes(r, &got);
+            memcpy(out, w->c, (unsigned long)c); memcpy(out + c, g, 32);
+            pq_wipe(g, sizeof g);
+        }
+    }
+    pq_wipe(w, sizeof(pq_kem)); free(w);
+    return r;
+}
+static jv q_kemopen(jv self, int argc, jv *argv, jv newt) {    /* (k, seed, what was sent): the secret, for a changed message another one */
+    long n, cn, k = LONG(0), i, size; unsigned char *seed = jb_bytes(A(1), &n), *c = jb_bytes(A(2), &cn), m[32], g[64], other[32], bad = 0; unsigned mask; pq_kem *w; jv r;
+    if ((k != 3 && k != 4) || n != 64 || cn != (k == 3 ? 1088 : 1568) || !(w = (pq_kem *)malloc(sizeof(pq_kem)))) return JX_FALSE;
+    kq_key(w, (int)k, seed);
+    kq_unseal(w, c, m);
+    pq_sha3(g, 64, m, 32, w->h, 32);
+    pq_shake(other, 32, seed + 32, 32, c, cn, 0, 0);
+    size = kq_seal(w, m, g + 32);
+    for (i = 0; i < size; i++) bad |= w->c[i] ^ c[i];
+    mask = 0U - ((bad + 255U) >> 8);
+    for (i = 0; i < 32; i++) g[i] = (unsigned char)((g[i] & ~mask) | (other[i] & mask));
+    r = q_out(g, 32);
+    pq_wipe(g, sizeof g); pq_wipe(m, sizeof m); pq_wipe(w, sizeof(pq_kem)); free(w);
+    return r;
+}
+
+/* ---- ML-DSA ---- */
+typedef struct { int k, l, eta, tau, beta, g1, omega, hash, m; unsigned g2; } pq_set;
+static const pq_set dq_set[3] = { { 4, 4, 2, 39, 78, 17, 80, 32, 44, (DQ - 1) / 88 }, { 6, 5, 4, 49, 196, 19, 55, 48, 16, (DQ - 1) / 32 }, { 8, 7, 2, 60, 120, 19, 75, 64, 16, (DQ - 1) / 32 } };
+typedef struct { unsigned char rho[32], deep[64], key[32], tr[64], pk[2592], enc[1024]; pq_poly a[56], s1[7], s2[8], t0[8], t1[8], y[7], z[7], w[8], w1[8], c, x; unsigned char h[8][256]; } pq_dsa;
+static unsigned dq_zeta[256], dq_inv, dq_last;       /* times 2^32, as the products want it */
+static unsigned dq_cut(uint64_t x) { unsigned t = (unsigned)x * dq_inv; return pq_below((unsigned)((x + (uint64_t)t * DQ) >> 32), DQ); }
+static unsigned dq_mul(unsigned a, unsigned b) { return dq_cut((uint64_t)a * b); }
+static void dq_ready(void) {
+    unsigned inv = 1, one; int i, j; static unsigned pw[256];
+    if (dq_last) return;
+    for (i = 0; i < 5; i++) inv *= 2 - (unsigned)DQ * inv;
+    dq_inv = 0U - inv;
+    one = (unsigned)(((uint64_t)1 << 32) % DQ);
+    pw[0] = one;
+    for (i = 1; i < 256; i++) pw[i] = (unsigned)((uint64_t)pw[i - 1] * 1753 % DQ);
+    for (i = 0; i < 256; i++) dq_zeta[i] = pw[pq_rev(i, 8)];
+    j = 8347681;                                        /* 1/256; the product with it also undoes the 2^-32 of the product before */
+    dq_last = (unsigned)((uint64_t)((uint64_t)j * one % DQ) * one % DQ);
+}
+static void dq_ntt(unsigned *f) {
+    int len, at, j, i = 0;
+    for (len = 128; len >= 1; len >>= 1) for (at = 0; at < 256; at += 2 * len) { unsigned z = dq_zeta[++i]; for (j = at; j < at + len; j++) { unsigned t = dq_mul(z, f[j + len]); f[j + len] = pq_below(f[j] + DQ - t, DQ); f[j] = pq_below(f[j] + t, DQ); } }
+}
+static void dq_back(unsigned *f) {
+    int len, at, j, i = 256;
+    for (len = 1; len <= 128; len <<= 1) for (at = 0; at < 256; at += 2 * len) { unsigned z = DQ - dq_zeta[--i]; for (j = at; j < at + len; j++) { unsigned t = f[j]; f[j] = pq_below(t + f[j + len], DQ); f[j + len] = dq_mul(z, pq_below(t + DQ - f[j + len], DQ)); } }
+    for (j = 0; j < 256; j++) f[j] = dq_mul(f[j], dq_last);
+}
+static void dq_dot(unsigned *r, const unsigned *a, const unsigned *b, int first) { int i; for (i = 0; i < 256; i++) { unsigned p = dq_mul(a[i], b[i]); r[i] = first ? p : pq_below(r[i] + p, DQ); } }
+static void dq_matrix(pq_dsa *w, const pq_set *q) {
+    jk_sponge s; unsigned char b[3], ix[2]; int i, j, n;
+    for (i = 0; i < q->k; i++) for (j = 0; j < q->l; j++) {
+        unsigned *p = w->a[i * q->l + j];
+        ix[0] = (unsigned char)j; ix[1] = (unsigned char)i;
+        pq_start(&s, PQ_R128, w->rho, 32, ix, 2, 0, 0);
+        for (n = 0; n < 256;) { unsigned x; jk_give(&s, PQ_R128, b, 3); x = b[0] | (unsigned)b[1] << 8 | (b[2] & 127U) << 16; if (x < DQ) p[n++] = x; }
+    }
+}
+static void dq_bounded(unsigned *p, const unsigned char *seed, int eta, int nr) {
+    jk_sponge s; unsigned char b, ix[2]; int n = 0, h;
+    ix[0] = (unsigned char)nr; ix[1] = 0;
+    pq_start(&s, PQ_R256, seed, 64, ix, 2, 0, 0);
+    while (n < 256) {
+        jk_give(&s, PQ_R256, &b, 1);
+        for (h = 0; h < 2 && n < 256; h++) {
+            unsigned v = h ? (unsigned)b >> 4 : b & 15U;
+            if (eta == 2 && v < 15) { v -= (v * 205 >> 10) * 5; p[n++] = pq_below(DQ + 2 - v, DQ); }
+            else if (eta == 4 && v < 9) p[n++] = pq_below(DQ + 4 - v, DQ);
+        }
+    }
+    pq_wipe(&s, sizeof s);
+}
+/* the key of a seed: the public one in w->pk, s1, s2 and t0 transformed */
+static void dq_key(pq_dsa *w, const pq_set *q, const unsigned char *seed) {
+    unsigned char g[128], x[2]; int i, j, n;
+    dq_ready();
+    x[0] = (unsigned char)q->k; x[1] = (unsigned char)q->l;
+    pq_shake(g, 128, seed, 32, x, 2, 0, 0);
+    memcpy(w->rho, g, 32); memcpy(w->deep, g + 32, 64); memcpy(w->key, g + 96, 32);
+    dq_matrix(w, q);
+    for (i = 0; i < q->l; i++) { dq_bounded(w->s1[i], w->deep, q->eta, i); dq_ntt(w->s1[i]); }
+    memcpy(w->pk, w->rho, 32);
+    for (i = 0; i < q->k; i++) {
+        unsigned *t = w->x;
+        for (j = 0; j < q->l; j++) dq_dot(t, w->a[i * q->l + j], w->s1[j], j == 0);
+        dq_back(t);
+        dq_bounded(w->s2[i], w->deep, q->eta, q->l + i);
+        for (n = 0; n < 256; n++) { unsigned v = pq_below(t[n] + w->s2[i][n], DQ), high = (v + 4095) >> 13; w->t1[i][n] = high; w->t0[i][n] = pq_below(v + DQ - (high << 13), DQ); }
+        pq_pack(w->pk + 32 + 320 * i, w->t1[i], 10);
+        dq_ntt(w->s2[i]); dq_ntt(w->t0[i]);
+    }
+    pq_shake(w->tr, 64, w->pk, 32 + 320 * q->k, 0, 0, 0, 0);
+    pq_wipe(g, sizeof g);
+}
+/* the high part of a number; the low one, which may be negative, as a number modulo 2^32 */
+static unsigned dq_high(const pq_set *q, unsigned a, unsigned *low) {
+    unsigned h = (a + 127) >> 7, d;
+    if (q->m == 16) h = (h * 1025 + (1U << 21)) >> 22 & 15;
+    else { h = (h * 11275 + (1U << 23)) >> 24; h ^= (0U - ((43 - h) >> 31)) & h; }
+    d = a - h * 2 * q->g2;
+    d -= DQ & (0U - (((DQ - 1) / 2 - d) >> 31 & (1 - (d >> 31))));
+    *low = d;
+    return h;
+}
+/* 1 when a number of the polynomial is not within (-limit, limit) */
+static unsigned dq_wide(const unsigned *f, unsigned limit) { unsigned bad = 0; int i; for (i = 0; i < 256; i++) { unsigned v = f[i], far = 0U - (((DQ - 1) / 2 - v) >> 31); v = (v & ~far) | ((DQ - v) & far); bad |= (limit - 1 - v) >> 31; } return bad; }
+static void dq_ball(unsigned *c, const pq_set *q, const unsigned char *hash) {
+    jk_sponge s; unsigned char b[8], j; int i; uint64_t sign = 0;
+    pq_start(&s, PQ_R256, hash, q->hash, 0, 0, 0, 0);
+    jk_give(&s, PQ_R256, b, 8);
+    for (i = 7; i >= 0; i--) sign = sign << 8 | b[i];
+    for (i = 0; i < 256; i++) c[i] = 0;
+    for (i = 256 - q->tau; i < 256; i++) { do jk_give(&s, PQ_R256, &j, 1); while (j > i); c[i] = c[j]; c[j] = sign & 1 ? DQ - 1 : 1; sign >>= 1; }
+}
+static long dq_size(const pq_set *q) { return q->hash + 32 * (q->g1 + 1) * q->l + q->omega + q->k; }
+/* what is signed: the hash of the key, the context and the message */
+static void dq_mu(unsigned char *mu, const unsigned char *tr, const unsigned char *ctx, long cn, const unsigned char *m, long n) {
+    jk_sponge s; unsigned char two[2];
+    two[0] = 0; two[1] = (unsigned char)cn;
+    jk_init(&s);
+    jk_take(&s, PQ_R256, tr, 64); jk_take(&s, PQ_R256, two, 2); jk_take(&s, PQ_R256, ctx, cn); jk_take(&s, PQ_R256, m, n);
+    jk_end(&s, PQ_R256, 0x1f);
+    jk_give(&s, PQ_R256, mu, 64);
+}
+static void dq_sum(jk_sponge *s, pq_dsa *w, const pq_set *q, const unsigned char *mu) {
+    int i, bits = q->m == 16 ? 4 : 6;
+    jk_init(s);
+    jk_take(s, PQ_R256, mu, 64);
+    for (i = 0; i < q->k; i++) { pq_pack(w->enc, w->w1[i], bits); jk_take(s, PQ_R256, w->enc, 32 * bits); }
+    jk_end(s, PQ_R256, 0x1f);
+}
+static void dq_sign(pq_dsa *w, const pq_set *q, const unsigned char *mu, const unsigned char *rnd, unsigned char *sig) {
+    unsigned char deep[64], ix[2]; int i, j, n, kappa = 0, bits = q->g1 + 1, ones; unsigned top = 1U << q->g1, bad, low; jk_sponge s;
+    pq_shake(deep, 64, w->key, 32, rnd, 32, mu, 64);
+    for (;;) {
+        for (i = 0; i < q->l; i++) {
+            ix[0] = (unsigned char)(kappa + i); ix[1] = (unsigned char)((kappa + i) >> 8);
+            pq_shake(w->enc, 32 * bits, deep, 64, ix, 2, 0, 0);
+            pq_unpack(w->y[i], w->enc, bits);
+            for (n = 0; n < 256; n++) w->y[i][n] = pq_below(top + DQ - w->y[i][n], DQ);
+            memcpy(w->z[i], w->y[i], sizeof(pq_poly));
+            dq_ntt(w->z[i]);
+        }
+        kappa += q->l;
+        for (i = 0; i < q->k; i++) {
+            for (j = 0; j < q->l; j++) dq_dot(w->w[i], w->a[i * q->l + j], w->z[j], j == 0);
+            dq_back(w->w[i]);
+            for (n = 0; n < 256; n++) { w->w1[i][n] = dq_high(q, w->w[i][n], &low); w->w[i][n] = low + (DQ & (0U - (low >> 31))); }     /* w keeps its low part */
+        }
+        dq_sum(&s, w, q, mu);
+        jk_give(&s, PQ_R256, sig, q->hash);
+        dq_ball(w->c, q, sig);
+        dq_ntt(w->c);
+        bad = 0;
+        for (i = 0; i < q->l; i++) { dq_dot(w->z[i], w->c, w->s1[i], 1); dq_back(w->z[i]); for (n = 0; n < 256; n++) w->z[i][n] = pq_below(w->z[i][n] + w->y[i][n], DQ); bad |= dq_wide(w->z[i], top - (unsigned)q->beta); }
+        if (bad) continue;
+        for (i = 0; i < q->k; i++) { dq_dot(w->x, w->c, w->s2[i], 1); dq_back(w->x); for (n = 0; n < 256; n++) w->w[i][n] = pq_below(w->w[i][n] + DQ - w->x[n], DQ); bad |= dq_wide(w->w[i], q->g2 - (unsigned)q->beta); }
+        if (bad) continue;
+        ones = 0;
+        for (i = 0; i < q->k; i++) {
+            dq_dot(w->x, w->c, w->t0[i], 1); dq_back(w->x);
+            bad |= dq_wide(w->x, q->g2);
+            for (n = 0; n < 256; n++) { unsigned v = pq_below(w->w[i][n] + w->x[n], DQ); int h = v > q->g2 && (v < DQ - q->g2 || (v == DQ - q->g2 && w->w1[i][n] != 0)); w->h[i][n] = (unsigned char)h; ones += h; }
+        }
+        if (!bad && ones <= q->omega) break;
+    }
+    sig += q->hash;
+    for (i = 0; i < q->l; i++) { for (n = 0; n < 256; n++) w->x[n] = pq_below(top + DQ - w->z[i][n], DQ); pq_pack(sig, w->x, bits); sig += 32 * bits; }
+    for (i = 0; i < q->omega + q->k; i++) sig[i] = 0;
+    for (i = 0, j = 0; i < q->k; i++) { for (n = 0; n < 256; n++) if (w->h[i][n]) sig[j++] = (unsigned char)n; sig[q->omega + i] = (unsigned char)j; }
+    pq_wipe(deep, sizeof deep);
+}
+static int dq_verify(pq_dsa *w, const pq_set *q, const unsigned char *mu, const unsigned char *sig) {
+    const unsigned char *hints = sig + q->hash + 32 * (q->g1 + 1) * q->l; int i, j, n, bits = q->g1 + 1, at = 0; unsigned top = 1U << q->g1, low, bad = 0; jk_sponge s; unsigned char hash[64];
+    memset(w->h, 0, sizeof w->h);
+    for (i = 0; i < q->k; i++) { int end = hints[q->omega + i], from = at; if (end < at || end > q->omega) return 0; for (; at < end; at++) { if (at > from && hints[at] <= hints[at - 1]) return 0; w->h[i][hints[at]] = 1; } }
+    for (; at < q->omega; at++) if (hints[at]) return 0;
+    for (i = 0; i < q->l; i++) { pq_unpack(w->z[i], sig + q->hash + 32 * bits * i, bits); for (n = 0; n < 256; n++) w->z[i][n] = pq_below(top + DQ - w->z[i][n], DQ); bad |= dq_wide(w->z[i], top - (unsigned)q->beta); dq_ntt(w->z[i]); }
+    if (bad) return 0;
+    dq_ball(w->c, q, sig);
+    dq_ntt(w->c);
+    for (i = 0; i < q->k; i++) {
+        for (j = 0; j < q->l; j++) dq_dot(w->w[i], w->a[i * q->l + j], w->z[j], j == 0);
+        for (n = 0; n < 256; n++) w->x[n] = w->t1[i][n] << 13;
+        dq_ntt(w->x);
+        for (n = 0; n < 256; n++) w->w[i][n] = pq_below(w->w[i][n] + DQ - dq_mul(w->c[n], w->x[n]), DQ);
+        dq_back(w->w[i]);
+        for (n = 0; n < 256; n++) { unsigned h = dq_high(q, w->w[i][n], &low); if (w->h[i][n]) h = (h + (low != 0 && !(low >> 31) ? 1U : (unsigned)q->m - 1)) % (unsigned)q->m; w->w1[i][n] = h; }
+    }
+    dq_sum(&s, w, q, mu);
+    jk_give(&s, PQ_R256, hash, q->hash);
+    for (i = 0; i < q->hash; i++) if (hash[i] != sig[i]) return 0;
+    return 1;
+}
+static const pq_set *dq_of(jv v) { long i = (long)jx_dbl(v); return i < 0 || i > 2 ? 0 : &dq_set[i]; }
+static jv q_dsakey(jv self, int argc, jv *argv, jv newt) {     /* (level 0 to 2, seed of 32 bytes): the public key */
+    long n; const pq_set *q = dq_of(A(0)); unsigned char *seed = jb_bytes(A(1), &n); pq_dsa *w; jv r;
+    if (!q || n != 32 || !(w = (pq_dsa *)malloc(sizeof(pq_dsa)))) return JX_FALSE;
+    dq_key(w, q, seed);
+    r = q_out(w->pk, 32 + 320 * q->k);
+    pq_wipe(w, sizeof(pq_dsa)); free(w);
+    return r;
+}
+static jv q_dsasign(jv self, int argc, jv *argv, jv newt) {    /* (level, seed, 32 random bytes, context, message) */
+    long n, rn, cn, mn; const pq_set *q = dq_of(A(0)); unsigned char *seed = jb_bytes(A(1), &n), *rnd = jb_bytes(A(2), &rn), *ctx = jb_bytes(A(3), &cn), *m = jb_bytes(A(4), &mn), mu[64]; pq_dsa *w; jv r;
+    if (!q || n != 32 || rn != 32 || cn > 255 || !(w = (pq_dsa *)malloc(sizeof(pq_dsa)))) return JX_FALSE;
+    dq_key(w, q, seed);
+    dq_mu(mu, w->tr, ctx, cn, m, mn);
+    r = OBJ(jb_buffer(0, dq_size(q)));
+    dq_sign(w, q, mu, rnd, jb_bytes(r, &n));
+    pq_wipe(w, sizeof(pq_dsa)); free(w);
+    return r;
+}
+static jv q_dsaverify(jv self, int argc, jv *argv, jv newt) {  /* (level, public key, context, message, signature) */
+    long n, cn, mn, sn; const pq_set *q = dq_of(A(0)); unsigned char *pk = jb_bytes(A(1), &n), *ctx = jb_bytes(A(2), &cn), *m = jb_bytes(A(3), &mn), *sig = jb_bytes(A(4), &sn), mu[64]; pq_dsa *w; int ok, i;
+    if (!q || n != 32 + 320 * q->k || cn > 255 || sn != dq_size(q) || !(w = (pq_dsa *)malloc(sizeof(pq_dsa)))) return JX_FALSE;
+    dq_ready();
+    memcpy(w->rho, pk, 32);
+    dq_matrix(w, q);
+    for (i = 0; i < q->k; i++) pq_unpack(w->t1[i], pk + 32 + 320 * i, 10);
+    pq_shake(w->tr, 64, pk, n, 0, 0, 0, 0);
+    dq_mu(mu, w->tr, ctx, cn, m, mn);
+    ok = dq_verify(w, q, mu, sig);
+    free(w);
+    return jx_bool(ok);
+}
+
+static void pq_name(jx_obj *n, const char *name, jx_native f) { jx_def(n, jx_name(name), OBJ(jx_fn(name, f, 0)), JP_ALL); }
+void pq_natives(jx_obj *n) {
+    jx_obj *s = jx_new(JC_OBJECT, jx_p_object);
+    jx_def(n, jx_name("pq"), OBJ(s), JP_ALL);
+    pq_name(s, "kemKey", q_kemkey); pq_name(s, "kemSeal", q_kemseal); pq_name(s, "kemOpen", q_kemopen);
+    pq_name(s, "dsaKey", q_dsakey); pq_name(s, "dsaSign", q_dsasign); pq_name(s, "dsaVerify", q_dsaverify);
+}
+
+/* The block and stream ciphers of node:crypto: AES, and for old files and protocols DES, triple DES, Blowfish, RC2 and RC4.  Our own
+ * work after FIPS 46-3 and 197, RFC 2268, Schneier's paper of 1993 and SP 800-38A and D.  js/cipher.js keeps the blocks that are not
+ * full yet, the padding and the tags.  The old ones are as weak as they always were; cxbun uses them for nothing of its own. */
+
+
+enum { C_AES, C_DES, C_BF, C_RC2, C_RC4 };
+enum { M_ECB, M_CBC, M_CTR, M_CFB, M_OFB, M_GCM };
+typedef struct { unsigned p[18], s[4][256]; } ci_bf;
+typedef struct { unsigned char s[256]; int i, j; } ci_rc4;
+typedef struct { int alg, size; union { cs_aes_key aes; unsigned des[3][32]; ci_bf bf; unsigned short rc2[64]; ci_rc4 rc4; } u; } ci_key;
+
+static unsigned ci_be(const unsigned char *p) { return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3]; }
+static void ci_put(unsigned char *p, unsigned v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+
+/* ---- DES ---- */
+static const char *const ci_boxes =
+    "e4d12fb83a6c59070f74e2d1a6cb953841e8d62bfc973a50fc8249175b3ea06df18e6b34972dc05a3d47f28ec01a69b50e7ba4d158c6932fd8a13f42b67c05e9"
+    "a09e63f51dc7b428d709346a285ecbf1d6498f30b12c5ae71ad069874fe3b52c7de3069a1285bc4fd8b56f03472c1ae9a690cb7df13e52843f06a1d8945bc72e"
+    "2c417ab6853fd0e9eb2c47d150fa3986421bad78f9c5630eb8c71e2d6f09a453c1af92680d34e75baf427c9561de0b389ef528c3704a1db6432c95fabe17608d"
+    "4b2ef08d3c975a61d0b7491ae35c2f8614bdc37eaf6805926bd814a7950fe23cd2846fb1a93e50c71fd8a374c56b0e927b419ce206adf35821e74a8dfc90356b";
+static const unsigned char ci_p[32] = { 16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25 };
+static const unsigned char ci_pc1[56] = { 57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4 };
+static const unsigned char ci_pc2[48] = { 14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32 };
+static unsigned ci_sp[8][64];
+static int ci_ready;
+static int ci_hex(int c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
+static void ci_tables(void) {
+    int b, i, j;
+    if (ci_ready) return;
+    for (b = 0; b < 8; b++) for (i = 0; i < 64; i++) {
+        unsigned v = (unsigned)ci_hex(ci_boxes[b * 64 + (i & 32) + ((i & 1) << 4) + (i >> 1 & 15)]) << (28 - 4 * b), r = 0;
+        for (j = 0; j < 32; j++) if (v >> (32 - ci_p[j]) & 1) r |= 1U << (31 - j);
+        ci_sp[b][i] = r;
+    }
+    ci_ready = 1;
+}
+/* two words for a round: the groups of six bits for the boxes 1, 3, 5, 7 and for 2, 4, 6, 8 */
+static void ci_des_key(unsigned *k, const unsigned char *key) {
+    unsigned c = 0, d = 0, m = (1U << 28) - 1;
+    int i, r;
+    for (i = 0; i < 28; i++) { int a = ci_pc1[i] - 1, b = ci_pc1[28 + i] - 1; c = c << 1 | (key[a >> 3] >> (7 - (a & 7)) & 1); d = d << 1 | (key[b >> 3] >> (7 - (b & 7)) & 1); }
+    for (r = 0; r < 16; r++) {
+        int n = r < 2 || r == 8 || r == 15 ? 1 : 2;
+        unsigned odd = 0, even = 0;
+        c = (c << n | c >> (28 - n)) & m; d = (d << n | d >> (28 - n)) & m;
+        for (i = 0; i < 48; i++) {
+            int at = ci_pc2[i] - 1;
+            unsigned bit = at < 28 ? c >> (27 - at) & 1 : d >> (55 - at) & 1;
+            int g = i / 6, sh = 24 - 8 * (g >> 1) + (5 - i % 6);
+            if (g & 1) even |= bit << sh; else odd |= bit << sh;
+        }
+        k[2 * r] = odd; k[2 * r + 1] = even;
+    }
+}
+static void ci_des(const unsigned *k, const unsigned char *in, unsigned char *out, int seal) {
+    uint64_t v = 0, w = 0;
+    unsigned l = 0, r = 0;
+    int i;
+    for (i = 0; i < 64; i++) { int at = 64 - 8 * (i % 8) - 8 + (i < 32 ? 2 * (i / 8) + 1 : 2 * (i / 8 - 4)); if (in[at >> 3] >> (7 - (at & 7)) & 1) { if (i < 32) l |= 1U << (31 - i); else r |= 1U << (63 - i); } }
+    for (i = 0; i < 16; i++) {
+        const unsigned *q = k + 2 * (seal ? i : 15 - i);
+        unsigned a = (r >> 3 | r << 29) ^ q[0], b = (r << 1 | r >> 31) ^ q[1], t;
+        t = ci_sp[0][a >> 24 & 63] | ci_sp[2][a >> 16 & 63] | ci_sp[4][a >> 8 & 63] | ci_sp[6][a & 63] | ci_sp[1][b >> 24 & 63] | ci_sp[3][b >> 16 & 63] | ci_sp[5][b >> 8 & 63] | ci_sp[7][b & 63];
+        t ^= l; l = r; r = t;
+    }
+    v = (uint64_t)r << 32 | l;
+    for (i = 0; i < 64; i++) { int at = 64 - 8 * (i % 8) - 8 + (i < 32 ? 2 * (i / 8) + 1 : 2 * (i / 8 - 4)); if (v >> (63 - i) & 1) w |= (uint64_t)1 << (63 - at); }
+    ci_put(out, (unsigned)(w >> 32)); ci_put(out + 4, (unsigned)w);
+}
+
+/* ---- Blowfish: its boxes are the first 33344 bits of pi behind the point, which are worked out once ---- */
+enum { C_PI = 18 + 1024, C_WORDS = C_PI + 4 };
+static unsigned *ci_pi;
+static void ci_div(unsigned *v, unsigned d, int from) { uint64_t c = 0; int i; for (i = from; i < C_WORDS; i++) { c = c << 32 | v[i]; v[i] = (unsigned)(c / d); c %= d; } }
+static void ci_add(unsigned *v, const unsigned *w, int minus) {
+    int64_t c = 0;
+    int i;
+    for (i = C_WORDS - 1; i >= 0; i--) { c += minus ? (int64_t)v[i] - w[i] : (int64_t)v[i] + w[i]; v[i] = (unsigned)c; c >>= 32; }
+}
+static int ci_arc(unsigned *sum, unsigned times, unsigned x, int minus) {      /* sum += times * atan(1 / x), by its series */
+    unsigned *t = (unsigned *)calloc((size_t)C_WORDS, sizeof *t), *q = (unsigned *)malloc((size_t)C_WORDS * sizeof *q), n;
+    int from = 0;
+    if (!t || !q) { free(t); free(q); return -ENOMEM; }
+    t[0] = times;
+    ci_div(t, x, 0);
+    for (n = 1; ; n += 2) {
+        while (from < C_WORDS && !t[from]) from++;
+        if (from == C_WORDS) break;
+        memcpy(q, t, (size_t)C_WORDS * sizeof *q);
+        ci_div(q, n, from);
+        ci_add(sum, q, minus ^ (int)(n >> 1 & 1));
+        ci_div(t, x * x, from);
+    }
+    free(t); free(q);
+    return 0;
+}
+static int ci_digits(void) {
+    unsigned *v;
+    if (ci_pi) return 0;
+    v = (unsigned *)calloc((size_t)C_WORDS, sizeof *v);
+    if (!v || ci_arc(v, 16, 5, 0) || ci_arc(v, 4, 239, 1)) { free(v); return -ENOMEM; }
+    ci_pi = v;      /* the first word is 3 */
+    return 0;
+}
+static void ci_bf_block(const ci_bf *k, unsigned *l, unsigned *r, int seal) {
+    unsigned a = *l, b = *r, t;
+    int i;
+    for (i = 0; i < 16; i++) {
+        a ^= k->p[seal ? i : 17 - i];
+        b ^= ((k->s[0][a >> 24] + k->s[1][a >> 16 & 255]) ^ k->s[2][a >> 8 & 255]) + k->s[3][a & 255];
+        t = a; a = b; b = t;
+    }
+    t = a; a = b; b = t;
+    b ^= k->p[seal ? 16 : 1]; a ^= k->p[seal ? 17 : 0];
+    *l = a; *r = b;
+}
+static int ci_bf_key(ci_bf *k, const unsigned char *key, long n) {
+    unsigned l = 0, r = 0, *v = k->p;
+    int i, j, at = 0;
+    if (n < 1 || n > 72) return -EINVAL;
+    if (ci_digits()) return -ENOMEM;
+    memcpy(k->p, ci_pi + 1, sizeof k->p);
+    memcpy(k->s, ci_pi + 19, sizeof k->s);
+    for (i = 0; i < 18; i++) { unsigned w = 0; for (j = 0; j < 4; j++) { w = w << 8 | key[at]; if (++at == n) at = 0; } k->p[i] ^= w; }
+    for (i = 0; i < 18; i += 2) { ci_bf_block(k, &l, &r, 1); v[i] = l; v[i + 1] = r; }
+    for (j = 0; j < 4; j++) for (i = 0; i < 256; i += 2) { ci_bf_block(k, &l, &r, 1); k->s[j][i] = l; k->s[j][i + 1] = r; }
+    return 0;
+}
+
+/* ---- RC2 ---- */
+static const char *const ci_rc2_pi =
+    "d978f9c419ddb5ed28e9fd794aa0d89dc67e37832b76538e624c6488448bfba2179a59f587b34f1361456d8d09817d32bd8f40eb86b77b0bf09521225c6b4e82"
+    "54d66593ce60b21c7356c014a78cf1dc1275ca1f3bbee4d1423dd430a33cb6266fbf0eda4669075727f21d9bbc944303f811c7f690ef3ee706c3d52fc8661ed7"
+    "08e8eade8052eef784aa72ac354d6a2a961ad2715a1549744b9fd05e0418a4ecc2e0416e0f51cbcc2491af50a1f47039997c3a8523b8b47afc02365b25559731"
+    "2d5dfa98e38a92ae05df2910676cbac9d300e6cfe19ea82c6316013f58e289a90d38341bab33ffb0bb480c5fb9b1cd2ec5f3db47e5a59c770aa62068fe7fc1ad";
+static unsigned char ci_pt(int i) { return (unsigned char)(ci_hex(ci_rc2_pi[2 * (i & 255)]) << 4 | ci_hex(ci_rc2_pi[2 * (i & 255) + 1])); }
+static int ci_rc2_key(unsigned short *k, const unsigned char *key, long n, int bits) {
+    unsigned char l[128];
+    int i, t8 = (bits + 7) / 8;
+    if (n < 1 || n > 128 || bits < 1 || bits > 1024) return -EINVAL;
+    memcpy(l, key, (size_t)n);
+    for (i = (int)n; i < 128; i++) l[i] = ci_pt(l[i - 1] + l[i - n]);
+    l[128 - t8] = ci_pt(l[128 - t8] & 255 >> (8 * t8 - bits));
+    for (i = 127 - t8; i >= 0; i--) l[i] = ci_pt(l[i + 1] ^ l[i + t8]);
+    for (i = 0; i < 64; i++) k[i] = (unsigned short)(l[2 * i] | l[2 * i + 1] << 8);
+    return 0;
+}
+static void ci_rc2(const unsigned short *k, const unsigned char *in, unsigned char *out, int seal) {
+    static const int turn[4] = { 1, 2, 3, 5 };
+    unsigned r[4];
+    int i, n, j = seal ? 0 : 63;
+    for (i = 0; i < 4; i++) r[i] = (unsigned)in[2 * i] | (unsigned)in[2 * i + 1] << 8;
+    for (n = 0; n < 16; n++) {
+        if (seal) for (i = 0; i < 4; i++) { unsigned v = (r[i] + k[j++] + (r[(i + 3) & 3] & r[(i + 2) & 3]) + (~r[(i + 3) & 3] & r[(i + 1) & 3])) & 65535; r[i] = (v << turn[i] | v >> (16 - turn[i])) & 65535; }
+        else for (i = 3; i >= 0; i--) { unsigned v = (r[i] >> turn[i] | r[i] << (16 - turn[i])) & 65535; r[i] = (v - k[j--] - (r[(i + 3) & 3] & r[(i + 2) & 3]) - (~r[(i + 3) & 3] & r[(i + 1) & 3])) & 65535; }
+        if (n == 4 || n == 10) { if (seal) for (i = 0; i < 4; i++) r[i] = (r[i] + k[r[(i + 3) & 3] & 63]) & 65535; else for (i = 3; i >= 0; i--) r[i] = (r[i] - k[r[(i + 3) & 3] & 63]) & 65535; }
+    }
+    for (i = 0; i < 4; i++) { out[2 * i] = (unsigned char)r[i]; out[2 * i + 1] = (unsigned char)(r[i] >> 8); }
+}
+
+/* ---- one block, and the modes ---- */
+static int ci_aes(cs_aes_key *k, const unsigned char *p, long n) { return n == 24 ? cs_aes_init_192(k, p) : cs_aes_init(k, p, n); }
+static void ci_block(const ci_key *k, const unsigned char *in, unsigned char *out, int seal) {
+    unsigned char t[8];
+    if (k->alg == C_AES) { if (seal) cs_aes_encrypt_blocks(&k->u.aes, in, out, 1); else cs_aes_decrypt_block(&k->u.aes, in, out); }
+    else if (k->alg == C_DES) { ci_des(k->u.des[seal ? 0 : 2], in, t, seal); if (k->size > 8) { ci_des(k->u.des[1], t, t, !seal); ci_des(k->u.des[seal ? 2 : 0], t, t, seal); } memcpy(out, t, 8); }
+    else if (k->alg == C_BF) { unsigned l = ci_be(in), r = ci_be(in + 4); ci_bf_block(&k->u.bf, &l, &r, seal); ci_put(out, l); ci_put(out + 4, r); }
+    else ci_rc2(k->u.rc2, in, out, seal);
+}
+static jv c_make(jv self, int argc, jv *argv, jv newt) {       /* (which, key, bits that count for RC2): the key ready for use */
+    long n, m; unsigned char *p = jb_bytes(A(1), &n); jx_obj *o = jb_buffer(0, (long)sizeof(ci_key)); ci_key *k = (ci_key *)jb_bytes(OBJ(o), &m);
+    int i, j;
+    k->alg = (int)LONG(0); k->size = (int)n;
+    if (k->alg == C_AES) return ci_aes(&k->u.aes, p, n) ? jx_num(-1) : OBJ(o);
+    if (k->alg == C_DES) {
+        if (n != 8 && n != 16 && n != 24) return jx_num(-1);
+        ci_tables();
+        ci_des_key(k->u.des[0], p);
+        if (n > 8) ci_des_key(k->u.des[1], p + 8);
+        if (n == 24) ci_des_key(k->u.des[2], p + 16); else memcpy(k->u.des[2], k->u.des[0], sizeof k->u.des[0]);
+        return OBJ(o);
+    }
+    if (k->alg == C_BF) return ci_bf_key(&k->u.bf, p, n) ? jx_num(-1) : OBJ(o);
+    if (k->alg == C_RC2) return ci_rc2_key(k->u.rc2, p, n, (int)LONG(2)) ? jx_num(-1) : OBJ(o);
+    if (n < 1 || n > 256) return jx_num(-1);
+    for (i = 0; i < 256; i++) k->u.rc4.s[i] = (unsigned char)i;
+    for (i = j = 0; i < 256; i++) { unsigned char t = k->u.rc4.s[i]; j = (j + t + p[i % n]) & 255; k->u.rc4.s[i] = k->u.rc4.s[j]; k->u.rc4.s[j] = t; }
+    return OBJ(o);
+}
+/* (key, mode, 1 to seal, register, bytes, how much of a block is used up): the bytes.  The register holds the block that goes into the
+ * next one, and for CTR and GCM the counter and behind it what is left of its block. */
+static jv c_run(jv self, int argc, jv *argv, jv newt) {
+    long nk, nr, n, i = 0, j, mode = LONG(1), at = LONG(5), b;
+    int seal = (int)LONG(2);
+    ci_key *k = (ci_key *)jb_bytes(A(0), &nk);
+    unsigned char *r = jb_bytes(A(3), &nr), *p = jb_bytes(A(4), &n), *o, t[16];
+    jx_obj *res;
+    if (nk != (long)sizeof(ci_key)) return jx_num(-1);
+    b = k->alg == C_AES ? 16 : 8;
+    if (k->alg != C_RC4 && (at < 0 || at >= b || nr < (mode == M_ECB ? 0 : mode == M_CTR || mode == M_GCM ? 2 * b : b) || (mode < M_CTR && n % b))) return jx_num(-1);
+    res = jb_buffer(0, n); o = jb_bytes(OBJ(res), &j);
+    if (k->alg == C_RC4) {
+        ci_rc4 *q = &k->u.rc4;
+        for (i = 0; i < n; i++) { unsigned char x; q->i = (q->i + 1) & 255; x = q->s[q->i]; q->j = (q->j + x) & 255; q->s[q->i] = q->s[q->j]; q->s[q->j] = x; o[i] = p[i] ^ q->s[(q->s[q->i] + x) & 255]; }
+        return OBJ(res);
+    }
+    if (mode == M_ECB) { if (k->alg == C_AES && seal) cs_aes_encrypt_blocks(&k->u.aes, p, o, n / 16); else for (i = 0; i < n; i += b) ci_block(k, p + i, o + i, seal); return OBJ(res); }
+    if (mode == M_CBC) {
+        for (i = 0; i < n; i += b) {
+            if (seal) { for (j = 0; j < b; j++) r[j] ^= p[i + j]; ci_block(k, r, r, 1); memcpy(o + i, r, (size_t)b); }
+            else { memcpy(t, p + i, (size_t)b); ci_block(k, t, o + i, 0); for (j = 0; j < b; j++) o[i + j] ^= r[j]; memcpy(r, t, (size_t)b); }
+        }
+        return OBJ(res);
+    }
+    while (i < n) {
+        if (!at) {
+            if ((mode == M_CTR || mode == M_GCM) && k->alg == C_AES && n - i >= 16) {      /* whole blocks at once */
+                unsigned low = ci_be(r + 12);
+                long m = (n - i) / 16;
+                if (mode == M_GCM || low) {
+                    if (mode == M_CTR) { if (m > (long)(0xffffffffU - low)) m = (long)(0xffffffffU - low); ci_put(r + 12, low - 1); }
+                    if (m > 0) cs_aes_ctr32(&k->u.aes, r, p + i, o + i, m);
+                    if (mode == M_CTR) ci_put(r + 12, low + (unsigned)m);
+                    if (m > 0) { i += 16 * m; continue; }
+                }
+            }
+            if (mode == M_GCM) for (j = 15; j >= 12 && !++r[j]; j--) { }
+            ci_block(k, r, mode == M_CTR || mode == M_GCM ? r + b : r, 1);
+            if (mode == M_CTR) for (j = b - 1; j >= 0 && !++r[j]; j--) { }
+        }
+        for (; at < b && i < n; at++, i++) {
+            if (mode == M_CFB) { unsigned char c = p[i]; o[i] = c ^ r[at]; r[at] = seal ? o[i] : c; }
+            else o[i] = p[i] ^ r[mode == M_OFB ? at : b + at];
+        }
+        if (at == b) at = 0;
+    }
+    return OBJ(res);
+}
+static jv c_start(jv self, int argc, jv *argv, jv newt) {      /* (AES key as bytes, nonce): H, the first counter and the block that hides the tag */
+    long nk, nv, i; unsigned char *p = jb_bytes(A(0), &nk), *v = jb_bytes(A(1), &nv), *o; cs_aes_key k; jx_obj *r = jb_buffer(0, 48);
+    o = jb_bytes(OBJ(r), &i);
+    if (nv < 1 || ci_aes(&k, p, nk)) return jx_num(-1);
+    cs_aes_encrypt_block(&k, o, o);
+    if (nv == 12) { memcpy(o + 16, v, 12); o[31] = 1; } else if (cs_gcm_ghash(o, 0, 0, v, nv, o + 16)) return jx_num(-1);
+    cs_aes_encrypt_block(&k, o + 16, o + 32);
+    cs_ct_wipe(&k, sizeof k);
+    return OBJ(r);
+}
+static jv c_absorb(jv self, int argc, jv *argv, jv newt) { long a, b, n; unsigned char *y = jb_bytes(A(0), &a), *h = jb_bytes(A(1), &b), *p = jb_bytes(A(2), &n); return jx_num(a < 16 || b < 16 ? -1 : cs_gcm_absorb_part(y, h, p, n)); }
+
+static void c_name(jx_obj *n, const char *name, jx_native f) { jx_def(n, jx_name(name), OBJ(jx_fn(name, f, 0)), JP_ALL); }
+void ci_natives(jx_obj *n) {
+    jx_obj *s = jx_new(JC_OBJECT, jx_p_object);
+    jx_def(n, jx_name("ciphers"), OBJ(s), JP_ALL);
+    c_name(s, "make", c_make); c_name(s, "run", c_run); c_name(s, "start", c_start); c_name(s, "absorb", c_absorb);
+}

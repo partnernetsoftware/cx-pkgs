@@ -1,0 +1,1 @@
+Promise.resolve().then(()=>console.log("micro")); const a=import("./e.mjs"); a.then(()=>console.log("got e")); console.log("main"); await a; console.log("after"); for(let i=0;i<8;i++) queueMicrotask(()=>console.log("m"+i)); import("./p.mjs").then(()=>console.log("got p"))
