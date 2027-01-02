@@ -286,5 +286,5 @@ const load = N.up = name => {
   const ns = N.upText(name, meta);
   return m.exports = O.hasOwn(ns, "default") ? ns.default : ns;
 };
-const need = name => { const v = name.startsWith("internal/") || name.startsWith("internal:") ? undefined : N.builtin(name); return v !== undefined ? v : load(name); };
+const need = name => { if (name[0] === ".") name = name.replace(/^(\.\.?\/)+/, "").replace(/^bun\/(.*)\.ts$/, "bun:$1"); const v = name.startsWith("internal/") || name.startsWith("internal:") ? undefined : N.builtin(name); return v !== undefined ? v : load(name); };
 return I;

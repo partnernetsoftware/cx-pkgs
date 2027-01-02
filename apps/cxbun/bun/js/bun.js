@@ -204,6 +204,7 @@ N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurabl
 N.define(Bun, "ModuleGraph", { get: () => N.graphs().ModuleGraph, enumerable: true, configurable: true });
 N.define(Bun, "Archive", { get: () => N.archives().Archive, enumerable: true, configurable: true });
 for (const k of ["CSRF", "FileSystemRouter"]) N.define(Bun, k, { get: () => N.more()[k], enumerable: true, configurable: true });
+for (const [k, x] of [["sql", "default"], ["postgres", "default"], ["SQL", "SQL"]]) N.define(Bun, k, { get: () => N.up("bun:sql")[x], set(value) { N.define(Bun, k, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 N.define(Bun, "serve", { get: () => N.servePart().serve, enumerable: true, configurable: true });
 for (const k of ["listen", "connect"]) N.define(Bun, k, { get: () => N.socketPart()[k], enumerable: true, configurable: true });
 N.define(Bun, Symbol.toStringTag, { value: "Bun", configurable: true });

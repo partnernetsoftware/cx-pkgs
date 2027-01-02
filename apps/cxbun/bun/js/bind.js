@@ -248,4 +248,6 @@ file("Crypto.bind.ts", { timingSafeEqual: (a, b) => { N.cryptoPart(); return N.t
 N.sqliteOpened = n => { N.own?.(() => N.sqliteGraphGone(n)); };
 let sqlite;
 file("JSSQLStatement.cpp", { createJSSQLStatementConstructor: () => sqlite ??= [N.sqliteNative(Uint8Array.prototype, G.Buffer.prototype), N.fieldTuple()] });
+file("postgres.bind.ts", { binding: N.load("postgres")(N, G) });
+file("mysql.bind.ts", { binding: N.load("mysql")(N, G) });
 return out;
