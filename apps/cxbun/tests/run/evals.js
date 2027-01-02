@@ -1,1 +1,1 @@
-import "./evals.cjs";
+require("./evals.cjs");
