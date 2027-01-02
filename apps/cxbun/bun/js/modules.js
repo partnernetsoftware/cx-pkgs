@@ -106,7 +106,9 @@ N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.r
 N.holds = N.listens = () => false;
 // One event, or else one timer and a look at what came. What an event brings about at once is told after the timers, as in Bun,
 // whose setImmediate() runs before the next look; under a load of events they have a turn after each 64.
+N.flushes = new Set();    // connections with something to send when the program has had its turn
 N.tick = () => {
+  if (N.flushes.size) { const l = [...N.flushes]; N.flushes.clear(); for (const c of l) { c.queued = false; c.flushes(); } return 0; }
   if (turns > 0 && N.served()) { turns--; return 0; }
   turns = 0;
   let live = N.holds(), ms = -1;

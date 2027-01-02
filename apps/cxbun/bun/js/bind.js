@@ -188,7 +188,7 @@ class MIMEType {
 file("MIMEType.bind.ts", { MIMEParams, MIMEType });
 
 // ---- the small ones
-file("NodeUtilTypesModule.cpp", { jsFunctionIsDeepStrictEqual: (a, b) => N.equals(a, b, true), jsFunctionIsError: v => object(v) && (cls(v) === 3 || v instanceof Error), jsFunctionIsMapIterator: v => N.builtin("util/types").isMapIterator(v), jsFunctionIsSetIterator: v => N.builtin("util/types").isSetIterator(v), jsFunctionPartialDeepStrictEqual: (a, b) => N.matchObject(a, b) });
+file("NodeUtilTypesModule.cpp", { jsFunctionIsDeepStrictEqual: (a, b) => N.equals(a, b, true, false, true), jsFunctionIsError: v => object(v) && (cls(v) === 3 || v instanceof Error), jsFunctionIsMapIterator: v => N.builtin("util/types").isMapIterator(v), jsFunctionIsSetIterator: v => N.builtin("util/types").isSetIterator(v), jsFunctionPartialDeepStrictEqual: (a, b) => N.matchObject(a, b) });
 file("stringWidth.cpp", { jsFunctionBunStringWidth: (s, o) => G.Bun.stringWidth(s, o) });
 file("BunProcess.cpp", { jsFunctionReportUncaughtException: e => { N.throwOut(e); }, jsFunctionIsStandardOutputStream: s => s === process.stdout || s === process.stderr });
 file("NodeAsyncHooks.cpp", { jsSetAsyncHooksEnabled() {} });
@@ -200,7 +200,7 @@ file("ModuleGraph.cpp", { jsFunctionModuleGraphFrameOfFrame: f => f, jsFunctionM
 file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Number.isInteger(fd) && fd >= 0 && fd <= 2147483647 && Y.isatty(fd), setRawMode: () => Y.errno("ENOTTY"), getWindowSize: () => false, rawModeStateSize: 64 }) });
 file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.listeners(t, k) : [], countEventListeners: (t, k) => N.listeners ? N.listeners(t, k).length : 0 });
 file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.mono() });
-file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });
+file("jsc_hooks.bind.ts", { hotReloadGeneration: () => -1 });
 file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => k === "watch" || k === "watchFile" ? N.watchPart()[k] : N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
 const sock = (name, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => N.socketPart()[k], enumerable: true, configurable: true }); };
 sock("node_net_binding.bind.ts", "newDetachedSocket", "doConnect");
@@ -248,6 +248,7 @@ file("Crypto.bind.ts", { timingSafeEqual: (a, b) => { N.cryptoPart(); return N.t
 N.sqliteOpened = n => { N.own?.(() => N.sqliteGraphGone(n)); };
 let sqlite;
 file("JSSQLStatement.cpp", { createJSSQLStatementConstructor: () => sqlite ??= [N.sqliteNative(Uint8Array.prototype, G.Buffer.prototype), N.fieldTuple()] });
-file("postgres.bind.ts", { binding: N.load("postgres")(N, G) });
-file("mysql.bind.ts", { binding: N.load("mysql")(N, G) });
+let pg, my;
+O.defineProperty(out, "postgres.bind.ts:binding", { get: () => pg ??= N.load("postgres")(N, G), enumerable: true, configurable: true });
+O.defineProperty(out, "mysql.bind.ts:binding", { get: () => my ??= N.load("mysql")(N, G), enumerable: true, configurable: true });
 return out;

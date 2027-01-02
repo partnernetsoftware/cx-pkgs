@@ -234,7 +234,7 @@ I.$toLength = v => { v = Math.trunc(Number(v)) || 0; return v <= 0 ? 0 : Math.mi
 I.$min = Math.min;
 I.$newArrayWithSize = n => new Array(n);
 I.$arrayPush = (a, v) => { a[a.length] = v; return a.length; };
-I.$getByIdDirect = (o, k) => o[k];
+I.$getByIdDirect = (o, k) => O.hasOwn(o, k) ? o[k] : undefined;
 I.$putByIdDirectPrivate = (o, k, v) => { N.define(o, "$" + k, { value: v, writable: true, configurable: true, enumerable: false }); };
 I.$getByIdDirectPrivate = (o, k) => o["$" + k];
 I.$putByValDirect = (o, k, v) => { N.define(o, k, { value: v, writable: true, configurable: true, enumerable: true }); };

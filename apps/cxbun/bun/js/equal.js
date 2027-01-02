@@ -3,6 +3,7 @@ const cls = N.cls;
 const isA = Symbol.for("cxbun.asymmetric");
 const own = (o, strict) => N.ownKeys(o).filter(k => Object.prototype.propertyIsEnumerable.call(o, k) && (strict || o[k] !== undefined));
 const isNode = v => v !== null && typeof v === "object" && typeof v.nodeType === "number" && typeof v.nodeName === "string" && typeof v.isEqualNode === "function";
+let full = false;    // util.isDeepStrictEqual looks at the names that an array has beside its elements
 let loose = false, nodes = true;    // nodes: the matchers ask isEqualNode(), Bun.deepEquals and node:assert compare properties
 function equals(a, b, strict, seen = []) {
   if (b !== null && typeof b === "object" && b[isA]) return b[isA](a);
@@ -27,7 +28,8 @@ function equals(a, b, strict, seen = []) {
   if (c === 9) { if (a.size !== b.size) return false; outer: for (const [k, v] of a) { if (b.has(k)) { if (!equals(v, b.get(k), strict, seen)) return false; continue; } for (const [q, w] of b) if (equals(k, q, strict, seen) && equals(v, w, strict, seen)) continue outer; return false; } return true; }
   if (c === 10) { if (a.size !== b.size) return false; outer: for (const v of a) { if (b.has(v)) continue; for (const w of b) if (equals(v, w, strict, seen)) continue outer; return false; } return true; }
   if (c === 1) { if (a.length !== b.length) return false; for (let i = 0; i < a.length; i++) { if (strict && (i in a) !== (i in b)) return false; if (!equals(a[i], b[i], strict, seen)) return false; } }
-  const ka = own(a, strict), kb = own(b, strict);
+  let ka = own(a, strict), kb = own(b, strict);
+  if (c === 1 && !full) { const sym = k => typeof k === "symbol"; ka = ka.filter(sym); kb = kb.filter(sym); }    // as Bun: of an array only the elements count, and symbols
   if (ka.length !== kb.length) return false;
   for (const k of ka) { if (!Object.prototype.hasOwnProperty.call(b, k)) return false; if (!equals(a[k], b[k], strict, seen)) return false; }
   return true;
@@ -41,6 +43,6 @@ const matches = (a, b, seen = []) => {
   for (const k of own(b, true)) if (!(k in a) || !matches(a[k], b[k], seen)) return false;
   return true;
 };
-N.equals = (a, b, strict, weak) => { const was = loose, had = nodes; loose = !!weak; nodes = false; try { return equals(a, b, strict); } finally { loose = was; nodes = had; } };
+N.equals = (a, b, strict, weak, all) => { const was = loose, had = nodes, f = full; loose = !!weak; nodes = false; full = !!all; try { return equals(a, b, strict); } finally { loose = was; nodes = had; full = f; } };
 N.matchObject = matches;
 return { cls, isA, own, equals, matches };

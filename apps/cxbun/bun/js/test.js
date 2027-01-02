@@ -102,8 +102,8 @@ const matchers = {
   toHaveReturned: f => [f.mock.results.some(r => r.type === "return")], toHaveReturnedWith: (f, v) => [f.mock.results.some(r => r.type === "return" && equals(r.value, v)), v], toHaveReturnedTimes: (f, n) => [f.mock.results.filter(r => r.type === "return").length === n, n],
   toMatchInlineSnapshot: (a, p, s) => { if (typeof p === "string") s = p; if (s === undefined) return [true]; const t = strip(s), g = pretty(a); return [g === t || g.trim() === t.trim(), t]; },
   toMatchSnapshot: (a, hint) => { const n = typeof hint === "string" ? name(now) + ": " + hint : name(now), k = (snapCount.get(n) ?? 0) + 1; snapCount.set(n, k); const s = snapshot()?.[n + " " + k]; if (s === undefined) return [true]; const t = strip(s), g = pretty(a); return [g === t || g.trim() === t.trim(), t]; },
-  toThrowErrorMatchingInlineSnapshot: (f, s) => { try { f(); } catch (e) { return s === undefined ? [true] : [pretty(e.message).trim() === strip(s).trim() || "[" + e.name + ": " + e.message + "]" === strip(s).trim(), s]; } return [false]; },
-  toThrowErrorMatchingSnapshot: f => { try { f(); } catch { return [true]; } return [false]; },
+  toThrowErrorMatchingInlineSnapshot: (f, s) => { try { const r = f(); if (r && typeof r.then === "function" && cls(r) === 11) N.wait(r); } catch (e) { return s === undefined ? [true] : [pretty(e.message).trim() === strip(s).trim() || "[" + e.name + ": " + e.message + "]" === strip(s).trim(), s]; } return [false]; },
+  toThrowErrorMatchingSnapshot: f => { try { const r = f(); if (r && typeof r.then === "function" && cls(r) === 11) N.wait(r); } catch { return [true]; } return [false]; },
   pass: () => [true], fail: (a, m) => [false, m],
 };
 matchers.toThrowError = matchers.toThrow; matchers.toBeCalled = matchers.toHaveBeenCalled; matchers.toBeCalledTimes = matchers.toHaveBeenCalledTimes; matchers.toBeCalledWith = matchers.toHaveBeenCalledWith; matchers.lastCalledWith = matchers.toHaveBeenLastCalledWith;

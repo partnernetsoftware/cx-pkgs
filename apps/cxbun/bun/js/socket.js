@@ -114,7 +114,7 @@ class TCPSocket {
   reload(o) { if (o === null || typeof o !== "object") throw bad("Expected options object"); const h = handlers(o.socket ?? o); this[S].h = h; }
   timeout(secs) { const s = this[S]; s.secs = Math.max(0, +secs || 0); touch(this); }
   setNoDelay(...a) { const s = this[S]; return s.state === OPEN && X.option(s.id, "nodelay", a.length ? +!!a[0] : 1) === 0; }
-  setKeepAlive(on, ms) { const s = this[S]; return s.state === OPEN && X.option(s.id, "keepalive", +!!on) === 0; }
+  setKeepAlive(on, ms) { const s = this[S]; if (s.state !== OPEN || X.option(s.id, "keepalive", +!!on) !== 0) return false; const k = Math.trunc(ms / 1000); if (on && k > 0) X.option(s.id, "keepidle", Math.min(k, 32767)); return true; }
   getTypeOfService() { return this[S].tos ?? 0; }
   setTypeOfService(n) { if (this[S].state === OPEN) return -N.sys.errno("ENOPROTOOPT"); this[S].tos = n; return 0; }    // sys.net has no such option
   getAuthorizationError() { return null; }
