@@ -762,8 +762,8 @@ T.caught = e => {
   let busy = false;
   // an error of the runner itself while it tells another one is told too, and the run goes on
   const taken = e => { try { return T.caught(e); } catch (x) { T.sum.errors++; try { raw("error: " + String(x?.stack ?? x) + "\n"); } catch { raw("error: an error that can not be shown\n"); } return true; } };
-  N.uncaught = e => { if (first(() => a(e))) return true; T.sync = true; try { return taken(e); } finally { T.sync = false; } };
-  N.rejected = (e, p) => first(() => b(e, p)) || taken(e);
+  N.uncaught = e => { if (N.graphError?.(e, "uncaughtException") || first(() => a(e))) return true; T.sync = true; try { return taken(e); } finally { T.sync = false; } };
+  N.rejected = (e, p) => N.graphError?.(e, "unhandledRejection") || first(() => b(e, p)) || taken(e);
 }
 
 // The loop has nothing left to wait for and the run is not over: something waits for what can never come.

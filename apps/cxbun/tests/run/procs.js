@@ -1,0 +1,26 @@
+// Bun.spawn and Bun.spawnSync: ways in and out, ends, limits, errors
+const sh = (c, o) => Bun.spawn(["sh", "-c", c], o), said = async (n, f) => { try { console.log(n, await f()); } catch (e) { console.log(n, "threw", e.name, e.code, e.message); } };
+const end = async p => [await p.exited, p.exitCode, p.signalCode, p.killed];
+await said("text", async () => [await sh("echo a; echo b >&2", { stderr: "pipe" }).stdout.text(), await sh("echo b >&2", { stderr: "pipe" }).stderr.text()]);
+await said("sink", async () => { const p = Bun.spawn(["cat"], { stdin: "pipe" }); p.stdin.write("one "); p.stdin.write(new Uint8Array([116, 119, 111])); await p.stdin.flush(); p.stdin.end(); return [await p.stdout.text(), await p.exited]; });
+await said("large", async () => { const p = Bun.spawn(["cat"], { stdin: Buffer.alloc(3e6, "x") }); return (await p.stdout.bytes()).length; });
+await said("blob", () => Bun.spawn(["cat"], { stdin: new Blob(["from a blob"]) }).stdout.text());
+await said("response", () => Bun.spawn(["cat"], { stdin: new Response("from a response") }).stdout.text());
+await said("stream", () => Bun.spawn(["cat"], { stdin: new ReadableStream({ async pull(c) { c.enqueue("part "); await 1; c.enqueue("two"); c.close(); } }) }).stdout.text());
+await said("ends", async () => [await end(sh("exit 7")), await end(sh("kill -TERM $$")), await (async () => { const p = sh("exec sleep 30"); p.kill("SIGINT"); return end(p); })()]);
+await said("order", async () => { const l = [], p = sh("echo x; exit 2", { onExit(q, c, s, e) { l.push(["onExit", q === p, c, s, e]); } }); p.exited.then(c => l.push(["exited", c])); await p.stdout.text(); await p.exited; await new Promise(setImmediate); return l; });
+await said("time", async () => end(sh("exec sleep 30", { timeout: 50, killSignal: "SIGKILL" })));
+await said("abort", async () => { const a = new AbortController, p = sh("exec sleep 30", { signal: a.signal }); setTimeout(() => a.abort(), 20); return end(p); });
+await said("much", async () => end(sh("exec cat /dev/zero", { maxBuffer: 1000 })));
+await said("env", () => sh("echo $A-$B", { env: { A: "1", B: undefined, PATH: process.env.PATH } }).stdout.text());
+await said("cwd, argv0", async () => [await sh("pwd", { cwd: "/" }).stdout.text(), await Bun.spawn(["sh", "-c", "echo $0"], { argv0: "other" }).stdout.text()]);
+await said("more", async () => { const p = sh("echo three >&3; cat <&4", { stdio: ["ignore", "pipe", "ignore", "pipe", new Blob(["four"])] }); const t = Buffer.alloc(9); await p.exited; return [require("fs").readSync(p.stdio[3], t), t.toString().slice(0, 5), typeof p.stdio[4]]; });
+await said("nothing there", () => Bun.spawn(["no-such-program-x"]));
+await said("no command", () => Bun.spawn([]));
+await said("bad signal", () => sh("true", { killSignal: "SIGNO" }));
+await said("bad stdio", () => sh("true", { stdout: "pip" }));
+await said("used", async () => { const u = (await (async () => { const p = sh("true"); await p.exited; return p; })()).resourceUsage(); return [typeof u.cpuTime.user, u.maxRSS > 0, u.contextSwitches.voluntary >= 0]; });
+const sync = (c, o) => { const r = Bun.spawnSync(["sh", "-c", c], o); return [r.exitCode, r.signalCode, String(r.stdout), String(r.stderr), r.success, r.exitedDueToTimeout, r.exitedDueToMaxBuffer]; };
+await said("sync", () => [sync("echo a; echo b >&2; exit 3"), sync("cat", { stdin: Buffer.from("in") }), sync("kill -9 $$"), sync("exec sleep 9", { timeout: 30 })]);
+console.log("held until here");
+sh("sleep 0.05; echo last words", { stdout: "inherit" });

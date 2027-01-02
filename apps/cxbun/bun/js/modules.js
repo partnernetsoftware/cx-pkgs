@@ -17,6 +17,7 @@ N.builtin = name => {
   return m;
 };
 const only = new Set(["test"]);    // found with `node:` alone
+N.bunLacks = has => "$ FFI FetchSession Image RedisClient S3Client SQL Terminal WebView build diff isStandaloneExecutable openInEditor password postgres readableStreamToFormData redis s3 secrets sql".split(" ").filter(k => !Object.prototype.propertyIsEnumerable.call(has, k));
 N.isBuiltin = name => Object.hasOwn(makers, bare(name)) && !only.has(name);
 N.builtinNames = () => Object.keys(makers);
 let printer;
@@ -109,25 +110,35 @@ N.pluginPart = () => plugins ??= N.load("plugin")(N, G);
 N.servePart = () => serving ??= N.load("serve")(N, G);
 N.socketPart = () => sockets ??= N.load("socket")(N, G);
 N.watch = w => { watchers.add(w); };
-N.ready = fd => { for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); w.check(); break; } };
-N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.ready(e[1]); return true; };    // js/socket.js knows more kinds
+N.ready = fd => { const f = N.awaits.get(fd); if (f) { N.awaits.delete(fd); f(); return; } for (const w of watchers) if (w.fds().includes(fd)) { w.ready(fd); w.check(); break; } };
+N.conn = new Map();       // what is read and written besides sockets: the number of a connection to what hears its events
+N.awaits = new Map();     // a descriptor that N.net.watch() looks at, to what is called once it can be read
+N.held = { n: 0 };        // how many of them, and of the children, keep the program running
+N.due = [];               // what has a turn of its own, before the events
+N.children = () => 0;     // js/child.js: 1 when the end of a child was told, -1 when one will be told soon, -2: before the timers
+N.served = () => { const e = L.take(); if (!e) return false; if (e[0] === 5) N.ready(e[1]); else N.conn.get(e[1])?.(e[0], e[2], e[3] && N.builtin("buffer").Buffer.from(e[3])); return true; };    // js/socket.js knows more kinds
 N.holds = N.listens = () => false;
 // One event, or else one timer and a look at what came. What an event brings about at once is told after the timers, as in Bun,
 // whose setImmediate() runs before the next look; under a load of events they have a turn after each 64.
 N.tick = () => {
+  if (N.due.length) { N.due.shift()(); return 0; }
   if (turns > 0 && N.served()) { turns--; return 0; }
   turns = 0;
-  let live = N.holds(), ms = -1;
+  const ends = N.children();
+  if (ends > 0) return 0;
+  if (ends === -2) { L.step(0); N.children(true); turns = Math.min(L.pending(), 64); return 0; }
+  let live = N.holds() || N.held.n > 0 || ends < 0, ms = -1;
   for (const w of watchers) if (w.over()) watchers.delete(w); else if (w.ref) live = true;
   if (N.signals) N.signals();
   const wait = timer(live);
   if (wait === 0 && N.moreTimers()) return 0;
   if (wait < 0 && !live && !L.pending()) return -1;
   if (wait >= 0) ms = Math.ceil(wait);
-  if (!watchers.size && !N.listens() && ms <= 0 && !L.pending()) return 0;
-  // a child can end and leave its pipes open to another one, so it is asked from time to time
+  if (ends < 0) ms = 0;
+  else if (!watchers.size && !N.conn.size && !N.awaits.size && !N.held.n && !N.listens() && ms <= 0 && !L.pending()) return 0;
   for (const w of watchers) { const f = w.fds(); for (const fd of f) L.watch(fd); const most = f.length ? 50 : 3; if (ms < 0 || ms > most) ms = most; }
   L.step(L.pending() ? 0 : ms < 0 || ms > 1000 ? 1000 : ms);
+  if (ends < 0) N.children(true);
   turns = Math.min(L.pending(), 64);
   for (const w of watchers) w.check();
   return 0;
@@ -194,6 +205,10 @@ N.deferred = (target, wake) => {
 };
 N.whenAll = (all, v) => Promise.all(all).then(() => v);
 N.noSource = path => new SyntaxError("Source phase import object is not defined for module '" + path + "'");
+N.tsconfig = above;
+let globs;
+N.metaGlob = (...a) => (globs ??= N.load("metaglob")(N, G)).replace(...a);
+N.metaGlobFn = meta => { meta.glob = (globs ??= N.load("metaglob")(N, G)).glob; };
 N.lang = dir => { const l = above(dir)?.lang ?? {}; let s = "dev=" + (G.process.env.NODE_ENV === "production" ? 0 : 1) + "\n"; for (const k in l) s += k + "=" + l[k] + "\n"; return s; };
 N.paths = (from, name) => {
   const c = above(from), out = [];
@@ -206,14 +221,32 @@ N.paths = (from, name) => {
   return out;
 };
 
-N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = f => { const s = P.stat(f, true); return typeof s !== "number" && (s[2] & 61440) === 32768 && (win || P.access(f, 1) === 0); }; if (c === "") return null; const cwd = o.cwd ?? process.cwd(); if (c.includes("/")) { const f = P.path(0, 5, cwd, c); return ok(f) ? f : null; } for (const d of String(o.PATH ?? process.env.PATH ?? "").split(win ? ";" : ":")) { if (d === "") continue; const f = P.path(win ? 1 : 0, 4, P.path(win ? 1 : 0, 5, cwd, d), c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; } return null; };
+N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = f => { const s = P.stat(f, true); return typeof s !== "number" && (s[2] & 61440) === 32768 && (win || P.access(f, 1) === 0); }; if (c === "") return null; const cwd = o.cwd ?? process.cwd(); if (c.includes("/") || win && c.includes("\\")) { const f = P.path(win ? 1 : 0, 5, cwd, c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; return null; } for (const d of String(o.PATH ?? process.env.PATH ?? "").split(win ? ";" : ":")) { if (d === "") continue; const f = P.path(win ? 1 : 0, 4, P.path(win ? 1 : 0, 5, cwd, d), c); for (const e of win ? ["", ".exe", ".cmd", ".bat"] : [""]) if (ok(f + e)) return f + e; } return null; };
 // the code of -e and -p names the modules without asking for them
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
-let more, jar, rare;
+let shell;
+N.shellPart = () => shell ??= N.load("shell")(N, G);
+N.shellFile = (file, text, zero) => {
+  // `bun FILE.sh ARGS` and `bun exec SCRIPT`
+  const bad = e => { console.error(`error: Failed to run ${text === undefined ? zero.slice(zero.lastIndexOf("/") + 1) : "script " + file}: ${e?.message ?? e}`); process.exitCode = 1; };
+  try { N.shellPart().runFile(text ?? N.readText(file), [zero, ...(text === undefined ? process.argv.slice(2) : [])]).then(code => { process.exitCode = code; }, bad); } catch (e) { bad(e); }
+};
 let archives, graphs;
 N.graphs = () => graphs ??= N.load("graph")(N, G);
 N.own = () => () => {};    // js/graph.js: what was opened in the context of a graph is closed with it
 N.silent = () => false;
+let more, jar, rare, cloning, kin, channel, tty;
+N.kin = () => kin ??= N.load("child")(N, G);
+N.channelOf = () => undefined;    // js/child.js: that of a child
+N.fdStream = fd => { N.kin(); return N.inputOf(fd); };
+N.ipc = () => channel ??= N.load("ipc")(N, G);
+N.terminals = () => tty ??= N.load("term")(N, G);
+{ // started by Bun.spawn with `ipc`, or by fork()
+  let fd, clones = false, worker = false;
+  for (const e of N.sys.env()) if (e.startsWith("NODE_CHANNEL_FD=")) fd = +e.slice(16); else if (e === "NODE_CHANNEL_SERIALIZATION_MODE=advanced") clones = true; else if (e.startsWith("NODE_UNIQUE_ID=")) worker = true;
+  if (fd >= 0) { N.parent = [fd, clones]; N.sys.cloexec(fd); if (worker) N.startWorker = () => N.ipc().mine.worker(); }
+}
+N.clone = () => cloning ??= N.load("clone")(N, G);
 N.archives = () => archives ??= N.load("archive")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
 let wrapped;
@@ -221,5 +254,6 @@ N.wrap = () => wrapped ??= N.load("wrap")(N, G);    // the helpers of lowered de
 N.cookies = () => jar ??= N.load("cookie")(N, G);
 N.extra = () => more ??= N.load("extra")(N, G);
 late(["navigator", "self", "escape", "unescape", "SuppressedError", "DisposableStack", "AsyncDisposableStack", "addEventListener", "removeEventListener", "dispatchEvent"], () => N.extra().out);
+N.startWorker?.();
 for (const k of listed) if (!(k in N.lazies) && Object.hasOwn(G, k)) { const d = Object.getOwnPropertyDescriptor(G, k); if (d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(G, k, d); } }
 if (N.testing) N.builtin("bun:test");    // its names stand for themselves in the files of `bun test` (N.testNames)

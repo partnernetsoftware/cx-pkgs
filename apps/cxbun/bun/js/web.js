@@ -124,6 +124,8 @@ const [plat, arch] = Y.host(), EventEmitter = N.builtin("events");
 if (!(process instanceof EventEmitter)) Object.setPrototypeOf(Object.getPrototypeOf(process), EventEmitter.prototype);
 const env = {};
 for (const e of Y.env()) { const i = e.indexOf("=", 1); env[e.slice(0, i)] = e.slice(i + 1); }
+if (N.parent) { delete env.NODE_CHANNEL_FD; delete env.NODE_CHANNEL_SERIALIZATION_MODE; }
+const speaks = n => N.parent && (n === "message" || n === "disconnect");    // the channel to the parent opens for who listens
 // a new time zone counts at once for every Date: TZ is a name that hears of it, once it is there and before
 let zone;
 const TZ = { get: () => zone, set(v) { zone = String(v); N.timeZone(zone); if (!Object.hasOwn(env, "TZ")) N.define(env, "TZ", TZ); }, enumerable: true, configurable: true };
@@ -133,8 +135,8 @@ Object.setPrototypeOf(env, Object.create(Object.prototype, { TZ: { get() {}, set
 const sigs = new Set(), isSig = n => typeof n === "string" && /^SIG[A-Z0-9]+$/.test(n) && n !== "SIGKILL" && n !== "SIGSTOP" && N.sigNo.known(n);
 const heed = n => { if (!isSig(n) || sigs.has(n)) return; sigs.add(n); Y.sigHandle(N.sigNo(n), 1); N.signals = () => { for (let s; (s = Y.sigTake());) { const k = N.sigName(s); if (sigs.has(k)) process.emit(k, k, s); } }; };
 const quiet = n => { if (sigs.has(n) && process.listenerCount(n) === 0) { sigs.delete(n); Y.sigHandle(N.sigNo(n), 0); } };
-for (const k of ["on", "addListener", "once", "prependListener", "prependOnceListener"]) N.define(Object.getPrototypeOf(process), k, { value: N.named(k, function (n, f) { const r = EventEmitter.prototype[k].call(this, n, f); heed(n); return r; }), writable: true, configurable: true });
-for (const k of ["off", "removeListener", "removeAllListeners"]) N.define(Object.getPrototypeOf(process), k, { value: N.named(k, function (...a) { const r = EventEmitter.prototype[k].apply(this, a); if (a.length) quiet(a[0]); else for (const s of [...sigs]) quiet(s); return r; }), writable: true, configurable: true });
+for (const k of ["on", "addListener", "once", "prependListener", "prependOnceListener"]) N.define(Object.getPrototypeOf(process), k, { value: N.named(k, function (n, f) { const r = EventEmitter.prototype[k].call(this, n, f); heed(n); if (speaks(n)) N.ipc().mine.changed(true); return r; }), writable: true, configurable: true });
+for (const k of ["off", "removeListener", "removeAllListeners"]) N.define(Object.getPrototypeOf(process), k, { value: N.named(k, function (...a) { const r = EventEmitter.prototype[k].apply(this, a); if (a.length) quiet(a[0]); else for (const s of [...sigs]) quiet(s); if (N.parent && (!a.length || speaks(a[0]))) N.ipc().mine.changed(false); return r; }), writable: true, configurable: true });
 let warned = false;
 const t0 = N.mono(), ok = (rc, c, p) => { if (typeof rc === "number" && rc < 0) throw N.sysError(rc, c, p); return rc; };
 const out = fd => { let s; return () => s ??= Object.assign(new EventEmitter(), { fd, isTTY: Y.isatty(fd) || undefined, writable: true, columns: 80, rows: 24, _type: "fs", _writableState: { errorEmitted: false }, write(v, e, cb) { if (typeof e === "function") cb = e; if (typeof v === "string") N.write(fd, v); else { const b = N.bytesOf(v); let at = 0; while (at < b.length) { const k = Y.write(fd, b, at, b.length - at, -1); if (k <= 0) break; at += k; } } if (cb) process.nextTick(cb); return true; }, end(v, e, cb) { if (v !== undefined && typeof v !== "function") this.write(v, e); (typeof v === "function" ? v : cb)?.(); return this; }, cork() {}, uncork() {}, getColorDepth: () => 1, hasColors: () => false, getWindowSize: () => [80, 24], ref() { return this; }, unref() { return this; } }); };
@@ -145,7 +147,7 @@ const hr = Object.assign(p => { if (p !== undefined) { if (!Array.isArray(p)) th
 let title = Y.exe(), exiting = false, exitCode;
 const exit = c => { if (c !== undefined) process.exitCode = c; if (!exiting) { exiting = true; process.emit("exit", process.exitCode ?? 0); } for (const f of N.exits.splice(0)) try { f(); } catch {} N.exit(+(process.exitCode ?? 0)); };
 const P = {
-  env, platform: plat, arch, argv: N.noFile ? [Y.exe(), ...N.argv.slice(1)] : [Y.exe(), N.main, ...N.argv.slice(1)], argv0: Y.exe(), execArgv: N.execArgv, execPath: Y.exe(), pid: Y.id(0), ppid: Y.id(1), version: "v26.12.1",
+  env, platform: plat, arch, argv: N.noFile ? [Y.exe(), ...N.argv.slice(1)] : [Y.exe(), N.main, ...N.argv.slice(1)], argv0: N.argv0 ?? Y.exe(), execArgv: N.execArgv, execPath: Y.exe(), pid: Y.id(0), ppid: Y.id(1), version: "v26.12.1",
   versions: { node: "26.12.1", bun: N.version, v8: "14.6.202.34-node.40", modules: "147", uv: "1.48.0", napi: "10", openssl: "1.1.0", boringssl: "3b0ec9f1c48faf732ff266a876053a503da3cb2d", zlib: "1.3.2.1-motley", llhttp: "9.4.4", ares: "1.34.9", unicode: "18.0" }, release: { name: "node", sourceUrl: "", headersUrl: "" }, config: { target_defaults: {}, variables: { v8_enable_i18n_support: 1, enable_lto: false, node_module_version: 147, napi_build_version: 10, node_builtin_shareable_builtins: [], node_byteorder: "little", node_without_node_options: true, clang: 0, coverage: false, debug_node: false, host_arch: arch, target_arch: arch, asan: 0 } }, features: { inspector: true, debug: false, uv: true, ipv6: true, tls_alpn: true, tls_sni: true, tls_ocsp: true, tls: true, cached_builtins: true, openssl_is_boringssl: true, quic: false, require_module: true, typescript: "transform" }, allowedNodeEnvironmentFlags: new Set(), exitCode: undefined, moduleLoadList: [], noDeprecation: false, isBun: true, revision: N.revision, browser: false,
   get title() { return title; }, set title(v) { title = String(v); }, get stdout() { return so(); }, get stderr() { return se(); }, get stdin() { return stdin(); },
   cwd: () => ok(Y.cwd(), "getcwd"), chdir(d) { if (typeof d !== "string") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"directory\" argument must be of type string. Received " + N.received(d)); const r = Y.chdir(d); if (r < 0) throw N.sysError(r, "chdir", Y.cwd(), d); }, exit, reallyExit: c => N.exit(c), abort() { Y.kill(Y.id(0), N.sigNo("SIGABRT")); },
@@ -158,10 +160,16 @@ const P = {
 };
 if (plat !== "win32") Object.assign(P, { getuid: () => Y.id(2), geteuid: () => Y.id(3), getgid: () => Y.id(4), getegid: () => Y.id(5), getgroups: () => [Y.id(4)], setuid() {}, setgid() {} });
 Object.defineProperties(process, Object.getOwnPropertyDescriptors(P));
+{ const C = N.parent && N.ipc().mine, own = (k, v) => N.define(process, k, { value: v, writable: true, enumerable: true, configurable: true });
+  own("send", C ? { send(message) { return C.send(...arguments); } }.send : undefined); own("disconnect", C ? { disconnect() { C.disconnect(); } }.disconnect : undefined);
+  N.define(process, "connected", { get: N.named("connected", () => !!C && C.connected()), set: N.named("connected", v => { own("connected", v); }), enumerable: true, configurable: true });
+  if (C) N.define(process, "channel", { get() { const v = C.channel(); own("channel", v); return v; }, set(v) { own("channel", v); }, enumerable: true, configurable: true }); else own("channel", undefined); }
 N.define(process, Symbol.toStringTag, { value: "process", configurable: true });
 N.define(process, "_events", { value: Object.create(null), writable: true, enumerable: false }); N.define(process, "_eventsCount", { value: 0, writable: true, enumerable: false });
 let input;
-const stdin = () => input ??= Object.assign(new EventEmitter(), { fd: 0, isTTY: Y.isatty(0) || undefined, on(n, f) { EventEmitter.prototype.on.call(this, n, f); if ((n === "data" || n === "end" || n === "readable") && !this.w) { const b = new Uint8Array(65536); let open = true; N.watch(this.w = { ref: true, fds: () => open ? [0] : [], ready: () => { const k = Y.read(0, b, 0, b.length, -1); if (k <= 0) { open = false; this.emit("end"); this.emit("close"); } else { const q = N.builtin("buffer").Buffer.from(b.slice(0, k)); this.emit("data", this.e ? q.toString(this.e) : q); } }, check: () => true, over: () => !open }); } return this; }, setEncoding(e) { this.e = e; return this; }, resume() { return this; }, pause() { return this; }, unref() { return this; }, ref() { return this; }, async *[Symbol.asyncIterator]() { const b = new Uint8Array(65536); for (;;) { const k = Y.read(0, b, 0, b.length, -1); if (k <= 0) return; const q = N.builtin("buffer").Buffer.from(b.slice(0, k)); yield this.e ? q.toString(this.e) : q; } } });
+// 0 a file, 1 a pipe, 2 a socket: what Bun's text wants to know of a descriptor
+const kindOf = fd => { const s = Y.stat(fd), k = typeof s === "number" ? 0 : s[2] & 0o170000; return k === 0o10000 ? 1 : k === 0o140000 ? 2 : 0; };
+const stdin = () => input ??= N.up("builtins/ProcessObjectInternals").getStdinStream(process, 0, Y.isatty(0), kindOf(0));
 for (const C of [Event, CustomEvent, MessageEvent, ErrorEvent, CloseEvent, EventTarget, AbortSignal, AbortController]) for (const k of Object.getOwnPropertyNames(C.prototype)) if (k !== "constructor") N.define(C.prototype, k, { enumerable: true });
 for (const C of [Event, CustomEvent, CloseEvent, EventTarget, AbortSignal, AbortController]) N.shown.add(C);
 return { process, DOMException, Event, CustomEvent, MessageEvent, ErrorEvent, CloseEvent, EventTarget, AbortSignal, AbortController, structuredClone };

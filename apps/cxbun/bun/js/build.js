@@ -1,5 +1,5 @@
 // Bun.build and `bun build`: options, plugins, loaders, names of files, what is given back. The bundler itself is
-// bun/jsbundle.cx and bun/jslink.cx. After src/runtime/api/JSBundler.rs and src/js/builtins/BundlerPlugin.ts of Bun 1.5.0 (MIT).
+// bun/jsbundle.cx. After src/runtime/api/JSBundler.rs and src/js/builtins/BundlerPlugin.ts of Bun 1.5.0 (MIT).
 const O = Object, B = N.bundle, P = N.sys, join = (...a) => P.path(0, 4, ...a), dirOf = f => P.path(0, 1, f), baseOf = f => f.slice(f.lastIndexOf("/") + 1);
 N.pilePart();
 const fs = N.builtin("fs"), relative = N.builtin("path").posix.relative;
@@ -299,7 +299,7 @@ async function bundle(c, plug) {
       Object.assign(s, { ns, links: [], files: [], others: new Map(), composed: [], id: "css:" + id });
       const where = (o, l) => ({ file: ns === "file" ? to.path : ns + ":" + to.path, source: text, offset: Buffer.from(text).subarray(0, o).toString().length, length: l });
       const bad = (t, o, l) => logs.push(N.buildMessage({ text: t, ...where(o, l) }));
-      for (const e of s.errors) bad(e.text, e.offset, e.length);
+      for (const e of s.errors) if (e.warning) logs.push(N.buildMessage({ text: e.text, ...where(e.offset, e.length), level: "warn" }, "warn")); else bad(e.text, e.offset, e.length);
       const find = async (url, kind, o, l) => {
         const to = plug.resolve.length ? await resolvePlugin(url, s.path, ns, kind, dir) : null;
         if (to) return to;
@@ -341,7 +341,7 @@ async function bundle(c, plug) {
         s.others.set(k.from.url, o);
         if (!s.composed.includes(o)) s.composed.push(o);
       }
-      for (const k of s.composes) if (!k.from) { for (const n of k.names) if (!s.names.get(n)) bad('The name "' + n + '" never appears in "' + s.pretty + '" as a CSS modules locally scoped class name. Note that "composes" only works with single class selectors.', k.offset, 8); } else { const o = s.others.get(k.from.url); if (o) for (const n of k.names) if (!o.names.has(n)) bad('The name "' + n + '" never appears in "' + o.pretty + '"' + (o.local ? ' as a CSS modules locally scoped class name. Note that "composes" only works with single class selectors.' : ""), k.offset, 8); }
+      for (const k of s.composes) if (!k.from) { for (const n of k.names) if (!s.names.get(n)) bad('The name "' + n + '" never appears in "' + s.pretty + '" as a CSS modules locally scoped class name. Note that "composes" only works with single class selectors.', k.offset, 8); } else { const o = s.others.get(k.from.url); if (o) for (const n of k.names) if (!o.names.has(n)) logs.push(N.buildMessage({ text: 'The name "' + n + '" never appears in "' + o.pretty + '"' + (o.local && o.names.size ? ' as a CSS modules locally scoped class name. Note that "composes" only works with single class selectors.' : ""), file: o.path, source: o.source, offset: 0, length: 0 })); }
       return s;
     };
     const cssText = first => CSS().print(CSS().order(first), { urls: s => s.files, mini: +!!(c.minify.whitespace || c.minify.syntax || c.minify.identifiers), lower: c.target === "browser", say: (s, rc) => logs.push(N.buildMessage({ text: rc === 2 || !s ? "This style sheet needs more of CSS than is supported yet" : "Invalid CSS syntax", file: s?.path ?? "", source: s?.source ?? "", offset: 0, length: 0 })) });

@@ -197,7 +197,7 @@ file("node/NodeTimers.cpp", { functionSetImmediate: (...a) => setImmediate(...a)
 file("TestEnvironment.cpp", { jsFunctionHasReadOnlyBuiltins: () => false, jsFunctionTestEnvironmentModuleOfLastingRealm: () => undefined });
 file("NodeModuleModule.cpp", { createStreamIterEnabledFlag: () => false });
 file("ModuleGraph.cpp", { jsFunctionModuleGraphFrameOfFrame: f => f, jsFunctionModuleGraphOfFrame: () => undefined, jsFunctionIsFrameOfStoppedModuleGraph: () => false });
-file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Number.isInteger(fd) && fd >= 0 && fd <= 2147483647 && Y.isatty(fd), setRawMode: () => Y.errno("ENOTTY"), getWindowSize: () => false, rawModeStateSize: 64 }) });
+file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Y.isatty(fd | 0), setRawMode: (fd, on) => Math.abs(N.terminals().setRawMode(fd, on)), getWindowSize(fd, out) { const s = Y.ttySize(fd); if (typeof s === "number") return false; out[0] = s[0]; out[1] = s[1]; return true; }, rawModeStateSize: 64 }) });
 file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.listeners(t, k) : [], countEventListeners: (t, k) => N.listeners ? N.listeners(t, k).length : 0 });
 file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.fake ? N.fake.now : N.mono() });    // the clock of the timers: bun:test's while it stands in
 file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });
@@ -233,6 +233,8 @@ file("NodeVM.cpp", { "Bun::createNodeVMBinding": () => N.load("vm")(N, G), jsFun
 file("NodeV8.cpp", { "Bun::createNodeV8Binding": () => ({ isStringOneByteRepresentation: s => !/[^\0-\xff]/.test(s), startGCProfiler: () => 1, stopGCProfiler: () => [], discardGCProfiler() {} }) });
 file("NodeHTTP.cpp", { createNodeHTTPInternalBinding: () => ({ drainMicrotasks() {} }) });
 file("node/NodeTimers.cpp", { functionSetImmediate: G.setImmediate });
+for (const k of ["onInternalMessageChild", "onInternalMessagePrimary", "setRef", "channelIgnoreOneDisconnectEventListener", "sendHelperPrimary", "clusterRawBind", "clusterValidateFd", "clusterCloseHandle"]) file("node_cluster_binding.bind.ts", { [k]: (...a) => N.ipc().natives[k](...a) });
+file("streams/BunStreamConsumers.cpp", { jsFunctionTransferToNativeReadableStream: s => N.nativeOf?.(s) });
 file("Worker.bind.ts", { postMessageToParent() {} });
 O.defineProperty(out, "Worker.bind.ts:binding", { get: () => { G.MessagePort; return N.workerBinding; }, enumerable: true });
 file("SSLConfig.bind.ts", { protocolVersionCode: n => ({ "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 })[n] ?? 0 });

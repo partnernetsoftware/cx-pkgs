@@ -1,6 +1,6 @@
 // The Bun object, Blob and File. What is not here yet is undefined.
 const Y = N.sys, TE = TypeError, U8 = Uint8Array, path = N.builtin("path"), { fileURLToPath, pathToFileURL } = N.builtin("url");
-const child = () => { N.builtin("child_process"); return N.child; }, fs = () => N.builtin("fs");
+const fs = () => N.builtin("fs");
 const join = parts => { let n = 0; for (const p of parts) n += p.length; const r = new U8(n); let at = 0; for (const p of parts) { r.set(p, at); at += p.length; } return r; };
 const utf8 = s => new U8(N.encode(s, 0)), textOf = b => { const s = N.decode(b, 0, 0, b.length); return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s; };
 const stored = N.stored = Symbol("stored");
@@ -22,7 +22,7 @@ class Blob {
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } const all = this[stored](), r = new Blob([all.slice(a, b)], { type: t }), n = Math.trunc(a) || 0; r.#from = this.#from + Math.min(all.length, n < 0 ? Math.max(0, all.length + n) : n); return r; }
-  stream(n) { return new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); }
+  stream(n) { const s = new ReadableStream({ type: "bytes", pull: c => { const b = this[stored]().slice(); if (b.length) c.enqueue(b); c.close(); c.byobRequest?.respond(0); } }); (N.fileOf ??= new WeakMap).set(s, this); return s; }
   [Symbol.for("nodejs.util.inspect.custom")]() { const l = []; if (this instanceof File && this.name !== undefined) l.push("name: " + JSON.stringify(this.name)); if (this.#type) l.push("type: " + JSON.stringify(this.#type)); if (this.#from) l.push(offsetOf(this.#from)); if (this instanceof File && this.lastModified) l.push("lastModified: " + this.lastModified); return (this instanceof File ? "File (" : "Blob (") + N.human(this.size) + ")" + (l.length ? " {\n  " + l.join(",\n  ") + "\n}" : ""); }
 }
 N.hide(Blob.prototype);
@@ -38,6 +38,7 @@ class BunFile extends Blob {
   [N.copy]() { return new BunFile(this.#p, this.type, this.#a, this.#b); }
   where_() { return this.#p; } range_() { return [this.#a, this.#b ?? Infinity]; }
   [stored]() { const p = this.#p, b = N.bytesOf(fs().readFileSync(p)); return this.#a || this.#b !== undefined ? b.subarray(this.#a, this.#b) : b; }
+  stream(n) { const p = this.#p; if (typeof p === "number" && !this.#a && this.#b === undefined) { const s = Y.stat(p); if (p === 0 || typeof s !== "number" && (s[2] & 0o170000) !== 0o100000) return N.fdStream(p); } return super.stream(n); }
   get size() { try { const s = (typeof this.#p === "number" ? fs().fstatSync(this.#p) : fs().statSync(this.#p)).size; return Math.max(0, Math.min(s, this.#b ?? s) - this.#a); } catch { return 0; } }
   get name() { return typeof this.#p === "string" ? this.#p : undefined; } get lastModified() { try { return Math.trunc(fs().statSync(this.#p).mtimeMs); } catch { return 0; } }
   async exists() { try { return typeof this.#p === "number" || fs().statSync(this.#p).isFile(); } catch { return false; } }
@@ -66,63 +67,20 @@ const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "n
 const write = async (to, v, o) => {
   const f = to instanceof BunFile ? to.where_() : to instanceof URL ? fileURLToPath(to) : to;
   if (v === undefined || v === null) throw new TE("Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write");
+  if (v instanceof ReadableStream) {    // its chunks as they come; it is locked from now on
+    if (v.locked || N.streamState(v).dist) throw N.coded(TE, "ERR_BODY_ALREADY_USED", "Body already used");
+    const r = v.getReader();
+    let fd = typeof f === "number" ? f : -1, all = 0;
+    const open = () => { if (fd >= 0) return; const go = () => fs().openSync(f, "w", o?.mode); try { fd = go(); } catch (e) { if (e.code !== "ENOENT" || o?.createPath === false) throw e; fs().mkdirSync(path.dirname(f), { recursive: true }); fd = go(); } };
+    try { for (;;) { const { value, done } = await r.read(); open(); if (done) return all; const b = partBytes(value); for (let at = 0; at < b.length;) at += fs().writeSync(fd, b, at); all += b.length; } }
+    catch (e) { r.cancel(e).catch(() => {}); throw e; } finally { if (fd >= 0 && typeof f !== "number") fs().closeSync(fd); }
+  }
   const packed = Object.prototype.toString.call(v) === "[object Archive]" ? await N.archives().bytesOf(v) : undefined;
   const b = packed ?? (v instanceof Blob ? v[stored]() : typeof v?.arrayBuffer === "function" ? new U8(await v.arrayBuffer()) : Array.isArray(v) ? join(v.map(partBytes)) : partBytes(v));
   if (typeof f === "number") { let at = 0; while (at < b.length) at += fs().writeSync(f, b, at); return b.length; }
   try { fs().writeFileSync(f, b, { mode: o?.mode }); } catch (e) { if (e.code !== "ENOENT" || o?.createPath === false) throw e; fs().mkdirSync(path.dirname(f), { recursive: true }); fs().writeFileSync(f, b, { mode: o?.mode }); }
   if (packed && o?.mode !== undefined && process.platform !== "win32") fs().chmodSync(f, o.mode);
   return b.length;
-};
-
-// ---- processes
-const cmdOf = (a, o) => { if (Array.isArray(a)) return { ...o, cmd: a }; return { ...a }; };
-const spawnIo = (o, i, d) => { const C = child(), v = o.stdio?.[i] !== undefined ? o.stdio[i] : o[["stdin", "stdout", "stderr"][i]] !== undefined ? o[["stdin", "stdout", "stderr"][i]] : d; if (v === "pipe") return C.PIPE; if (v === "inherit") return C.INHERIT; if (v === "ignore" || v === null || v === undefined) return C.NUL; if (typeof v === "number") return v; return v; };
-const prepare = (a, o, sync) => {
-  o = cmdOf(a, o);
-  if (!Array.isArray(o.cmd)) throw new TE("cmd must be an array");
-  if (!o.cmd.length) throw new TE("cmd must not be empty");
-  const C = child(), io = [spawnIo(o, 0, null), spawnIo(o, 1, "pipe"), spawnIo(o, 2, sync ? "pipe" : "inherit")], close = [];
-  let input;
-  if (typeof io[0] === "object") { input = io[0] instanceof Blob ? io[0][stored]() : N.bytesOf(io[0]); io[0] = C.PIPE; }
-  for (const i of [1, 2]) if (io[i] instanceof BunFile) { const w = io[i].where_(); if (typeof w === "number") io[i] = w; else { io[i] = fs().openSync(w, "w"); close.push(io[i]); } } else if (typeof io[i] === "object") throw new TE("this stdio is not in cxbun yet");
-  return { c: { argv: o.cmd, env: o.env, cwd: o.cwd instanceof URL ? fileURLToPath(o.cwd) : o.cwd, io, bun: true }, input, close, o };
-};
-const spawnSync = (a, o) => {
-  const { c, input, close, o: q } = prepare(a, o, true);
-  try { const r = child().runSync({ ...c, input, timeout: N.spawnLimit ? N.spawnLimit(q.timeout) : q.timeout, killSignal: N.sigNo(q.killSignal), maxBuffer: q.maxBuffer }); const v = { exitCode: r.code, signalCode: r.signal ?? undefined, stdout: r.out ?? undefined, stderr: r.err ?? undefined, pid: r.pid, success: r.code === 0, resourceUsage: undefined }; if (r.timedOut) v.exitedDueToTimeout = true; if (r.over) v.exitedDueToMaxBuffer = true; return v; } finally { for (const f of close) fs().closeSync(f); }
-};
-// what a child writes: the methods programs call on a stream that is read whole, and `for await`
-class Piped {
-  #q = []; #wake = []; #end = false; locked = false;
-  push_(b) { if (b === null) this.#end = true; else this.#q.push(new U8(b.buffer, b.byteOffset, b.length)); for (const f of this.#wake.splice(0)) f(); }
-  async next_() { while (!this.#q.length && !this.#end) await new Promise(ok => this.#wake.push(ok)); return this.#q.length ? this.#q.shift() : null; }
-  async bytes() { this.locked = true; const a = []; for (let b; (b = await this.next_());) a.push(b); return join(a); }
-  async text() { return textOf(await this.bytes()); } async json() { return JSON.parse(await this.text()); } async arrayBuffer() { return (await this.bytes()).buffer; } async blob() { return new Blob([await this.bytes()]); }
-  getReader() { this.locked = true; return { read: async () => { const value = await this.next_(); return { value: value ?? undefined, done: value === null }; }, releaseLock: () => { this.locked = false; }, cancel: async () => {}, closed: Promise.resolve() }; }
-  async cancel() {} async *values() { for (let b; (b = await this.next_());) yield b; } [Symbol.asyncIterator]() { return this.values(); }
-}
-N.hide(Piped.prototype);
-N.define(Piped.prototype, Symbol.toStringTag, { value: "ReadableStream", configurable: true });
-class Subprocess {
-  kill(s) { if (this.exitCode === null && this.signalCode === null) { if (Y.kill(this.pid, N.sigNo(s)) === 0) this.killed = true; } } ref() { this.w_.ref = true; } unref() { this.w_.ref = false; } resourceUsage() { return undefined; } send() { throw new Error("IPC is not in cxbun yet"); } disconnect() {}
-  [Symbol.dispose]() { this.kill(); } async [Symbol.asyncDispose]() { this.kill(); await this.exited; }
-}
-N.hide(Subprocess.prototype);
-const spawn = (a, o) => {
-  const { c, input, close, o: q } = prepare(a, o, false), C = child(), p = new Subprocess();
-  if (q.ipc) throw new Error("IPC is not in cxbun yet");
-  let r;
-  try { r = C.launch(c); } finally { for (const f of close) fs().closeSync(f); }
-  const end = Promise.withResolvers(), set = (k, v) => N.define(p, k, { value: v, writable: true, configurable: true, enumerable: true });
-  set("pid", r.pid); set("exitCode", null); set("signalCode", null); set("killed", false); set("exited", end.promise);
-  set("stdout", r.out >= 0 ? new Piped() : undefined); set("stderr", r.err >= 0 ? new Piped() : undefined); set("readable", p.stdout);
-  let fd = r.in;
-  if (fd >= 0 && input) { C.feed(fd, input); Y.close(fd); fd = -1; }
-  set("stdin", fd >= 0 ? { write(v) { const b = typeof v === "string" ? utf8(v) : N.bytesOf(v); if (fd >= 0) C.feed(fd, b); return b.length; }, flush: () => 0, end() { if (fd >= 0) { Y.close(fd); fd = -1; } return 0; }, start() {}, ref() {}, unref() {} } : undefined);
-  N.define(p, "w_", { value: C.follow(r, (k, b) => (k === 1 ? p.stdout : p.stderr).push_(b), (code, sig) => { clearTimeout(t); p.exitCode = code; p.signalCode = sig; q.onExit?.(p, code, sig, undefined); end.resolve(code ?? 128 + N.sigNo(sig)); }) });
-  const t = q.timeout > 0 ? setTimeout(() => p.kill(q.killSignal), q.timeout) : undefined;
-  if (q.signal) { if (q.signal.aborted) p.kill(q.killSignal); else q.signal.addEventListener("abort", () => p.kill(q.killSignal), { once: true }); }
-  return p;
 };
 
 // the options of Bun.inspect and of its table, in the types Bun makes of them; a depth of 8 if there is none
@@ -174,7 +132,7 @@ const sleep = v => {
 const whole = s => typeof s?.bytes === "function" ? s.bytes() : (async () => { const a = []; for await (const b of s) a.push(typeof b === "string" ? utf8(b) : N.bytesOf(b)); return join(a); })();
 const Bun = {
   version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 9) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
-  file, write, spawn, spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: (c, o) => N.which(String(c), o ?? {}),
+  file, write, spawn: { spawn(...a) { return N.kin().spawn(...a); } }.spawn, spawnSync: { spawnSync(...a) { return N.kin().spawnSync(...a); } }.spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: (c, o) => N.which(String(c), o ?? {}),
   sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: () => N.sys.gc(), shrink() {}, generateHeapSnapshot(format, encoding) { N.builtin("bun:jsc"); return N.heapSnapshot(format, encoding); },
   deepEquals: (a, b, strict) => N.equals(a, b, !!strict, false, true), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),
   semver: { satisfies: (v, r) => native.satisfies(`${v}`, `${r}`), order(a, b) { const r = native.order(a = `${a}`, b = `${b}`); if (typeof r !== "number") throw new Error("Invalid SemVer: " + (r === "left" ? a : b) + "\n"); return r; } },
@@ -200,6 +158,8 @@ N.define(Bun, "build", { value: function build(config) { return N.buildPart().bu
 N.define(Bun, Symbol.for("cxbun.build"), { value: a => N.buildPart().cli(a), enumerable: false, configurable: true });
 N.define(Bun, "Transpiler", { get: () => N.pilePart().Transpiler, enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7", "randomUUIDv5"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
+N.define(Bun, "Terminal", { get: () => N.terminals().Terminal, enumerable: true, configurable: true });
+N.define(Bun, "$", { get: () => N.shellPart().$, enumerable: true, configurable: true });
 N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configurable: true });
 N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });

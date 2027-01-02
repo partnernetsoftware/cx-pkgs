@@ -19,7 +19,7 @@ class Sheet {
     this.at = 0;
     this.top();
   }
-  error(text, offset, length = 1) { this.errors.push({ text, offset, length }); }
+  error(text, offset, length = 1, warning = false) { this.errors.push({ text, offset, length, warning }); }
   kind(i = this.at) { return this.t[i * 4] ?? 0; }
   from(i = this.at) { return this.t[i * 4 + 1]; }
   to(i = this.at) { return this.t[i * 4 + 2]; }
@@ -78,12 +78,13 @@ class Sheet {
   // one rule or declaration; LAYERS the names of the layers around it, INSIDE the classes of the style rules around it
   rule(layers, inside) {
     if (this.kind() === SEMI) { this.at++; return; }
-    if (this.kind() === CLOSE) { this.error("Unexpected token: }", this.from()); this.at++; return; }
+    if (this.kind() === CLOSE) { this.error("Invalid selector. Empty selector is not allowed", this.from()); this.at++; return; }
     const start = this.at, end = this.until(start), isAt = this.kind() === AT, name = isAt ? this.name().toLowerCase().replace(/^-(webkit|moz|o|ms)-/, "") : "";
     if (isAt) {
       for (let i = start + 1; i < end;) i = this.isUrl(i) ? this.url(i) : i + 1;
+      if (name === "import" && !this.path.includes("/node_modules/")) this.error("@import is only valid at the top level", this.to(start));
       let deeper = layers;
-      if (name === "layer") { const names = this.layerNames(start + 1, end); if (this.kind(end) === OPEN) { const full = names.length ? [...layers, names[0]] : null; if (layers && full) this.layers.push(full.join(".")); deeper = layers && full; } else if (layers) for (const n of names) this.layers.push([...layers, n].join(".")); }
+      if (name === "layer") { const names = this.layerNames(start + 1, end); if (this.kind(end) === OPEN) { const full = layers && names.length ? [...layers, names[0]] : null; if (layers && full) this.layers.push(full.join(".")); deeper = layers && full; } else if (layers) for (const n of names) this.layers.push([...layers, n].join(".")); }
       if (name === "media" || name === "supports" || name === "container") deeper = layers;
       if (name === "keyframes" && this.local && end > start + 1) { const i = start + 1; if (this.kind(i) === IDENT || this.kind(i) === STRING) this.cuts.push([this.from(i), this.to(i), this.scoped(this.name(i))]); }
       if (this.kind(end) !== OPEN) { this.at = end + 1; return; }
@@ -105,6 +106,7 @@ class Sheet {
   selector(i, end) {
     const own = [];
     let simple = true, count = 0;
+    if (!this.path.includes("/node_modules/")) for (let j = i; j + 1 < end; j++) if (this.kind(j) === DELIM && this.raw[this.from(j)] === "&" && this.kind(j + 1) === IDENT && this.from(j + 1) === this.to(j)) this.error('A type selector cannot follow "&": CSS nesting does not join names like Sass does', this.from(j + 1), 1, !/^[-_]/.test(this.name(j + 1)));
     if (!this.local) return { own, simple: false, from: this.from(i) };
     for (; i < end; i++) {
       const k = this.kind(i);
@@ -131,11 +133,12 @@ class Sheet {
       const at = this.from(i), names = [];
       let j = i + 2, from;
       for (; j < end; j++) { if (this.kind(j) !== IDENT) break; if (this.name(j) === "from" && names.length) { j++; from = this.kind(j) === STRING ? { url: this.name(j), offset: this.from(j), length: this.to(j) - this.from(j) } : { global: true }; break; } names.push(this.name(j)); }
-      if (!inside.own || !inside.own.length || !inside.simple) this.error(inside.own?.length || inside.own ? "\"composes\" is only allowed in rules with a single class selector" : "\"composes\" is only allowed in style rules", at, 8);
-      else { this.composes.push({ of: inside.own, names, from, offset: at }); for (const c of inside.own) for (const n of names) this.names.get(c).from.push({ name: n, from }); if (!from) for (const n of names) this.scoped(n); }
+      if (!inside.own || !inside.own.length || !inside.simple) this.error(inside.own ? '"composes" only works inside single class selectors' : '"composes" is not valid here', at, 8);
+      else { this.composes.push({ of: inside.own, names, from, offset: at }); for (const c of inside.own) for (const n of names) this.names.get(c).from.push({ name: n, from }); if (j < end && !from) this.error("Invalid declaration", this.from(j), 1); }
       this.cuts.push([at, this.kind(end) === SEMI ? this.to(end) : this.from(end) ?? this.raw.length, ""]);
       return;
     }
+    if (this.kind(i) === IDENT && this.kind(i + 1) !== COLON && end > i) { if (i + 1 >= end) this.error(this.kind(end) ? "Unexpected end of input" : "Unexpected end of input", this.from(end) ?? this.raw.length); else this.error("Unexpected token: " + this.raw.slice(this.from(i + 1), this.to(i + 1)), this.to(i)); }
     const local = this.local && CAN_LOCAL.has(prop);
     for (let j = i + 1, d = 0; j < end;) {
       if (this.isUrl(j)) { j = this.url(j); continue; }
