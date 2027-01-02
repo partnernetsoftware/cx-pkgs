@@ -1,0 +1,1 @@
+export {p as "a b"} from "./p.mjs"; export {default} from "./p.mjs"; import {"a b" as k} from "./11.mjs"; console.log(k); import d,{default as dd} from "./11.mjs"; console.log(d,dd); try{k=1}catch(e){console.log(e.message)}

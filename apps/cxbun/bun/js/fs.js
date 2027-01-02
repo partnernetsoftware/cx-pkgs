@@ -111,7 +111,26 @@ const fs = {
     if (typeof s === "number") { if (o?.force && (s === -Y.errno("ENOENT") || s === -Y.errno("ENOTDIR"))) return; fail(s, s === -Y.errno("ENOENT") ? "lstat" : "rm", p); }
     if ((s[2] & 61440) !== 16384) { const rc = Y.unlink(p); if (!(o?.force && rc === -Y.errno("ENOENT"))) ok(rc, "rm", p); return; }
     if (!o?.recursive) { const e = coded(Error, "ERR_FS_EISDIR", "Path is a directory: rm returned EISDIR (is a directory) " + p); e.name = "SystemError"; e.errno = Y.errno("EISDIR"); e.syscall = "rm"; e.path = p; throw e; }
-    for (const k of ok(Y.readdir(p), "rm", p)) fs.rmSync(path.join(p, k), { recursive: true, force: true });
+    // by the names in open directories, so that a tree whose paths are too long for the system leaves too
+    const below = (fd, at) => {
+      const l = ok(Y.readdir(fd, true), "rm", at);
+      for (let i = 0; i < l.length; i += 2) {
+        const k = l[i], q = path.join(at, k);
+        if (l[i + 1] !== 4) {
+          const rc = Y.unlinkat(fd, k, false);
+          if (rc === 0 || rc === -Y.errno("ENOENT")) continue;
+          if (l[i + 1] !== 0 || rc !== -Y.errno("EISDIR") && rc !== -Y.errno("EPERM")) fail(rc, "rm", q);
+        }
+        const sub = Y.opendirat(fd, k, true);
+        if (sub === -Y.errno("ENOENT")) continue;
+        ok(sub, "rm", q);
+        try { below(sub, q); } finally { Y.close(sub); }
+        const rc = Y.unlinkat(fd, k, true);
+        if (rc !== -Y.errno("ENOENT")) ok(rc, "rm", q);
+      }
+    };
+    const fd = ok(Y.opendirat(-1, p, true), "rm", p);
+    try { below(fd, p); } finally { Y.close(fd); }
     ok(Y.rmdir(p), "rm", p);
   },
   renameSync(a, b) { a = str(a); b = str(b); ok(Y.rename(a, b), "rename", a, b); },
@@ -158,7 +177,7 @@ const fs = {
       if (need) { kinds = new Map(); const n = []; for (let i = 0; i < l.length; i += 2) { n.push(l[i]); kinds.set(l[i], l[i + 1]); } l = n; }    // the kind comes with the name; a file system that does not say it is asked
       for (const k of l.sort((a, b) => a < b ? -1 : 1)) {
         const q = path.join(dir, k); let m = 0;
-        if (need) { const t = kinds.get(k); if (t) m = t << 12; else { const s = Y.stat(q, false); if (typeof s !== "number") m = s[2] & 61440; } }
+        if (need) { const t = kinds.get(k); if (t > 0) m = t << 12; else { const s = Y.stat(q, false); if (typeof s !== "number") m = s[2] & 61440; } }
         out.push(o?.withFileTypes ? new Dirent(plain(k), dir, m) : text2(rel ? rel + path.sep + k : k, e));
         if (o?.recursive && m === 16384) walk(q, rel ? rel + path.sep + k : k);
       }
@@ -212,7 +231,7 @@ fs.realpath.native = fs.realpath;
 fs.promises = promises;
 N.define(promises, "$data", { value: { kRef, kUnref, kFd, get FileHandle() { return handles ??= handleClass(); } } });
 // the streams over files are Bun's own text; they come when they are asked for
-const lazy = (k, get) => N.define(fs, k, { get, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+const lazy = (k, get) => N.define(fs, k, { get() { const v = get(); N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); return v; }, set(v) { N.define(fs, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 const streams = () => N.up("internal/fs/streams");
 const globs = () => N.up("internal/fs/glob");
 fs.globSync = function globSync(p, o) { return Array.from(globs().globSync(p, o ?? {})); };

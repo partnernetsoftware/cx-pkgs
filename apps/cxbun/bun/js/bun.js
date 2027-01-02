@@ -89,7 +89,7 @@ const prepare = (a, o, sync) => {
 };
 const spawnSync = (a, o) => {
   const { c, input, close, o: q } = prepare(a, o, true);
-  try { const r = child().runSync({ ...c, input, timeout: q.timeout, killSignal: N.sigNo(q.killSignal), maxBuffer: q.maxBuffer }); const v = { exitCode: r.code, signalCode: r.signal ?? undefined, stdout: r.out ?? undefined, stderr: r.err ?? undefined, pid: r.pid, success: r.code === 0, resourceUsage: undefined }; if (r.timedOut) v.exitedDueToTimeout = true; if (r.over) v.exitedDueToMaxBuffer = true; return v; } finally { for (const f of close) fs().closeSync(f); }
+  try { const r = child().runSync({ ...c, input, timeout: N.spawnLimit ? N.spawnLimit(q.timeout) : q.timeout, killSignal: N.sigNo(q.killSignal), maxBuffer: q.maxBuffer }); const v = { exitCode: r.code, signalCode: r.signal ?? undefined, stdout: r.out ?? undefined, stderr: r.err ?? undefined, pid: r.pid, success: r.code === 0, resourceUsage: undefined }; if (r.timedOut) v.exitedDueToTimeout = true; if (r.over) v.exitedDueToMaxBuffer = true; return v; } finally { for (const f of close) fs().closeSync(f); }
 };
 // what a child writes: the methods programs call on a stream that is read whole, and `for await`
 class Piped {
@@ -169,14 +169,14 @@ const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#x2
 const sleep = v => {
   if (typeof v !== "number" && !(v instanceof Date)) throw new TE("Bun.sleep() expects a number of milliseconds or a Date");
   const ms = v instanceof Date ? v.getTime() - Date.now() : v;
-  return new Promise(ok => setTimeout(ok, ms > 0 ? Math.min(ms, 2147483647) : 0));    // no warning, and no end of a wait that is too long
+  return new Promise(ok => N.timerKit.start(ok, ms > 0 ? Math.min(ms, 2147483647) : 0, [], 0, N.fake && N.fake.sleep));    // no warning, and no end of a wait that is too long; on the clock of bun:test when setTimeout is faked
 };
 const whole = s => typeof s?.bytes === "function" ? s.bytes() : (async () => { const a = []; for await (const b of s) a.push(typeof b === "string" ? utf8(b) : N.bytesOf(b)); return join(a); })();
 const Bun = {
-  version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 8) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
+  version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 9) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
   file, write, spawn, spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: (c, o) => N.which(String(c), o ?? {}),
   sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: () => N.sys.gc(), shrink() {}, generateHeapSnapshot(format, encoding) { N.builtin("bun:jsc"); return N.heapSnapshot(format, encoding); },
-  deepEquals: (a, b, strict) => N.equals(a, b, !!strict), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),
+  deepEquals: (a, b, strict) => N.equals(a, b, !!strict, false, true), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),
   semver: { satisfies: (v, r) => native.satisfies(`${v}`, `${r}`), order(a, b) { const r = native.order(a = `${a}`, b = `${b}`); if (typeof r !== "number") throw new Error("Invalid SemVer: " + (r === "left" ? a : b) + "\n"); return r; } },
   resolveSync: (s, from) => N.resolve(from instanceof String ? String(from) : from, s), resolve: async (s, from) => N.resolve(from instanceof String ? String(from) : from, s), peek: Object.assign(p => { const s = N.promiseState(p); return s === undefined || s[0] === 0 ? p : s[1]; }, { status: p => ["pending", "fulfilled", "rejected"][N.promiseState(p)?.[0] ?? 1] }),
   concatArrayBuffers(a, max = Infinity, u8) { const b = join(a.map(N.bytesOf)).slice(0, max); return u8 ? b : b.buffer; }, allocUnsafe: n => new U8(n), indexOfLine(b, at = 0) { return N.bytesOf(b).indexOf(10, at); }, unsafe: { gcAggressionLevel: () => 0, arrayBufferToString: b => textOf(N.bytesOf(b)), mimallocDump() {} },
@@ -184,7 +184,8 @@ const Bun = {
   get stdout() { return file(1); }, get stderr() { return file(2); }, get stdin() { return file(0); }, jest: () => N.builtin("bun:test"), embeddedFiles: [],
 };
 const t0 = N.mono();
-let formats;
+let formats, cron;
+N.define(Bun, "cron", { get: () => cron ??= N.load("cron")(N, G), enumerable: true, configurable: true });    // js/cron.js
 N.define(Bun, "udpSocket", { get: () => N.udpPart().udpSocket, enumerable: true, configurable: true });
 let small; for (const k of ["ArrayBufferSink", "mmap"]) N.define(Bun, k, { get: () => (small ??= N.load("small")(N, G))[k], enumerable: true, configurable: true });
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi", "sliceAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
