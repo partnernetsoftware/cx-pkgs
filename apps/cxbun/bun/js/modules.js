@@ -169,6 +169,21 @@ const config = (file, deep) => {
 };
 const above = dir => { if (configs.has(dir)) return configs.get(dir); let r = config(dir + (dir === "/" ? "" : "/") + "tsconfig.json", 0); if (!r) { const up = N.sys.path(0, 1, dir); r = up === dir ? null : above(up); } configs.set(dir, r); return r; };
 // the lines bje_configure reads (bun/jsparse.cx) for a file of the folder DIR
+// `import defer`: a namespace like TARGET, whose module runs (WAKE) when somebody first asks for one of its names
+N.deferred = (target, wake) => {
+  const named = k => typeof k === "string" && k !== "then";
+  return new Proxy(target, {
+    get(t, k) { if (named(k)) wake(); return Reflect.get(t, k); },
+    has(t, k) { if (named(k)) wake(); return Reflect.has(t, k); },
+    getOwnPropertyDescriptor(t, k) { if (named(k)) wake(); return Reflect.getOwnPropertyDescriptor(t, k); },
+    defineProperty(t, k, d) { if (named(k)) wake(); return Reflect.defineProperty(t, k, d); },
+    deleteProperty(t, k) { if (named(k)) wake(); return Reflect.deleteProperty(t, k); },
+    ownKeys(t) { wake(); return Reflect.ownKeys(t); },
+    set() { throw new TypeError("Attempted to assign to readonly property."); },
+  });
+};
+N.whenAll = (all, v) => Promise.all(all).then(() => v);
+N.noSource = path => new SyntaxError("Source phase import object is not defined for module '" + path + "'");
 N.lang = dir => { const l = above(dir)?.lang ?? {}; let s = "dev=" + (G.process.env.NODE_ENV === "production" ? 0 : 1) + "\n"; for (const k in l) s += k + "=" + l[k] + "\n"; return s; };
 N.paths = (from, name) => {
   const c = above(from), out = [];
