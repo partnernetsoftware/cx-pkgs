@@ -1,0 +1,431 @@
+/* Regular expressions of the engine: a backtracking matcher over UTF-16 units.  Our own work, not a port. */
+#pragma cx module jsregex
+#pragma cx use jsval
+
+enum { RX_CHAR, RX_ANY, RX_SET, RX_SEQ, RX_ALT, RX_GROUP, RX_REP, RX_BOL, RX_EOL, RX_WORD, RX_NWORD, RX_BACK, RX_LOOK, RX_BEHIND, RX_EMPTY, RX_NAMED };
+typedef struct rx_node rx_node;
+struct rx_node {
+    int op, neg, lazy, group, g0, g1;    /* g0..g1: the groups inside a repeat */
+    long ch, min, max;
+    rx_node *a, *b;
+    unsigned *set;      /* pairs: from, to */
+    int nset;
+    jv name;
+};
+typedef struct { rx_node *top; int ngroup, icase, multi, dotall, unicode, sticky, global, indices; jv *names; } rx_prog;
+typedef struct { const unsigned short *u; long n, at; rx_prog *p; const char *bad; int depth; } rx_in;
+typedef struct rx_k rx_k;
+struct rx_k { rx_k *next; rx_node *n; int kind; long count, start; rx_k *loop; };
+typedef struct { const unsigned short *u; long n; rx_prog *p; long *cap; long steps; int back; char *base; int deep; } rx_run;
+
+static rx_node *rx_new(int op) { rx_node *n = (rx_node *)jx_alloc(sizeof *n); n->op = op; return n; }
+static long rx_fold(long c) {
+    if (c < 128) return c >= 'a' && c <= 'z' ? c - 32 : c;
+    if ((c >= 0xE0 && c <= 0xFE && c != 0xF7) || (c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2) || (c >= 0x430 && c <= 0x44F)) return c - 32;
+    if (c >= 0x450 && c <= 0x45F) return c - 80;
+    return c;
+}
+static void rx_range(rx_node *s, long a, long b) {
+    unsigned *q = (unsigned *)jx_alloc((s->nset + 1) * 8L);
+    if (s->nset) memcpy(q, s->set, s->nset * 8UL);
+    q[s->nset * 2] = (unsigned)a;
+    q[s->nset * 2 + 1] = (unsigned)b;
+    s->set = q;
+    s->nset++;
+}
+static void rx_class(rx_node *s, int c) {
+    static const unsigned d[] = { '0', '9', 0xFFFFFFFF }, w[] = { '0', '9', 'A', 'Z', '_', '_', 'a', 'z', 0xFFFFFFFF },
+        sp[] = { 9, 13, 32, 32, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000, 0xFEFF, 0xFEFF, 0xFFFFFFFF };
+    const unsigned *t = (c | 32) == 'd' ? d : (c | 32) == 'w' ? w : sp;
+    int i;
+    unsigned last = 0;
+    if (c & 32) { for (i = 0; t[i] != 0xFFFFFFFF; i += 2) rx_range(s, t[i], t[i + 1]); return; }
+    for (i = 0; t[i] != 0xFFFFFFFF; i += 2) { if (t[i] > last) rx_range(s, last, t[i] - 1); last = t[i + 1] + 1; }
+    rx_range(s, last, 0x10FFFF);
+}
+/* the properties there are so far; a name that is not here is refused, never guessed */
+static int rx_prop(rx_node *s, const char *t, int neg) {
+    rx_node *q = rx_new(RX_SET);
+    static const unsigned lu[] = { 'A', 'Z', 0xC0, 0xD6, 0xD8, 0xDE, 0x391, 0x3A9, 0x400, 0x42F, 0xFFFFFFFF }, ll[] = { 'a', 'z', 0xB5, 0xB5, 0xDF, 0xF6, 0xF8, 0xFF, 0x3AC, 0x3CE, 0x430, 0x45F, 0xFFFFFFFF },
+        an[] = { 0, 127, 0xFFFFFFFF };
+    const unsigned *r = !strcmp(t, "Lu") || !strcmp(t, "Uppercase_Letter") ? lu : !strcmp(t, "Ll") || !strcmp(t, "Lowercase_Letter") ? ll : !strcmp(t, "ASCII") ? an : 0;
+    unsigned last = 0;
+    int i;
+    (void)q;
+    if (!r || r != an) return 0;
+    if (!neg) { for (i = 0; r[i] != 0xFFFFFFFF; i += 2) rx_range(s, r[i], r[i + 1]); return 1; }
+    for (i = 0; r[i] != 0xFFFFFFFF; i += 2) { if (r[i] > last) rx_range(s, last, r[i] - 1); last = r[i + 1] + 1; }
+    rx_range(s, last, 0x10FFFF);
+    return 1;
+}
+static long rx_cp(rx_in *x) {
+    long c = x->u[x->at++];
+    if (x->p->unicode && (c & 0xFC00) == 0xD800 && x->at < x->n && (x->u[x->at] & 0xFC00) == 0xDC00) c = 0x10000 + ((c - 0xD800) << 10) + (x->u[x->at++] - 0xDC00);
+    return c;
+}
+static int rx_hex(rx_in *x, int n, long *v) {
+    long r = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        int c = x->at + i < x->n ? x->u[x->at + i] : 0, l = c | 32, d = c >= '0' && c <= '9' ? c - '0' : l >= 'a' && l <= 'f' ? l - 'a' + 10 : -1;
+        if (d < 0) return 0;
+        r = r * 16 + d;
+    }
+    x->at += n;
+    *v = r;
+    return 1;
+}
+/* after a backslash: a character, or -2 when a class went into S */
+static long rx_escape(rx_in *x, rx_node *s, int inset) {
+    long c = rx_cp(x), v;
+    switch (c) {
+    case 'n': return 10; case 't': return 9; case 'r': return 13; case 'v': return 11; case 'f': return 12;
+    case 'b': if (inset) return 8; break;
+    case '0': if (x->at >= x->n || x->u[x->at] < '0' || x->u[x->at] > '9') return 0; break;
+    case 'd': case 'D': case 'w': case 'W': case 's': case 'S': if (s) { rx_class(s, (int)c); return -2; } break;
+    case 'x': if (rx_hex(x, 2, &v)) return v; break;
+    case 'u':
+        if (x->p->unicode && x->at < x->n && x->u[x->at] == '{') {
+            long r = 0;
+            for (x->at++; x->at < x->n && x->u[x->at] != '}';) { if (!rx_hex(x, 1, &v)) { x->bad = "invalid Unicode escape"; return 0; } r = r * 16 + v; }
+            x->at++;
+            return r;
+        }
+        if (rx_hex(x, 4, &v)) {
+            long at = x->at, w;
+            if (x->p->unicode && (v & 0xFC00) == 0xD800 && at + 1 < x->n && x->u[at] == '\\' && x->u[at + 1] == 'u') {
+                x->at += 2;
+                if (rx_hex(x, 4, &w) && (w & 0xFC00) == 0xDC00) return 0x10000 + ((v - 0xD800) << 10) + (w - 0xDC00);
+                x->at = at;
+            }
+            return v;
+        }
+        break;
+    case 'c': if (x->at < x->n && ((x->u[x->at] | 32) >= 'a' && (x->u[x->at] | 32) <= 'z')) return x->u[x->at++] & 31; x->at--; return '\\';
+    case 'p': case 'P':
+        if (x->p->unicode && s && x->at < x->n && x->u[x->at] == '{') {
+            char t[64];
+            int k = 0;
+            for (x->at++; x->at < x->n && x->u[x->at] != '}' && k < 62; x->at++) t[k++] = (char)x->u[x->at];
+            t[k] = 0;
+            x->at++;
+            if (!rx_prop(s, t, c == 'P')) x->bad = "this \\p{} property is not in cxbun yet";
+            return -2;
+        }
+        break;
+    }
+    return c;
+}
+static rx_node *rx_alt(rx_in *x);
+static rx_node *rx_atom(rx_in *x) {
+    rx_node *n;
+    long c = rx_cp(x);
+    if (c == '.') return rx_new(RX_ANY);
+    if (c == '^') return rx_new(RX_BOL);
+    if (c == '$') return rx_new(RX_EOL);
+    if (c == '(') {
+        int look = 0, neg = 0, back = 0, cap = 1, me = 0;
+        jv name = 0;
+        if (x->at + 1 < x->n && x->u[x->at] == '?') {
+            int d = x->u[x->at + 1], e = x->at + 2 < x->n ? x->u[x->at + 2] : 0;
+            if (d == ':') { cap = 0; x->at += 2; }
+            else if (d == '=' || d == '!') { look = 1; neg = d == '!'; x->at += 2; }
+            else if (d == '<' && (e == '=' || e == '!')) { look = back = 1; neg = e == '!'; x->at += 3; }
+            else if (d == '<') {
+                long from = x->at += 2;
+                while (x->at < x->n && x->u[x->at] != '>') x->at++;
+                name = jx_atom(jx_units(x->u + from, x->at - from));
+                x->at++;
+            } else { x->bad = "unrecognized character after (?"; return rx_new(RX_EMPTY); }
+        }
+        if (look) cap = 0;
+        if (cap) {
+            me = ++x->p->ngroup;
+            { jv *q = (jv *)jx_alloc((me + 1) * 8L); if (me > 1) memcpy(q, x->p->names, me * 8UL); q[me] = name; x->p->names = q; }
+        }
+        if (++x->depth > 500) { x->bad = "too deep"; return rx_new(RX_EMPTY); }
+        n = rx_alt(x);
+        x->depth--;
+        if (x->at >= x->n || x->u[x->at] != ')') { if (!x->bad) x->bad = "missing )"; return n; }
+        x->at++;
+        if (cap) { rx_node *g = rx_new(RX_GROUP); g->group = me; g->a = n; return g; }
+        if (look) { rx_node *g = rx_new(back ? RX_BEHIND : RX_LOOK); g->neg = neg; g->a = n; return g; }
+        return n;
+    }
+    if (c == '[') {
+        n = rx_new(RX_SET);
+        if (x->at < x->n && x->u[x->at] == '^') { n->neg = 1; x->at++; }
+        while (x->at < x->n && x->u[x->at] != ']') {
+            long a = rx_cp(x), b;
+            if (a == '\\') { if (x->at >= x->n) break; a = rx_escape(x, n, 1); }
+            if (x->at + 1 < x->n && x->u[x->at] == '-' && x->u[x->at + 1] != ']') {
+                long at = x->at;
+                x->at++;
+                b = rx_cp(x);
+                if (b == '\\') b = rx_escape(x, n, 1);
+                if (a < 0 || b < 0) { if (a >= 0) rx_range(n, a, a); rx_range(n, '-', '-'); if (b >= 0) rx_range(n, b, b); continue; }
+                if (b < a) { x->bad = "range out of order in character class"; x->at = at; return n; }
+                rx_range(n, a, b);
+                continue;
+            }
+            if (a >= 0) rx_range(n, a, a);
+        }
+        if (x->at >= x->n) x->bad = "missing terminating ] for character class"; else x->at++;
+        return n;
+    }
+    if (c == '\\') {
+        if (x->at >= x->n) { x->bad = "\\ at end of pattern"; return rx_new(RX_EMPTY); }
+        c = x->u[x->at];
+        if (c == 'b' || c == 'B') { x->at++; return rx_new(c == 'b' ? RX_WORD : RX_NWORD); }
+        if (c >= '1' && c <= '9') {
+            long v = 0;
+            while (x->at < x->n && x->u[x->at] >= '0' && x->u[x->at] <= '9') v = v * 10 + x->u[x->at++] - '0';
+            n = rx_new(RX_BACK);
+            n->group = (int)v;
+            return n;
+        }
+        if (c == 'k' && x->at + 1 < x->n && x->u[x->at + 1] == '<') {
+            long from = x->at += 2;
+            while (x->at < x->n && x->u[x->at] != '>') x->at++;
+            n = rx_new(RX_NAMED);
+            n->name = jx_atom(jx_units(x->u + from, x->at - from));
+            x->at++;
+            return n;
+        }
+        n = rx_new(RX_SET);
+        c = rx_escape(x, n, 0);
+        if (c == -2) return n;
+        n->op = RX_CHAR;
+        n->ch = c;
+        return n;
+    }
+    if (c == '*' || c == '+' || c == '?') { x->bad = "nothing to repeat"; return rx_new(RX_EMPTY); }
+    n = rx_new(RX_CHAR);
+    n->ch = c;
+    return n;
+}
+static rx_node *rx_seq(rx_in *x) {
+    rx_node *l = 0, *n, *r;
+    while (x->at < x->n && x->u[x->at] != '|' && x->u[x->at] != ')' && !x->bad) {
+        int g0 = x->p->ngroup, c;
+        long min = -1, max = -1, at;
+        n = rx_atom(x);
+        c = x->at < x->n ? x->u[x->at] : 0;
+        if (c == '*') { min = 0; x->at++; }
+        else if (c == '+') { min = 1; x->at++; }
+        else if (c == '?') { min = 0; max = 1; x->at++; }
+        else if (c == '{') {
+            at = x->at + 1;
+            if (at < x->n && x->u[at] >= '0' && x->u[at] <= '9') {
+                long v = 0, w = -1;
+                while (at < x->n && x->u[at] >= '0' && x->u[at] <= '9') { if (v < 100000000) v = v * 10 + x->u[at] - '0'; at++; }
+                if (at < x->n && x->u[at] == ',') { at++; if (at < x->n && x->u[at] >= '0' && x->u[at] <= '9') { w = 0; while (at < x->n && x->u[at] >= '0' && x->u[at] <= '9') { if (w < 100000000) w = w * 10 + x->u[at] - '0'; at++; } } } else w = v;
+                if (at < x->n && x->u[at] == '}') { min = v; max = w; x->at = at + 1; if (w >= 0 && w < v) x->bad = "numbers out of order in {} quantifier"; }
+            }
+        }
+        if (min >= 0) {
+            r = rx_new(RX_REP);
+            r->a = n;
+            r->min = min;
+            r->max = max;
+            r->g0 = g0;
+            r->g1 = x->p->ngroup;
+            if (x->at < x->n && x->u[x->at] == '?') { r->lazy = 1; x->at++; }
+            n = r;
+        }
+        if (l) { r = rx_new(RX_SEQ); r->a = l; r->b = n; l = r; } else l = n;
+    }
+    return l ? l : rx_new(RX_EMPTY);
+}
+static rx_node *rx_alt(rx_in *x) {
+    rx_node *l = rx_seq(x), *r;
+    while (x->at < x->n && x->u[x->at] == '|' && !x->bad) { x->at++; r = rx_new(RX_ALT); r->a = l; r->b = rx_seq(x); l = r; }
+    return l;
+}
+/* 0 and the reason in *BAD for a pattern that is wrong */
+rx_prog *rx_compile(jv src, jv flags, const char **bad) {
+    rx_prog *p = (rx_prog *)jx_alloc(sizeof *p);
+    rx_in x;
+    unsigned short *f = jx_flat(JX_S(flags));
+    long i;
+    *bad = 0;
+    for (i = 0; i < JX_S(flags)->len; i++) {
+        int *at = f[i] == 'g' ? &p->global : f[i] == 'i' ? &p->icase : f[i] == 'm' ? &p->multi : f[i] == 's' ? &p->dotall : f[i] == 'u' || f[i] == 'v' ? &p->unicode : f[i] == 'y' ? &p->sticky : f[i] == 'd' ? &p->indices : 0;
+        if (!at || *at) { *bad = "invalid flags"; return 0; }
+        *at = 1;
+    }
+    memset(&x, 0, sizeof x);
+    x.u = jx_flat(JX_S(src));
+    x.n = JX_S(src)->len;
+    x.p = p;
+    p->top = rx_alt(&x);
+    if (!x.bad && x.at < x.n) x.bad = "unmatched parentheses";
+    *bad = x.bad;
+    return x.bad ? 0 : p;
+}
+
+static int rx_wordch(rx_run *r, long i) { int c; if (i < 0 || i >= r->n) return 0; c = r->u[i]; return (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_'; }
+static int rx_line(int c) { return c == 10 || c == 13 || c == 0x2028 || c == 0x2029; }
+static int rx_one(rx_run *r, rx_node *n, long *at) {    /* one character, forwards or back */
+    long c, i = *at;
+    int k, in = 0;
+    if (!r->back) {
+        if (i >= r->n) return 0;
+        c = r->u[i++];
+        if (r->p->unicode && (c & 0xFC00) == 0xD800 && i < r->n && (r->u[i] & 0xFC00) == 0xDC00) c = 0x10000 + ((c - 0xD800) << 10) + (r->u[i++] - 0xDC00);
+    } else {
+        if (i <= 0) return 0;
+        c = r->u[--i];
+        if (r->p->unicode && (c & 0xFC00) == 0xDC00 && i > 0 && (r->u[i - 1] & 0xFC00) == 0xD800) { i--; c = 0x10000 + (((long)r->u[i] - 0xD800) << 10) + (c - 0xDC00); }
+    }
+    if (n->op == RX_CHAR) in = c == n->ch || (r->p->icase && rx_fold(c) == rx_fold(n->ch));
+    else if (n->op == RX_ANY) in = r->p->dotall || !rx_line((int)c);
+    else {
+        for (k = 0; k < n->nset && !in; k++) in = c >= (long)n->set[2 * k] && c <= (long)n->set[2 * k + 1];
+        if (!in && r->p->icase) {
+            long u = rx_fold(c), l = u != c ? u : u >= 'A' && u <= 'Z' ? u + 32 : (u >= 0xC0 && u <= 0xDE) || (u >= 0x391 && u <= 0x3A9) || (u >= 0x410 && u <= 0x42F) ? u + 32 : u;
+            for (k = 0; k < n->nset && !in; k++) in = (u >= (long)n->set[2 * k] && u <= (long)n->set[2 * k + 1]) || (l >= (long)n->set[2 * k] && l <= (long)n->set[2 * k + 1]);
+        }
+        in = in != n->neg;
+    }
+    if (in) *at = i;
+    return in;
+}
+enum { RK_NODE, RK_CLOSE, RK_LOOP, RK_END };
+static long rx_m(rx_run *r, rx_node *n, long at, rx_k *k);
+static long rx_cont(rx_run *r, rx_k *k, long at) {
+    if (!k) return at;
+    if (k->kind == RK_NODE) return rx_m(r, k->n, at, k->next);
+    if (k->kind == RK_CLOSE) {
+        long *c = &r->cap[k->n->group * 2], a = c[0], b = c[1], e;
+        c[0] = k->start < at ? k->start : at;
+        c[1] = k->start < at ? at : k->start;
+        e = rx_cont(r, k->next, at);
+        if (e < 0) { c[0] = a; c[1] = b; }
+        return e;
+    }
+    /* RK_LOOP: one more turn of a repeat is over */
+    {
+        rx_node *n = k->n;
+        rx_k q;
+        long e, count = k->count + 1;
+        if (at == k->start && count > n->min) return -1;    /* an empty turn */
+        q = *k;
+        q.count = count;
+        q.start = at;
+        if (n->max >= 0 && count >= n->max) return rx_cont(r, k->next, at);
+        if (count < n->min) return rx_m(r, n->a, at, &q);
+        if (n->lazy) { e = rx_cont(r, k->next, at); return e >= 0 ? e : rx_m(r, n->a, at, &q); }
+        {
+            long keep[64];
+            int i, m = (n->g1 - n->g0) * 2;
+            for (i = 0; i < m && i < 64; i++) { keep[i] = r->cap[n->g0 * 2 + 2 + i]; r->cap[n->g0 * 2 + 2 + i] = -1; }
+            e = rx_m(r, n->a, at, &q);
+            if (e >= 0) return e;
+            for (i = 0; i < m && i < 64; i++) r->cap[n->g0 * 2 + 2 + i] = keep[i];
+        }
+        return rx_cont(r, k->next, at);
+    }
+}
+static long rx_m(rx_run *r, rx_node *n, long at, rx_k *k) {
+    rx_k q;
+    long e;
+    char here;
+    if (r->deep || r->base - &here > 5000000L) { r->deep = 1; return -1; }
+    for (;;) {
+        switch (n->op) {
+        case RX_CHAR: case RX_ANY: case RX_SET: return rx_one(r, n, &at) ? rx_cont(r, k, at) : -1;
+        case RX_EMPTY: return rx_cont(r, k, at);
+        case RX_SEQ:
+            q.kind = RK_NODE;
+            q.n = r->back ? n->a : n->b;
+            q.next = k;
+            return rx_m(r, r->back ? n->b : n->a, at, &q);
+        case RX_ALT: e = rx_m(r, n->a, at, k); if (e >= 0) return e; n = n->b; continue;
+        case RX_GROUP: q.kind = RK_CLOSE; q.n = n; q.start = at; q.next = k; return rx_m(r, n->a, at, &q);
+        case RX_BOL: return at == 0 || (r->p->multi && rx_line(r->u[at - 1])) ? rx_cont(r, k, at) : -1;
+        case RX_EOL: return at == r->n || (r->p->multi && rx_line(r->u[at])) ? rx_cont(r, k, at) : -1;
+        case RX_WORD: case RX_NWORD: return (rx_wordch(r, at - 1) != rx_wordch(r, at)) == (n->op == RX_WORD) ? rx_cont(r, k, at) : -1;
+        case RX_NAMED: case RX_BACK: {
+            int g = n->group, i;
+            long a, b, len;
+            if (n->op == RX_NAMED) for (g = 0, i = 1; i <= r->p->ngroup; i++) if (r->p->names[i] == n->name && (!g || r->cap[i * 2] >= 0)) g = i;
+            if (g > r->p->ngroup || g < 1) return rx_cont(r, k, at);
+            a = r->cap[g * 2];
+            b = r->cap[g * 2 + 1];
+            if (a < 0) return rx_cont(r, k, at);
+            len = b - a;
+            if (r->back ? at < len : at + len > r->n) return -1;
+            if (r->back) at -= len;
+            for (i = 0; i < len; i++) if (r->u[a + i] != r->u[at + i] && !(r->p->icase && rx_fold(r->u[a + i]) == rx_fold(r->u[at + i]))) return -1;
+            return rx_cont(r, k, r->back ? at : at + len);
+        }
+        case RX_LOOK: case RX_BEHIND: {
+            int was = r->back, i, m = r->p->ngroup * 2 + 2;
+            long *keep = (long *)malloc((unsigned long)m * 8);
+            memcpy(keep, r->cap, (unsigned long)m * 8);
+            r->back = n->op == RX_BEHIND;
+            e = rx_m(r, n->a, at, 0);
+            r->back = was;
+            if ((e >= 0) == n->neg) { memcpy(r->cap, keep, (unsigned long)m * 8); free(keep); return -1; }
+            if (n->neg) memcpy(r->cap, keep, (unsigned long)m * 8);
+            e = rx_cont(r, k, at);
+            if (e < 0) for (i = 0; i < m; i++) r->cap[i] = keep[i];
+            free(keep);
+            return e;
+        }
+        case RX_REP:
+            if (n->a->op <= RX_SET) {    /* one character over and over: no recursion */
+                long count = 0, i = at, j;
+                while (count < n->min) { if (!rx_one(r, n->a, &i)) return -1; count++; }
+                if (n->lazy) {
+                    for (;;) {
+                        e = rx_cont(r, k, i);
+                        if (e >= 0) return e;
+                        if ((n->max >= 0 && count >= n->max) || !rx_one(r, n->a, &i)) return -1;
+                        count++;
+                    }
+                }
+                j = i;
+                while ((n->max < 0 || count < n->max) && rx_one(r, n->a, &i)) count++;
+                for (;;) {
+                    if (!k && !r->deep) return i;
+                    e = rx_cont(r, k, i);
+                    if (e >= 0 || i == j || r->deep) return e;
+                    if (r->back) i += r->p->unicode && i + 1 < r->n && (r->u[i] & 0xFC00) == 0xD800 && (r->u[i + 1] & 0xFC00) == 0xDC00 ? 2 : 1;
+                    else i -= r->p->unicode && i - 2 >= j && (r->u[i - 1] & 0xFC00) == 0xDC00 && (r->u[i - 2] & 0xFC00) == 0xD800 ? 2 : 1;
+                }
+            }
+            q.kind = RK_LOOP;
+            q.n = n;
+            q.next = k;
+            q.count = -1;
+            q.start = -1;
+            if (n->max == 0) return rx_cont(r, k, at);
+            return rx_cont(r, &q, at);
+        }
+        return -1;
+    }
+}
+/* match at or after AT: 1 and the places in CAP (two for each group), 0, or -1 when it went too deep */
+int rx_exec(rx_prog *p, jv s, long at, int sticky, long *cap) {
+    rx_run r;
+    char here;
+    int i;
+    memset(&r, 0, sizeof r);
+    r.u = jx_flat(JX_S(s));
+    r.n = JX_S(s)->len;
+    r.p = p;
+    r.cap = cap;
+    r.base = &here;
+    for (; at <= r.n; at++) {
+        long e;
+        if (p->top->op == RX_CHAR && !p->icase && !sticky && p->top->ch < 0x10000) { while (at < r.n && r.u[at] != p->top->ch) at++; if (at == r.n) return 0; }
+        for (i = 0; i < p->ngroup * 2 + 2; i++) cap[i] = -1;
+        e = rx_m(&r, p->top, at, 0);
+        if (r.deep) return -1;
+        if (e >= 0) { cap[0] = at; cap[1] = e; return 1; }
+        if (sticky) return 0;
+    }
+    return 0;
+}

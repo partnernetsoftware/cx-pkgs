@@ -1,0 +1,194 @@
+// What console.log and Bun.inspect print. The layout is that of Bun's src/jsc/ConsoleObject.rs: one pass, and a guess of
+// the length of the line (est) that says when to break it.
+const ident = /^[A-Za-z_$\u00aa-\u00ff][A-Za-z0-9_$\u00aa-\u00ff]*$/, custom = Symbol.for("nodejs.util.inspect.custom");
+const quote = s => JSON.stringify(s);
+const nameOf = o => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const d = Object.getOwnPropertyDescriptor(p, "constructor"); if (d) { if (typeof d.value === "function" && d.value.name) return d.value.name; if (d.value !== undefined) break; } } const t = o[Symbol.toStringTag]; return typeof t === "string" && t ? t : "Object"; };
+const className = o => { const t = o[Symbol.toStringTag], n = nameOf(o); return n === "Object" && typeof t === "string" && t ? t : n; };
+const objectName = o => { const n = className(o); return n !== "Object" ? n : Object.getPrototypeOf(o) === null ? "[Object: null prototype]" : ""; };
+const errorHead = e => { const n = String(e.name ?? "Error"), m = String(e.message ?? ""); return n === "Error" ? "error: " + m : n + ": " + m; };
+const builtinProtos = new Set([Object.prototype, Array.prototype, Function.prototype, Error.prototype]);
+function inspect(v, opt, old) {
+  if (typeof opt === "boolean") opt = { depth: old };
+  const max = opt?.depth === null || opt?.depth === Infinity ? Infinity : typeof opt?.depth === "number" ? opt.depth : 2;
+  const single = opt?.compact === true || opt?.compact > 0 && typeof opt.compact === "number" && false, sorted = opt?.sorted;
+  const seen = new Set();
+  let out = "", est = 0, ind = 0, depth = 0;
+  const w = s => { out += s; }, tab = () => { out += "  ".repeat(ind); }, say = s => { out += s; est += s.length; };
+  const good = () => { if (est > 80) { est = ind * 2; return true; } return false; };
+  const comma = () => { out += ","; est++; }, space = () => { out += " "; est++; };
+  const primitive = v => v === null || (typeof v !== "object" && typeof v !== "function");
+  const exceeded = n => { if (!single && good()) { w("\n"); tab(); est = ind * 2; } w("[" + n + " ...]"); };
+  const key = k => { if (typeof k === "symbol") { const d = k.description ?? ""; est += 12 + d.length; w("[Symbol(" + d + ")]: "); } else if (ident.test(k)) { est += k.length + 1; w(k + ": "); } else { est += k.length + 2; w(quote(k) + ": "); } };
+  // the properties Bun shows: own ones, and what prototypes that are not built in add
+  const each = (o, f) => {
+    const had = new Set();
+    for (let p = o; p; p = Object.getPrototypeOf(p)) {
+      if (p !== o) { const q = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (builtinProtos.has(p) || typeof q === "function" && !N.isCode(q) && !N.shown.has(q)) break; }
+      let ks = N.ownKeys(p);
+      if (sorted) ks = ks.slice().sort((a, b) => String(a) < String(b) ? -1 : 1);
+      for (const k of ks) {
+        if (had.has(k) || k === "constructor" && p !== o || k === "__proto__") continue;
+        const d = Object.getOwnPropertyDescriptor(p, k);
+        if (!d.enumerable && !(p !== o && (d.get || d.set))) continue;
+        if (p === o && N.cls(o) === 1 && typeof k === "string" && /^\d+$/.test(k)) continue;
+        had.add(k);
+        const lib = p !== o && N.shown.has(p.constructor);
+        if (lib && typeof k === "string" && k.endsWith("_")) continue;
+        f(k, lib && d.get ? { value: o[k] } : d);
+      }
+    }
+  };
+  const accessor = d => { const t = d.get && d.set ? "[Getter/Setter]" : d.get ? "[Getter]" : "[Setter]"; say(t); };
+  const props = (v, start) => {    // handle_first_property, one line for each, print_object_tail
+    let i = start;
+    const quoteName = typeof v === "function" ? "" : objectName(v);
+    each(v, (k, d) => {
+      if (i === 0) {
+        if (quoteName) w(quoteName + " ");
+        est = ind * 2 + 1;
+        ind++;
+        depth++;
+        if (single) w("{ "); else { w("{\n"); tab(); }
+      } else { comma(); if (single && !good()) space(); else if (start && !good()) space(); else { w("\n"); tab(); est = ind * 2; } }
+      i++;
+      key(k);
+      if (d.get || d.set) accessor(d); else go(d.value);
+    });
+    return i;
+  };
+  const go = (v, top) => {
+    for (let t; typeof v === "object" && v !== null && (t = N.proxied(v, 0)) !== undefined;) v = t;
+    switch (typeof v) {
+      case "string": if (top && opt?.raw) { w(v); return; } est += v.length; w(quote(v)); return;
+      case "number": say(Object.is(v, -0) ? "-0" : String(v)); return;
+      case "undefined": case "boolean": say(String(v)); return;
+      case "symbol": say(String(v)); return;
+      case "bigint": say(v + "n"); return;
+    }
+    if (v === null) { say("null"); return; }
+    const c = N.cls(v);
+    if (v === G) { say("[Global Object]"); return; }
+    if (N.domDepth >= 0) { const t = domText(v, N.domDepth); if (t !== undefined) { w(t); return; } }
+    const f = v[custom];
+    if (typeof f === "function" && f !== inspect) { const r = f.call(v, Math.max(0, max - depth), { ...opt, depth: max - depth, stylize: x => x }, inspect); if (typeof r === "string") w(r); else go(r); return; }
+    if (c === 2) {
+      const n = typeof v.name === "string" ? v.name : "";
+      if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w("[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]"); return; }
+      if (N.ctor(v) >= 2) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w("[class " + (n || "(anonymous)") + up + "]"); return; }
+      const kind = ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][N.fnKind(v)];
+      w(n && n !== kind ? "[" + kind + ": " + n + "]" : "[" + kind + "]");
+      return;
+    }
+    if (c === 8) { const t = v.getTime(); say(t !== t ? "Invalid Date" : v.toISOString()); return; }
+    if (c === 15) { say(String(v)); return; }
+    if (c === 5) { say("[" + className(v) + ": " + String(N.prim(v)) + "]"); return; }
+    if (c === 4) { say("[" + className(v) + ": " + String(N.prim(v)) + "]"); return; }
+    if (c === 6) { if (top && opt?.raw) w(N.prim(v)); else { est += N.prim(v).length; w("[String: " + quote(N.prim(v)) + "]"); } return; }
+    if (c === 7) { say("[Symbol: " + String(N.prim(v)) + "]"); return; }
+    if (c >= 19 && c <= 21) {
+      const b = c === 20 ? v : N.bytesOf(v), n = b.length;
+      w((c === 21 ? "DataView" : className(v)) + "(" + n + ") ");
+      if (!n) { say("[]"); return; }
+      let o = "[ ";
+      for (let i = 0; i < n; i++) o += (i ? ", " : "") + (Object.is(b[i], -0) ? "-0" : typeof b[i] === "bigint" ? b[i] + "n" : b[i]);
+      w(o + " ]");
+      return;
+    }
+    if (seen.has(v)) { say("[Circular]"); return; }
+    seen.add(v);
+    try {
+      if (c === 1 || c === 16) return array(v, c);
+      if (c === 3) return error(v);
+      if (c === 9 || c === 10) return map(v, c);
+      if (c === 11) { const s = N.promiseState(v); w("Promise { "); if (s[0] === 0) w("<pending>"); else w(s[0] === 2 ? "<rejected>" : "<resolved>"); w(" }"); return; }
+      if (c === 17 || c === 18) { w(c === 17 ? "WeakMap {}" : "WeakSet {}"); return; }
+      if (depth > max) return exceeded(typeof v === "function" && v.name || "Object");
+      if (!props(v, 0)) { const n = objectName(v); w((n ? n + " " : "") + "{}"); return; }
+      depth--;
+      if (single) { est += 2; w(" }"); } else { ind--; comma(); w("\n"); tab(); w("}"); est++; }
+    } finally { seen.delete(v); }
+  };
+  const map = (v, c) => {
+    const n = v.size, name = className(v);
+    if (!n) { w(name + " {}"); return; }
+    if (single) { w(name + "(" + n + ") { "); } else w(name + "(" + n + ") {\n");
+    ind++;
+    depth++;
+    let first = true;
+    const open = () => { if (single) { if (!first) { comma(); w(" "); } first = false; } else tab(); }, close = () => { if (!single) { comma(); w("\n"); } };
+    if (c === 9) for (const [k, x] of Map.prototype.entries.call(v)) { open(); go(k); w(": "); go(x); close(); } else for (const x of Set.prototype.values.call(v)) { open(); go(x); close(); }
+    ind--;
+    depth--;
+    if (single) w(" }"); else { tab(); w("}"); }
+  };
+  const array = (v, c) => {
+    const n = v.length;
+    if (n && depth > max) { est += 11; w("[Array ...]"); return; }
+    if (!n) { let any = false; each(v, () => { any = true; }); if (!any || true) { say("[]"); return; } }
+    let nice = n > 10, i = 1, count = 1, hole = -1;
+    ind++;
+    depth++;
+    est += 2;
+    nice = nice || !primitive(v[0]) || good();
+    if (!single && nice) { est = ind * 2; w("[\n"); tab(); est++; } else say("[ ");
+    if (0 in v) go(v[0]); else hole = 0;
+    const sep = () => { comma(); if (!single && good()) { w("\n"); nice = true; tab(); } else space(); };
+    const holes = k => { if (hole > 0) sep(); if (k === 1) say("empty item"); else say(k + " x empty items"); hole = -1; };
+    for (; i < n; i++) {
+      if (!(i in v)) { if (hole < 0) hole = i; continue; }
+      if (count >= 100) { comma(); if (single) space(); else { w("\n"); est = 0; tab(); } say("... " + (n - i) + " more items"); i = n; hole = -1; break; }
+      count++;
+      if (hole >= 0) holes(i - hole);
+      sep();
+      go(v[i]);
+    }
+    if (hole >= 0) holes(n - hole);
+    if (c === 1) props(v, n);
+    ind--;
+    depth--;
+    if (!single && (nice || good())) { est = ind * 2; w("\n"); tab(); w("]"); est = ind * 2 + 1; } else say(" ]");
+  };
+  const error = e => {
+    w(errorHead(e));
+    const pad = "  ".repeat(ind);
+    const ks = Object.keys(e).filter(k => k !== "stack" && k !== "message" && k !== "name");
+    ks.forEach((k, i) => { w("\n" + pad + " " + k + ": "); go(e[k]); w(i === ks.length - 1 ? "\n" : ","); });
+    const st = typeof e.stack === "string" ? e.stack : "", at = st.indexOf("\n    at ");
+    if (at >= 0) w("\n" + st.slice(at + 1).split("\n").map(l => "      " + l.trim()).join("\n"));
+    if (e.cause !== undefined) { w("\n\n"); go(e.cause); }
+  };
+  go(v, true);
+  return out;
+}
+// A node of a document in the message of a matcher is one line of markup: its own properties reach the whole document.
+const domKind = v => {
+  if (v === null || typeof v !== "object" || typeof v.nodeType !== "number") return 0;
+  const n = v.constructor?.name, t = v.nodeType;
+  return typeof n !== "string" ? 0 : t === 1 && (/^((HTML|SVG)\w*)?Element$/.test(n) || (typeof v.tagName === "string" && v.tagName.includes("-"))) ? 1 : t === 3 && n === "Text" ? 3 : t === 8 && n === "Comment" ? 8 : t === 11 && n === "DocumentFragment" ? 11 : 0;
+};
+const angle = s => String(s).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const domOne = (v, deep, wide, room) => {
+  const k = domKind(v);
+  if (k === 3) return angle(v.data);
+  if (k === 8) return "<!--" + angle(v.data) + "-->";
+  if (!k) return typeof v === "string" ? angle(v) : String(v);
+  const tag = k === 11 ? "DocumentFragment" : String(v.tagName).toLowerCase();
+  if (deep < 0) return "<" + tag + " \u2026 />";
+  let s = "<" + tag, inner = "", i = 0;
+  if (k === 1) for (const a of Array.from(v.attributes ?? []).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) s += " " + a.name + "=" + (typeof a.value === "string" ? '"' + a.value.replace(/["\\]/g, "\\$&") + '"' : "{" + String(a.value) + "}");
+  for (const c of Array.from(v.childNodes ?? v.children ?? [])) {
+    if (i++ >= wide) { inner += "\u2026"; break; }
+    inner += domOne(c, deep - 1, wide, room);
+    if (inner.length > room) break;
+  }
+  return inner ? s + ">" + inner + "</" + tag + ">" : s + " />";
+};
+const domText = (v, level) => {
+  if (!domKind(v)) return undefined;
+  let t;
+  for (let deep = 10 - level; ; deep >>= 1) { t = domOne(v, deep, Infinity, 10000); if (t.length <= 10000 || deep < 1) break; }
+  for (let wide = 32; t.length > 10000 && wide; wide >>= 1) t = domOne(v, 0, wide, 10000);
+  return t;
+};
+N.define(inspect, "custom", { value: custom });
+return inspect;
