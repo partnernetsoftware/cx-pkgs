@@ -42,6 +42,7 @@ function inspect(v, opt, old) {
   const each = (o, f) => {
     const had = new Set();
     for (let p = o, n = 0; p && n < CHAIN; p = Object.getPrototypeOf(p), n++) {
+      if (p !== o && N.cls(o) === 1) break;
       if (p !== o) { const q = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (builtinProtos.has(p) || typeof q === "function" && !N.isCode(q) && !N.shown.has(q) && q !== WeakRef && q !== FinalizationRegistry) break; }
       if (N.vmBinding?.isContext(p)) { if (p !== o) break; n = CHAIN; }    // the global of node:vm shows its own
       let ks = N.keysAsMade(p);
@@ -148,7 +149,7 @@ function inspect(v, opt, old) {
       if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w(hue(36, "[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]")); return; }
       if (N.ctor(v) >= 2 || (N.isMock !== undefined && N.isMock(v))) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w(hue(36, "[class " + (n || "(anonymous)") + up + "]")); return; }
       const kind = ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][N.fnKind(v)];
-      w(hue(36, n && n !== kind ? "[" + kind + ": " + n + "]" : "[" + kind + "]"));
+      w(hue(36, n && n !== kind && (n[0] !== "[" || !N.isCode(v)) ? "[" + kind + ": " + n + "]" : "[" + kind + "]"));
       return;
     }
     if (c === 8) { const t = v.getTime(); sayIn(35, t !== t ? "Invalid Date" : v.toISOString()); return; }
@@ -294,6 +295,7 @@ function inspect(v, opt, old) {
     if (N.cls(why) === 3) { if (why === e || seen.has(why)) field("cause", () => w(tint(36, "[Circular]") + ",")); else rest.push(why); }
     if (any) w("\n");
     const st = typeof e.stack === "string" ? e.stack : "", at = st.indexOf("\n    at ");
+    if (at < 0 && ks.length && e.cause === undefined) w("\n");    // the line between the properties and no frames
     if (at >= 0) w("\n" + st.slice(at + 1).split("\n").map(l => "      " + l.trim()).join("\n") + "\n");
     const d = depth;
     for (const x of rest) {

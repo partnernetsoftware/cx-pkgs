@@ -114,7 +114,7 @@ class TCPSocket {
   reload(o) { if (o === null || typeof o !== "object") throw bad("Expected options object"); const h = handlers(o.socket ?? o); this[S].h = h; }
   timeout(secs) { const s = this[S]; s.secs = Math.max(0, +secs || 0); touch(this); }
   setNoDelay(...a) { const s = this[S]; return s.state === OPEN && X.option(s.id, "nodelay", a.length ? +!!a[0] : 1) === 0; }
-  setKeepAlive(on, ms) { const s = this[S]; return s.state === OPEN && X.option(s.id, "keepalive", +!!on) === 0; }
+  setKeepAlive(on, ms) { const s = this[S]; if (s.state !== OPEN || X.option(s.id, "keepalive", +!!on) !== 0) return false; const k = Math.trunc(ms / 1000); if (on && k > 0) X.option(s.id, "keepidle", Math.min(k, 32767)); return true; }
   getTypeOfService() { return this[S].tos ?? 0; }
   setTypeOfService(n) { if (this[S].state === OPEN) return -N.sys.errno("ENOPROTOOPT"); this[S].tos = n; return 0; }    // sys.net has no such option
   getAuthorizationError() { return null; }
@@ -128,7 +128,10 @@ class TCPSocket {
 const where = (o, peer, i) => { const s = o[S]; let a = s.seen[peer]; if (!a) { if (s.state !== OPEN) return undefined; a = X.address(s.id, peer); if (typeof a === "number" || a[1] === 1) return undefined; s.seen[peer] = a; } return a[i]; };
 const count = s => { const on = s.state === OPEN ? s.ref : s.state === 0 && (s.ref || s.dials); if (on !== s.counted) { s.counted = on; held += on ? 1 : -1; } };
 const left = s => { let n = s.queued ? X.unsent(s.id) : 0; for (const b of s.later) n += b.length; if (s.early) for (const b of s.early) n += b.length; return n; };
-const plain = (s, b) => s.queued || s.later.length ? 0 : X.send(s.id, b, 0, b.length);
+const plain = (s, b) => { if (s.queued || s.later.length) return 0; const k = X.send(s.id, b, 0, b.length); if (k > 0 && (s.eof && s.half || s.paused)) afterEnd(s); return k; };
+// a peer that is gone for good answers a write with a reset, which nobody notices who does not read: an empty write tells it
+const NOTHING = Buffer.alloc(1);
+const afterEnd = s => { if (s.looks) return; s.looks = true; const id = s.id; setTimeout(() => { s.looks = false; const o = live.get(id); if (o?.[S] !== s || s.state !== OPEN) return; const k = X.send(id, NOTHING, 0, 0); if (k < 0) gone(o, fault(k, "write"), 0); }, 5).unref(); };
 const put = (s, b) => s.e ? sealed(s, b) : plain(s, b);
 // bytes that wait: one write at a time is with the loop
 const keep = (s, b) => { if (s.e) s.early.push(b); else { s.later.push(b); push(s); } };
@@ -186,7 +189,7 @@ function gone(o, err, reset) {
 function begin(o, id, r, owner) {
   const s = o[S];
   O.assign(s, { id, h: r.h, half: r.half, state: OPEN, paused: r.paused, got: null, eof: false, shut: false, ending: false, later: [], wants: false, queued: false, sent: 0, read: 0, owner, seen: {}, e: null, inbox: null, early: null, told: false, reading: false, mute: false });
-  if (id > 0) live.set(id, o);
+  if (id > 0) { live.set(id, o); X.option(id, "nodelay", 1); }    // as Bun's sockets: a small write does not wait for the answer to the one before
   count(s);
 }
 const want = s => { if (s.reading || s.id <= 0) return; s.reading = true; X.read(s.id); };
