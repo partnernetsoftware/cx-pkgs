@@ -36,14 +36,17 @@ const iters = {};
 const step = (l, f, name) => { const p = iters[name] ??= O.create(Iterator.prototype, { next: { value: function next() { return this.step(); }, writable: true, enumerable: true, configurable: true }, [Symbol.toStringTag]: { value: name + " Iterator", configurable: true } }), it = O.create(p); let i = 0; N.define(it, "step", { value: () => i < l.length ? { value: f(l[i++]), done: false } : { value: U, done: true } }); return it; };
 N.define(Headers.prototype, Symbol.iterator, { value: Headers.prototype.entries, writable: true, configurable: true });
 
+const usv = s => String(s).toWellFormed();
+// a file that may have no name
+const fileOf = (parts, name, type) => { const f = new File(parts, name ?? "", { type, lastModified: 0 }); if (!name) N.define(f, "name", { value: U, writable: true, configurable: true }); return f; };
 class FormData {
   #l = [];
   constructor(f) { if (f !== U) throw new TE("FormData constructor: Argument 1 is not supported"); }
-  static #val(v, name) { if (v instanceof Blob) { if (name === U) { if (v instanceof File) return v; return v; } return new File([v], String(name), { type: v.type }); } return String(v).toWellFormed?.() ?? String(v); }
-  append(k, v, n) { few(arguments.length, 2); this.#l.push([String(k), FormData.#val(v, n)]); }
-  set(k, v, n) { few(arguments.length, 2); k = String(k); v = FormData.#val(v, n); const i = this.#l.findIndex(x => x[0] === k); if (i < 0) this.#l.push([k, v]); else { this.#l[i] = [k, v]; this.#l = this.#l.filter((x, j) => j <= i || x[0] !== k); } }
-  get(k) { few(arguments.length, 1); k = String(k); return this.#l.find(x => x[0] === k)?.[1] ?? null; } getAll(k) { few(arguments.length, 1); k = String(k); return this.#l.filter(x => x[0] === k).map(x => x[1]); }
-  has(k) { few(arguments.length, 1); k = String(k); return this.#l.some(x => x[0] === k); } delete(k) { few(arguments.length, 1); k = String(k); this.#l = this.#l.filter(x => x[0] !== k); }
+  static #val(v, name) { if (v instanceof Blob) { if (name === U) { return v instanceof File || v.where_ ? v : fileOf([v], v.name === U ? U : usv(v.name), v.type); } return new File([v], usv(name), { type: v.type }); } return String(v).toWellFormed?.() ?? String(v); }
+  append(k, v, n) { few(arguments.length, 2); this.#l.push([usv(k), FormData.#val(v, n)]); }
+  set(k, v, n) { few(arguments.length, 2); k = usv(k); v = FormData.#val(v, n); const i = this.#l.findIndex(x => x[0] === k); if (i < 0) this.#l.push([k, v]); else { this.#l[i] = [k, v]; this.#l = this.#l.filter((x, j) => j <= i || x[0] !== k); } }
+  get(k) { few(arguments.length, 1); k = usv(k); return this.#l.find(x => x[0] === k)?.[1] ?? null; } getAll(k) { few(arguments.length, 1); k = usv(k); return this.#l.filter(x => x[0] === k).map(x => x[1]); }
+  has(k) { few(arguments.length, 1); k = usv(k); return this.#l.some(x => x[0] === k); } delete(k) { few(arguments.length, 1); k = usv(k); this.#l = this.#l.filter(x => x[0] !== k); }
   get length() { return this.#l.length; }
   forEach(f, self) { if (typeof f !== "function") throw new TE("Cannot call callback on a non-function"); for (const [k, v] of this.#l) f.call(self, v, k, this); }
   entries() { return step(this.#l, x => x.slice(), "FormData"); } keys() { return step(this.#l, x => x[0], "FormData"); } values() { return step(this.#l, x => x[1], "FormData"); }
@@ -62,6 +65,20 @@ const encodeParts = f => {
 };
 const wrong = () => { return N.coded(TE, "ERR_FORMDATA_PARSE_ERROR", "Can't decode form data from body because of incorrect MIME type/boundary"); };
 const decodeUrl = s => { const f = new FormData; for (const [k, v] of new URLSearchParams(s)) f.append(k, v); return f; };
+// the type of a part that is a file, if it is not the one it was sent with: by its name, where a browser would run it, or its first bytes
+const essence = t => t.replace(/;.*$/s, "").replace(/^[ \t]+|[ \t]+$/g, ""), guessed = new WeakSet;
+const byExt = e => { const t = Bun.file("x." + e).type; return t === "application/octet-stream" ? null : t; };
+const runs = n => { const t = n.replace(/[. \/\\]+$/, ""), i = t.lastIndexOf("."); if (i < 0) return null; const e = /^[A-Za-z0-9_~-]*/.exec(t.slice(i + 1))[0].toLowerCase(); return /^(s?html|html?|xht|xhtml|svgz?|xml|xslt?|[mc]?js)$/.test(e) ? byExt(e) : null; };
+const MAGIC = [["BM", "image/bmp"], ["\xff\xd8\xff", "image/jpeg"], ["II*\0", "image/tiff"], ["MM\0*", "image/tiff"], ["GIF89a", "image/gif"], ["\x89PNG\r\n\x1a\n", "image/png"]];
+const typeOver = (n, t, d) => {
+  const e = essence(t), x = runs(n);
+  if (e === "" || e === "application/octet-stream") { const m = /[^\/]\.([^.\/]+)$/.exec(n), head = d.latin1Slice(0, 8); return (m && byExt(m[1])) ?? x ?? MAGIC.find(m => head.startsWith(m[0]))?.[1] ?? null; }
+  if (x === null) return null;
+  const k = essence(x);
+  if (k === "application/xml" && (e === "text/xml" || e === "image/svg+xml")) return null;
+  return k === "application/xml" && t.startsWith("application/") ? /xml$/.test(t) || /xml$/.test(e) ? null : x : k !== e ? x : null;
+};
+N.guessed = b => guessed.has(b);
 // the parser of Bun: what ends the form is looked for first, from the end; a part without a name is left out
 const decodeParts = (d, b) => {
   const f = new FormData, fail = t => N.coded(TE, "ERR_FORMDATA_PARSE_ERROR", "FormData parse error " + t), l1 = s => B.from(s, "latin1"), trim = (s, c) => { let i = 0, n = s.length; while (i < n && c.includes(s[i])) i++; while (n > i && c.includes(s[n - 1])) n--; return s.slice(i, n); };
@@ -103,9 +120,11 @@ const decodeParts = (d, b) => {
     const k = l1(name).toString();
     if (file !== U) {
       const n = l1(file).toString();
-      if (!type && n) { type = Bun.file(n).type; if (type === "application/octet-stream") type = ""; }
-      const x = new File([body], n, { type });
-      if (!n) N.define(x, "name", { value: U, writable: true, configurable: true });
+      type = type.toLowerCase();
+      if (/,.*\//.test(type)) type = "";    // a browser takes the last type of `image/png;, text/html`
+      const over = typeOver(l1(file).toString("latin1"), type, body), x = fileOf([body], n, over ?? type);
+      if (type && x.type !== type) x.type = over ?? type;
+      if (over !== null && !(essence(over) === "text/javascript" && /^(text|application)\/(x-)?(java|ecma)script$/.test(essence(type)) && /^[; \t]*(charset=(utf-8|"utf-8")[; \t]*)?$/.test(type.slice(essence(type).length)))) guessed.add(x);
       f.append(k, x);
     } else f.append(k, body.toString());
   }
@@ -118,7 +137,7 @@ const body = (v, how) => {
   if (v === U || v === null) return { b: null };
   if (typeof v === "string") return { b: B.from(v), type: TEXT, text: true };
   if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { throw new TE("Body object should not be disturbed or locked"); } return { s: v }; }
-  if (v instanceof Blob) return { blob: v, type: WITH.includes(v.type) ? v.type + ";charset=utf-8" : v.type || U, kind: v.where_ ? U : v.type || U };
+  if (v instanceof Blob) return { blob: v, guess: guessed.has(v), type: WITH.includes(v.type) ? v.type + ";charset=utf-8" : v.type || U, kind: v.where_ ? U : v.type || U };
   if (v instanceof FormData) { const [b, type] = encodeParts(v); return { b, type, form: true }; }
   if (v instanceof URLSearchParams) return { b: B.from(String(v)), type: "application/x-www-form-urlencoded;charset=UTF-8", form: true };
   if (v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v)) { const b = N.bytesOf(v), c = new Uint8Array(b.length); c.set(b); return { b: c }; }

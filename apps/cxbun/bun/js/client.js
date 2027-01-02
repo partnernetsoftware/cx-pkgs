@@ -316,7 +316,7 @@ async function run(input, o) {
   const x = o.body !== U && o.body !== null ? N.makeBody(o.body) : from ? N.bodyOf(from) : { b: null };
   if (x.b !== null && (r.method === "GET" || r.method === "HEAD")) throw coded("ERR_INVALID_ARG_VALUE", "fetch() request with GET/HEAD method cannot have body.");
   if (r.signal?.aborted) throw r.signal.reason;
-  if (x.type && !x.text && !r.headers.has("content-type")) r.headers.set("content-type", x.type);
+  if (x.type && !x.text && !x.guess && !r.headers.has("content-type")) r.headers.set("content-type", x.type);
   if (x.s) { if (x.s.locked || N.streamState(x.s).dist) throw coded("ERR_BODY_ALREADY_USED", "Body already used"); r.stream = x.s; } else if (x.b !== null) r.bytes = await N.readBody(x);
   if (u.username || u.password) { if (!r.headers.has("authorization")) r.headers.set("authorization", basic(u)); }
   const redirect = o.redirect ?? from?.redirect ?? "follow";
