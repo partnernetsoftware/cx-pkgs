@@ -61,6 +61,8 @@ late(["CompressionStream", "DecompressionStream"], () => N.zipPart());
 N.cryptoPart = () => cryptoAll ??= N.load("crypto")(N, G);
 late(["crypto", "Crypto", "SubtleCrypto", "CryptoKey"], () => N.cryptoPart());
 late(["URL", "URLSearchParams"], () => N.builtin("url"));
+let rewriterAll;
+late(["HTMLRewriter"], () => rewriterAll ??= N.load("rewriter")(N, G));
 let patternAll;
 late(["URLPattern"], () => patternAll ??= N.load("urlpattern")(N, G));
 const bun = () => N.load("bun")(N, G);
