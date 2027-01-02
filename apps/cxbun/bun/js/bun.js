@@ -200,6 +200,7 @@ N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configura
 N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });
 N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurable: true });
+N.define(Bun, "ModuleGraph", { get: () => N.graphs().ModuleGraph, enumerable: true, configurable: true });
 N.define(Bun, "Archive", { get: () => N.archives().Archive, enumerable: true, configurable: true });
 for (const k of ["CSRF", "FileSystemRouter"]) N.define(Bun, k, { get: () => N.more()[k], enumerable: true, configurable: true });
 N.define(Bun, "serve", { get: () => N.servePart().serve, enumerable: true, configurable: true });

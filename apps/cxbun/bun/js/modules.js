@@ -30,7 +30,7 @@ late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G)
 // what Bun answers when one of its classes is called without `new`: [classes of the web], [its own]
 const WEB = new Set("AbortController BroadcastChannel ByteLengthQueuingStrategy CloseEvent CompressionStream CountQueuingStrategy CustomEvent DOMException DecompressionStream ErrorEvent Event EventTarget FormData Headers MessageEvent ReadableStream ReadableStreamBYOBReader ReadableStreamDefaultReader TextDecoderStream TextEncoder TextEncoderStream TransformStream URL URLPattern URLSearchParams WebSocket WritableStream WritableStreamDefaultWriter Worker".split(" "));
 const OURS = new Set("Blob BlockList Crypto CryptoHasher FileSystemRouter Glob HTMLRewriter RedisClient Request Response S3Client SocketAddress Terminal TextDecoder Transpiler".split(" ")), SHUT = new Set("AbortSignal CryptoKey Performance PerformanceEntry SubtleCrypto".split(" "));
-N.needsNew = f => { const n = f.name, t = WEB.has(n) ? "Use `new " + n + "(...)` instead of `" + n + "(...)`" : OURS.has(n) ? n + " constructor cannot be invoked without 'new'" : SHUT.has(n) ? "Illegal constructor" : ""; if (t) throw N.coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", t); if (n === "MessageChannel") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_REQUIRED", "Use `new MessageChannel(...)` instead of `MessageChannel(...)`"); if (n === "MessagePort") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"); if (n === "File" || n === "Script") throw new TypeError("Class constructor " + n + " cannot be invoked without 'new'"); };
+N.needsNew = f => { const n = f.name; if (n === "ModuleGraph") throw new TypeError("Class constructor ModuleGraph cannot be invoked without 'new'"); const t = WEB.has(n) ? "Use `new " + n + "(...)` instead of `" + n + "(...)`" : OURS.has(n) ? n + " constructor cannot be invoked without 'new'" : SHUT.has(n) ? "Illegal constructor" : ""; if (t) throw N.coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", t); if (n === "MessageChannel") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_REQUIRED", "Use `new MessageChannel(...)` instead of `MessageChannel(...)`"); if (n === "MessagePort") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"); if (n === "File" || n === "Script") throw new TypeError("Class constructor " + n + " cannot be invoked without 'new'"); };
 // options as they were given: what somebody has put on Object.prototype is not among them
 N.given = o => {
   if (o === null || typeof o !== "object" || !Object.keys(Object.prototype).length) return o;
@@ -41,11 +41,13 @@ N.given = o => {
 N.fileURL = p => N.builtin("url").pathToFileURL(p).href;
 const first = N.sys.env().find(e => e.startsWith("TZ="))?.slice(3), known = z => z === "" || z === "UTC" || /^[\w+\-]+(\/[\w+\-]+)*$/.test(z) && N.builtin("fs").existsSync("/usr/share/zoneinfo/" + z);
 N.timeZone = z => N.sys.zone(z === "" ? undefined : known(z) ? z : first);    // a zone nobody knows is no change
+// the value of a file of data that an import names
+N.dataOf = (kind, text, path) => { const B = G.Bun; if (kind === "json") return JSON.parse(text); if (!text.trim() && kind !== "yaml") return {}; return { toml: B.TOML, yaml: B.YAML, json5: B.JSON5, jsonc: B.JSONC, xml: B.XML }[kind].parse(text); };
 N.exits = [];    // what is done before the process ends
 let cjs;
 N.unfound = new WeakMap();    // what is printed of an error of a name that is not found
 N.cjs = () => cjs ??= N.load("cjs")(N, G);
-for (const k of ["missing", "moduleFor", "requireFor", "metaResolve", "requireCache", "requireExtensions"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
+for (const k of ["tooSlow", "graphGone", "missing", "moduleFor", "requireFor", "metaResolve", "requireCache", "requireExtensions"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
 late(["ResolveMessage"], () => N.cjs());
 let client;
 N.client = () => client ??= N.load("client")(N, G);
@@ -119,12 +121,12 @@ N.tick = () => {
   return 0;
 };
 // an error nobody caught: true when the program takes it
-N.uncaught = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
+N.uncaught = e => { if (N.graphError?.(e, "uncaughtException")) return true; const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
 G.reportError = function reportError(e) { N.throwOut(e); };
 N.ticks = [];
 N.drain = () => { while (N.ticks.length) { const t = N.ticks.shift(); N.context(t.ctx); try { t.f(...t.a); } catch (e) { if (!N.uncaught(e)) throw e; } } N.context(undefined); };
 N.shown = new Set();    // classes of the library whose methods are printed, as Bun does with those of the web
-N.rejected = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
+N.rejected = e => { if (N.graphError?.(e, "unhandledRejection")) return true; const p = Object.getOwnPropertyDescriptor(G, "process"); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
 // the program has come to its end: the exit code
 N.finish = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
 // what an error that nobody caught prints, and the last line of a program that had one
@@ -163,7 +165,10 @@ N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = 
 // the code of -e and -p names the modules without asking for them
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
 let more, jar, rare;
-let archives;
+let archives, graphs;
+N.graphs = () => graphs ??= N.load("graph")(N, G);
+N.own = () => () => {};    // js/graph.js: what was opened in the context of a graph is closed with it
+N.silent = () => false;
 N.archives = () => archives ??= N.load("archive")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
 N.cookies = () => jar ??= N.load("cookie")(N, G);

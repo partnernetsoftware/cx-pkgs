@@ -421,12 +421,14 @@ const start = (f, ms, a, again) => {
     ms = n >= 1 && !why ? Math.trunc(n) : 1;
   } else ms = 0;
   const t = { id: ++tid, f, a, ms, ctx: N.context(), at: 0, seq: 0, again: again === 1, ref: true, off: false };
+  if (N.silent?.(t.ctx)) { t.off = true; return t.h = again === 2 ? new Immediate(t) : new Timeout(t); }
   if (again === 2) { timers.set(tid, t); refs++; soon.push(t); return t.h = new Immediate(t); }
   arm(t, ms);
   return t.h = new Timeout(t);
 };
 give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { if (!(h instanceof Immediate)) stop(h); }, clearInterval(h) { if (!(h instanceof Immediate)) stop(h); }, clearImmediate(h) { if (h instanceof Immediate) stop(h); } });
 for (const k of ["setTimeout", "setInterval", "setImmediate"]) N.define(G[k], Symbol.for("nodejs.util.promisify.custom"), { get: () => N.builtin("timers/promises")[k], enumerable: true, configurable: true });
+N.stopTimers = which => { for (const t of [...timers.values()]) if (which(t.ctx)) stop(t.h); };
 // whether more of them have their turn before the program looks for events again: what was there at the last look, no interval twice
 let looked = 0;
 N.moreTimers = () => { if (head < till || heap.length && heap[0].seq < looked && heap[0].at <= N.mono()) return true; looked = seq; return false; };
