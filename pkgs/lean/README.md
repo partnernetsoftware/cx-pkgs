@@ -35,6 +35,8 @@ library written for Lean can be used as it is, without rewriting its proofs.
 | `fixtures/review-cases.txt` | 46 small whole files from a review, each with the verdict it must get |
 | `fixtures/shape-cases.txt` | 5 cases for shapes found by comparing verdicts with other checkers: nested types in containers that are indexed or that come in a mutual group, a nested type whose container index ranges over the type being defined (refused), and declarations under the anonymous name |
 | `fixtures/shapes.lean.txt` | the Lean source of the nested types in those cases |
+| `fixtures/let-cases.txt` | 10 cases for names bound by `let` and for `eagerReduce`: one accepted (a value that is never computed, a name replaced by its value, a type that mentions the name, arithmetic computed on request), three refused that differ from it in one number; then the scope of such a name: one accepted, five refused, among them proofs of `2 = 1` that repeat a comparison from an earlier declaration or from the `let` beside it |
+| `fixtures/lets.lean.txt`, `fixtures/let-scope.lean.txt` | the Lean source of those cases |
 | `fixtures/arena-verdicts.txt` | verdicts on a public collection of test files, see below; a record, no check reads it |
 
 ## Use
@@ -133,6 +135,12 @@ default of `lean-check`, nothing is computed that way.
   height), zeta, eta, eta for structures, proof irrelevance, unit-like
   types, recursor computation (with the special rule for types such as
   `Eq`), projections, quotient computation, literals.
+  The body of a `let` is checked with the bound name as a variable that
+  stands for its value; the value replaces it where a comparison needs it,
+  and in the type of the whole term. Arithmetic on number literals is
+  computed for terms without variables, and also with them where the proof
+  asks for it by an argument of the form `eagerReduce _ _`. Both are the
+  order of work of Lean's own kernel; neither changes what is equal.
 - Inductive types, including mutual and indexed families: parameters,
   universe of fields, strict positivity, which universes a recursor may
   eliminate into. The recursor types and computation rules are **built here
@@ -240,12 +248,19 @@ Stated plainly, because a checker is only worth what it refuses:
    fault this collection found here was
    repaired: a nested type whose container index ranges over the type being
    defined was accepted. Valid files refused: 9 of 64 with the default
-   stack allowance, 4 with a 4 GB stack. The four: two use `Nat.mod` on
-   large literals in files that do not prove the division theorems, so the
-   shortcut stays off (`--trust-arithmetic` accepts one of them); one needs
-   closed arithmetic to wait while a `let` body is checked; one needs eta
-   for structures whose fields all have one element, a rule newer than the
-   Lean used here. These numbers are the measure to bring down.
+   stack allowance, 3 with a 4 GB stack. The three:
+   `nat-pow-size` computes `2 ^ 8388610 % 3`; the file does not prove the
+   division theorems, so the shortcut for `%` stays off. The same theorem
+   exported together with `Nat.div_add_mod`, `Nat.mod_lt`, `Nat.div_zero`
+   and `Nat.mod_zero` is accepted in under a second, and so is the file
+   itself with `--trust-arithmetic`.
+   `gf3-matrix-product` needs the bitwise operations on numbers of 600,000
+   bits, which have no shortcut here, and more memory for numbers than the
+   256 MB one declaration may use.
+   `unit-like-eta-nested` needs eta for structures whose fields all have
+   one element. That rule is newer than the Lean used here: Lean 4.37.1
+   itself refuses the declaration when its kernel check is left on.
+   These numbers are the measure to bring down.
    `fixtures/arena-verdicts.txt` has every case with its verdict.
 6. The reduction order follows no published strategy in full. It decides
    `Init` and `Std`, but a valid proof can exist that it cannot decide
