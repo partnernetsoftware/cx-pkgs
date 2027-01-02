@@ -390,4 +390,4 @@ function finish(k) {
   k.end?.resolve(k.code ?? 128 + k.signo);
   N.due.unshift(() => { if (r.onExit) within(k.ctx, r.onExit, k.p, k.code, k.sig, undefined); k.chan?.finish(); });    // who waits for `exited` goes on before
 }
-return { spawn, spawnSync };
+return { spawn, spawnSync, stopAll() { let n = 0; for (const k of kids.values()) if (Y.kill(k.pid, 15) === 0) n++; return n; } };

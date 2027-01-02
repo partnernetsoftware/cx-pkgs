@@ -22,14 +22,15 @@ const calls = { data: "onData", drain: "onWritable", open: "onOpen", close: "onC
 const secure = () => N.secure ?? N.load("secure")(N, G);
 function handlers(s) {
   if (s === undefined || s === null || typeof s !== "object") throw bad("SocketOptions.socket is required");
-  const h = { type: s.binaryType ?? "buffer", live: 0, [CTX]: N.context() };
-  for (const k in calls) { const f = s[k]; if (f === undefined || f === null) continue; if (typeof f !== "function") throw bad("Expected \"" + calls[k] + "\" callback to be a function"); h[k] = f; }
+  const h = { __proto__: null, type: s.binaryType ?? "buffer", live: 0, [CTX]: N.context() };
+  for (const k of Object.keys(calls)) { const f = s[k]; if (f === undefined || f === null) continue; if (typeof f !== "function") throw bad("Expected \"" + calls[k] + "\" callback to be a function"); h[k] = f; }
   if (!h.data && !h.drain) throw bad("Expected at least \"data\" or \"drain\" callback");
   h.writeComplete = s.writeComplete;
   return h;
 }
 function options(o, server) {
-  const h = handlers(o.socket), r = { h, data: o.data, half: !!o.allowHalfOpen, only6: !!o.ipv6Only, shared: !!o.reusePort, paused: !!o.pauseOnConnect };
+  o = N.given(o);
+  const h = handlers(o.socket), r = { __proto__: null, h, data: o.data, half: !!o.allowHalfOpen, only6: !!o.ipv6Only, shared: !!o.reusePort, paused: !!o.pauseOnConnect };
   const given = o.secureContext ?? undefined;
   if (o.tls || given) { r.tls = secure().settings(o.tls === false ? true : o.tls, server, given); r.names = new Map(); }
   if (o.fd !== undefined && o.fd !== null) { r.fd = o.fd; r.host = o.hostname; return r; }
@@ -45,7 +46,7 @@ function options(o, server) {
   return r;
 }
 const bare = h => h[0] === "[" && h.endsWith("]") && isIP(zoneless(h.slice(1, -1))) === 6 ? h.slice(1, -1) : h;
-const lookup = h => names(bare(h), 0, 0);
+const lookup = h => { h = bare(h); return /^localhost\.?$/i.test(h) ? ["::1", "127.0.0.1"] : names(h, 0, 0); };    // the order in which Bun tries them
 
 // ---- a connection
 const OPEN = 1, GONE = -1, SHUT = 2;
@@ -59,7 +60,7 @@ const view = (d, at, n, enc) => {
 const S = Symbol("state"), CTX = Symbol("context");
 N.under = Symbol("listener");
 class TCPSocket {
-  constructor() { N.define(this, S, { value: { id: 0, state: GONE, h: null, half: false, ref: true, counted: false, paused: false, got: null, eof: false, shut: false, ending: false, later: [], wants: false, sent: 0, read: 0, owner: undefined, timer: null, secs: 0, seen: {}, e: null, inbox: null, early: null, main: null, twin: null, pipe: null } }); N.define(this, "data", { value: undefined, writable: true, enumerable: true, configurable: true }); }
+  constructor() { N.define(this, S, { __proto__: null, value: { __proto__: null, id: 0, state: GONE, h: null, half: false, ref: true, counted: false, paused: false, got: null, eof: false, shut: false, ending: false, later: [], wants: false, sent: 0, read: 0, owner: undefined, timer: null, secs: 0, seen: {}, e: null, inbox: null, early: null, main: null, twin: null, pipe: null } }); N.define(this, "data", { value: undefined, writable: true, enumerable: true, configurable: true }); }
   get readyState() { const s = this[S]; return s.state === OPEN && s.shut ? SHUT : s.state; }
   get listener() { const s = this[S]; return s.adopted ? undefined : s.owner; }
   get fd() { const s = this[S]; return s.id ? X.fd(s.id) : -1; }
@@ -217,6 +218,7 @@ function ended(o) {
 // ---- TLS over a connection (js/tls.js): what the engine says is put in a row and told when it has come back
 const LOST = { code: "ECONNRESET", reason: "Client network socket disconnected before secure TLS connection was established" };
 const toError = e => {
+  if (e?.rc) return fault(e.rc, "read");
   if (!e || e instanceof Error) return e;
   if (e.own) return e.own;
   const ssl = e.code.startsWith("ERR_SSL_"), r = coded(Error, ssl ? "EPROTO" : e.code, e.reason || LOST.reason);
@@ -234,6 +236,8 @@ const send = (s, b) => {       // what the engine wrote
   const k = plain(s, b);
   if (k < 0) s.fail = k; else if (k < b.length) { s.later.push(b.subarray(k)); push(s); }
 };
+// what was written while the other side renegotiates
+N.unsent = o => { let n = 0; for (const b of o?.[S]?.e?.re?.held ?? []) n += b.length; return n; };
 const sealed = (s, b) => {     // how many of these bytes were taken
   if (!s.e.open || s.early.length || s.queued || s.later.length) return 0;
   let at = 0;
@@ -278,15 +282,16 @@ function attach(o, t, server, more) {
     if (h.alpnCallback) hooks.alpn = (name, list, go) => { const r = h.alpnCallback.call(o, o, name, Buffer.from(list)); go(r === false ? false : typeof r === "string" ? new Uint8Array(Buffer.from(r, "latin1")) : null); };
   } else {
     if (h.session) hooks.session = b => say("session", b);
+    hooks.room = () => say("room");
     hooks.resume = () => s.sess && T.saved(s.sess);
-    if (!s.defer && t.reject) hooks.identity = c => misnamed(s, c);
+    if (!s.defer && (t.reject || t.who)) hooks.identity = c => misnamed(s, c);
   }
   if (s.usesPsk) hooks.psk = asks(o, s);
   s.e = new T.Engine(hooks);
 }
 const parts = () => ({ T: (secure(), N.tls) });
 const misnamed = (s, c) => {
-  if (s.t.who) { if (!s.t.reject) return null; if (s.asked) return s.answer; s.asked = true; return s.answer = s.t.who(c); }
+  if (s.t.who) { if (s.asked) return s.answer; s.asked = true; const e = s.t.who(c); return s.answer = s.t.reject ? e : null; }
   const e = secure().identity(c, s.hint ?? ""); return e && { code: e.code, reason: e.message };
 };
 const start = o => { const s = o[S]; if (s.state !== OPEN) return; s.e.start(); deliver(o); };
@@ -300,7 +305,7 @@ function wire(o, n, b) {
     if (s.state === OPEN && !still(s) && !s.eof) want(s);
   } else {
     if (s.state !== OPEN) return;
-    if (!e.open) { if (!e.dead) { e.dead = true; if (s.mute && n === 0) s.inbox.push(["end"]); else s.inbox.push(["secure", false, LOST]); } } else if (n < 0) s.inbox.push(["lost", n]); else if (!e.gotEnd && !e.dead) { e.gotEnd = true; s.inbox.push(["end"]); }
+    if (!e.open) { if (!e.dead) { e.dead = true; if (s.mute && n === 0) s.inbox.push(["end"]); else s.inbox.push(["secure", false, n < 0 && !s.server ? { code: "ECONNRESET", reason: "read ECONNRESET", rc: n } : LOST]); } } else if (n < 0) s.inbox.push(["lost", n]); else if (!e.gotEnd && !e.dead) { e.gotEnd = true; s.inbox.push(["end"]); }
     deliver(o);
   }
 }
@@ -333,6 +338,7 @@ function deliver(o) {
       else if (k === "keylog") { if (run(o, "keylog", a) === null) { s.h = { ...s.h, keylog: undefined }; s.e.o.keylog = undefined; } }
       else if (k === "broke") { s.told = true; run(o, "error", a); if (s.state === OPEN) gone(o, undefined, 0); }
       else if (k === "fault") { run(o, "error", toError(a)); if (s.state === OPEN) soon_(() => { if (s.state === OPEN) gone(o, undefined, 0); }); }
+      else if (k === "room") run(o, "drain");
       else if (k === "lost") gone(o, fault(a, "read"), 0);
       else if (k === "end") { if (s.drains && !s.shut && !left(s)) { s.drains = s.wants = false; run(o, "drain"); } if (s.state === OPEN) ended(o); }
     }
@@ -350,10 +356,10 @@ function secured(o, ok, error) {
   const s = o[S], h = s.h, e = s.e;
   s.told = true;
   let wrong = null;
-  if (ok && !s.server && !s.defer && e.peer) wrong = error?.code === "ERR_TLS_CERT_ALTNAME_INVALID" ? error : misnamed(s, e.peer[0]);
+  if (ok && !s.server && !s.defer && e.peer) wrong = error?.code === "ERR_TLS_CERT_ALTNAME_INVALID" ? error : error && s.t.who ? null : misnamed(s, e.peer[0]);
   const why = error ?? wrong, yes = ok && !wrong, bad = s.t.reject && !!why && (!s.server || s.t.request);
   s.authorized = yes && !error;
-  s.verdict = error === LOST ? s.server ? parts().T.NOCERT : null : why;
+  s.verdict = error === LOST || error?.rc ? s.server ? parts().T.NOCERT : null : why;
   if (ok) s.drains = true;
   if (h.handshake) run(o, "handshake", yes, toError(why)); else if (h.open && !s.opened) { s.opened = true; run(o, "open"); }
   e.release(bad || s.state !== OPEN);
@@ -455,7 +461,7 @@ function overStream(p, o, half) {
 
 // ---- a listener
 class Listener {
-  constructor(r) { N.define(this, S, { value: { ...r, open: new Set(), id: 0, ref: true, state: 0, counted: false } }); }
+  constructor(r) { N.define(this, S, { __proto__: null, value: { __proto__: null, ...r, open: new Set(), id: 0, ref: true, state: 0, counted: false } }); }
   get data() { return this[S].data; } set data(v) { this[S].data = v; }
   get fd() { const s = this[S]; return s.id ? X.fd(s.id) : -1; }
   getsockname(out) { const a = X.address(this[S].id, 0); if (typeof a === "number") return a; out.address = a[0]; out.family = family(a[1]); out.port = a[2]; return 0; }
@@ -478,7 +484,7 @@ function listen(o) {
   let id;
   if (r.fd !== undefined) id = X.open(r.fd);
   else if (r.path !== undefined) id = X.listen(r.path, -1, flags, 511);
-  else { const a = lookup(r.host || "0.0.0.0"); if (typeof a === "number") id = a; else for (const h of a) if ((id = X.listen(h, r.port, flags, 511)) > 0) break; }
+  else { const a = names(bare(r.host || "0.0.0.0"), 0, 0); if (typeof a === "number") id = a; else for (const h of a) if ((id = X.listen(h, r.port, flags, 511)) > 0) break; }
   if (id <= -3000) throw noName(id, r.host);
   if (id < 0) throw fault(id, "listen", "Failed to listen at " + (r.path ?? (r.host || "0.0.0.0")), r.path !== undefined ? { address: r.path } : { address: r.host, port: r.port });
   s.id = id;
@@ -522,6 +528,7 @@ function connect(o, was) {
       const h = list[i++], id = r.fd !== undefined ? X.open(r.fd) : X.connect(h, r.path !== undefined ? -1 : r.port, o.localAddress, o.localPort ?? 0);
       if (id < 0) return lost(id);
       s.id = id;
+      o.begun?.(c);
       const joined = rc => {
         if (s.id !== id) return;
         if (rc < 0) { live.delete(id); X.close(id, 0); s.id = 0; return lost(rc); } count(s); s.state = GONE; count(s); begin(c, id, r); yes(c); try { if (r.tls) { attach(c, r.tls, false, { defer: !!was, host: r.host }); if (s.checks) s.e.o.identity = x => misnamed(s, x); begins(c); start(c); } else run(c, "open"); } finally { started(c); } };

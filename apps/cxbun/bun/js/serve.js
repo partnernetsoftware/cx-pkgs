@@ -47,7 +47,8 @@ class HTTPServer {
 }
 // ---- Bun.serve. The checks, the order of the headers and the answers for errors follow Bun 1.5.0.
 const O = Object, TE = TypeError, Buffer = N.builtin("buffer").Buffer, { Response, Request, Headers } = G, { HTTPParser } = N.httpParser(), { Incoming, spelled } = N.client();
-const HEADERS = HTTPParser.kOnHeaders, HEAD = HTTPParser.kOnHeadersComplete, BODY = HTTPParser.kOnBody, DONE = HTTPParser.kOnMessageComplete, CODES = N.builtin("http").STATUS_CODES;
+const STATUS0 = " with status 0. HTTP status codes must be between 100 and 999 (Response.error() returns status 0).", nullBody = s => s === 204 || s === 205 || s === 304;
+const HEADERS = HTTPParser.kOnHeaders, HEAD = HTTPParser.kOnHeadersComplete, BODY = HTTPParser.kOnBody, DONE = HTTPParser.kOnMessageComplete, CODES = { ...N.builtin("http").STATUS_CODES, 306: "Switch Proxy" };
 const bad = m => { const e = new TE(m); N.define(e, "code", { value: "ERR_INVALID_ARG_TYPE", writable: true, configurable: true }); return e; };
 const NEEDS = `Bun.serve() needs either:
 
@@ -112,7 +113,7 @@ const table = R => {
     if (path[0] !== "/") throw bad("Invalid route \"" + path + "\". Path must start with '/'");
     const parts = path.slice(1).split("/"), names = parts.filter(x => x[0] === ":").map(x => x.slice(1));
     if (new Set(names).size !== names.length) throw bad("Support for duplicate route parameter names is not yet implemented.");
-    const one = f => { if (typeof f === "function") return f; if (f instanceof Response) return new Still(f); throw bad(ROUTES); };
+    const one = f => { if (typeof f === "function") return f; if (f instanceof Response) { if (!f.status) throw bad("Cannot use a Response" + STATUS0.replace(" with status 0", " with status 0 as a static route")); return new Still(f); } throw bad(ROUTES); };
     let by = null, all = null;
     if (v === false) all = false;
     else if (typeof v === "function" || v instanceof Response) all = one(v);
@@ -135,33 +136,35 @@ const matches = (parts, at) => {
   return parts.length === at.length ? got : null;
 };
 // an answer that is always the same: its bytes are taken once
+// the bytes of a body of which only the stream was asked for
+const solid = x => { const t = x.s && !x.s.locked && N.streamState(x.s); return t?.kept && !t.dist ? { ...x, s: U, ...t.kept } : x; };
 const isFile = b => typeof b.exists === "function";
 class Still {
   constructor(r) {
-    const x = N.bodyOf(r);
-    if (r.bodyUsed || x.s || x.lazy) throw bad("Response body has already been used or is a stream, which a static route cannot serve");
+    const x = solid(N.bodyOf(r));
+    if (r.bodyUsed || x.s || x.lazy) throw bad("Body must be fully buffered before it can be used in a static route. Consider calling new Response(await response.blob()) to buffer the body.");
     this.status = r.status; this.headers = new Headers(r.headers); this.blob = x.blob && isFile(x.blob) ? x.blob : null;
     this.bytes = this.blob || x.b === null ? null : x.b ? N.bytesOf(x.b) : N.bytesOf(x.blob[N.stored]());
     if (x.type && !this.headers.has("content-type")) this.headers.set("content-type", x.type);
-    if (this.bytes && this.status === 200 && !this.headers.has("etag")) this.tag = "\"" + N.builtin("crypto").createHash("sha1").update(this.bytes).digest("hex").slice(0, 16) + "\"";
+    if (this.bytes && (this.status === 200 || this.status === 205) && !this.headers.has("etag")) this.tag = "\"" + N.builtin("crypto").createHash("sha1").update(this.bytes).digest("hex").slice(0, 16) + "\"";
   }
 }
 
 // ---- one request and its answer
 let day = 0, date = "";
 const now = () => { const t = Math.floor(Date.now() / 1000); if (t !== day) { day = t; date = new Date(t * 1000).toUTCString(); } return date; };
-const late = async w => { N.write(2, N.inspect(w) + "\n"); };
+const late = (w, fails) => { if (fails) N.reported(w); else N.write(2, N.report(w)); };    // FAILS: the program ends with 1 when it is done
 class Exchange {
   constructor(c, method, target, H, keep, minor) {
-    this.c = c; this.method = method; this.target = target; this.headers = H; this.keep = keep; this.minor = minor; this.body = null; this.size = 0; this.state = 0;    // 1: its head has gone, 2: all of it has
+    this.c = c; this.method = method; this.target = target; this.headers = H; this.keep = keep && method !== "CONNECT"; this.minor = minor; this.body = null; this.size = 0; this.state = 0;    // 1: its head has gone, 2: all of it has
   }
   hold(on) { const s = this.c.sock; if (this.read) return; if (on) s.pause(); else { this.promise(); s.resume(); } }
   promise() { if (this.expects && !this.state) { this.expects = false; this.c.send("HTTP/1.1 100 Continue\r\n\r\n"); } }
   leave() { this.body.all = { resolve() {}, reject() {} }; this.body.out = null; this.c.sock.resume(); }
   request() {
     const host = this.headers.get("host"), abs = /^https?:\/\/[^\/?#]*/i.exec(this.target), path = abs ? this.target.slice(abs[0].length) || "/" : this.target;
-    const url = host ? (this.c.srv.tls ? "https://" : "http://") + host + (path[0] === "/" ? path : "/" + path) : path, me = this;
-    const q = N.requestOf({ url: (() => { try { return new URL(url).href; } catch { return url; } })(), method: this.method, headers: this.headers, body: this.cell ?? { b: null }, signal: () => (me.ac ??= new AbortController, me.gone && me.ac.abort(), me.ac.signal) });
+    const url = host && !/[\/\\\s?#@]/.test(host) ? (this.c.srv.tls ? "https://" : "http://") + host + (path[0] === "/" ? path : "/" + path) : path, me = this;
+    const q = N.requestOf({ url: (() => { try { return new URL(url).href; } catch { return path; } })(), method: this.method, headers: this.headers, body: this.cell ?? { b: null }, signal: () => (me.ac ??= new AbortController, me.gone && me.ac.abort(), me.ac.signal) });
     this.c.srv.asked.set(q, this); N.askedOf.set(q, this);
     return q;
   }
@@ -170,11 +173,14 @@ class Exchange {
     let s = "HTTP/1.1 " + status + " " + (CODES[status] ?? "HM") + "\r\n", closes = !this.keep;
     const l = N.headerList(H);
     for (const [k, v] of l) if (k === "set-cookie") s += "set-cookie: " + v + "\r\n";
-    for (const [k, v, as] of l) { if (k === "set-cookie" || k === "content-length" || k === "transfer-encoding") continue; if (k === "connection" && /close/i.test(v)) { closes = true; this.said = true; } if (k === "date") this.dated = true; s += (k === "content-type" && v === auto ? k : as ?? spelled(k)) + ": " + v + "\r\n"; }
+    for (const [k, v, as] of l) { if (k === "set-cookie" || k === "content-length" || k === "transfer-encoding") continue; if (k === "content-type" && v === this.drop) continue; if (k === "connection" && /close/i.test(v)) { closes = true; this.said = true; } if (k === "date") this.dated = true; s += (k === "content-type" && v === auto ? this.cap ? "Content-Type" : k : as ?? spelled(k)) + ": " + v + "\r\n"; }
     if (this.route) for (const v of N.cookies().lines(this.route)) s += "Set-Cookie: " + v + "\r\n";
-    if (auto && !H.has("content-type")) s += "content-type: " + auto + "\r\n";
-    if (small && len >= 0 && len !== null) s += "content-length: " + len + "\r\n";
+    if (auto && !H.has("content-type")) s += (this.cap ? "Content-Type: " : "content-type: ") + auto + "\r\n";
+    if (this.since) s += "last-modified: " + this.since + "\r\n";
+    if (small && !this.is && len >= 0 && len !== null) s += "content-length: " + len + "\r\n";
     for (const [k, v] of more ?? []) if (!H.has(k)) s += k + ": " + v + "\r\n";
+    if (small && this.is && len >= 0 && len !== null) s += "Content-Length: " + len + "\r\n";
+    if (this.extra) s += this.extra;
     if (!this.dated) s += "Date: " + now() + "\r\n";
     if (closes) { this.keep = false; if (!this.said) s += "Connection: close\r\n"; }
     if (len === -1) { if (this.minor === 0) this.keep = false; else s += "Transfer-Encoding: chunked\r\n"; } else if (len !== null && !small) s += "Content-Length: " + len + "\r\n";
@@ -182,24 +188,42 @@ class Exchange {
     return s + "\r\n";
   }
   whole(status, H, auto, bytes, more, small) {
+    if (status === 205) bytes = null;
     const none = this.method === "HEAD" || status === 204 || status === 304 || status < 200;
-    const head = Buffer.from(this.head(status, H, auto, status === 204 || status === 304 || status < 200 ? null : bytes ? bytes.length : 0, more, small || this.method === "HEAD"), "latin1");
+    const head = Buffer.from(this.head(status, H, auto, status === 204 || status === 304 || status < 200 ? null : bytes ? bytes.length : 0, more, small ?? this.method === "HEAD"), "latin1");
     if (none || !bytes?.length) this.c.send(head); else if (bytes.length < 65536) this.c.send(Buffer.concat([head, bytes])); else { this.c.send(head); this.c.send(bytes); }
     this.finish();
   }
   still(r) {
+    this.is = !r.blob; this.cap = true;
     const more = r.tag ? [["etag", r.tag]] : U;
     if (r.tag ?? r.headers.get("etag")) { const t = r.tag ?? r.headers.get("etag"), want = this.headers.get("if-none-match"); if (want && (want.trim() === "*" || want.split(",").some(x => x.trim().replace(/^W\//, "") === t.replace(/^W\//, "")))) return this.whole(304, r.headers, U, null, more); }
-    if (r.blob) return this.file(r.status, r.headers, r.blob);
+    if (r.blob) return this.file(r.status, r.headers, r.blob, true);
     this.whole(r.status, r.headers, U, r.bytes, more);
   }
-  async file(status, H, f) {
-    if (!await f.exists()) return this.whole(404, new Headers, U, null);
-    const n = f.size, m = status === 200 && /^bytes=(\d*)-(\d*)$/.exec(this.headers.get("range") ?? "");
+  async file(status, H, f, still) {
+    if (!await f.exists()) {
+      if (!still && this.c.srv.o.error && !this.erred) { let e; try { const m = N.builtin("fs"); m.closeSync(m.openSync(f.where_())); } catch (x) { e = x; } if (e) return this.failed(e); }
+      return this.whole(404, new Headers, U, null, U, false);
+    }
+    let [a0, b0] = f.range_();
+    const whole = a0 === 0 && b0 === Infinity ? f.size : Bun.file(f.where_()).size;
+    a0 = Math.min(a0, whole); b0 = Math.max(a0, Math.min(b0, whole));
+    const part = a0 > 0 || b0 < whole;
+    if (still) {
+      const t = Math.floor(f.lastModified / 1000) * 1000, want = Date.parse(this.headers.get("if-modified-since") ?? "");
+      this.since = new Date(t).toUTCString();
+      if (status === 200 && want >= t && (this.method === "GET" || this.method === "HEAD") && !this.headers.has("if-none-match")) return this.whole(304, H, f.type, null);
+    } else {
+      this.cap = [...H.keys()].some(k => k !== "content-type");
+      if (part) { const has = H.has("content-range"); return this.whole(206, H, f.type, this.method === "HEAD" ? { length: b0 - a0 } : await f.bytes(), has ? [] : [["content-range", "bytes " + a0 + "-" + Math.max(a0, b0 - 1) + "/*"]], true); }
+    }
+    const n = f.size, m = status === 200 && !part && /^bytes=(\d*)-(\d*)$/.exec(this.headers.get("range") ?? "");
     let d = f, more = [];
     if (m && (m[1] || m[2])) {
       const a = m[1] ? +m[1] : Math.max(0, n - +m[2]), b = m[1] && m[2] ? Math.min(n - 1, +m[2]) : n - 1;
-      if (a > b || a >= n) return this.whole(416, H, f.type, null, [["content-range", "bytes */" + n]]);
+      if (a > b || a >= n) this.drop = f.type;
+      if (a > b || a >= n) return this.whole(416, H, U, null, [["content-range", "bytes */" + n], ["accept-ranges", "bytes"]]);
       status = 206; d = f.slice(a, b + 1); more = [["content-range", "bytes " + a + "-" + b + "/" + n], ["accept-ranges", "bytes"]];
       return this.whole(status, H, f.type, this.method === "HEAD" ? { length: b + 1 - a } : await d.bytes(), more, true);
     }
@@ -207,19 +231,38 @@ class Exchange {
   }
   async answer(r) {
     if (this.state || this.c.gone) return;
-    const x = N.bodyOf(r), H = r.headers, status = r.status;
-    if (r.bodyUsed) return this.failed(bad("Response body already used"));
+    let x = N.bodyOf(r), soft = false;
+    const H = r.headers, status = r.status;
+    if (!status) return this.failed(new Error("Cannot send a Response" + STATUS0));
+    const only = this.method === "HEAD", spent = r.bodyUsed;
+    if (spent && !only) return this.failed(N.coded(TypeError, "ERR_BODY_ALREADY_USED", x.s ? "Body already used" : "Response body already used. A Response body can only be sent once; create a new Response for each request."));
+    if (x.s?.locked && !only) return this.failed(N.coded(Error, "ERR_STREAM_CANNOT_PIPE", "Stream already used, please create a new one"));
+    if (nullBody(status)) {
+      if (x.s || x.lazy) { x.used = true; (x.s ?? x.lazy.stream()).cancel().catch(() => {}); }
+      if (status === 304 && /^\d+$/.test(H.get("content-length") ?? "")) this.extra = "content-length: " + H.get("content-length") + "\r\n";
+      this.drop = x.type ?? x.blob?.type;
+      return this.whole(status, H, U, null, U, false);
+    }
+    if (this.method === "HEAD" && x.lazy?.again && !x.failed) { this.c.send(this.head(status, H, x.type, -1)); return this.finish(); }
     x.used = x.b !== null;
+    { const y = solid(x); if (y !== x) { x.s.getReader(); x = y; } }
     const auto = x.type;
-    if (x.b === null) return this.whole(status, H, U, null);
+    if (x.b === null || only && spent && !x.s && !x.lazy) {
+      if (!only) return this.whole(status, H, U, null);
+      // how long the answer to a GET would be is not known
+      const te = H.has("transfer-encoding"), cl = te ? null : H.get("content-length");
+      if (cl !== null && /^\d+$/.test(cl)) this.extra = "content-length: " + cl + "\r\n"; else if (!te && this.keep && !H.has("connection")) this.extra = "Connection: keep-alive\r\n";
+      this.c.send(this.head(status, H, U, te ? -1 : null));
+      return this.finish();
+    }
     if (x.blob && isFile(x.blob)) return this.file(status, H, x.blob);
-    if (x.b || x.blob) return this.whole(status, H, auto, x.b ? N.bytesOf(x.b) : N.bytesOf(x.blob[N.stored]()));
-    if (x.lazy) { x.s = x.lazy.stream(); x.lazy = U; }
+    if (x.b || x.blob) { const b = N.bytesOf(x.b ?? x.blob[N.stored]()); return this.whole(status, H, !b.length && x.text ? U : auto ?? (!b.length ? U : x.blob ? "text/plain;charset=utf-8" : "application/octet-stream"), b); }
+    if (x.lazy) { soft = !!x.lazy.again; x.s = x.lazy.stream(); x.lazy = U; }
     if (this.method === "HEAD") { this.c.send(this.head(status, H, auto, -1)); x.s.cancel().catch(() => {}); return this.finish(); }
-    await this.pour(x.s, status, H, auto);
+    await this.pour(x.s, status, H, auto, soft);
   }
   // what a stream has at once goes with its length, the rest in chunks
-  async pour(s, status, H, auto) {
+  async pour(s, status, H, auto, soft) {
     const rd = s.getReader(), have = [], c = this.c;
     this.stop = e => { rd.cancel(e).catch(() => {}); };
     let open = false;
@@ -235,7 +278,7 @@ class Exchange {
         if (!b.length) continue;
         if (open) { chunk(b); await c.roomy(); } else { have.push(b); if (have.length > 16) { clearImmediate(turn); begin(); } }
       }
-    } catch (e) { clearImmediate(turn); this.stop = U; if (this.state) { late(e); c.kill(); return; } return this.failed(e); }
+    } catch (e) { clearImmediate(turn); this.stop = U; if (soft && !this.state) return this.failed(e); if (!c.gone) { if (e !== U) late(e); c.kill(); } return; }
     clearImmediate(turn);
     this.stop = U;
     if (!open) return this.whole(status, H, auto, Buffer.concat(have));
@@ -244,10 +287,12 @@ class Exchange {
   }
   failed(e) {
     const srv = this.c.srv;
-    if (srv.o.error && !this.erred) {
-      this.erred = true;
+    if (this.erred) return this.broke(this.first);
+    if (srv.o.error) {
+      this.erred = true; this.first = e;
       let r;
       try { r = srv.o.error.call(srv.me, e); } catch (x) { return this.broke(x); }
+      if (this.left) return;
       if (r instanceof Promise) { r.then(v => v instanceof Response ? this.answer(v) : this.broke(e), x => this.broke(x)); return; }
       if (r instanceof Response) return this.answer(r);
     }
@@ -255,7 +300,7 @@ class Exchange {
   }
   broke(e) {
     if (this.c.gone) return;
-    late(e);
+    late(e, true);
     if (this.state) { this.c.kill(); return; }
     const H = new Headers, text = this.c.srv.dev ? "<!doctype html>\n<title>Error</title><pre>" + Bun.escapeHTML(N.inspect(e)) + "</pre>" : "Something went wrong!";
     this.whole(500, H, this.c.srv.dev ? "text/html;charset=utf-8" : "text/plain", Buffer.from(text));
@@ -264,7 +309,9 @@ class Exchange {
     if (r instanceof Promise) { r.then(v => this.result(v), e => this.failed(e)); return; }
     if (r instanceof Response) { this.answer(r).catch(e => this.broke(e)); return; }
     if (this.taken || this.c.gone) return;
-    N.write(2, "error: Expected a Response object, but received '" + (typeof r === "string" ? r : N.inspect(r)) + "'\n");
+    let t;
+    try { t = N.inspect(r); } catch (e) { N.write(2, "error: Expected a Response object\n"); this.failed(e); return; }
+    N.write(2, "error: Expected a Response object, but received '" + t + "'\n");
     if (this.c.srv.dev) this.whole(200, new Headers, "text/plain;charset=utf-8", Buffer.from("Welcome to Bun! To get started, return a Response object.")); else this.whole(204, new Headers, U, null);
   }
   run() {
@@ -280,6 +327,7 @@ class Exchange {
     if (own) { this.route = N.cookies().route(q, params); f = own; }
     let r;
     try { r = f.call(srv.me, q, srv.me); } catch (e) { this.failed(e); return; }
+    if (this.left) return;    // nobody waits for what the handler of a WebSocket returns: a promise it rejects stays unhandled
     this.result(r);
   }
   finish() { this.state = 2; if (this.read || !this.body) this.c.next(this); else { this.expects = false; if (!this.body.out) this.body.all ??= { resolve() {}, reject() {} }; this.c.sock.resume(); } }
@@ -300,12 +348,15 @@ class Conn {
       if (minor === 1 && !H.has("host")) { me.refuse(); return 0; }
       x = new Exchange(me, typeof method === "string" ? method : N.httpParser().allMethods[method], url, H, keep, minor);
       const n = H.get("content-length"), body = H.has("transfer-encoding") || n !== null && +n > 0;
-      if (+n > srv.limit) { x.keep = false; me.list.push(x); me.only("413 Request Entity Too Large"); return 0; }
-      if (body) { x.body = new Incoming(x); x.cell = x.body.cell = { lazy: x.body }; x.expects = /100-continue/i.test(H.get("expect") ?? ""); if (x.expects) x.promise(); } else x.read = true;
-      x.ups = upgrade && srv.hub !== null;
+      const idle = +n > srv.limit && (x.method === "GET" || x.method === "HEAD") && /100-continue/i.test(H.get("expect") ?? "");    // a body that will not come
+      if (idle) { x.keep = false; x.read = true; }
+      if (+n > srv.limit && !idle) { x.keep = false; me.list.push(x); me.only("413 Request Entity Too Large"); return 0; }
+      if (body && !idle) { x.body = new Incoming(x); x.cell = x.body.cell = { lazy: x.body }; x.expects = /100-continue/i.test(H.get("expect") ?? ""); if (x.expects) x.promise(); } else x.read = true;
+      // a proxy may have dropped `Connection`, so `Upgrade` alone will do
+      x.ups = srv.hub !== null && (upgrade || !body && /(^|,)[ \t]*websocket[ \t]*(,|$)/i.test(H.get("upgrade") ?? ""));
       me.list.push(x);
       if (me.list.length === 1) me.start(x);
-      return 0;
+      return x.ups && !upgrade ? 2 : 0;
     };
     p[BODY] = d => { if (!x?.body) return; x.size += d.length; if (x.size > srv.limit) { x.keep = false; if (!x.state) me.only("413 Payload Too Large"); return; } x.body.push(Buffer.from(d)); };
     p[DONE] = () => { if (x) x.ended = true; if (x?.body) { x.read = true; x.body.end(); if (x.state === 2) me.next(x); } };
@@ -317,21 +368,23 @@ class Conn {
     this.srv.pending--;
     this.list.shift();
     if (!x.keep || this.srv.stopping) { this.shut(); return; }
+    if (this.wrong && !this.list.length) { this.refuse(); return; }
     this.sock.timeout(this.srv.idle);
     if (this.early) { const e = this.early; this.early = null; if (!this.list.length) queueMicrotask(() => this.read(e)); }
     if (this.list.length) { const y = this.list[0]; queueMicrotask(() => { if (!this.gone) this.start(y); }); } else this.srv.calm();
   }
   only(line) { if (this.gone) return; for (const x of this.list) { x.state = 2; x.taken = true; } this.send("HTTP/1.1 " + line + "\r\nDate: " + now() + "\r\nConnection: close\r\n\r\n"); this.shut(); }
-  refuse() { this.send("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"); this.shut(); }
+  // what was asked in full before the fault is answered first
+  refuse() { if (this.list.length && this.list.every(x => x.ended)) { this.wrong = true; return; } this.send("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"); this.shut(); }
   read(d) {
-    if (this.closing || this.gone) return;
+    if (this.closing || this.gone || this.wrong) return;
     if (this.list.at(-1)?.ups) { this.early = this.early ? Buffer.concat([this.early, d]) : Buffer.from(d); return; }    // behind the head of a request that may become a WebSocket
     const e = this.parser.execute(d);
     if (this.gone) { const p = this.sock.data; if (p !== this && e < d.length) p.behind(Buffer.from(d.subarray(e))); return; }
     if (e instanceof Error) { if (!this.closing && !this.gone) this.refuse(); } else if (e < d.length && this.list.length) this.early = Buffer.from(d.subarray(e));
   }
   // its socket goes to a WebSocket: what came behind the head is the answer
-  leave(x) { const e = this.early; this.early = null; this.gone = true; this.srv.pending--; this.srv.conns.delete(this); this.list = []; this.queue = []; x.state = 2; x.taken = true; return e; }
+  leave(x) { const e = this.early; this.early = null; this.gone = true; this.srv.pending--; this.srv.conns.delete(this); this.list = []; this.queue = []; x.state = 2; x.taken = x.left = true; return e; }
   send(d) { if (this.gone || this.closing) return; this.queue.push(typeof d === "string" ? Buffer.from(d, "latin1") : Buffer.from(d.buffer, d.byteOffset, d.byteLength)); this.flush(); }
   flush() {
     while (this.queue.length) {
@@ -365,8 +418,10 @@ const check = (o, old) => {
   return R;
 };
 class Inner {
-  constructor(o) { this.conns = new Set; this.asked = new WeakMap; this.pending = 0; this.hub = null; this.take(o); this.waits = null; }
+  constructor(o) { this.conns = new Set; this.asked = new WeakMap; this.pending = 0; this.hub = null; this.take(o = N.given(o)); this.waits = null; }
   take(o, old) { this.routes = check(o, old); this.o = { fetch: o.fetch ?? (old ? this.o.fetch : U), error: o.error ?? U }; if (o.websocket) { const W = N.wsPart(), w = W.settings(o.websocket); if (this.hub) this.hub.ws = w; else this.hub = new W.Hub(w, () => this.calm()); } }
+  // whether the server and its connections keep the program running
+  hold(on) { this.idles = !on; if (this.hub) this.hub.idle = !on; for (const x of [this.l, ...[...this.conns].map(c => c.sock), ...[...this.hub?.peers ?? []].map(p => p.sock)]) on ? x.ref() : x.unref(); }
   calm() { if (this.stopping && this.waits && !this.conns.size && !this.hub?.peers.size) { const w = this.waits; this.waits = null; w.resolve(); } }
 }
 // the certificates of a server: the first is for all names that no other one is for
@@ -398,11 +453,12 @@ class Server {
     const certs = secured(o.tls);
     s.tls = !!certs;
     const at = { allowHalfOpen: true, reusePort: o.reusePort, ipv6Only: o.ipv6Only, socket: {
-      open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (x.ended) x.ended(); else if (!x.list.length) x.shut(); else { x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read) x.kill(); } },
+      open(c) { const x = new Conn(s, c); c.data = x; s.conns.add(x); if (s.idles) c.unref(); c.timeout(s.idle); }, data(c, d) { c.data.read(d); }, drain(c) { c.data.flush(); }, end(c) { const x = c.data; if (x.ended) x.ended(); else if (!x.list.length) x.shut(); else { const y = x.list[0]; x.list[x.list.length - 1].keep = false; if (!x.list[x.list.length - 1].read || y.state !== 2 && !x.queue.length) { x.closed(); c.end(); } } },
       close(c) { c.data?.closed(); }, timeout(c) { const x = c.data; if (x?.timedOut) x.timedOut(); else x?.kill(); }, error() {},
     } };
     if (certs) { at.tls = certs[0]; at.socket.handshake = (c, ok, e) => { if (!ok || e && certs[0].request && certs[0].reject) c.data?.kill(); }; }
     if (o.unix !== U) at.unix = o.unix; else { at.port = port; at.hostname = o.hostname === U ? "::" : String(o.hostname); }
+    s.any = o.hostname === U && o.unix === U; if (typeof o.baseURI === "string" && o.baseURI) s.base = o.baseURI;
     s.host = o.hostname === U ? "localhost" : String(o.hostname);
     try { s.l = Listener.listen(at); } catch (e) {
       if (e?.code === "EADDRINUSE") throw O.assign(new Error("Failed to start server. Is port " + port + " in use?"), { code: "EADDRINUSE", syscall: "listen", errno: 0 });
@@ -416,10 +472,11 @@ class Server {
   get development() { return this[I].dev; }
   fetch(q, o) {
     const s = this[I];
-    if (q === U) return Promise.reject(new TE("fetch() expects a string or Request"));
-    if (!(q instanceof Request)) q = new Request(typeof q === "string" && q[0] === "/" ? new URL(q, this.url).href : q, o);
+    if (q === "") return Promise.reject(new Error("fetch() URL must not be a blank string."));
+    if (typeof q !== "string" && !(q instanceof Request) && !(q instanceof URL)) return Promise.reject(bad("fetch() expects a string, but received " + (q === null ? "Null" : typeof q === "bigint" ? "BigInt" : typeof q === "object" || typeof q === "function" ? "Object" : (typeof q)[0].toUpperCase() + (typeof q).slice(1))));
+    if (!(q instanceof Request)) q = new Request(typeof q === "string" && q[0] === "/" ? new URL(q, s.base ?? (s.any ? (s.tls ? "https" : "http") + "://0.0.0.0:" + s.port : this.url)).href : q, o);
     if (!s.o.fetch) return Promise.reject(new TE("fetch() requires the server to have a fetch handler"));
-    try { return Promise.resolve(s.o.fetch.call(this, q, this)).then(r => { if (!(r instanceof Response)) throw new TE("fetch() returned an empty value"); return r; }); } catch (e) { return Promise.reject(e); }
+    try { return Promise.resolve(s.o.fetch.call(this, q, this)).then(r => { if (!(r instanceof Response)) throw new TE("fetch() returned an empty value"); return N.located(r, q.url); }); } catch (e) { return Promise.reject(e); }
   }
   get hostname() { const s = this[I]; return s.unix === U ? s.host : U; }
   get id() { return ""; }
@@ -428,9 +485,9 @@ class Server {
   get port() { const s = this[I]; return s.unix === U ? s.port : U; }
   get protocol() { const s = this[I]; return s.tls ? "https" : s.unix === U ? "http" : "unix"; }
   publish(...a) { return N.wsPart().publish(this[I].hub, a); }
-  ref() { this[I].l.ref(); return this; }
+  ref() { this[I].hold(true); return this; }
   reload(o) { if (o === null || typeof o !== "object") throw bad("Not enough arguments"); this[I].take(o, true); return this; }
-  requestIP(q) { const x = this[I].asked.get(q); if (!x || x.c.gone || this[I].unix !== U) return null; const s = x.c.sock; return { address: s.remoteAddress, family: s.remoteFamily, port: s.remotePort }; }
+  requestIP(q) { const x = N.askedOf.get(q); if (!x || x.c.gone || this[I].unix !== U) return null; const s = x.c.sock; return { address: s.remoteAddress, family: s.remoteFamily, port: s.remotePort }; }
   stop(all) {
     const s = this[I];
     if (!s.stopping) { s.stopping = true; s.l.stop(false); }
@@ -443,7 +500,7 @@ class Server {
   }
   subscriberCount(t) { if (typeof t !== "string") throw bad("subscriberCount requires a topic name as a string"); return this[I].hub?.topics.get(t)?.size ?? 0; }
   timeout(q, secs) { const x = this[I].asked.get(q); if (typeof secs !== "number") throw bad("timeout() expects a number"); if (x && !x.c.gone) x.c.sock.timeout(secs); }
-  unref() { this[I].l.unref(); return this; }
+  unref() { this[I].hold(false); return this; }
   upgrade(q, o) {
     const s = this[I];
     if (!s.hub) throw bad("To enable websocket support, set the \"websocket\" object in Bun.serve({})");

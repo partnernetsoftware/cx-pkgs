@@ -119,7 +119,8 @@ class Channel {
       if (this.waits && !x.ack) break;
       const k = Y.sendmsg(this.fd, x.b, x.at, x.at ? -1 : x.pass);
       if (again(k) || k === 0) { this.writes = true; X.writable(this.id); break; }
-      if (k < 0) { this.q.shift(); this.over(x, broken()); continue; }    // the end itself is heard by read()
+      // nobody takes it, and the end itself is heard by read(). A message with a handle waits for its answer until then, as in Node
+      if (k < 0) { this.q.shift(); if (x.pass < 0) { this.over(x, broken()); continue; } this.waits = x; turn(() => { this.read(true); this.last(); }); continue; }
       x.at += k;
       if (x.at < x.b.length) continue;
       this.q.shift();
@@ -199,7 +200,7 @@ function packed(m, h, o) {
     if (!o?.keepOpen) { const s = h._server; if (s) { s._connections--; s._emitCloseIfDrained?.(); h._server = undefined; } h.setTimeout(0); n.data = undefined; h._handle = null; }
     return [n, { cmd: "NODE_HANDLE", msg: m, type: "net.Socket" }];
   }
-  if (h instanceof N.builtin("dgram").Socket) { const n = h[N.up("internal/dgram").kStateSymbol]?.handle?.socket; return n ? [n, { cmd: "NODE_HANDLE", msg: m, type: "dgram.Socket", dgramType: h.type }] : null; }
+  if (h instanceof N.builtin("dgram").Socket) { const n = h[N.up("internal/dgram").kStateSymbol]?.handle; return n?.fd >= 0 ? [n, { cmd: "NODE_HANDLE", msg: m, type: "dgram.Socket", dgramType: h.type }] : null; }
   throw no();
 }
 

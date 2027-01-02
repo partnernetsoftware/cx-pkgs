@@ -18,7 +18,7 @@ const clip = (v, n) => v < 0 ? Math.max(0, n + v) : Math.min(v, n);
 
 give(Error, { isError: v => v !== null && typeof v === "object" && N.cls(v) === 3 });
 give(O, {
-  fromEntries(it) { const o = {}; for (const e of it) { const k = e[0]; N.define(o, k, { value: e[1], writable: true, enumerable: true, configurable: true }); } return o; },
+  fromEntries(it) { const o = {}; for (const e of it) { if (e === null || typeof e !== "object" && typeof e !== "function") throw new TypeError("Object.fromEntries requires the first iterable parameter yields objects"); const k = e[0]; N.define(o, k, { value: e[1], writable: true, enumerable: true, configurable: true }); } return o; },
   getOwnPropertyDescriptors(o) { const r = {}; for (const k of N.ownKeys(O(o))) r[k] = O.getOwnPropertyDescriptor(o, k); return r; },
   groupBy(it, f) { const r = O.create(null); let i = 0; for (const x of it) { const k = f(x, i++); (r[k] ??= []).push(x); } return r; },
 });
@@ -104,6 +104,8 @@ N.define(N.IterProto, Symbol.toStringTag, { value: "Iterator", configurable: tru
 const RP = RegExp.prototype, SP = String.prototype, isRx = x => N.cls(x) === 15;
 const advance = (s, i, u) => u && i + 1 < s.length && s.codePointAt(i) > 65535 ? i + 2 : i + 1;
 const builtinExec = (r, s) => {
+  const q = N.rxFind(r, s, false);
+  if (q !== undefined) return q;
   const g = r.global, y = r.sticky, from = g || y ? int(r.lastIndex, 0) : 0;
   const at = from > s.length ? null : N.exec(r, s, from, y);
   if (!at) { if (g || y) r.lastIndex = 0; return null; }
@@ -122,7 +124,7 @@ const builtinExec = (r, s) => {
 const exec = (r, s) => { const f = r.exec; return f === rexec || typeof f !== "function" ? builtinExec(r, s) : f.call(r, s); };
 give(RP, {
   exec(s) { return builtinExec(this, String(s)); },
-  test(s) { return exec(this, String(s)) !== null; },
+  test(s) { s = String(s); if (this.exec === rexec) { const q = N.rxFind(this, s, true); if (q !== undefined) return q; } return exec(this, s) !== null; },
   toString() { return "/" + this.source + "/" + this.flags; },
   compile() { return this; },
   get flags() { let f = ""; if (this.hasIndices) f += "d"; if (this.global) f += "g"; if (this.ignoreCase) f += "i"; if (this.multiline) f += "m"; if (this.dotAll) f += "s"; if (this.unicode) f += "u"; if (this.unicodeSets) f += "v"; if (this.sticky) f += "y"; return f; },
@@ -132,7 +134,7 @@ give(RP, {
   [Symbol.replace](s, by) {
     s = String(s);
     const fn = typeof by === "function", g = this.global, all = [];
-    if (!fn) by = String(by);
+    if (!fn) { by = String(by); if (this.exec === rexec && !by.includes("$")) { const q = N.rxSwap(this, s, by); if (q !== undefined) return q; } }
     if (g) this.lastIndex = 0;
     for (let m; (m = exec(this, s));) { all.push(m); if (!g) break; if (String(m[0]) === "") this.lastIndex = advance(s, this.lastIndex, this.unicode); }
     let out = "", at = 0;
@@ -451,20 +453,31 @@ N.tick = force => {
 };
 
 // ---- console: the printer is loaded when something is printed that is not a text
-const show = v => typeof v === "string" ? v : typeof v === "object" && N.cls(v) === 6 ? N.prim(v) : N.inspect(v);
-const line = a => { if (a.length && typeof a[0] === "string" && a[0].includes("%") && a.length > 1) a = format(a); let o = ""; for (let i = 0; i < a.length; i++) o += (i ? " " : "") + show(a[i]); return o; };
-const format = a => { const s = a[0]; let k = 1, o = ""; for (let i = 0; i < s.length; i++) { const c = s[i + 1]; if (s[i] !== "%" || (c !== "%" && (k >= a.length || !"sdifjoOc".includes(c)))) { o += s[i]; continue; } i++; if (c === "%") o += "%"; else { const v = a[k++]; if (c === "s") o += typeof v === "string" ? v : typeof v === "object" && v !== null ? N.inspect(v) : String(v); else if (c === "d") o += typeof v === "object" ? "NaN" : typeof v === "bigint" ? v + "n" : Math.trunc(Number(v)); else if (c === "i") o += typeof v === "number" ? Math.trunc(v) : parseInt(v); else if (c === "f") o += parseFloat(v); else if (c === "j") o += JSON.stringify(v); else if (c !== "c") o += N.inspect(v); } } return [o, ...a.slice(k)]; };
-N.format = (a, each) => { if (a.length > 1 && typeof a[0] === "string" && a[0].includes("%")) a = format(a); return a.map(each).join(" "); };
+// what a text adds to the length of a line: its bytes, if it is not all Latin-1. A line is one for all arguments (carry)
+N.size = s => { if (!/[^\0-\xff]/.test(s)) return s.length; let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 128 ? 1 : c < 2048 || c >= 0xd800 && c < 0xe000 ? 2 : 3; } return n; };
+const show = (v, o) => { if (typeof v === "string") { o.carry += N.size(v); return v; } return typeof v === "object" && N.cls(v) === 6 ? N.prim(v) : N.inspect(v, o); };
 let indent = "";
-const put = (fd, a) => { let t = line(a); if (indent) t = indent + t.replace(/\n/g, "\n" + indent); N.write(fd, t + "\n"); };
+const line = (a, level) => { const how = { carry: 0, indent: indent.length / 2, level }; let o = "", i = 0; if (a.length > 1 && typeof a[0] === "object" && N.cls(a[0]) === 6 && N.prim(a[0]).includes("%")) a[0] = N.prim(a[0]); if (a.length && typeof a[0] === "string" && a[0].includes("%") && a.length > 1) { how.carry = N.size(a[0]); a = format(a, how); o = a[0]; i = 1; } for (; i < a.length; i++) o += (i ? " " : "") + (i === a.length - 1 && typeof a[i] === "object" && N.cls(a[i]) === 6 ? N.inspect(a[i], how) : show(a[i], how)); return o; };
+const format = (a, how = { carry: 0 }) => { const s = a[0], add = t => { how.carry += N.size(t); return t; }; let k = 1, o = ""; for (let i = 0; i < s.length; i++) { const c = s[i + 1]; if (s[i] !== "%" || (c !== "%" && (k >= a.length || !"sdifjoOc".includes(c)))) { o += s[i]; continue; } i++; if (c === "%") o += "%"; else { const v = a[k++]; if (c === "s") o += typeof v === "object" && v !== null && N.cls(v) === 6 ? N.inspect(v, how) : add(`${v}`); else if (c === "d") o += add(String(parseInt(String(typeof v === "symbol" ? NaN : +v)) + 0)); else if (c === "i") o += add(String(parseInt(String(typeof v === "symbol" ? NaN : +v)) + 0)); else if (c === "f") o += add(String((typeof v === "symbol" ? NaN : +v) + 0)); else if (c === "j") o += add(JSON.stringify(v) ?? ""); else if (c !== "c") o += N.inspect(v, how); } } return [o, ...a.slice(k)]; };
+N.format = (a, each) => { if (a.length > 1 && typeof a[0] === "string" && a[0].includes("%")) a = format(a); return a.map(each).join(" "); };
+// in a group the first line of a text is moved in, and all lines of an object
+const put = (fd, a, level) => { N.write(fd, (a.length ? indent : "") + line(a, level) + "\n"); };
 const counts = new Map(), times = new Map();
 const console = G.console = {
-  log(...a) { put(1, a); }, info(...a) { put(1, a); }, debug(...a) { put(1, a); }, warn(...a) { put(2, a); }, error(...a) { put(2, a); }, trace(...a) { put(2, a); }, dir(v) { put(1, [v]); }, dirxml(...a) { put(1, a); },
+  log(...a) { put(1, a); }, info(...a) { put(1, a); }, debug(...a) { put(1, a); }, warn(...a) { put(2, a, "warn"); }, error(...a) { put(2, a); }, trace(...a) { put(2, a); }, dir(v, o) { if (o === null || typeof o !== "object") { put(1, [v]); return; } const d = o.depth, how = { carry: 0, indent: indent.length / 2 }; if (typeof d === "number" || typeof d === "bigint") how.depth = Number(d) >= 65535 ? 65535 : Math.max(0, Number(d) | 0); else if (d === null) how.depth = Infinity; if (o.colors === true) how.colors = true; N.write(1, indent + (typeof v === "string" ? v : N.inspect(v, how)) + "\n"); }, dirxml(...a) { put(1, a); },
   assert(c, ...a) { if (!c) put(2, a.length ? ["Assertion failed:", ...a] : ["Assertion failed"]); },
   group(...a) { if (a.length) put(1, a); indent += "  "; }, groupCollapsed(...a) { console.group(...a); }, groupEnd() { indent = indent.slice(2); },
   count(l = "default") { const n = (counts.get(l) ?? 0) + 1; counts.set(l, n); put(1, [l + ": " + n]); }, countReset(l = "default") { counts.delete(l); },
   time(l = "default") { times.set(l, N.mono()); }, timeEnd(l = "default") { if (times.has(l)) { put(1, ["[" + (N.mono() - times.get(l)).toFixed(2) + "ms] " + l]); times.delete(l); } }, timeLog(l = "default", ...a) { put(1, ["[" + (N.mono() - times.get(l)).toFixed(2) + "ms] " + l, ...a]); },
   clear() {},
+  table(v, props) { if (props !== undefined && !Array.isArray(props)) throw new TypeError("The \"properties\" argument must be an instance of Array."); if (!arguments.length) return; if (v === null || typeof v !== "object" && typeof v !== "function") put(1, [v]); else N.write(1, N.tablePart().table(v, props)); },
 };
+for (const k of ["profile", "profileEnd", "timeStamp", "takeHeapSnapshot", "record", "recordEnd", "screenshot"]) console[k] = { [k]() {} }[k];
+console.write = (() => function (v) { let n = 0; for (const x of arguments.length ? arguments : [v]) { if (typeof x === "string") { n += Buffer.byteLength(x); N.write(1, x); continue; } if (x === null || typeof x !== "object" || N.bufInfo(x, 0) === undefined && N.viewInfo(x, 0) === undefined) throw new TypeError("write() expects a string, ArrayBufferView, or ArrayBuffer"); const b = N.bytesOf(x); n += b.length; N.builtin("fs").writeSync(1, b); } return n; })();
+for (const k of ["stdout", "stderr"]) { const at = v => N.define(console, "_" + k, { value: v, writable: true, enumerable: false, configurable: true }); N.define(console, "_" + k, { get() { const v = G.process[k]; at(v); return v; }, set: at, enumerable: false, configurable: true }); }
+N.define(console, "Console", { get() { const C = N.up("builtins/ConsoleObject").createConsoleConstructor(console); N.define(console, "Console", { value: C, writable: true, enumerable: true, configurable: true }); return C; }, set(v) { N.define(console, "Console", { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+N.define(console, Symbol.toStringTag, { value: "console", configurable: true });
+N.define(console, Symbol.asyncIterator, { value: { [Symbol.asyncIterator]() { return N.up("builtins/ConsoleObject").asyncIterator.call(console); } }[Symbol.asyncIterator], writable: true, configurable: true });
+let tables; N.tablePart = () => tables ??= N.load("table")(N, G);
 hide(G);
 const t0 = N.mono();
