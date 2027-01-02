@@ -195,7 +195,7 @@ class URL {
   }
   static canParse(s, base) { const b = base === undefined ? null : parse(wtf(base), null); return (base === undefined || b !== null) && parse(wtf(s), b) !== null; }
   static parse(s, base) { return URL.canParse(s, base) ? new URL(s, base) : null; }
-  static createObjectURL() { throw new Error("URL.createObjectURL is not in cxbun yet"); } static revokeObjectURL() {}
+  static createObjectURL(blob) { return G.Bun && N.objectURL.make(blob); } static revokeObjectURL(url) { if (!arguments.length) throw N.coded(TypeError, "ERR_MISSING_ARGS", "The \"url\" argument must be specified"); G.Bun && N.objectURL.drop(url); }
   get href() { return href(this.#u); } set href(v) { const u = parse(wtf(v), null); if (!u) throw bad(wtf(v)); this.#u = u; this.#s?.load(u.query ?? ""); }
   get origin() { const p = this.#u.protocol; if (p === "blob:") { const u = parse(pathOf(this.#u), null); return u && /^https?:$/.test(u.protocol) ? new URL(href(u)).origin : "null"; } return p in SPECIAL && p !== "file:" ? p + "//" + this.host : "null"; }
   get protocol() { return this.#u.protocol; } set protocol(v) { const m = /^([a-z][a-z\d+.-]*)(:|$)/i.exec(wtf(v)); if (!m) return; const p = m[1].toLowerCase() + ":", u = this.#u; if (p in SPECIAL !== u.protocol in SPECIAL || p === "file:" && (u.username || u.port) || u.protocol === "file:" && u.host === "") return; u.protocol = p; if (u.port === SPECIAL[p]) u.port = ""; }

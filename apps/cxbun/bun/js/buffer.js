@@ -167,4 +167,5 @@ give(Buffer.prototype, P);
 const constants = { MAX_LENGTH: MAX, MAX_STRING_LENGTH: 4294967295 };
 const isUtf8 = b => !N.stream(N.bytesOf(b), 0, false)[2], isAscii = b => N.bytesOf(b).every(x => x < 128);
 const transcode = (b, from, to) => S.from(S.from(b).toString(from), to);
-return { Buffer, SlowBuffer: Buffer, constants, kMaxLength: MAX, kStringMaxLength: constants.MAX_STRING_LENGTH, INSPECT_MAX_BYTES: 50, isUtf8, isAscii, transcode, atob: G.atob, btoa: G.btoa, get Blob() { return G.Blob; }, get File() { return G.File; } };
+const resolveObjectURL = { resolveObjectURL(id) { return G.Bun && N.objectURL.find(id); } }.resolveObjectURL;
+return { resolveObjectURL, Buffer, SlowBuffer: Buffer, constants, kMaxLength: MAX, kStringMaxLength: constants.MAX_STRING_LENGTH, INSPECT_MAX_BYTES: 50, isUtf8, isAscii, transcode, atob: G.atob, btoa: G.btoa, get Blob() { return G.Blob; }, get File() { return G.File; } };

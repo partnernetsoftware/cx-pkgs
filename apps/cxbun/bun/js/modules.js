@@ -38,6 +38,9 @@ N.given = o => {
   for (let p = o; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) if (!(k in r)) Object.defineProperty(r, k, { get: () => o[k], enumerable: true });
   return r;
 };
+N.fileURL = p => N.builtin("url").pathToFileURL(p).href;
+const first = N.sys.env().find(e => e.startsWith("TZ="))?.slice(3), known = z => z === "" || z === "UTC" || /^[\w+\-]+(\/[\w+\-]+)*$/.test(z) && N.builtin("fs").existsSync("/usr/share/zoneinfo/" + z);
+N.timeZone = z => N.sys.zone(z === "" ? undefined : known(z) ? z : first);    // a zone nobody knows is no change
 N.exits = [];    // what is done before the process ends
 let cjs;
 N.unfound = new WeakMap();    // what is printed of an error of a name that is not found

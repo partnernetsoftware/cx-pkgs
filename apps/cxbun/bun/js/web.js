@@ -118,6 +118,11 @@ const [plat, arch] = Y.host(), EventEmitter = N.builtin("events");
 if (!(process instanceof EventEmitter)) Object.setPrototypeOf(Object.getPrototypeOf(process), EventEmitter.prototype);
 const env = {};
 for (const e of Y.env()) { const i = e.indexOf("=", 1); env[e.slice(0, i)] = e.slice(i + 1); }
+// a new time zone counts at once for every Date: TZ is a name that hears of it, once it is there and before
+let zone;
+const TZ = { get: () => zone, set(v) { zone = String(v); N.timeZone(zone); if (!Object.hasOwn(env, "TZ")) N.define(env, "TZ", TZ); }, enumerable: true, configurable: true };
+if ("TZ" in env) { zone = env.TZ; N.define(env, "TZ", TZ); }
+Object.setPrototypeOf(env, Object.create(Object.prototype, { TZ: { get() {}, set: TZ.set } }));
 // a listener for a signal: the loop looks whether one came
 const sigs = new Set(), isSig = n => typeof n === "string" && /^SIG[A-Z0-9]+$/.test(n) && n !== "SIGKILL" && n !== "SIGSTOP" && N.sigNo.known(n);
 const heed = n => { if (!isSig(n) || sigs.has(n)) return; sigs.add(n); Y.sigHandle(N.sigNo(n), 1); N.signals = () => { for (let s; (s = Y.sigTake());) { const k = N.sigName(s); if (sigs.has(k)) process.emit(k, k, s); } }; };

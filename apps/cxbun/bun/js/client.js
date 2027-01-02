@@ -307,6 +307,7 @@ async function run(input, o) {
   if (!url) throw coded("ERR_INVALID_URL", "fetch() URL must not be a blank string.");
   try { u = new URL(url); } catch { throw coded("ERR_INVALID_URL", "fetch() URL is invalid"); }
   if (u.protocol === "data:") return data(u.href.replace(/#.*$/s, ""));
+  if (u.protocol === "blob:") { const s = u.href.replace(/#.*$/s, ""), b = N.objectURL.find(s); if (!b) throw coded("ERR_INVALID_ARG_VALUE", "Failed to resolve " + s); return Response[N.remade]({ blob: b }, { status: 200, statusText: "", headers: b.type ? { "content-type": N.makeBody(b).type } : {} }, { url: s, type: "basic" }); }
   if (u.protocol === "file:") { const f = Bun.file(N.builtin("url").fileURLToPath(u)); if (!await f.exists()) throw O.assign(new TE("Failed to open file"), { code: "ENOENT", path: f.name }); return Response[N.remade]({ blob: f }, { status: 200, statusText: "", headers: { "content-type": f.type } }, { url: u.href.replace(/#.*$/s, ""), type: "basic" }); }
   if (u.protocol !== "http:" && u.protocol !== "https:") throw coded("ERR_INVALID_ARG_VALUE", "protocol must be http:, https: or s3:");
   const m = o.method === U ? from ? from.method : "GET" : String(o.method), up = m.toUpperCase();

@@ -43,6 +43,21 @@ class BunFile extends Blob {
   [Symbol.for("nodejs.util.inspect.custom")]() { return "FileRef (" + (typeof this.#p === "number" ? "fd: " + this.#p : JSON.stringify(this.#p)) + ") {\n  type: " + JSON.stringify(this.type) + "\n}"; }
 }
 N.hide(BunFile.prototype);
+// URL.createObjectURL: blobs by their name
+const named = new Map(), byName = s => { const m = /^blob:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(s); return m ? named.get(m[1].toLowerCase()) : undefined; };
+N.objectURL = {
+  make(b) { if (!(b instanceof Blob)) throw N.coded(TE, "ERR_INVALID_ARG_TYPE", "object must be of type Blob or BuildArtifact"); const k = G.crypto.randomUUID(); named.set(k, b instanceof BunFile ? b : new Blob([b], { type: b.type })); return "blob:" + k; },
+  drop(s) { if (typeof s !== "string") throw N.coded(TE, "ERR_INVALID_ARG_TYPE", "revokeObjectURL expects a string"); if (byName(s)) named.delete(s.slice(5).toLowerCase()); },
+  find: s => byName(String(s)),
+};
+// a module whose text is in its name or in a blob: [name, loader, text]
+N.inlined = s => {
+  if (s.startsWith("blob:")) { const b = byName(s); return b && [s, /^application\/json\b/.test(b.type) ? "json" : "ts", textOf(b[stored]())]; }
+  const m = /^data:([^,]*?)(;\s*base64)?,(.*)$/is.exec(s);
+  if (!m) return;
+  const B = N.builtin("buffer").Buffer, raw = B.from(m[3].replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/[^\0-\xff]+/g, x => B.from(x).toString("latin1")), "latin1");
+  return [s, /^application\/json\b/i.test(m[1]) ? "json" : "ts", (m[2] ? B.from(raw.toString("latin1"), "base64") : raw).toString()];
+};
 const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "number") return new BunFile(p, o?.type ?? "application/octet-stream"); if (p instanceof URL) p = fileURLToPath(p); else if (p instanceof String) p = String(p); else if (typeof p !== "string") { if (N.viewInfo(p, 0) !== undefined || N.bufInfo(p, 0) !== undefined) p = textOf(N.bytesOf(p)); else throw new TE("Expected file path string or file descriptor"); } if (p.startsWith("file://")) p = fileURLToPath(p); const e = /\.([a-z\d]+)$/i.exec(p); return new BunFile(p, o?.type ?? MIME[e?.[1].toLowerCase()] ?? "application/octet-stream"); };
 const write = async (to, v, o) => {
   const f = to instanceof BunFile ? to.where_() : to instanceof URL ? fileURLToPath(to) : to;
@@ -143,7 +158,7 @@ const whole = s => typeof s?.bytes === "function" ? s.bytes() : (async () => { c
 const Bun = {
   version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 8) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
   file, write, spawn, spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: (c, o) => N.which(String(c), o ?? {}),
-  sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: () => N.sys.gc(), shrink() {}, generateHeapSnapshot() { throw new Error("Bun.generateHeapSnapshot is not in cxbun yet"); },
+  sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: () => N.sys.gc(), shrink() {}, generateHeapSnapshot(format, encoding) { N.builtin("bun:jsc"); return N.heapSnapshot(format, encoding); },
   deepEquals: (a, b, strict) => N.equals(a, b, !!strict), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),
   semver: { satisfies: (v, r) => native.satisfies(String(v), String(r)), order(a, b) { const r = native.order(String(a), String(b)); if (typeof r !== "number") throw new Error("Invalid SemVer: " + (r === "left" ? a : b) + "\n"); return r; } },
   resolveSync: (s, from) => N.resolve(from instanceof String ? String(from) : from, s), resolve: async (s, from) => N.resolve(from instanceof String ? String(from) : from, s), peek: Object.assign(p => { const s = N.promiseState(p); return s === undefined || s[0] === 0 ? p : s[1]; }, { status: p => ["pending", "fulfilled", "rejected"][N.promiseState(p)?.[0] ?? 1] }),
