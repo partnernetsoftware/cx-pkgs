@@ -7,9 +7,9 @@ const str = p => {
   if (N.viewInfo(p, 0) >= 0) return Y.name(p);
   if (p instanceof URL) return N.builtin("url").fileURLToPath(p);
   if (p instanceof String) return str(String(p));
-  if (p && typeof p === "object" && p.href && p.protocol && p.auth === undefined && p.path === undefined && typeof p.pathname === "string") return N.builtin("url").fileURLToPath(p);
   throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or TypedArray");
 };
+const loose = p => { if (p && typeof p === "object" && p.href && p.protocol && p.auth === undefined && p.path === undefined && typeof p.pathname === "string") return N.builtin("url").fileURLToPath(p); return str(p); };    // streams and cp take a URL of another implementation as well
 const coded = N.coded;
 const plain = s => s.isWellFormed() ? s : N.decode(new Uint8Array(Y.nameBytes(s)), 0, 0, 1e9);    // a name for a program: what is not UTF-8 in it is lost
 N.plainName = plain;
@@ -123,7 +123,7 @@ const fs = {
     try { const d = fs.readFileSync(a); ok(Y.truncate(fd, 0), "copyfile", a, b); writeAll(fd, d, "copyfile", a); } finally { Y.close(fd); }
   },
   cpSync(a, b, o) {
-    a = str(a); b = str(b);
+    a = loose(a); b = loose(b);
     if (o?.filter && !o.filter(a, b)) return;
     const s = Y.stat(a, !!o?.dereference);
     ok(s, "lstat", a);

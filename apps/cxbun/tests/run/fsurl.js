@@ -5,7 +5,8 @@ console.log(no(() => fs.rmSync("")), no(() => fs.rmSync("", { force: true, recur
 fs.mkdirSync(path.join(d, "a/b"), { recursive: true }); fs.writeFileSync(path.join(d, "a/f"), "text"); fs.symlinkSync("f", path.join(d, "a/l"));
 console.log(fs.readdirSync(d, { recursive: true }).sort().join(), fs.readdirSync(d, { recursive: true, withFileTypes: true }).map(e => e.name + e.isFile() + e.isDirectory() + e.isSymbolicLink()).sort().join());
 const { href, protocol, hostname, pathname } = Bun.pathToFileURL(path.join(d, "a/f"));
-console.log(fs.readFileSync({ href, protocol, hostname, pathname }, "utf8"), no(() => fs.readFileSync({ href, protocol, hostname, pathname: 1 })), no(() => require("url").fileURLToPath({ href: "file://h/a", protocol, hostname: "h", pathname })));
+fs.cpSync({ href, protocol, hostname, pathname }, path.join(d, "c"));
+console.log(fs.readFileSync(path.join(d, "c"), "utf8"), no(() => fs.cpSync({ href, protocol, hostname, pathname: 1 }, "x")), no(() => fs.statSync({ href, protocol, hostname, pathname })), no(() => require("url").fileURLToPath({ href: "file://h/a", protocol, hostname: "h", pathname })));
 fs.rmSync(d, { recursive: true });
 (async () => {
   const s = () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array(1)); c.close(); } });
