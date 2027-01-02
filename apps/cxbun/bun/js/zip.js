@@ -436,4 +436,9 @@ const pair = (name, k) => {
   for (const p of ["readable", "writable"]) N.define(C.prototype, p, { ...Object.getOwnPropertyDescriptor(C.prototype, p), enumerable: true });
   return C;
 };
-return { NativeZlib, NativeBrotli, NativeZstd, crc32, bun, CompressionStream: pair("CompressionStream", 0), DecompressionStream: pair("DecompressionStream", 1) };
+// all of a zip entry, or as much as `most` has room for
+const unzstd = (d, most) => {
+  const h = ZS.open(false), out = new Uint8Array(most), rc = ZS.step(h, 3, d, 0, d.length, out, 0, most, room), made = most - room[0], at = d.length - room[1];
+  return { out, at, made, done: rc === 0 && at === d.length, why: rc === 0 || rc === 1000 ? U : zfail(rc).msg };
+};
+return { NativeZlib, NativeBrotli, NativeZstd, crc32, bun, unzstd, CompressionStream: pair("CompressionStream", 0), DecompressionStream: pair("DecompressionStream", 1) };

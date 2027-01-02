@@ -8,6 +8,9 @@ const utf8 = s => new U8(N.encode(s, 0));
 const FILE = 0o100000, FOLDER = 0o40000, LINK = 0o120000, MIB = 2 ** 20;
 const WIN = process.platform === "win32", FOLDS = WIN || process.platform === "darwin";
 
+let zipPart;
+const zip = () => zipPart ??= (N.disk = { Disk, WIN, legal, failed, selects, excludes, mayLead, safeLink, makeLinks, code, idOf, resolved, taken }, N.load("unzip")(N, G));
+
 // ---- options
 const optionsOf = o => {
   if (o === U || o === null) return {};
@@ -18,7 +21,7 @@ const optionsOf = o => {
   const compress = word("compress"), level = g.level === null || g.level === "" ? U : g.level, r = { format, compress, level };
   const p = g.password ?? U, e = g.encoding ?? U;
   if (p !== U) { if (typeof p !== "string" && !isBuffer(p)) throw bad("Archive: password option must be a string or a buffer"); r.password = typeof p === "string" ? utf8(p) : N.bytesOf(p).slice(); }
-  if (e !== U) { if (typeof e !== "string") throw bad("Archive: encoding option must be a string"); try { r.encoding = new TextDecoder(e, { fatal: true }); } catch { throw N.coded(RangeError, "ERR_ENCODING_NOT_SUPPORTED", "Unsupported encoding label " + quote(e)); } }
+  if (e !== U) { if (typeof e !== "string") throw bad("Archive: encoding option must be a string"); r.encoding = zip().encodingOf(e); if (!r.encoding) throw N.coded(RangeError, "ERR_ENCODING_NOT_SUPPORTED", "Unsupported encoding label " + quote(e)); }
   if (format === "tar" || compress !== U) onlyReading(r);
   return r;
 };
@@ -36,6 +39,14 @@ const gzipOf = r => {
   if (r.compress !== "gzip") throw bad('Archive: compress option must be "gzip", unless format is "zip"');
   return levelOf(r, 12) ?? 6;
 };
+const zipOf = (r, before = { name: "deflate" }) => {
+  if (r.compress === U && r.level === U) return before;
+  const name = r.compress ?? before.name;
+  if (name === "store") return { name };
+  if (name === "deflate") return { name, level: levelOf(r, 12) };
+  if (name === "zstd") return { name, level: levelOf(r, 22) };
+  throw bad('Archive: compress option must be "deflate", "store" or "zstd" when format is "zip"');
+};
 const gzipAround = (r, format, before) => {
   if (format === "zip" && (r.compress !== U || before !== U)) throw bad("Archive: compress option does not apply to an existing zip archive");
   return gzipOf(r) ?? before;
@@ -47,45 +58,61 @@ const contentsOf = (v, r, expected) => {
   if (isBlob(v)) return wrap(v, r);
   if (isBuffer(v)) return wrap(new G.Blob([N.bytesOf(v)]), r);
   onlyReading(r);
-  if (r.format === "zip") { if (v === null || typeof v !== "object" && typeof v !== "function") throw bad("Expected " + expected); throw new Error("zip archives are not in cxbun yet"); }
-  const gzip = gzipOf(r);
+  const how = r.format === "zip" ? zipOf(r) : U, gzip = how ? U : gzipOf(r);
   if (v === null || typeof v !== "object" && typeof v !== "function") throw bad("Expected " + expected);
-  return filesOf(v, gzip);
+  const c = filesOf(v, gzip, how);
+  // what is in a Map, a Response or a Promise is not in its properties
+  if (how && !c.files.length && !isPlain(v)) throw bad("Expected " + expected);
+  return c;
 };
 const modeOf = m => { if (typeof m !== "number" || !Number.isInteger(m) || m < 0 || m > 0xffff) throw bad("Archive: mode must be an integer between 0 and 0o177777"); return m & 0o777; };
-const filesOf = (o, gzip) => {
+const isPlain = v => {
+  const t = N.builtin("util").types;
+  return !(typeof v === "function" || Array.isArray(v) || v instanceof Error || t.isMap(v) || t.isSet(v) || t.isWeakMap(v) || t.isWeakSet(v) || t.isPromise(v) || t.isDate(v) || t.isRegExp(v) || t.isBoxedPrimitive(v) || t.isGeneratorObject(v)
+    || ["Response", "Request", "Headers", "FormData", "URLSearchParams", "ReadableStream", "WritableStream", "TransformStream", "URL"].some(k => v instanceof G[k]) || v instanceof Archive);
+};
+const filesOf = (o, gzip, how) => {
   const now = Date.now(), files = [], isData = v => typeof v === "string" || isBlob(v) || isBuffer(v);
   let later = false;
   for (const key of Object.keys(o)) {
-    if (key === "") continue;
-    const no = why => bad(`Failed to create tarball: ${quote(key)} ${why}`);
+    if (key === "" && !how) continue;
+    const no = why => bad(`Failed to create ${how ? "zip archive" : "tarball"}: ${quote(key)} ${why}`), name = how ? zip().nameOf(key, no) : key;
     let v = o[key], mode, lacks = false;
     if (v !== null && (typeof v === "object" || typeof v === "function") && !isData(v)) {
       const d = v.data, m = v.mode;
       if (isData(d)) { v = d; if (m !== U) mode = modeOf(m); } else lacks = m !== U || Object.hasOwn(v, "data");
     }
     const file = isBlob(v) && onDisk(v), data = file ? v : isBlob(v) ? v[stored]() : isBuffer(v) ? N.bytesOf(v).slice() : utf8(String(v));
-    if (lacks && !file && data.length === 15 && N.decode(data, 0, 0, 15) === "[object Object]") throw no("needs a string, a Blob or a buffer for its data");
-    if (key.endsWith("/") && (file || data.length)) throw no("is a directory and cannot have contents");
+    const text = !file && typeof v === "object" && !isData(v) ? N.decode(data.subarray(0, 15), 0, 0, Math.min(data.length, 15)) : "";
+    if (lacks && data.length === 15 && text === "[object Object]" || how && text.startsWith("[object ")) throw no("needs a string, a Blob or a buffer for its data");
+    const folder = name.endsWith("/") || name === "";
+    if (folder && (file || data.length)) throw no("is a directory and cannot have contents");
+    if (name === "") continue;
     later ||= file;
-    files.push({ name: key, data, mode, now });
+    files.push({ name, data, mode: how && folder ? mode ?? 0o755 : mode, now: how && !file && v instanceof G.File ? v.lastModified : now });
+  }
+  if (how) {
+    const twice = zip().clash(files.map(f => f.name));
+    if (twice !== U) throw bad("Failed to create zip archive: more than one key stands for " + quote(twice));
+    return { files, format: "zip", how };
   }
   return later ? { files, gzip, format: "tar" } : { data: new G.Blob([pack(files)]), gzip, format: "tar" };
 };
+const taken = ({ data, mode, now }) => {
+  if (!(data instanceof U8)) { const at = data.where_(), s = typeof at === "number" ? fs.fstatSync(at) : fs.statSync(at); data = N.bytesOf(data[stored]()); mode ??= WIN ? 0o644 & s.mode : 0o777 & s.mode; now = s.mtimeMs; }
+  return { data, mode: mode ?? 0o644, ms: now };
+};
 const pack = files => {
   const l = [];
-  for (const f of files) {
-    let { data, mode, now } = f;
-    if (!(data instanceof U8)) { const at = data.where_(), s = typeof at === "number" ? fs.fstatSync(at) : fs.statSync(at); data = data[stored](); mode ??= WIN ? 0o644 & s.mode : 0o777 & s.mode; now = s.mtimeMs; }
-    l.push(f.name, data, mode ?? 0o644, Math.floor(now / 1000));
-  }
+  for (const f of files) { const { data, mode, ms } = taken(f); l.push(f.name, data, mode, Math.floor(ms / 1000)); }
   return new U8(T.write(l, true));
 };
 const withOptions = (c, r) => {
   if (r.format !== U && c.format !== U && r.format !== c.format) throw bad("Archive: format option differs from the format of the archive");
+  if (c.how) return { ...c, how: zipOf(r, c.how) };
   return { ...c, format: c.format ?? r.format, gzip: c.files ? gzipOf(r) ?? c.gzip : gzipAround(r, c.format ?? r.format, c.gzip) };
 };
-const raw = (c, want) => c.files ? pack(want ? c.files.filter(f => /[^\x01-\x7f]/.test(f.name) || placeOf(f.name) !== f.name || want(f.name) === YES) : c.files) : c.data[stored]();
+const raw = (c, want) => c.how ? zip().pack(want ? c.files.filter(f => { const to = placeOf(f.name); return to === "" || f.name.endsWith("/") || want(to) === YES; }) : c.files, { name: "store" }) : c.files ? pack(want ? c.files.filter(f => /[^\x01-\x7f]/.test(f.name) || placeOf(f.name) !== f.name || want(f.name) === YES) : c.files) : c.data[stored]();
 
 // ---- which entries
 const NO = 0, YES = 1, NEVER = 2;
@@ -105,11 +132,13 @@ const selects = (want, to) => { if (!to.endsWith("/")) return want(to) === YES; 
 const excludes = (want, p, kind) => want(p) === NEVER || kind !== FILE && want(p + "/") === NEVER;
 
 // ---- where an entry goes: a path below the destination, "" for the destination itself
-const placeOf = name => {
+const partsOf = name => {
   const l = [];
   for (const p of (name.includes("\\") ? name.replaceAll("\\", "/") : name).split("/")) if (p === "" || p === ".") continue; else if (p === "..") l.pop(); else l.push(p);
-  return (WIN ? l.map(legal) : l).join("/");
+  return l;
 };
+const resolved = name => partsOf(name).join("/");
+const placeOf = name => WIN ? partsOf(name).map(legal).join("/") : resolved(name);
 const legal = s => {
   const keep = s.replace(/[. ]+$/, "").length;
   let r = "";
@@ -344,18 +373,31 @@ const extractAll = (b, root, want, times) => using(b, t => {
   return count;
 });
 
-// what starts like a zip file, behind blocks of zeros
-const mustBeTar = (b, c) => {
-  let at = 0;
-  while (at + 512 <= b.length && b.subarray(at, at + 512).every(x => x === 0)) at += 512;
-  if (c.format === "zip" || c.format === U && b[at] === 80 && b[at + 1] === 75 && (b[at + 2] === 3 && b[at + 3] === 4 || b[at + 2] === 5 && b[at + 3] === 6)) throw new Error("zip archives are not in cxbun yet");
-  const k = c.reading && reads(c.reading);
-  if (k) throw N.coded(TE, "ERR_INVALID_ARG_VALUE", `The ${k} option is for zip archives, and this is a tarball`);
-  return b;
+// what the bytes are, when nobody said. A zip archive can start with anything, so it is what remains.
+const detect = b => {
+  const at = N.zipFile.zeros(b);
+  const first = b.subarray(at, at + 512), like = first[0] === 80 && first[1] === 75 && first[2] === 3 && first[3] === 4, both = () => new Error("The archive can be read as a tarball and as a zip archive");
+  const h = T.open(first);
+  if (typeof h !== "string") T.close(h);
+  if (h !== "Unrecognized archive format" || first[0] === 31 && first[1] === 139) { if (like) throw both(); return "tar"; }
+  if (like) { if (at) throw both(); return "zip"; }
+  let r, e;
+  try { r = zip().probe(b); } catch (x) { e = x; }
+  if (r >= 0) { if (at) throw both(); return "zip"; }
+  if (at) return "tar";
+  if (e) throw e;
+  throw new TarError(h);
 };
+const isZip = (b, c) => {
+  const format = c.format ?? detect(b), k = c.reading && reads(c.reading);
+  if (format === "tar" && k) throw N.coded(TE, "ERR_INVALID_ARG_VALUE", `The ${k} option is for zip archives, and this is a tarball`);
+  return format === "zip";
+};
+const claimed = b => { const r = zip().probe(b); if (r === U) throw zip().noEnd(); return r < 0 ? -1 - r : r; };
 const made = c => {
+  if (c.how) return zip().pack(c.files, c.how);
   const b = raw(c);
-  if (c.data && c.format === "tar" && c.reading) using(b, () => { });
+  if (c.data && c.reading) if (c.format === "tar") using(b, () => { }); else if (c.format === "zip") claimed(b);
   return c.gzip === U ? b : N.bytesOf(Bun.gzipSync(b, { level: Math.min(c.gzip, 9) }));
 };
 const get = Symbol("contents");
@@ -377,9 +419,9 @@ class Archive {
       if (m !== U) { if (typeof m !== "boolean") throw N.codeError("ERR_INVALID_ARG_TYPE", "mtime", "boolean", m); times = m; }
     }
     if (to !== "") to = path.resolve(to);
-    return settle(() => { const b = mustBeTar(raw(c, want), c); try { return extractAll(b, to, want, times); } catch (e) { throw e instanceof TarError ? new Error("ReadError") : e; } });
+    return settle(() => { const b = raw(c, want); let z; try { z = isZip(b, c); } catch (e) { throw e instanceof TarError ? new Error("ReadError") : e; } if (z) return zip().extract(b, to, want, times, c.reading ?? {}); try { return extractAll(b, to, want, times); } catch (e) { throw e instanceof TarError ? new Error("ReadError") : e; } });
   }
-  files(glob) { const c = this.#c, want = glob === U || glob === null ? U : filterOf(glob, "Archive.files"); return settle(() => readFiles(mustBeTar(raw(c, want), c), want)); }
+  files(glob) { const c = this.#c, want = glob === U || glob === null ? U : filterOf(glob, "Archive.files"); return settle(() => { const b = raw(c, want); return isZip(b, c) ? zip().readFiles(b, want, c.reading ?? {}) : readFiles(b, want); }); }
   static write(to, data, options) {
     if (typeof to !== "string") throw bad("Archive.write: first argument must be a string path");
     if (to.includes("\0")) throw N.codeError("ERR_INVALID_ARG_VALUE", "path", to, "must be a string without null bytes");
@@ -395,7 +437,9 @@ class Archive {
     if (c.files) return "Archive {\n  files: " + c.files.filter(f => !f.name.endsWith("/")).length + "\n}";
     if (onDisk(c.data)) return "Archive {}";
     const b = c.data[stored]();
-    return "Archive (" + N.human(b.length) + ") {\n  files: " + countFiles(b) + "\n}";
+    let n = 0;
+    try { n = (c.format ?? detect(b)) === "zip" ? claimed(b) : countFiles(b); } catch { }
+    return "Archive (" + N.human(b.length) + ") {\n  files: " + n + "\n}";
   }
 }
 N.define(Archive, "length", { value: 0, configurable: true });
