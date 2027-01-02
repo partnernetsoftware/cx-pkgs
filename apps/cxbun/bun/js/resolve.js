@@ -107,12 +107,15 @@ return o => {
   const resolve = (name, from, kind) => {
     const found = r => { if (r === null) return null; if (typeof r !== "string") return r; const f = real(r), p = above(dirOf(f)), s = swapped(p, f); if (s === false) return { disabled: f }; if (typeof s === "string") { const t = file(join(p.dir, s), kind, true); if (t) return { path: real(t) }; } if (isFileExternal(f)) return { external: isPath(name) ? f : name }; return { path: f }; };
     if (isExternal(name)) return { external: name };
-    if (/^(https?:|data:|\/\/)/.test(name) && !name.startsWith("data:")) return { external: name };
+    if (/^(https?:|\/\/)/.test(name)) return { external: name };
+    if (name.startsWith("data:")) { const m = /^data:([^;,]*)/.exec(name)[1].trim().toLowerCase(), l = { "text/javascript": "js", "application/javascript": "js", "application/json": "json", "text/css": "css", "text/plain": "text" }[m]; return l && name.includes(",") && (kind !== "url") ? { path: name, ns: "dataurl", loader: l } : { external: name }; }
     if (name.startsWith("file://")) name = G.Bun.fileURLToPath(name);
-    const ownQuery = s => { const r = found(s); return r; };
+    let suffix = "";
+    const suffixed = (s, r) => { if (r !== null) suffix = s; return r; };
+    const ownQuery = s => { const r = found(s); if (r?.path && suffix) r.suffix = suffix; return r; };
     if (isPath(name)) {
       const q = name.replace(/[?#].*$/, ""), f = name[0] === "/" ? name : from + "/" + name;
-      return ownQuery(file(name.endsWith("/") || /(^|\/)\.\.?$/.test(name) ? join(f) + (stat(join(f) + "") === 2 ? "/" : "") : join(f), kind) ?? (q !== name ? file(join(name[0] === "/" ? q : from + "/" + q), kind) : null));
+      return ownQuery(file(name.endsWith("/") || /(^|\/)\.\.?$/.test(name) ? join(f) + (stat(join(f) + "") === 2 ? "/" : "") : join(f), kind) ?? (q !== name && !/[?&](raw|url|inline|worker|sharedworker|init|no-inline|worklet)(?=$|[&#=])/.test(name.slice(q.length)) ? suffixed(name.slice(q.length), file(join(name[0] === "/" ? q : from + "/" + q), kind)) : null));
     }
     const at = above(from);
     if (name[0] === "#") { const m = at?.json.imports; if (!m || typeof m !== "object") return null; const v = keyed(at, m, name, wanted(kind)); if (typeof v !== "string") return null; return v.startsWith("./") ? found(file(join(at.dir, v), kind, true)) : resolve(v, from, kind); }
