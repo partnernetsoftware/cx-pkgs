@@ -189,7 +189,7 @@ class URLSearchParams {
   *entries() { for (let i = 0; i < this.#a.length; i++) yield [...this.#a[i]]; } *keys() { for (let i = 0; i < this.#a.length; i++) yield this.#a[i][0]; } *values() { for (let i = 0; i < this.#a.length; i++) yield this.#a[i][1]; }
   get size() { return this.#a.length; } get length() { return this.#a.length; }
   toString() { return this.#a.map(p => formEnc(p[0]) + "=" + formEnc(p[1])).join("&"); }
-  toJSON() { const o = {}; for (const [k, v] of this.#a) o[k] = k in o ? [].concat(o[k], v) : v; return o; }
+  toJSON() { const o = {}; for (const [k, v] of this.#a) { const w = Object.hasOwn(o, k) ? [].concat(o[k], v) : v; if (k === "__proto__") Object.defineProperty(o, k, { value: w, writable: true, enumerable: true, configurable: true }); else o[k] = w; } return o; }
   [Symbol.for("nodejs.util.inspect.custom")](d, o) { if (!this.#a.length) return "URLSearchParams {}"; return "URLSearchParams {\n" + [...new Set(this.#a.map(p => p[0]))].map(k => { const v = this.getAll(k); return "  " + JSON.stringify(k) + ": " + (v.length === 1 ? JSON.stringify(v[0]) : N.inspect(v)) + ",\n"; }).join("") + "}"; }
 }
 URLSearchParams.prototype[Symbol.iterator] = URLSearchParams.prototype.entries;

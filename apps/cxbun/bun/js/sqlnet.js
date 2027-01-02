@@ -32,7 +32,9 @@ const classes = () => N.up("internal/sql/errors");
 function failure(name, message, fields) {
   const C = classes()[name], e = O.setPrototypeOf(new Error(message), C.prototype);
   delete e.line; delete e.column;
-  N.define(e, "stack", { value: name + ": " + message, writable: true, enumerable: false, configurable: true });
+  // the stack follows the message until it is first read: the pool puts the address into it
+  const stack = value => { O.defineProperty(e, "stack", { value, writable: true, enumerable: false, configurable: true }); return value; };
+  O.defineProperty(e, "stack", { get: () => stack(name + ": " + e.message), set: stack, enumerable: false, configurable: true });
   e.name = name;
   for (const k in fields) if (fields[k] !== U) e[k] = fields[k];
   return e;
@@ -59,12 +61,15 @@ const described = (query, types, keys, columns) => ({ string: query, types: [...
 const MODES = { DISABLE: 0, PREFER: 1, REQUIRE: 2, CA: 3, FULL: 4 };
 const period = v => { v = +v; return v > 0 ? Math.min(Math.trunc(v), 2147483647) : 0; };
 function settings(host, mode, tls, idle, connection, life) {
+  if (typeof mode !== "number") throw E("ERR_INVALID_ARG_TYPE", "sslMode", "number", mode);
+  if (!Number.isInteger(mode)) throw E("ERR_OUT_OF_RANGE", "sslMode", "an integer", mode);
+  if (mode < 0 || mode > 4) throw E("ERR_OUT_OF_RANGE", "sslMode", ">= 0 && <= 4", mode);
   if (host.includes("\0")) throw arg("hostname must not contain null bytes");
   const r = { mode, tls: null, name: "", verifies: false, check: null, idle: period(idle), connection: period(connection), life: period(life) };
   if (mode !== MODES.DISABLE) {
     if (tls === null || typeof tls !== "object" && typeof tls !== "function") throw arg("tls must be a boolean or an object");
     r.tls = secure().settings(tls, false);
-    r.name = r.tls.name ?? "";
+    r.name = (r.tls.name ?? "").replace(/^\[(.*:.*)\]$/, "$1").replace(/^([\da-f]*:[\da-f:.]*)%.*$/i, "$1");    // an IPv6 address without brackets and zone
     r.verifies = r.tls.reject && mode >= MODES.CA;
   }
   if (tls !== null && typeof tls === "object") {
