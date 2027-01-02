@@ -174,6 +174,7 @@ N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = 
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
 let more, jar, rare, cloning, kin, channel, tty;
 N.kin = () => kin ??= N.load("child")(N, G);
+N.channelOf = () => undefined;    // js/child.js: that of a child
 N.killRest = () => kin?.stopAll() ?? 0;
 N.ipc = () => channel ??= N.load("ipc")(N, G);
 N.terminals = () => tty ??= N.load("term")(N, G);
