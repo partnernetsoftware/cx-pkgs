@@ -1,0 +1,58 @@
+// What code that is not strict may do: what bun 1.5.0 prints is in loose.txt.
+const t=(n,f)=>{try{console.log(n,f())}catch(e){console.log(n,e.name,e.message)}};
+t('undeclared',()=>{qq=5;return qq+globalThis.qq});
+t('this fn',()=>(function(){return this===globalThis})());
+t('this strict',()=>(function(){'use strict';return this})());
+t('this prim',()=>typeof (function(){return this}).call(5));
+t('this null',()=>(function(){return this===globalThis}).call(null));
+t('this prim strict',()=>typeof (function(){'use strict';return this}).call(5));
+t('frozen',()=>{const o=Object.freeze({a:1});o.a=2;o.b=3;return JSON.stringify(o)});
+t('frozen strict',()=>{'use strict';const o=Object.freeze({a:1});o.a=2;return 1});
+t('getter only',()=>{const o={get a(){return 1}};o.a=2;return o.a});
+t('prim prop',()=>{const s='abc';s.x=1;s.length=9;s[0]='z';return s+s.length+s.x});
+t('setter throws',()=>{const o={set a(v){throw new TypeError('mine')}};o.a=1});
+t('delete',()=>{const o=Object.freeze({a:1});return delete o.a});
+t('delete strict',()=>{'use strict';const o=Object.freeze({a:1});return delete o.a});
+t('class strict',()=>{class A{m(){return this}}const m=new A().m;return m()});
+t('class strict2',()=>{class A{m(){zzz=1}}new A().m()});
+t('Function',()=>new Function('return this===globalThis')());
+t('Function s',()=>new Function("'use strict';return this")());
+t('eval',()=>{var x=1;return (0,eval)('typeof x')});
+t('callee',()=>(function(a){return typeof arguments.callee})(1));
+t('alias default',()=>(function(a=1){a=9;return arguments[0]})(1));
+t('block fn',()=>{if(1){function bf(){return 1}}return bf()});
+t('undef=',()=>{undefined=5;NaN=6;Infinity=7;return [undefined,NaN,Infinity].join()});
+t('global fn',()=>{function f(){return this}return f()===globalThis});
+t('arrow this',()=>(function(){return (()=>this===globalThis)()})());
+t('getter this',()=>{Object.defineProperty(Number.prototype,'me',{get(){return typeof this},configurable:true});const r=(5).me;delete Number.prototype.me;return r});
+t('callback this',()=>[1].map(function(){return this===globalThis})[0]);
+t('callback this2',()=>typeof [1].map(function(){return this},7)[0]);
+t('nonext',()=>{const o=Object.preventExtensions([]);o[0]=1;o.x=1;return o.length});
+t('nonext push',()=>{const o=Object.preventExtensions([]);o.push(1)});
+t('assign fn name',()=>{const f=function g(){g=1;return typeof g};return f()});
+t('assign fn name s',()=>{const f=function g(){'use strict';g=1;return typeof g};return f()});
+t('const',()=>{const c=1;c=2;return c});
+t('proxy set',()=>{const p=new Proxy({},{set(){return false}});p.a=1;return 1});
+t('proxy set s',()=>{'use strict';const p=new Proxy({},{set(){return false}});p.a=1;return 1});
+t('gen this',()=>(function*(){yield this===globalThis})().next().value);
+t('inc',()=>{const o=Object.freeze({a:1});o.a++;o.a+=5;return o.a+(o.b??=3)});
+t('destr',()=>{const o=Object.freeze({a:1});({a:o.a}={a:4});[dd]=[5];return o.a+dd});
+t('forin',()=>{for(ki in {k:1});return ki});
+t('octal',()=>eval('010+"\\101"'));
+console.log(this===module.exports);
+console.log(typeof bb, typeof cc);
+{ function bb(){return 1} console.log(bb()); }
+console.log(bb());
+if (true) { function cc(){return bb()+1} } else { function cc(){return 9} }
+console.log(cc());
+switch(1){case 1: function dd(){return 'd'} break; case 2: function ee(){}}
+console.log(dd());
+(function(){ let x=1; { function x2(){return x} } console.log(x2()); try { function tt(){return 't'} } finally {} console.log(tt()); for(const i of [1,2]){ function ll(){return i} } console.log(ll()); })();
+(function(){ 'use strict'; { function q1(){} } console.log(typeof q1); })();
+(function(){ { let z=1; { function z(){return 2} } console.log(z); } })();
+(function(a){ { function a(){return 'fa'} } console.log(typeof a); })(1);
+(function(){ const fs=[]; { fs.push(()=>h1()); function h1(){return 'cap'} } console.log(fs[0](), h1()); })();
+console.log(Function('return typeof this')(), typeof Function('"use strict";return this')(), (0,eval)('this===globalThis'), [1,2].filter(Function('x','return x>1')));
+var root = (function(){return this})() || Function('return this')(); console.log(root===globalThis);
+function Old(){ if(!(this instanceof Old)) return new Old; this.a=1 } console.log(Old().a);
+console.log((function f(n){return n<2?1:n*arguments.callee(n-1)})(5));
