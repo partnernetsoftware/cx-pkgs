@@ -123,7 +123,7 @@ const failed = (e, rel, call) => {
   const r = N.sysError(typeof e === "string" ? N.sys.errno?.(e) ?? ERRNO[e] : e.errno, typeof e === "string" ? call : e.syscall ?? call);
   if (typeof e === "string") r.code = e;
   if (r.code === "EXDEV") r.message = "A symlink in the destination is absolute or leads outside of it";
-  r.path = WIN ? rel.replaceAll("/", "\\") : rel;
+  r.path = N.plainName(WIN ? rel.replaceAll("/", "\\") : rel);
   return r;
 };
 const code = f => { try { f(); } catch (e) { if (e?.code === U) throw e; return e; } };
@@ -262,7 +262,7 @@ const readFiles = (b, want) => using(b, t => {
   const r = new Map(), most = Math.min(Math.max(b.length * 1024, 64 * MIB), 1024 * MIB);
   let holes = 0;
   for (let e; (e = t.next());) {
-    const [mode, size, time, name] = e;
+    const [mode, size, time, given] = e, name = N.plainName(given);
     if ((mode & 0o170000) !== FILE) continue;
     if (want) { const to = placeOf(name); let v = to === "" ? NO : want(to); if (v === NO) v = want(name); if (v !== YES) continue; }
     const parts = [];
@@ -315,12 +315,12 @@ const extractAll = (b, root, want, times) => using(b, t => {
     const rel = placeOf(name);
     if (rel === "") continue;
     const to = kind === FOLDER ? rel + "/" : rel, perm = mode & 0o777 || 0o600, time = times ? mtime : U, chosen = !want || selects(want, to);
-    if (rel.length > 1365 && utf8(rel).length >= 4096 || rel.split("/").length > 256) { if (!chosen) continue; throw failed("ENAMETOOLONG", rel, "open"); }
+    if (rel.length > 1365 && Y.nameBytes(rel).byteLength >= 4096 || rel.split("/").length > 256) { if (!chosen) continue; throw failed("ENAMETOOLONG", rel, "open"); }
     if (!chosen || !disk.empty && astray(rel, kind)) {
       if (kind === FOLDER) { const s = folders.get(rel)?.[0]; if (s === U) { passed = true; note(rel, [PASSED, perm]); } else if (s === MADE) { disk.take(rel, perm); note(rel, [SETTLED]); } }
       continue;
     }
-    if (kind === LINK) { if (!WIN && utf8(link ?? "").length < 4096 && safeLink(rel, link ?? "") && !link.includes("\0") && mayLead(want, rel, link)) { links.push([rel, link, time]); folderFor(rel); } continue; }
+    if (kind === LINK) { if (!WIN && Y.nameBytes(link ?? "").byteLength < 4096 && safeLink(rel, link ?? "") && !link.includes("\0") && mayLead(want, rel, link)) { links.push([rel, link, time]); folderFor(rel); } continue; }
     if (kind === FILE && name.endsWith("/")) throw failed("EISDIR", rel, "open");
     folderFor(rel);
     count++;
@@ -368,7 +368,7 @@ class Archive {
   extract(to, options) {
     const c = this.#c;
     if (typeof to !== "string") throw bad("Archive.extract requires a path argument");
-    if (to.includes("\0")) throw N.codeError("ERR_INVALID_ARG_VALUE", "path", "must be a string without null bytes", to);
+    if (to.includes("\0")) throw N.codeError("ERR_INVALID_ARG_VALUE", "path", to, "must be a string without null bytes");
     let want, times = true;
     if (options !== U && options !== null) {
       if (typeof options !== "object" && typeof options !== "function") throw bad("Archive.extract: second argument must be an options object");
@@ -382,7 +382,7 @@ class Archive {
   files(glob) { const c = this.#c, want = glob === U || glob === null ? U : filterOf(glob, "Archive.files"); return settle(() => readFiles(mustBeTar(raw(c, want), c), want)); }
   static write(to, data, options) {
     if (typeof to !== "string") throw bad("Archive.write: first argument must be a string path");
-    if (to.includes("\0")) throw N.codeError("ERR_INVALID_ARG_VALUE", "path", "must be a string without null bytes", to);
+    if (to.includes("\0")) throw N.codeError("ERR_INVALID_ARG_VALUE", "path", to, "must be a string without null bytes");
     const r = optionsOf(options);
     onlyReading(r);
     let c;

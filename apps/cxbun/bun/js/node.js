@@ -100,7 +100,12 @@ M.module = () => N.cjs().Module;
 const absent = (mod, ...names) => { const o = {}; for (const n of names) o[n] = { [n]: function () { throw new Error(mod + "." + n + " is not in cxbun yet"); } }[n]; return o; };
 M["bun:ffi"] = () => ({ ...absent("bun:ffi", "dlopen", "ptr", "toBuffer", "toArrayBuffer", "cc", "linkSymbols", "viewSource", "CString", "JSCallback", "CFunction"), suffix: process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so", FFIType: {}, read: {} });
 M["bun:jsc"] = () => N.load("jsc")(N, G);
-M["bun:internal-for-testing"] = () => ({ up: N.up, isASANEnabled: () => false, timerInternals: { timerClockMs: () => Math.floor(N.mono()), monotonicNowMs: () => N.mono(), setNextTimerId() {} }, setSocketOptions: (s, k, n) => { s = s._socket ?? s; N.socketOptions(s[N.up("internal/http").kHandle] ?? s._handle ?? s[Symbol.for("::bunternal::")] ?? s, k, n); }, socketFaultInjection: { available: () => false }, decodeURIComponentSIMD: v => N.cookies().decode(v), lowercaseHeaderNameSIMD: s => { s = String(s); return /[A-Z]/.test(s) ? s.replace(/[A-Z]+/g, x => x.toLowerCase()) : s; }, xxHash3ForTesting: (v, s) => G.Bun.hash.xxHash3(v, s) });
+// the tar reader and writer themselves, with the rules of any system
+const tarTools = {
+  readTar(data, o = {}) { return N.tar.log(data, (o.macos ? 16 : o.windows ? 32 : 0) + (o.npm ? 8 : 0) + (o.stream ? 4 : 0) + ["none", "all", "odd", "otherThanFiles"].indexOf(o.skip ?? "none"), o.pieceSize ?? 0, !!o.lateEnd); },
+  writeTar(files, names, contents, o = {}) { const b = N.tar.writeRaw(files.flatMap(f => [f.size, f.given, f.perm, f.mtime]), names, contents, !!o.windows, o.writeSize ?? 8192, o.finish ?? true, o.gzipLevel === undefined); return o.gzipLevel === undefined ? b : N.bytesOf(G.Bun.gzipSync(new Uint8Array(b), { level: o.gzipLevel })).slice().buffer; },
+};
+M["bun:internal-for-testing"] = () => ({ ...tarTools, up: N.up, isASANEnabled: () => false, timerInternals: { timerClockMs: () => Math.floor(N.mono()), monotonicNowMs: () => N.mono(), setNextTimerId() {} }, setSocketOptions: (s, k, n) => { s = s._socket ?? s; N.socketOptions(s[N.up("internal/http").kHandle] ?? s._handle ?? s[Symbol.for("::bunternal::")] ?? s, k, n); }, socketFaultInjection: { available: () => false }, decodeURIComponentSIMD: v => N.cookies().decode(v), lowercaseHeaderNameSIMD: s => { s = String(s); return /[A-Z]/.test(s) ? s.replace(/[A-Z]+/g, x => x.toLowerCase()) : s; }, xxHash3ForTesting: (v, s) => G.Bun.hash.xxHash3(v, s) });
 M.child_process = () => N.load("child")(N, G);
 M.url = () => N.load("url")(N, G);
 M.buffer = () => N.load("buffer")(N, G);

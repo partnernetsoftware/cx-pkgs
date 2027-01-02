@@ -4,15 +4,18 @@ const Y = N.sys, { Buffer } = N.builtin("buffer"), path = N.builtin("path"), TE 
 const win = process.platform === "win32";
 const str = p => {
   if (typeof p === "string") { if (p.includes("\0")) throw coded(TE, "ERR_INVALID_ARG_VALUE", "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received " + N.inspect(p)); return p; }
-  if (N.viewInfo(p, 0) >= 0) return N.decode(p, 0, 0, p.length);
+  if (N.viewInfo(p, 0) >= 0) return Y.name(p);
   if (p instanceof URL) return N.builtin("url").fileURLToPath(p);
   if (p instanceof String) return str(String(p));
   throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or TypedArray");
 };
 const coded = N.coded;
-const fail = (rc, call, p, to) => { throw N.sysError(rc, call, p, to); };
+const plain = s => s.isWellFormed() ? s : N.decode(new Uint8Array(Y.nameBytes(s)), 0, 0, 1e9);    // a name for a program: what is not UTF-8 in it is lost
+N.plainName = plain;
+const fail = (rc, call, p, to) => { throw N.sysError(rc, call, typeof p === "string" ? plain(p) : p, typeof to === "string" ? plain(to) : to); };
 const ok = (rc, call, p, to) => { if (typeof rc === "number" && rc < 0) fail(rc, call, p, to); return rc; };
 const fdOf = fd => { if (typeof fd !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"fd\" argument must be of type number. Received " + N.received(fd)); if (!Number.isInteger(fd)) throw N.codeError("ERR_OUT_OF_RANGE", "fd", "an integer", fd); if (fd < 0 || fd > 2147483647) throw N.codeError("ERR_OUT_OF_RANGE", "fd", ">= 0 && <= 2147483647", fd); return fd; };
+const owner = (v, n) => { if (typeof v !== "number") throw N.codeError("ERR_INVALID_ARG_TYPE", n, "number", v); if (!Number.isInteger(v)) throw N.codeError("ERR_OUT_OF_RANGE", n, "an integer", v); if (v < -1 || v > 4294967295) throw N.codeError("ERR_OUT_OF_RANGE", n, ">= -1 && <= 4294967295", v); return v | 0; };
 const encOf = o => { const e = typeof o === "string" ? o : o?.encoding; if (e != null && e !== "buffer" && !Buffer.isEncoding(e)) throw coded(TE, "ERR_INVALID_ARG_VALUE", "encoding '" + e + "' is an invalid encoding"); return e; };
 const mode = (m, d) => m === undefined || m === null ? d : typeof m === "string" ? parseInt(m, 8) : m;
 const names = ["O_RDONLY", "O_WRONLY", "O_RDWR", "O_CREAT", "O_EXCL", "O_TRUNC", "O_APPEND"], bits = process.platform === "linux" ? [0, 1, 2, 64, 128, 512, 1024] : process.platform === "darwin" ? [0, 1, 2, 512, 2048, 1024, 8] : [0, 1, 2, 256, 1024, 512, 8];
@@ -131,7 +134,7 @@ const fs = {
   symlinkSync(t, p) { t = str(t); p = str(p); ok(Y.symlink(t, p), "symlink", t, p); }, linkSync(a, b) { a = str(a); b = str(b); ok(Y.link(a, b), "link", a, b); },
   readlinkSync(p, o) { p = str(p); return text2(ok(Y.readlink(p), "readlink", p), encOf(o)); },
   realpathSync(p, o) { p = str(p); return text2(ok(Y.realpath(p), "realpath", p), encOf(o)); },
-  chmodSync(p, m) { p = str(p); ok(Y.chmod(p, mode(m, 0)), "chmod", p); }, lchownSync() {}, chownSync(p) { p = str(p); ok(Y.access(p, 0), "chown", p); }, fchmodSync() {}, fchownSync() {},
+  chmodSync(p, m) { p = str(p); ok(Y.chmod(p, mode(m, 0)), "chmod", p); }, lchownSync() {}, chownSync(p, u, g) { p = str(p); ok(Y.chown(p, owner(u, "uid"), owner(g, "gid")), "chown", p); }, fchmodSync(fd, m) { ok(Y.fchmod(fdOf(fd), mode(m, 0) & 0o7777), "fchmod"); }, fchownSync() {},
   truncateSync(p, n = 0) { if (typeof p === "number") return fs.ftruncateSync(p, n); p = str(p); const fd = ok(Y.open(p, RW, 0), "open", p); try { ok(Y.truncate(fd, n), "truncate", p); } finally { Y.close(fd); } },
   ftruncateSync(fd, n = 0) { ok(Y.truncate(fdOf(fd), n), "ftruncate"); }, fsyncSync(fd) { ok(Y.fsync(fdOf(fd)), "fsync"); }, fdatasyncSync(fd) { ok(Y.fsync(fdOf(fd)), "fdatasync"); },
   utimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a), time(m)), "utime", p); }, lutimesSync(p, a, m) { p = str(p); ok(Y.utimes(p, time(a), time(m), true), "lutime", p); },
@@ -146,7 +149,7 @@ const fs = {
     const walk = (dir, rel) => {
       for (const k of ok(Y.readdir(dir), "scandir", p).sort((a, b) => a < b ? -1 : 1)) {
         const q = path.join(dir, k), need = o?.withFileTypes || o?.recursive, s = need ? Y.stat(q, false) : 0, m = need && typeof s !== "number" ? s[2] & 61440 : 0;
-        out.push(o?.withFileTypes ? new Dirent(k, dir, m) : text2(rel ? rel + path.sep + k : k, e));
+        out.push(o?.withFileTypes ? new Dirent(plain(k), dir, m) : text2(rel ? rel + path.sep + k : k, e));
         if (o?.recursive && m === 16384) walk(q, rel ? rel + path.sep + k : k);
       }
     };
@@ -161,7 +164,7 @@ const fs = {
 };
 fs.realpathSync.native = fs.realpathSync;
 const time = t => t instanceof Date ? t.getTime() / 1000 : typeof t === "string" ? +t : t;
-const text2 = (s, e) => e === "buffer" ? Buffer.from(s) : e && e !== "utf8" && e !== "utf-8" ? Buffer.from(s).toString(e) : s;
+const text2 = (s, e) => e && e !== "utf8" && e !== "utf-8" ? (b => e === "buffer" ? b : b.toString(e))(Buffer.from(Y.nameBytes(s))) : plain(s);
 const kFd = Symbol("kFd"), kRef = Symbol("kRef"), kUnref = Symbol("kUnref");
 let handles;
 const makeHandle = (...a) => new (handles ??= handleClass())(...a);
@@ -176,7 +179,7 @@ const handleClass = () => class FileHandle extends N.builtin("events") {
   async read(b, at, n, pos) { if (b === undefined || N.viewInfo(b, 0) === undefined) { const o = b ?? {}; b = o.buffer ?? Buffer.alloc(16384); at = o.offset; n = o.length; pos = o.position; } return { bytesRead: fs.readSync(this.#fd, b, at, n, pos), buffer: b }; }
   async write(b, at, n, pos) { return { bytesWritten: fs.writeSync(this.#fd, b, at, n, pos), buffer: b }; }
   async readFile(o) { return fs.readFileSync(this.#fd, o); } async writeFile(v, o) { fs.writeFileSync(this.#fd, v, o); } async appendFile(v, o) { fs.writeFileSync(this.#fd, v, o); }
-  async stat(o) { return fs.fstatSync(this.#fd, o); } async truncate(n) { fs.ftruncateSync(this.#fd, n); } async sync() { fs.fsyncSync(this.#fd); } async datasync() { fs.fsyncSync(this.#fd); } async chmod() {} async chown() {}
+  async stat(o) { return fs.fstatSync(this.#fd, o); } async truncate(n) { fs.ftruncateSync(this.#fd, n); } async sync() { fs.fsyncSync(this.#fd); } async datasync() { fs.fsyncSync(this.#fd); } async chmod(m) { fs.fchmodSync(this.#fd, m); } async chown() {}
   async readv(bs, p) { return { bytesRead: fs.readvSync(this.#fd, bs, p), buffers: bs }; } async writev(bs, p) { return { bytesWritten: fs.writevSync(this.#fd, bs, p), buffers: bs }; }
 };
 const promises = { constants, async open(p, f, m) { return makeHandle(fs.openSync(p, f, m)); }, async exists(p) { return fs.existsSync(p); } };
