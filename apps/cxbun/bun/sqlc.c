@@ -12,6 +12,8 @@
 #pragma cx export sqc_bind_text, sqc_bind_blob, sqc_result_text, sqc_result_blob, sqc_ready, sqc_name
 /* SQLite for apps/cxbun as a C module: the amalgamation of pkgs/sqlite with the options that Bun 1.5.0 builds it with
  * (its scripts/build/deps/sqlite.ts), and the few calls that take a macro or a variable list of arguments. */
+#define SQLITE_MAX_MMAP_SIZE 0x7fff0000
+#define SQLITE_DEFAULT_MEMSTATUS 0
 #define SQLITE_ENABLE_COLUMN_METADATA 1
 #define SQLITE_MAX_VARIABLE_NUMBER 250000
 #define SQLITE_ENABLE_RTREE 1

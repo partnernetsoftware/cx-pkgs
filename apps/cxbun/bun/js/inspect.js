@@ -98,7 +98,7 @@ function inspect(v, opt, old) {
       if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w(hue(36, "[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]")); return; }
       if (N.ctor(v) >= 2) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w(hue(36, "[class " + (n || "(anonymous)") + up + "]")); return; }
       const kind = ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][N.fnKind(v)];
-      w(hue(36, n && n !== kind && (n[0] !== "[" || N.isCode(v)) ? "[" + kind + ": " + n + "]" : "[" + kind + "]"));
+      w(hue(36, n && n !== kind && (n[0] !== "[" || !N.isCode(v)) ? "[" + kind + ": " + n + "]" : "[" + kind + "]"));
       return;
     }
     if (c === 8) { const t = v.getTime(); sayIn(35, t !== t ? "Invalid Date" : v.toISOString()); return; }

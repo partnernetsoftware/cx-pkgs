@@ -6,7 +6,9 @@
 #define SQLITE_THREADSAFE 0
 #define SQLITE_OMIT_LOAD_EXTENSION 1
 
+#ifndef SQLITE_MAX_MMAP_SIZE
 #define SQLITE_MAX_MMAP_SIZE 0
+#endif
 /* A commit that has returned stays after a power cut: with the rollback journal, FULL (SQLite's own
  * default) does not sync the directory after the journal is removed, and the last transaction can
  * roll back at the next start; EXTRA does. A program may go back with "PRAGMA synchronous=FULL". */
