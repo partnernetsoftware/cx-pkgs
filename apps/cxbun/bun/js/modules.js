@@ -51,6 +51,8 @@ for (const k of ["tooSlow", "graphGone", "missing", "moduleFor", "requireFor", "
 late(["ResolveMessage"], () => N.cjs());
 let pile;
 N.pilePart = () => pile ??= N.load("transpile")(N, G);
+let builder;
+N.buildPart = () => builder ??= N.load("build")(N, G);
 late(["BuildMessage"], () => N.pilePart());
 for (const k of ["buildMessage", "buildErrors"]) N[k] = (...a) => { N.pilePart(); return N[k](...a); };
 let client;

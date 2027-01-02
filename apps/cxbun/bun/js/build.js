@@ -1,0 +1,410 @@
+// Bun.build and `bun build`: options, plugins, loaders, names of files, what is given back. The bundler itself is
+// bun/jsbundle.cx and bun/jslink.cx. After src/runtime/api/JSBundler.rs and src/js/builtins/BundlerPlugin.ts of Bun 1.5.0 (MIT).
+const O = Object, B = N.bundle, P = N.sys, join = (...a) => P.path(0, 4, ...a), dirOf = f => P.path(0, 1, f), baseOf = f => f.slice(f.lastIndexOf("/") + 1);
+N.pilePart();
+const fs = N.builtin("fs"), relative = N.builtin("path").posix.relative;
+const coded = (m, code = "ERR_INVALID_ARG_TYPE") => { const e = new TypeError(m); N.define(e, "code", { value: code, writable: true, configurable: true, enumerable: false }); return e; };
+const isObj = v => v !== null && typeof v === "object", isFn = v => typeof v === "function", isText = v => typeof v === "string" || v instanceof String;
+const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
+const hashOf = data => { let h = G.Bun.hash.wyhash(data), s = ""; for (let i = 0; i < 8; i++) { s += ALPHABET[Number(h & 31n)]; h >>= 5n; } return s; };
+
+// ---- what went wrong while modules were looked for
+const unresolved = (m, kind, spec) => { const e = N.buildMessage(m), p = e.position; for (const [k, v] of O.entries({ name: "ResolveMessage", specifier: spec, importKind: kind, referrer: "", code: kind === "require-call" || kind === "require-resolve" ? "MODULE_NOT_FOUND" : "ERR_MODULE_NOT_FOUND" })) N.define(e, k, { value: v, writable: true, configurable: true, enumerable: false }); void p; O.setPrototypeOf(e, ResolveMessage); return e; };
+const ResolveMessage = O.create(O.getPrototypeOf(N.buildMessage("")), { name: { value: "ResolveMessage", writable: true, configurable: true }, [Symbol.toStringTag]: { value: "ResolveMessage", configurable: true }, toString: { value() { return "ResolveMessage: " + this.message; }, writable: true, configurable: true }, toJSON: { value() { return { name: "ResolveMessage", position: this.position, message: this.message, level: this.level, specifier: this.specifier, importKind: this.importKind, referrer: this.referrer }; }, writable: true, configurable: true }, constructor: { value: G.ResolveMessage, writable: true, configurable: true } });
+
+// ---- loaders
+const LOADERS = { ".js": "jsx", ".mjs": "js", ".cjs": "js", ".jsx": "jsx", ".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx", ".css": "css", ".json": "json", ".jsonc": "jsonc", ".json5": "json5", ".toml": "toml", ".yaml": "yaml", ".yml": "yaml", ".xml": "xml", ".wasm": "wasm", ".node": "napi", ".txt": "text", ".text": "text", ".html": "html", ".sh": "bunsh", ".md": "md" };
+const SCRIPT = { js: 2, jsx: 2, ts: 1, tsx: 3 };
+const KNOWN = ["js", "jsx", "ts", "tsx", "css", "file", "json", "jsonc", "json5", "toml", "yaml", "xml", "wasm", "napi", "base64", "dataurl", "text", "bunsh", "sqlite", "sqlite_embedded", "html", "md", "binary", "empty", "copy", "local-css", "global-css"];
+const WITH = { js: "js", mjs: "js", cjs: "js", jsx: "jsx", ts: "ts", mts: "ts", cts: "ts", tsx: "tsx", css: "css", file: "file", json: "json", jsonc: "jsonc", json5: "json5", toml: "toml", yaml: "yaml", yml: "yaml", xml: "xml", text: "text", txt: "text", base64: "base64", dataurl: "dataurl", html: "html", md: "md", bytes: "binary", binary: "binary" };
+const MIME = { ".js": "text/javascript;charset=utf-8", ".mjs": "text/javascript;charset=utf-8", ".css": "text/css;charset=utf-8", ".map": "application/json;charset=utf-8", ".json": "application/json;charset=utf-8", ".html": "text/html;charset=utf-8", ".txt": "text/plain;charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".wasm": "application/wasm", ".ico": "image/x-icon", ".pdf": "application/pdf", ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf" };
+const extOf = f => /\.[^./]*$/.exec(baseOf(f))?.[0] ?? "", mimeOf = f => MIME[extOf(f)] ?? "application/octet-stream";
+
+// ---- outputs
+const made = new WeakMap(), key = {};
+class BuildArtifact extends Blob {
+  constructor(k, m) { if (k !== key) throw coded("Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR"); super([m.data], { type: m.type }); made.set(this, m); }
+  get path() { return made.get(this).path; }
+  get loader() { return made.get(this).loader; }
+  get hash() { return made.get(this).hash ?? null; }
+  get kind() { return made.get(this).kind; }
+  get sourcemap() { return made.get(this).map ?? null; }
+  toJSON() { const m = made.get(this); return { path: m.path, loader: m.loader, kind: m.kind, hash: m.hash ?? null, size: this.size, type: this.type }; }
+}
+N.define(BuildArtifact.prototype, Symbol.toStringTag, { value: "BuildArtifact", configurable: true });
+const inspect = Symbol.for("nodejs.util.inspect.custom");
+N.define(BuildArtifact.prototype, inspect, { value(depth, options, show) {
+  const m = made.get(this), q = s => show(s, options), in2 = s => s.replace(/\n/g, "\n  ");
+  const blob = (m.written ? "FileRef (" + q(m.path) + ") {" : "Blob (" + this.size + " bytes) {") + "\n  type: " + q(this.type) + "\n}";
+  const rows = ["path: " + q(m.path) + ",", "loader: " + q(m.loader) + ",", "kind: " + q(m.kind) + ","];
+  if (m.hash) rows.push("hash: " + q(m.hash) + ",");
+  rows.push(in2(blob) + (m.kind === "sourcemap" ? "" : ","));
+  if (m.kind !== "sourcemap") rows.push("sourcemap: " + (m.map ? in2(show(m.map, options)) : "null"));
+  return "BuildArtifact (" + m.kind + ") {\n  " + rows.join("\n  ") + "\n}";
+}, writable: true, configurable: true });
+
+// ---- options of Bun.build
+const pick = (o, k, list, what) => { const v = o[k]; if (v === undefined || v === null || v === false || v === "") return undefined; if (!isText(v)) throw coded(what ?? k + " must be a string"); if (list && !list.includes(String(v))) throw coded('"' + k + '" must be one of ' + list.map(x => "'" + x + "'").join(", ").replace(/, ([^,]*)$/, " or $1") + ", got '" + v + "'".slice(0)); return String(v); };
+const flag = (o, k) => { const v = o[k]; return v === undefined || v === null ? undefined : !!v; };
+const strings = (o, k) => { const v = o[k]; if (v === undefined || v === null || v === false) return []; if (!Array.isArray(v)) throw coded("Expected " + k + " to be an array"); return v.map(x => { if (!isText(x)) throw coded("Expected " + k + " to be an array of strings"); return String(x); }); };
+function read(o) {
+  if (!isObj(o)) throw coded("Expected a config object to be passed to Bun.build");
+  const c = { minify: {}, naming: {}, cwd: process.cwd(), define: {}, loader: {} };
+  c.bytecode = flag(o, "bytecode") ?? false;
+  if (isObj(o.compile) || o.compile === true || typeof o.compile === "string" && o.compile) throw new Error("cxbun cannot make executables yet: compile is not ported");
+  c.target = o.target === undefined || o.target === null ? c.bytecode ? "bun" : "browser" : String(o.target);
+  if (!["browser", "bun", "node", "macro"].includes(c.target)) throw coded("Expected target to be one of 'browser', 'node', 'bun', 'macro', or 'bun-<target>', got " + c.target);
+  if (c.bytecode && c.target !== "bun") throw coded("target must be 'bun' when bytecode is true");
+  c.plugins = [];
+  if (o.plugins !== undefined && o.plugins !== null) {
+    if (!Array.isArray(o.plugins)) throw coded("Expected plugins to be an array");
+    for (const p of o.plugins) { if (!p) continue; if (!isObj(p) && !isFn(p)) throw coded("Expected plugin to be an object"); if (!isText(p.name) || p.name === "") throw coded("Expected plugin to have a name"); if (!isFn(p.setup)) throw coded("Expected plugin to have a setup() function"); c.plugins.push(p); }
+  }
+  c.outdir = pick(o, "outdir");
+  c.banner = pick(o, "banner") ?? "";
+  c.footer = pick(o, "footer") ?? "";
+  let v = o.sourcemap;
+  if (v === true) c.sourcemap = c.outdir ? "linked" : "inline"; else c.sourcemap = pick(o, "sourcemap", ["none", "inline", "external", "linked"]) ?? "none";
+  c.env = o.env === undefined || o.env === null || o.env === false ? "disable" : o.env === true ? "inline" : String(o.env);
+  if (c.env !== "inline" && c.env !== "disable" && !c.env.includes("*")) throw coded("env must be 'inline', 'disable', or a string with a '*' character");
+  c.packages = pick(o, "packages", ["bundle", "external"]) ?? "bundle";
+  c.format = pick(o, "format", ["esm", "cjs", "iife"]) ?? (c.bytecode ? "cjs" : "esm");
+  if (c.bytecode && c.format === "iife") throw coded("format must be 'cjs' or 'esm' when bytecode is true.");
+  c.splitting = flag(o, "splitting") ?? false;
+  v = o.minify;
+  if (v === true) c.minify = { whitespace: true, syntax: true, identifiers: true };
+  else if (isObj(v)) c.minify = { whitespace: flag(v, "whitespace"), syntax: flag(v, "syntax"), identifiers: flag(v, "identifiers"), keepNames: flag(v, "keepNames"), restructure: flag(v, "restructure") };
+  else if (v) throw coded("Expected minify to be a boolean or an object");
+  if (!Array.isArray(o.entrypoints) || !o.entrypoints.length) throw coded("Expected entrypoints to be an array of strings");
+  c.entrypoints = o.entrypoints.map(x => { if (!isText(x)) throw coded("Expected entrypoints to be an array of strings"); return String(x); });
+  c.ignoreMarks = flag(o, "ignoreDCEAnnotations") ?? false;
+  c.marks = flag(o, "emitDCEAnnotations");
+  c.conditions = o.conditions === undefined || o.conditions === null ? [] : isText(o.conditions) ? [String(o.conditions)] : strings(o, "conditions");
+  c.root = pick(o, "root");
+  c.external = strings(o, "external");
+  c.drop = strings(o, "drop");
+  c.dropLabels = strings(o, "dropLabels");
+  c.features = strings(o, "features");
+  c.publicPath = pick(o, "publicPath") ?? "";
+  v = o.naming;
+  if (isText(v)) c.naming.entry = String(v); else if (isObj(v)) c.naming = { entry: pick(v, "entry"), chunk: pick(v, "chunk"), asset: pick(v, "asset") }; else if (v) throw coded("Expected naming to be a string or an object");
+  v = o.define;
+  if (v !== undefined && v !== null) { if (!isObj(v)) throw coded("define must be an object"); for (const k of O.keys(v)) { if (!isText(v[k])) throw coded('define "' + k + '" must be a JSON string'); c.define[k] = String(v[k]); } }
+  v = o.loader;
+  if (v !== undefined && v !== null) { if (!isObj(v)) throw coded("loader must be an object"); for (const k of O.keys(v)) { if (k[0] !== "." || k.length < 2) throw coded("loader extensions must start with a dot"); if (!KNOWN.includes(String(v[k]))) throw coded("Expected loader to be one of " + KNOWN.join(", ")); c.loader[k] = String(v[k]); } }
+  if (isObj(o.jsx)) { const j = o.jsx, l = c.jsx = {}; if (j.runtime) l.jsx = j.runtime === "classic" ? "classic" : "automatic"; if (j.factory) l.factory = String(j.factory); if (j.fragment) l.fragment = String(j.fragment); if (j.importSource) l.source = String(j.importSource); if (j.development !== undefined) l.dev = +!!j.development; if (j.sideEffects) c.jsxEffects = true; }
+  c.treeShaking = flag(o, "treeShaking") ?? true;
+  c.metafile = o.metafile;
+  c.throw = flag(o, "throw") ?? true;
+  c.files = isObj(o.files) ? o.files : undefined;
+  c.tsconfig = pick(o, "tsconfig");
+  c.mainFields = o.mainFields ? strings(o, "mainFields") : undefined;
+  return c;
+}
+
+// ---- plugins
+class Plugins {
+  constructor() { this.load = []; this.resolve = []; this.end = []; this.start = []; this.said = []; this.done = []; }
+  has() { return this.load.length + this.resolve.length > 0; }
+  async setup(plugins, config) {
+    const self = this, check = (hook, o, f) => {
+      if (!o || !isObj(o)) throw new TypeError('Expected an object with "filter" RegExp');
+      if (!isFn(f)) throw new TypeError(hook + "() expects a callback function as its second argument");
+      if (!o.filter) throw new TypeError('Expected an object with "filter" RegExp');
+      if (!(o.filter instanceof RegExp)) throw new TypeError("filter must be a RegExp");
+      if (!o.namespace) return { filter: o.filter, f };
+      if (typeof o.namespace !== "string") throw new TypeError("namespace must be a string");
+      if (!/^([/@a-zA-Z0-9_\\-]+)$/.test(o.namespace)) throw new TypeError('namespace can only contain letters, digits, "/", "@", "_" and "-"');
+      return { filter: o.filter, f, ns: o.namespace };
+    };
+    const waits = [];
+    for (const p of plugins) {
+      const b = {
+        onLoad(o, f) { const h = check("onLoad", o, f); h.ns ??= "file"; self.load.push(h); return this; },
+        onResolve(o, f) { self.resolve.push(check("onResolve", o, f)); return this; },
+        onStart(f) { if (!isFn(f)) throw new TypeError("callback must be a function"); const r = f(); if (r instanceof Promise) { const w = r.then(x => self.note(x)); w.catch(() => {}); waits.push(w); } else self.note(r); return this; },
+        onEnd(f) { if (!isFn(f)) throw coded('The "callback" argument must be of type function. Received ' + String(f)); self.end.push(f); return this; },
+        onDispose(f) { if (!isFn(f)) throw coded('The "callback" argument must be of type function. Received ' + String(f)); self.done.push(f); return this; },
+        onBeforeParse(o, how) {
+          if (!o || !isObj(o)) throw new TypeError('Expected an object with "filter" RegExp');
+          const { napiModule, symbol } = how;
+          void symbol;
+          void napiModule;
+          throw new TypeError("onBeforeParse `napiModule` must be a Napi module which exports the `BUN_PLUGIN_NAME` symbol.");
+        },
+        module() { throw new TypeError("module() is not supported in Bun.build() yet. Only via Bun.plugin() at runtime"); },
+        addPreload() { throw new TypeError("addPreload() is not supported in Bun.build() yet."); },
+        resolve(path, o) { return self.ask(path, o); },
+        config, initialOptions: config, esbuild: {},
+      };
+      await p.setup(b);
+    }
+    if (waits.length) await Promise.all(waits);
+  }
+  note(r) { if (!isObj(r)) return; for (const l of ["errors", "warnings"]) if (Array.isArray(r[l])) for (const m of r[l]) this.said.push(given(m, l === "errors" ? "error" : "warning")); }
+}
+// a message of a plugin, as esbuild writes them
+const given = (m, level) => { const t = isText(m) ? { text: String(m) } : { text: String(m?.text ?? m?.message ?? "") }; const l = m?.location; if (isObj(l)) { const s = String(l.lineText ?? ""), line = l.line ?? 1; t.file = l.file ?? ""; t.source = "\n".repeat(Math.max(0, line - 1)) + s; t.offset = Math.max(0, line - 1) + (l.column ?? 0); t.length = l.length ?? 0; } t.level = level; return N.buildMessage(t, level === "warning" ? "warning" : "error"); };
+const tests = (r, s) => { if (r.global || r.sticky) r.lastIndex = 0; return r.test(s); };
+
+// ---- one build
+const KINDS = [, "import-statement", "require-call", "dynamic-import", "require-resolve", "url-token"], RESOLVE_KIND = [, "import", "require", "import", "require", "import"];
+const NO_FALLBACK = new Set(["fs", "child_process", "async_hooks", "cluster", "dgram", "diagnostics_channel", "dns", "http2", "inspector", "module", "perf_hooks", "readline", "repl", "tls", "trace_events", "v8", "vm", "wasi", "worker_threads", "fs/promises", "dns/promises", "readline/promises", "util/types", "path/posix", "path/win32", "stream/promises", "stream/web", "stream/consumers", "timers/promises", "assert/strict", "inspector/promises", "test", "test/reporters", "sqlite"]);
+class Failed extends Error {}
+async function bundle(c, plug) {
+  const logs = plug.said.slice(), errors = () => logs.some(m => m.level === "error"), texts = [], modules = new Map(), list = [], assets = new Map();
+  const R = N.load("resolve")(N, G)({ target: c.target === "macro" ? "bun" : c.target, conditions: c.conditions, external: c.external, packages: c.packages, mainFields: c.mainFields, cwd: c.cwd });
+  const bits = (c.minify.whitespace ? 1 : 0) | (c.minify.syntax ? 2 : 0) | (c.minify.identifiers ? 4 : 0) | (c.treeShaking ? 0 : 8) | (c.splitting ? 16 : 0) | (c.ignoreMarks ? 32 : 0) | ((c.marks ?? !c.minify.whitespace) ? 0 : 64);
+  const b = B.open({ esm: 0, cjs: 1, iife: 2 }[c.format], { browser: 98, bun: 117, node: 110, macro: 117 }[c.target], bits, c.banner, c.footer);
+  if (b < 0) throw new Error("Too many builds at once");
+  const roots = c.entrypoints, outputs = [];
+  const shown = f => { const r = relative(c.cwd, f); return r === "" ? f : r; };
+  const at = (file, offset) => { const t = texts[file]; return /[^\0-\x7f]/.test(t) ? Buffer.from(t).subarray(0, offset).toString().length : offset; };
+  const placed = (text, file, offset, length, more) => ({ text, file: list[file].ns === "file" ? list[file].path : list[file].ns + ":" + list[file].path, source: texts[file], offset: at(file, offset), length, ...more });
+  const base = ["ws=" + +!!c.minify.whitespace, "syntax=" + +!!c.minify.syntax, "restructure=" + +!!c.minify.restructure, "target=" + c.target, "shake=" + +c.treeShaking, "runtime=1"];
+  const env = c.nodeEnv ?? (G.process.env.NODE_ENV || "development"), defines = { "process.env.NODE_ENV": JSON.stringify(env), "process.env.BUN_ENV": JSON.stringify(env) };
+  if (c.target === "browser") defines["process.browser"] = "true"; else defines["process.browser"] = "false";
+  if (c.env !== "disable") for (const [k, v] of O.entries(G.process.env)) if (c.env === "inline" || k.startsWith(c.env.slice(0, c.env.indexOf("*")))) defines["process.env." + k] = JSON.stringify(v);
+  O.assign(defines, c.define);
+  for (const k of O.keys(defines).sort()) base.push("def:" + k + "=" + defines[k].replace(/\n/g, " "));
+  const lines = base.join("\n") + "\n", langs = new Map();
+  const langOf = dir => { let l = langs.get(dir); if (l === undefined) { l = N.lang(dir); if (c.production) l += "dev=0\n"; for (const k in c.jsx ?? {}) l += k + "=" + c.jsx[k] + "\n"; langs.set(dir, l); } return l; };
+  const add = (path, pretty, ns, text, lang, flags, dir) => {
+    const r = B.add(b, path, pretty, ns, text, lang, flags, langOf(dir) + lines);
+    texts[r[0]] = text;
+    return r;
+  };
+  try {
+    {   // the helpers: file 0
+      const q = c.target === "bun" ? "export var __require = import.meta.require;\n" : c.target === "node" ? 'import { createRequire } from "node:module";\nexport var __require = /* @__PURE__ */ createRequire(import.meta.url);\n' : 'export var __require = /* @__PURE__ */ (x =>\n  typeof require !== "undefined" ? require :\n  typeof Proxy !== "undefined" ? new Proxy(x, {\n    get: (a, b) => (typeof require !== "undefined" ? require : a)[b]\n  }) : x\n)(function (x) {\n  if (typeof require !== "undefined") return require.apply(this, arguments)\n  throw Error(\'Dynamic require of "\' + x + \'" is not supported\')\n});\n';
+      const r = B.add(b, "bun:wrap", "bun:wrap", "bun", B.part("bunrt") + q, 0, 2, "ws=" + +!!c.minify.whitespace + "\nsyntax=" + +!!c.minify.syntax + "\n");
+      texts[0] = "";
+      list[0] = { path: "bun:wrap", ns: "bun" };
+      for (let i = 0; i < r[1].length; i++) B.target(b, 0, i, -1, r[1][i][1]);
+    }
+    const resolvePlugin = async (path, importer, ns, kind, resolveDir) => {
+      for (const h of plug.resolve) {
+        if (h.ns !== undefined && h.ns !== ns || !tests(h.filter, path)) continue;
+        const r = await h.f({ path, importer, namespace: ns, resolveDir, kind, with: {} });
+        if (r === undefined || r === null) continue;
+        if (!isObj(r)) throw new TypeError("onResolve plugin must return an object");
+        const { path: to, namespace: space = "file", external } = r;
+        if (to === undefined && !external) continue;
+        if (typeof to !== "string") throw new TypeError("onResolve plugin 'path' must be a string");
+        if (typeof space !== "string") throw new TypeError("onResolve plugin 'namespace' must be a string");
+        if (!to && !external) throw new TypeError("onResolve plugin 'path' must not be empty");
+        if (external !== undefined && typeof external !== "boolean") throw new TypeError('"external" must be a boolean');
+        if (external) return { external: to || path };
+        if (space === "file" && to[0] !== "/") throw new TypeError("onResolve plugin \"path\" must be absolute when the namespace is \"file\"");
+        return { path: to, ns: space || "file", pure: r.sideEffects === false };
+      }
+      return null;
+    };
+    const asset = (path, data) => {
+      const name = naming(c.naming.asset ?? "[name]-[hash].[ext]", path, hashOf(data), extOf(path).slice(1));
+      if (!assets.has(name)) assets.set(name, { name, data, kind: "asset", loader: "file", hash: hashOf(data), type: mimeOf(path), source: path });
+      return (c.publicPath || "./") + name;
+    };
+    const naming = (t, path, hash, ext) => {
+      const p = /^(.*\/)?([^/]*)$/.exec(path), stem = p[2].replace(/\.[^.]*$/, ""), dir = c.root ? relative(c.root, dirOf(path)) : "";
+      return t.replace(/\[(dir|name|hash|ext|target)\]/g, (m, k) => k === "dir" ? dir.replace(/\.\.\//g, "_.._/") || "." : k === "name" ? stem : k === "hash" ? hash : k === "ext" ? ext : c.target).replace(/^\.\//, "").replace(/\/\.\//g, "/");
+    };
+    // reads a module that was found and gives its number
+    const todo = [];
+    const load = async (to, type, entry) => {
+      const ns = to.ns ?? "file", id = ns + "\0" + to.path + "\0" + (type ?? "");
+      if (modules.has(id)) return modules.get(id);
+      let text, loader = type ?? c.loader[extOf(to.path)] ?? LOADERS[extOf(to.path)] ?? "file", data;
+      const where = { path: to.path, ns };
+      for (const h of plug.load) {
+        if (h.ns !== ns || !tests(h.filter, to.path)) continue;
+        const r = await h.f({ path: to.path, namespace: ns, suffix: "", loader, with: {}, side: "server", defer: () => Promise.resolve() });
+        if (r === undefined || r === null) continue;
+        if (!isObj(r)) throw new TypeError("onLoad plugin must return an object");
+        let { contents, loader: l = loader } = r;
+        if (contents === undefined || contents === null) continue;
+        if (!(typeof contents === "string") && !(ArrayBuffer.isView(contents) || contents instanceof ArrayBuffer || contents instanceof SharedArrayBuffer)) throw new TypeError("onLoad plugins must return an object with \"contents\" as a string or Uint8Array");
+        if (typeof l !== "string") throw new TypeError('onLoad plugins must return an object with "loader" as a string');
+        if (!KNOWN.includes(l)) throw new TypeError("Loader " + l + " is not supported.");
+        loader = l;
+        if (typeof contents === "string") text = contents; else data = Buffer.from(contents.buffer ? new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength) : new Uint8Array(contents));
+        break;
+      }
+      if (text === undefined && data === undefined) {
+        if (ns !== "file") { const e = new Error(); e.missing = true; throw e; }
+        data = fs.readFileSync(to.path);
+      }
+      text ??= data.toString("utf8");
+      if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      const facts = ns === "file" ? R.facts(to.path) : { type: 0, pure: false }, pretty = ns === "file" ? shown(to.path) : ns + ":" + to.path, dir = ns === "file" ? dirOf(to.path) : c.cwd;
+      let flags = facts.type | (facts.pure || to.pure ? 2 : 0) | (entry ? 16 : 0), lang = SCRIPT[loader] ?? 0, value, r;
+      list.push(null);
+      const n = list.length - 1;
+      where.loader = loader;
+      where.size = data?.length ?? Buffer.byteLength(text);
+      if (!SCRIPT[loader]) {
+        flags |= 1;
+        try {
+          switch (loader) {
+            case "json": case "jsonc": { const t = N.plainJson(text); if (t.trim() === "") value = {}; else { try { JSON.parse(t); } catch (e) { const word = /token '?([^' ]+)/.exec(e.message); throw new SyntaxError(word ? "Unexpected " + word[1] : e.message); } text = "export default (" + t + "\n);"; } break; }
+            case "json5": value = G.Bun.JSON5.parse(text); break;
+            case "toml": value = G.Bun.TOML.parse(text); break;
+            case "yaml": value = G.Bun.YAML.parse(text); break;
+            case "xml": value = G.Bun.XML.parse(text); break;
+            case "text": value = text; break;
+            case "md": value = G.Bun.markdown.html(text); break;
+            case "base64": value = (data ?? Buffer.from(text)).toString("base64"); break;
+            case "dataurl": value = "data:" + mimeOf(to.path) + ";base64," + (data ?? Buffer.from(text)).toString("base64"); break;
+            case "empty": value = {}; break;
+            case "css": case "local-css": case "global-css": where.css = true; value = {}; break;
+            default: value = asset(to.path, data ?? Buffer.from(text)); where.asset = value;
+          }
+          if (value !== undefined) { text = "export default " + JSON.stringify(value) + ";"; }
+        } catch (e) { list[n] = where; texts[n] = text; logs.push(N.buildMessage({ text: e.message.replace(/^.*?Parse error: /, ""), file: to.path, source: text, offset: 0, length: 0 })); text = "export default {};"; }
+      }
+      r = add(to.path, pretty, ns, text, lang, flags, dir);
+      if (r[0] !== n) throw new Error("the bundler lost count of its files");
+      list[n] = where;
+      modules.set(id, n);
+      for (let i = 0; i < r[1].length; i++) todo.push([n, i, r[1][i], dir]);
+      return n;
+    };
+    let nothing = new Map();
+    const off = (path) => { let n = nothing.get(path); if (n === undefined) { const r = add(path, "(disabled):" + path, "disabled", "", 0, 32, c.cwd); n = r[0]; list[n] = { path, ns: "disabled", loader: "js", size: 0 }; nothing.set(path, n); } return n; };
+    const drain = async () => {
+      while (todo.length) {
+        const [n, i, [kind, path, offset, length, type, tries], dir] = todo.shift(), from = list[n];
+        try {
+          let to = plug.resolve.length ? await resolvePlugin(path, from.path, from.ns, KINDS[kind], dir) : null, loader = type === undefined ? undefined : WITH[type];
+          if (!to) {
+            to = from.ns !== "file" && !R.isPath(path) && plug.load.some(h => h.ns !== "file") && /^[\w-]+:/.test(path) && plug.load.some(h => h.ns === path.slice(0, path.indexOf(":"))) ? { path: path.slice(path.indexOf(":") + 1), ns: path.slice(0, path.indexOf(":")) } : null;
+            to ??= R.resolve(path, dir, RESOLVE_KIND[kind]);
+          }
+          if (!to) {
+            const pkg = !R.isPath(path) && path[0] !== "#";
+            if (tries && kind !== 1 || kind === 4) { B.target(b, n, i, -1, path); continue; }
+            logs.push(unresolved(placed('Could not resolve: "' + path + '"' + (pkg ? '. Maybe you need to "bun install"?' : ""), n, offset, length), KINDS[kind], path));
+            B.target(b, n, i, -1, path);
+          } else if (to.external !== undefined) B.target(b, n, i, -1, to.external, to.builtin === true);
+          else if (to.builtin) { if (kind === 1) B.target(b, n, i, off(to.builtin === true ? path : to.builtin)); else B.target(b, n, i, -2, path); }
+          else if (to.disabled) B.target(b, n, i, off(shown(to.disabled)));
+          else if (kind === 4) B.target(b, n, i, -1, to.path);
+          else B.target(b, n, i, await load(to, loader, false));
+        } catch (e) {
+          if (e?.missing) { logs.push(unresolved(placed('Could not resolve: "' + path + '"', n, offset, length), KINDS[kind], path)); continue; }
+          if (e?.code === "ENOENT" || e?.code === "EISDIR") { logs.push(N.buildMessage(placed("Cannot read file \"" + (e.path ?? path) + "\": " + e.code, n, offset, length))); continue; }
+          throw e;
+        }
+      }
+    };
+    const entries = [];
+    for (const e of roots) {
+      let to = plug.resolve.length ? await resolvePlugin(e, "", "", "entry-point-build", c.cwd) : null;
+      if (to?.external !== undefined) { logs.push(N.buildMessage('The entry point "' + e + '" cannot be marked as external')); continue; }
+      to ??= R.resolve(R.isPath(e) ? e : "./" + e, c.cwd, "import") ?? (R.isPath(e) ? null : R.resolve(e, c.cwd, "import"));
+      if (!to?.path) { logs.push(N.buildMessage('Could not find the entry point "' + e + '"')); continue; }
+      entries.push(to);
+    }
+    if (!c.root && entries.length) { let d = dirOf(entries[0].ns && entries[0].ns !== "file" ? join(c.cwd, "x") : entries[0].path); for (const e of entries) if (!e.ns || e.ns === "file") while (d !== "/" && !e.path.startsWith(d + "/")) d = dirOf(d); c.root = d; } else if (c.root) c.root = join(c.root[0] === "/" ? c.root : c.cwd + "/" + c.root);
+    if (!errors()) for (const e of entries) { try { await load(e, undefined, true); } catch (x) { if (x?.missing || x?.code === "ENOENT") logs.push(N.buildMessage('Could not find the entry point "' + e.path + '"')); else throw x; } }
+    await drain();
+    const say = () => { let last; for (const [text, file, offset, length, warning, note] of B.said(b)) { const m = offset < 0 ? { text } : placed(text, file, offset, length); if (note && last) { (last.notes ??= []).push(m); continue; } last = m; m.level = warning ? "warning" : "error"; logs.push(N.buildMessage(m, m.level)); } };
+    if (errors() || B.said(b).length) { say(); if (errors()) return { outputs: [], logs, ok: false }; logs.length = plug.said.length; }
+    const [ok, chunks] = B.link(b);
+    say();
+    if (!ok || errors()) return { outputs: [], logs, ok: false };
+    for (const [entry, text, files] of chunks) {
+      const w = list[entry], data = c.bytecode ? text.replace(/^\/\/ @bun( @bun-cjs)?\n/, "// @bun @bytecode$1\n") : text, hash = hashOf(data), name = c.outfile ?? naming(c.naming.entry ?? "[dir]/[name].[ext]", w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), hash, "js");
+      outputs.push({ name, data, kind: "entry-point", loader: w.loader, hash, type: MIME[".js"], entry, files });
+    }
+    for (const a of assets.values()) outputs.push(a);
+    return { outputs, logs, ok: true, count: list.length - 1, list };
+  } finally { B.close(b); }
+}
+const artifacts = (c, r) => r.outputs.map(x => {
+  const path = c.outdir !== undefined ? join(c.outdir[0] === "/" ? c.outdir : c.cwd + "/" + c.outdir, x.name) : "./" + x.name;
+  if (c.outdir !== undefined) { fs.mkdirSync(dirOf(path), { recursive: true }); fs.writeFileSync(path, x.data); }
+  return new BuildArtifact(key, { ...x, path, written: c.outdir !== undefined });
+});
+
+function build(config) {
+  const c = read(config);
+  return (async () => {
+    const plug = new Plugins();
+    let result, fault;
+    try {
+      await plug.setup(c.plugins, config);
+      if (plug.said.some(m => m.level === "error")) fault = new AggregateError(plug.said, "Bundle failed");
+      else {
+        const r = await bundle(c, plug);
+        result = { outputs: r.ok ? artifacts(c, r) : [], success: r.ok, logs: r.logs };
+        if (!r.ok && c.throw) fault = new AggregateError(r.logs, "Bundle failed");
+      }
+    } catch (e) { if (!plug.end.length && !plug.done.length) throw e; fault = e; result = undefined; }
+    if (plug.end.length) {
+      const got = result ?? { outputs: [], success: false, logs: isObj(fault) && Array.isArray(fault.errors) ? fault.errors : [fault] };
+      let fresh = false;
+      const note = r => { if (!isObj(r)) return; for (const m of Array.isArray(r.errors) ? r.errors : []) { got.logs.push(given(m, "error")); got.success = false; fresh = true; } for (const m of Array.isArray(r.warnings) ? r.warnings : []) got.logs.push(given(m, "warning")); };
+      const all = [];
+      for (const f of plug.end) { try { const x = f(got); if (x instanceof Promise) all.push(x.then(note)); else note(x); } catch (e) { all.push(Promise.reject(e)); } }
+      await Promise.all(all);
+      if (fresh && c.throw) fault = new AggregateError(got.logs, "Bundle failed");
+    }
+    for (const f of plug.done) setTimeout(() => f(), 0);
+    if (fault) throw fault;
+    return result;
+  })();
+}
+
+// ---- `bun build`
+const USAGE = "error: Missing entrypoints. What would you like to bundle?\n\nUsage:\n  $ bun build <entrypoint> [...<entrypoints>] [...flags]  \n\nTo see full documentation:\n  $ bun build --help\n";
+const sized = n => n < 1000 ? n + " bytes" : n < 1e6 ? (n / 1000).toFixed(2) + " KB" : (n / 1e6).toFixed(2) + " MB";
+const WORDS = { "--outdir": 1, "--outfile": 1, "--target": 1, "--format": 1, "--external": 2, "-e": 2, "--packages": 1, "--define": 2, "-d": 2, "--loader": 2, "-l": 2, "--sourcemap": 3, "--entry-naming": 1, "--chunk-naming": 1, "--asset-naming": 1, "--root": 1, "--banner": 1, "--footer": 1, "--public-path": 1, "--conditions": 2, "--drop": 2, "--drop-labels": 2, "--env": 1, "--main-fields": 2, "--metafile": 3, "--metafile-md": 3, "--jsx-runtime": 1, "--jsx-factory": 1, "--jsx-fragment": 1, "--jsx-import-source": 1, "--legal-comments": 1, "--tree-shaking": 1, "--feature": 2, "--global-name": 1, "--tsconfig-override": 1, "--tsconfig-raw": 1, "--line-limit": 1, "--min-chunk-size": 1, "--extension-order": 2, "--cwd": 1, "--config": 3, "--env-file": 2, "--allow-unresolved": 2, "--bytecode-depth": 1 };
+const fail = m => { process.stderr.write(m.endsWith("\n") ? m : m + "\n"); process.exitCode = 1; };
+async function cli(argv) {
+  const o = {}, entry = [], list = {}, started = Date.now();
+  for (let i = 0; i < argv.length; i++) {
+    let s = argv[i], v;
+    if (s[0] !== "-" || s === "-") { entry.push(s); continue; }
+    const at = s.indexOf("=");
+    if (at > 0) { v = s.slice(at + 1); s = s.slice(0, at); }
+    const how = WORDS[s];
+    if (!how) { o[s] = v ?? true; continue; }
+    if (v === undefined && how !== 3) { if (i + 1 >= argv.length) return fail("error: The argument '" + s + "' requires a value but none was supplied."); v = argv[++i]; }
+    if (how === 2) (list[s] ??= []).push(v); else o[s] = v ?? true;
+  }
+  if (o["--cwd"]) process.chdir(o["--cwd"]);
+  if (!entry.length) { process.stderr.write("bun build v" + G.Bun.version + " (" + G.Bun.revision.slice(0, 9) + ")\n"); return fail(USAGE); }
+  if (o["--compile"]) return fail("error: cxbun cannot make executables yet: --compile is not ported");
+  const few = (k, l, what) => { if (o[k] !== undefined && !l.includes(o[k])) { fail(what(o[k])); return true; } return false; };
+  if (few("--target", ["browser", "bun", "node"], v => "error: Invalid target: \"" + v + "\". Must be one of: browser, node, bun")) return;
+  if (few("--format", ["esm", "cjs", "iife"], v => "error: Invalid format - must be esm, cjs, or iife")) return;
+  const prod = !!o["--production"], all = !!o["--minify"] || prod, c = {
+    target: o["--target"] ?? (o["--bytecode"] ? "bun" : "browser"), format: o["--format"] ?? (o["--bytecode"] ? "cjs" : "esm"), bytecode: !!o["--bytecode"], external: [...list["--external"] ?? [], ...list["-e"] ?? []].flatMap(x => x.split(",")), packages: o["--packages"] ?? "bundle",
+    minify: { whitespace: all || !!o["--minify-whitespace"], syntax: all || !!o["--minify-syntax"], identifiers: all || !!o["--minify-identifiers"], keepNames: !!o["--keep-names"] }, naming: { entry: o["--entry-naming"], chunk: o["--chunk-naming"], asset: o["--asset-naming"] },
+    define: {}, loader: {}, conditions: (list["--conditions"] ?? []).flatMap(x => x.split(",")), root: o["--root"], banner: o["--banner"] ?? "", footer: o["--footer"] ?? "", publicPath: o["--public-path"] ?? "", env: o["--env"] ?? "disable", drop: list["--drop"] ?? [], dropLabels: (list["--drop-labels"] ?? []).flatMap(x => x.split(",")), features: list["--feature"] ?? [], splitting: !!o["--splitting"],
+    sourcemap: o["--sourcemap"] === true ? "linked" : o["--sourcemap"] ?? "none", treeShaking: o["--tree-shaking"] !== "false", ignoreMarks: !!o["--ignore-dce-annotations"], marks: o["--emit-dce-annotations"] ? true : undefined, mainFields: list["--main-fields"]?.flatMap(x => x.split(",")), cwd: process.cwd(), entrypoints: entry, plugins: [], production: prod, nodeEnv: prod ? "production" : undefined, metafile: o["--metafile"],
+  };
+  for (const d of [...list["--define"] ?? [], ...list["-d"] ?? []]) { const m = /^([^=:]+)[=:]([^]*)$/.exec(d); if (!m) return fail("error: define must be key=value"); c.define[m[1]] = m[2]; }
+  for (const d of [...list["--loader"] ?? [], ...list["-l"] ?? []]) for (const x of d.split(",")) { const m = /^(\.[^:]+):(.+)$/.exec(x); if (!m) return fail("error: loader must be .ext:name"); c.loader[m[1]] = m[2]; }
+  const j = c.jsx = {};
+  if (o["--jsx-runtime"]) j.jsx = o["--jsx-runtime"]; if (o["--jsx-factory"]) j.factory = o["--jsx-factory"]; if (o["--jsx-fragment"]) j.fragment = o["--jsx-fragment"]; if (o["--jsx-import-source"]) j.source = o["--jsx-import-source"];
+  let out = o["--outdir"];
+  if (o["--outfile"]) { const f = o["--outfile"]; if (entry.length > 1) return fail("error: Must use --outdir when specifying more than one entry point."); out = f.includes("/") ? dirOf(f) : "."; c.outfile = baseOf(f); }
+  const toFile = out !== undefined;
+  if (!toFile && entry.length > 1) return fail("error: Must use --outdir when specifying more than one entry point.");
+  c.outdir = toFile ? out : undefined;
+  let r;
+  try { r = await bundle(c, new Plugins()); } catch (e) { return fail(e?.message === undefined ? String(e) : N.inspect(e)); }
+  const show = m => process.stderr.write(N.inspect(m).replace(/\n*$/, "\n"));
+  r.logs.forEach((m, i) => { if (m.level === "error" && i) process.stderr.write("\n"); if (m.level === "error") show(m); });
+  if (!r.ok) { process.exitCode = 1; return; }
+  if (!toFile) process.stdout.write(r.outputs[0].data);
+  else {
+    artifacts(c, r);
+    const rows = r.outputs.map(x => [x.name, sized(Buffer.byteLength(x.data)), { "entry-point": "(entry point)", asset: "(asset)", chunk: "(chunk)", sourcemap: "(source map)" }[x.kind]]), w = Math.max(...rows.map(x => x[0].length)), z = Math.max(...rows.map(x => x[1].length));
+    process.stdout.write("Bundled " + r.count + " module" + (r.count === 1 ? "" : "s") + " in " + (Date.now() - started) + "ms\n\n" + rows.map(x => "  " + x[0].padEnd(w) + "  " + x[1].padEnd(z) + "  " + x[2] + "\n").join("") + "\n");
+  }
+  for (const m of r.logs) if (m.level !== "error") show(m);
+}
+return { build, cli, BuildArtifact };
