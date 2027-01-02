@@ -38,6 +38,7 @@ class BunFile extends Blob {
   [N.copy]() { return new BunFile(this.#p, this.type, this.#a, this.#b); }
   where_() { return this.#p; } range_() { return [this.#a, this.#b ?? Infinity]; }
   [stored]() { const p = this.#p, b = N.bytesOf(fs().readFileSync(p)); return this.#a || this.#b !== undefined ? b.subarray(this.#a, this.#b) : b; }
+  stream(n) { const p = this.#p; if (typeof p === "number" && !this.#a && this.#b === undefined) { const s = Y.stat(p); if (p === 0 || typeof s !== "number" && (s[2] & 0o170000) !== 0o100000) return N.fdStream(p); } return super.stream(n); }
   get size() { try { const s = (typeof this.#p === "number" ? fs().fstatSync(this.#p) : fs().statSync(this.#p)).size; return Math.max(0, Math.min(s, this.#b ?? s) - this.#a); } catch { return 0; } }
   get name() { return typeof this.#p === "string" ? this.#p : undefined; } get lastModified() { try { return Math.trunc(fs().statSync(this.#p).mtimeMs); } catch { return 0; } }
   async exists() { try { return typeof this.#p === "number" || fs().statSync(this.#p).isFile(); } catch { return false; } }
@@ -66,6 +67,14 @@ const file = (p, o) => { if (p instanceof BunFile) return p; if (typeof p === "n
 const write = async (to, v, o) => {
   const f = to instanceof BunFile ? to.where_() : to instanceof URL ? fileURLToPath(to) : to;
   if (v === undefined || v === null) throw new TE("Bun.write(pathOrFdOrBlob, blob) expects a Blob-y thing to write");
+  if (v instanceof ReadableStream) {    // its chunks as they come; it is locked from now on
+    if (v.locked || N.streamState(v).dist) throw N.coded(TE, "ERR_BODY_ALREADY_USED", "Body already used");
+    const r = v.getReader();
+    let fd = typeof f === "number" ? f : -1, all = 0;
+    const open = () => { if (fd >= 0) return; const go = () => fs().openSync(f, "w", o?.mode); try { fd = go(); } catch (e) { if (e.code !== "ENOENT" || o?.createPath === false) throw e; fs().mkdirSync(path.dirname(f), { recursive: true }); fd = go(); } };
+    try { for (;;) { const { value, done } = await r.read(); open(); if (done) return all; const b = partBytes(value); for (let at = 0; at < b.length;) at += fs().writeSync(fd, b, at); all += b.length; } }
+    catch (e) { r.cancel(e).catch(() => {}); throw e; } finally { if (fd >= 0 && typeof f !== "number") fs().closeSync(fd); }
+  }
   const packed = Object.prototype.toString.call(v) === "[object Archive]" ? await N.archives().bytesOf(v) : undefined;
   const b = packed ?? (v instanceof Blob ? v[stored]() : typeof v?.arrayBuffer === "function" ? new U8(await v.arrayBuffer()) : Array.isArray(v) ? join(v.map(partBytes)) : partBytes(v));
   if (typeof f === "number") { let at = 0; while (at < b.length) at += fs().writeSync(f, b, at); return b.length; }

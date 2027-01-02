@@ -197,7 +197,7 @@ file("node/NodeTimers.cpp", { functionSetImmediate: (...a) => setImmediate(...a)
 file("TestEnvironment.cpp", { jsFunctionHasReadOnlyBuiltins: () => false, jsFunctionTestEnvironmentModuleOfLastingRealm: () => undefined });
 file("NodeModuleModule.cpp", { createStreamIterEnabledFlag: () => false });
 file("ModuleGraph.cpp", { jsFunctionModuleGraphFrameOfFrame: f => f, jsFunctionModuleGraphOfFrame: () => undefined, jsFunctionIsFrameOfStoppedModuleGraph: () => false });
-file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Number.isInteger(fd) && fd >= 0 && fd <= 2147483647 && Y.isatty(fd), setRawMode: (fd, on) => Math.abs(N.terminals().setRawMode(fd, on)), getWindowSize(fd, out) { const s = Y.ttySize(fd); if (typeof s === "number") return false; out[0] = s[0]; out[1] = s[1]; return true; }, rawModeStateSize: 64 }) });
+file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Y.isatty(fd | 0), setRawMode: (fd, on) => Math.abs(N.terminals().setRawMode(fd, on)), getWindowSize(fd, out) { const s = Y.ttySize(fd); if (typeof s === "number") return false; out[0] = s[0]; out[1] = s[1]; return true; }, rawModeStateSize: 64 }) });
 file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.listeners(t, k) : [], countEventListeners: (t, k) => N.listeners ? N.listeners(t, k).length : 0 });
 file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.fake ? N.fake.now : N.mono() });    // the clock of the timers: bun:test's while it stands in
 file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });

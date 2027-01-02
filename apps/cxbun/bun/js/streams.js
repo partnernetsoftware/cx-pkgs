@@ -228,7 +228,7 @@ class ReadableStream {
   pipeTo(w, o) { const r = this?.[S]; if (!r) return no(E("ERR_INVALID_THIS", "ReadableStream")); try { if (!(w instanceof WritableStream)) throw E("ERR_INVALID_ARG_TYPE", "destination", "WritableStream", w); if (o !== U && o !== null && !obj(o)) throw new TE("options must be an object"); if (r.reader) throw E("ERR_INVALID_STATE", "The ReadableStream is locked"); if (w.locked) throw E("ERR_INVALID_STATE", "The WritableStream is locked"); return pipe(this, w, o ?? {}); } catch (e) { return no(e); } }
   tee() { st(this, "ReadableStream"); return tee(this); }
   values(o) { const d = this.getReader(), keep = !!o?.preventCancel; return iterator(d, keep); }
-  blob() { return this.locked ? no(busy()) : all(this, "blob"); } bytes() { return this.locked ? no(busy()) : all(this, "bytes"); } json() { return this.locked ? no(busy()) : all(this, "json"); } text() { return this.locked ? no(busy()) : all(this, "text"); }
+  blob() { st(this, "ReadableStream"); return this.locked ? no(busy()) : all(this, "blob"); } bytes() { st(this, "ReadableStream"); return this.locked ? no(busy()) : all(this, "bytes"); } json() { st(this, "ReadableStream"); return this.locked ? no(busy()) : all(this, "json"); } text() { st(this, "ReadableStream"); return this.locked ? no(busy()) : all(this, "text"); }
 }
 const busy = () => E("ERR_INVALID_STATE", "ReadableStream is locked");
 const custom = Symbol.for("nodejs.util.inspect.custom"), look = (C, f) => N.define(C.prototype, custom, { value(d, o, p) { return this?.[S] ? this.constructor.name + " " + N.nodeInspect(f(this[S], this), o) : this; }, writable: true, configurable: true });
