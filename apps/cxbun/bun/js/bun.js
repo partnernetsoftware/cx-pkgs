@@ -183,6 +183,7 @@ const Bun = {
 };
 const t0 = N.mono();
 let formats;
+N.define(Bun, "udpSocket", { get: () => N.udpPart().udpSocket, enumerable: true, configurable: true });
 let small; for (const k of ["ArrayBufferSink", "mmap"]) N.define(Bun, k, { get: () => (small ??= N.load("small")(N, G))[k], enumerable: true, configurable: true });
 for (const k of ["YAML", "TOML", "JSON5", "JSONC", "JSONL", "XML", "markdown", "color", "stringWidth", "stripANSI", "wrapAnsi", "sliceAnsi"]) N.define(Bun, k, { get: () => (formats ??= N.load("format")(N, G))[k], enumerable: true, configurable: true });
 if (!Bun.dns) {

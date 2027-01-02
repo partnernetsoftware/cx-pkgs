@@ -87,6 +87,7 @@ N.matchObject = (...a) => { equality(); return N.matchObject(...a); };
 
 // ---- the loop. A watcher: {ref, fds(), ready(fd), check(), over()}
 const watchers = new Set(), timer = N.tick, L = N.net;
+let udp; N.udpPart = () => udp ??= N.load("udp")(N, G);
 let sockets, turns = 0;     // how many of the events that came with the last look are still to be told
 let serving, plugins;
 N.pluginPart = () => plugins ??= N.load("plugin")(N, G);

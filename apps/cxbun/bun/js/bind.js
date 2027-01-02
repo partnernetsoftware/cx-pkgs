@@ -210,6 +210,7 @@ sock("SocketAddress.bind.ts", "SocketAddress");
 sock("socket_body.bind.ts", "upgradeDuplexToTLS", "upgradeTLSDeferred", "checkServerIdentityInHandshake", "releaseHeldFlight", "firstFlightBeforeFin", "usePsk", "isNamedPipeSocket");
 sock("dns_internals.bind.ts", "ChannelWrap", "globalChannel", "preferAsyncStack", "setConnectResultOrder", "getRuntimeDefaultResultOrderOption", "getaddrinfo", "getnameinfo");
 sock("answer_jsc.bind.ts", "canonicalizeIP");
+for (const k of ["getFd", "connect", "disconnect", "bufferSize", "dgramGetSockNameFd", "dgramNewSocketFd", "dgramBindFd", "dgramAdoptFd", "dgramCloseFd", "dgramListenFd", "dgramGuessHandleType"]) O.defineProperty(out, "udp_socket.bind.ts:" + k, { get: () => N.udpPart().raw[k], enumerable: true, configurable: true });
 const sockets = k => (...a) => N.wsPart() && N.wsNatives[k](...a);
 file("WebSocket.bind.ts", Object.fromEntries(["createWebSocket", "createWebSocketOverStream", "detach", "feed", "remoteAddress", "sendFrame", "setRef", "streamClosed"].map(k => [k, sockets(k)])));
 file("node_http_binding.bind.ts", { upgradeSocketToWebSocket() {}, closedWithAllDataSent: () => false, sendWebSocketFrame: () => 0 });    // a WebSocket of `ws` in a server goes over the stream of node:net
