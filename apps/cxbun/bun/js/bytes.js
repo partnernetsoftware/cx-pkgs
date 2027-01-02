@@ -220,8 +220,8 @@ const U8 = made.Uint8Array;
 const bytesOf = v => { if (v === undefined) return new U8(0); if (isBuf(v)) return N.bufInfo(v, 3) ? new U8(0) : new U8(v); if (N.viewInfo(v, 0) !== undefined) return N.viewInfo(v, 6) ? new U8(0) : new U8(N.viewInfo(v, 1), N.viewInfo(v, 2), N.viewInfo(v, 3)); throw new TE("Expected an ArrayBuffer or a view of one"); };
 class TextEncoder {
   get encoding() { return "utf-8"; }
-  encode(s = "") { return new U8(N.encode(String(s), 0)); }
-  encodeInto(s, to) { s = String(s); let read = 0, written = 0; const b = new U8(N.encode(s, 0)); if (b.length <= to.length) { N.move(to, 0, b, 0, b.length); return { read: s.length, written: b.length }; } for (const c of s) { const k = N.utf8Length(c); if (written + k > to.length) break; written += k; read += c.length; } N.move(to, 0, b, 0, written); return { read, written }; }
+  encode(s) { return new U8(N.encode(s === undefined ? "" : `${s}`, 0)); }
+  encodeInto(s, to) { if (arguments.length < 2) throw N.coded(TE, "ERR_MISSING_ARGS", "Not enough arguments"); s = `${s}`; if (N.viewInfo(to, 0) === undefined) throw new TE("Expected Uint8Array"); const [read, written] = N.encodeInto(s, to); return { read, written }; }
 }
 const LABELS = { __proto__: null, "utf-8": "utf-8", utf8: "utf-8", "utf-16le": "utf-16le", latin1: "windows-1252" };
 let old;    // js/enctab.js: every label, and the indexes of the old encodings
@@ -231,13 +231,16 @@ const unpacked = { __proto__: null }, points = k => unpacked[k] ??= ((b, n) => {
 const KINDS = { __proto__: null, gbk: [1, "gb"], gb18030: [1, "gb"], big5: [2, "big5"], "euc-jp": [3, "jis0208", "jis0212"], shift_jis: [4, "jis0208"], "euc-kr": [5, "euckr"], "iso-2022-jp": [6, "jis0208"] };
 const old8 = e => unpacked[e] ??= e === "x-user-defined" ? Uint32Array.from({ length: 128 }, (_, i) => 0xf780 + i) : Uint32Array.from(old.single[e === "iso-8859-8-i" ? "iso-8859-8" : e], c => c.charCodeAt(0));
 const W1252 = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178];
+const dictionary = o => { if (o !== undefined && o !== null && typeof o !== "object" && typeof o !== "function") throw N.codeError("ERR_INVALID_ARG_TYPE", "options", "object", o); return o; };
 class TextDecoder {
   #enc; #fatal; #keep; #rest = null; #begun = false; #state = 0;
-  constructor(label = "utf-8", o) { const l = String(label).replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, ""), e = /^[\x21-\x7e]+$/.test(l) ? named(l.toLowerCase()) : undefined; if (!e || e === "replacement") throw N.coded(RE, "ERR_ENCODING_NOT_SUPPORTED", "Unsupported encoding label \"" + label + "\""); this.#enc = e; this.#fatal = !!o?.fatal; this.#keep = !!o?.ignoreBOM; }
-  decode(v, o) {
+  constructor() { let [label = "utf-8", o] = arguments; label = `${label}`; dictionary(o); const l = String(label).replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, ""), e = /^[\x21-\x7e]+$/.test(l) ? named(l.toLowerCase()) : undefined; if (!e || e === "replacement") throw N.coded(RE, "ERR_ENCODING_NOT_SUPPORTED", "Unsupported encoding label \"" + label + "\""); this.#enc = e; this.#fatal = !!o?.fatal; this.#keep = !!o?.ignoreBOM; }
+  decode() {
+    const v = arguments[0];
+    if (v !== undefined && !isBuf(v) && N.viewInfo(v, 0) === undefined) throw N.coded(TE, "ERR_INVALID_ARG_TYPE", "TextDecoder.decode expects an ArrayBuffer or TypedArray");
+    const o = dictionary(arguments[1]), stream = !!o?.stream;
     let b = bytesOf(v);
     if (this.#enc === "windows-1252") return N.decode(b, 2, 0, b.length).replace(/[\x80-\x9f]/g, c => String.fromCharCode(W1252[c.charCodeAt(0) - 128]));
-    const stream = !!o?.stream;
     if (this.#rest) { const q = new U8(this.#rest.length + b.length); q.set(this.#rest); q.set(b, this.#rest.length); b = q; this.#rest = null; }
     if (!this.#enc.startsWith("utf-")) {
       const k = KINDS[this.#enc], [s, used, bad, state] = k ? N.oldText(b, k[0], points(k[1]), k[0] === 1 ? unpacked.ranges ??= new Uint32Array(old.ranges) : k[2] && points(k[2]), stream, this.#state) : N.oldText(b, 0, old8(this.#enc), undefined, stream, 0);
