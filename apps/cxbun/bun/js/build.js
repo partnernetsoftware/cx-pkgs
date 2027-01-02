@@ -14,7 +14,7 @@ const ResolveMessage = O.create(O.getPrototypeOf(N.buildMessage("")), { name: { 
 
 // ---- loaders
 const LOADERS = { ".js": "jsx", ".mjs": "js", ".cjs": "js", ".jsx": "jsx", ".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx", ".css": "css", ".json": "json", ".jsonc": "jsonc", ".json5": "json5", ".toml": "toml", ".yaml": "yaml", ".yml": "yaml", ".xml": "xml", ".wasm": "wasm", ".node": "napi", ".txt": "text", ".text": "text", ".html": "html", ".sh": "bunsh", ".md": "md" };
-const SCRIPT = { js: 2, jsx: 2, ts: 1, tsx: 3 };
+const SCRIPT = { js: 10, jsx: 10, ts: 9, tsx: 11 };
 const KNOWN = ["js", "jsx", "ts", "tsx", "css", "file", "json", "jsonc", "json5", "toml", "yaml", "xml", "wasm", "napi", "base64", "dataurl", "text", "bunsh", "sqlite", "sqlite_embedded", "html", "md", "binary", "empty", "copy", "local-css", "global-css"];
 const WITH = { js: "js", mjs: "js", cjs: "js", jsx: "jsx", ts: "ts", mts: "ts", cts: "ts", tsx: "tsx", css: "css", file: "file", json: "json", jsonc: "jsonc", json5: "json5", toml: "toml", yaml: "yaml", yml: "yaml", xml: "xml", text: "text", txt: "text", base64: "base64", dataurl: "dataurl", html: "html", md: "md", bytes: "binary", binary: "binary" };
 const MIME = { ".js": "text/javascript;charset=utf-8", ".mjs": "text/javascript;charset=utf-8", ".css": "text/css;charset=utf-8", ".map": "application/json;charset=utf-8", ".json": "application/json;charset=utf-8", ".html": "text/html;charset=utf-8", ".txt": "text/plain;charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".wasm": "application/wasm", ".ico": "image/x-icon", ".pdf": "application/pdf", ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf" };
