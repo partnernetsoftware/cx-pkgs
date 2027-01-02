@@ -8,7 +8,9 @@ const ALGS = "blake2b256 blake2b512 blake2s256 md4 md5 ripemd160 sha1 sha224 sha
 const HASHES = "RSA-MD5 RSA-RIPEMD160 RSA-SHA1 RSA-SHA1-2 RSA-SHA224 RSA-SHA256 RSA-SHA3-224 RSA-SHA3-256 RSA-SHA3-384 RSA-SHA3-512 RSA-SHA384 RSA-SHA512 RSA-SHA512/224 RSA-SHA512/256 blake2b-512 blake2b512 id-rsassa-pkcs1-v1_5-with-sha3-224 id-rsassa-pkcs1-v1_5-with-sha3-256 id-rsassa-pkcs1-v1_5-with-sha3-384 id-rsassa-pkcs1-v1_5-with-sha3-512 md4 md5 md5-sha1 md5WithRSAEncryption ripemd ripemd-160 ripemd160 ripemd160WithRSA rmd160 sha-1 sha-224 sha-256 sha-384 sha-512 sha-512/224 sha-512/256 sha1 sha1WithRSAEncryption sha2-224 sha2-256 sha2-384 sha2-512 sha2-512/224 sha2-512/256 sha224 sha224WithRSAEncryption sha256 sha256WithRSAEncryption sha3-224 sha3-256 sha3-384 sha3-512 sha384 sha384WithRSAEncryption sha512 sha512-224 sha512-224WithRSAEncryption sha512-256 sha512-256WithRSAEncryption sha512WithRSAEncryption ssl3-md5 ssl3-sha1".split(" ");
 const size = a => Math.floor(H.info(a) / 1000), block = a => H.info(a) % 1000;
 const MD5SHA1 = -2;
-const find = s => {
+const known = new Map;
+const find = s => { let n = known.get(s); if (n === undefined) { n = look(s); if (typeof s === "string" && known.size < 500) known.set(s, n); } return n; };
+const look = s => {
   s = String(s); if (/[^ -~]/.test(s)) return -1; s = lower(s);
   if (s === "md5-sha1") return MD5SHA1;
   s = s.replace(/^sha128$/, "sha1").replace(/^shake-/, "shake").replace(/^sha-512_?(224|256)$/, "sha512-$1").replace(/^(?:rsa-|ssl3-|id-rsassa-pkcs1-v1_5-with-)/, "").replace(/^(md5|sha(?:1|224|256|384|512|512-224|512-256))withrsaencryption$|^(ripemd160)withrsa$/, "$1$2").replace(/^sha1-2$/, "sha1").replace(/^(?:ripemd|ripemd-160|rmd160)$/, "ripemd160").replace(/^blake2([bs])-/, "blake2$1").replace(/^sha2?-(1|224|256|384|512)/, "sha$1").replace("/", "-");
@@ -85,9 +87,22 @@ const hex = b => { let s = ""; for (const x of b) s += (x < 16 ? "0" : "") + x.t
 const dash = h => h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
 const uuidOptions = o => { if (o !== U) { if (typeof o === "function") return; if (o === null || typeof o !== "object") throw E("ERR_INVALID_ARG_TYPE", "options", "object", o); if (Array.isArray(o)) throw wrong("options must be an object"); if (o.disableEntropyCache !== U && typeof o.disableEntropyCache !== "boolean") throw E("ERR_INVALID_ARG_TYPE", "options.disableEntropyCache", "boolean", o.disableEntropyCache); } };
 const randomUUID = o => { uuidOptions(o); const b = fill(new Uint8Array(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; return dash(hex(b)); };
-let last = 0, seq = 0;
-const uuid7 = (enc, t = Date.now()) => {
-  if (enc !== null && typeof enc === "object") enc = U; if (t instanceof Date) t = +t; const b = fill(new Uint8Array(16)); if (t === last) seq = seq + 1 & 4095; else { last = t; seq = (b[6] & 7) << 8 | b[7]; } for (let i = 5, x = t; i >= 0; i--) { b[i] = x % 256; x = Math.floor(x / 256); } b[6] = 112 | seq >> 8; b[7] = seq & 255; b[8] = b[8] & 63 | 128; return enc === U || enc === "hex" ? dash(hex(b)) : enc === "buffer" ? B.from(b) : B.from(b).toString(enc); };
+const clock = { asked: -1, last: 0, seq: 0 }, pinned = { asked: -1, last: 0, seq: 0 };
+const uuid7 = (enc, t) => {
+  if (t === U && (typeof enc === "number" || enc instanceof Date)) { t = enc; enc = U; }
+  enc = enc instanceof String ? String(enc) : typeof enc === "string" ? enc : "hex";
+  const how = enc.toLowerCase();
+  if (how !== "buffer" && !B.isEncoding(how)) throw coded(TE, "ERR_UNKNOWN_ENCODING", "Encoding must be one of base64, base64url, hex, or buffer");
+  const own = t === U, b = fill(new Uint8Array(16)), most = 281474976710655;
+  if (own) t = Date.now(); else if (t instanceof Date) t = +t; else if (typeof t !== "number") throw coded(TE, "ERR_INVALID_ARG_TYPE", "timestamp must be a number or Date");
+  if (!(t >= 0 && t <= most)) throw coded(RangeError, "ERR_OUT_OF_RANGE", "The value of \"timestamp\" is out of range. It must be >= 0 and <= " + most + ". Received " + t);
+  if (t % 1) throw coded(TE, "ERR_INVALID_ARG_TYPE", "The \"timestamp\" property must be of type integer. Received number");
+  // within a millisecond the twelve bits count; past their end the next millisecond begins
+  const s = own ? clock : pinned;
+  if (t === s.asked || own && t < s.last) { t = s.last; if (++s.seq > 4095) { s.seq = 0; if (t < most) t++; } } else { s.asked = t; s.seq = (b[6] & 7) << 8 | b[7]; }
+  s.last = t;
+  const seq = s.seq;
+  for (let i = 5, x = t; i >= 0; i--) { b[i] = x % 256; x = Math.floor(x / 256); } b[6] = 112 | seq >> 8; b[7] = seq & 255; b[8] = b[8] & 63 | 128; return how === "hex" ? dash(hex(b)) : how === "buffer" ? B.from(b) : B.from(b).toString(how); };
 // a UUID of a name: the namespace and the name through SHA-1. SHA-1 is broken; RFC 9562 keeps it for this version.
 const SPACES = { dns: "10", url: "11", oid: "12", x500: "14" };
 /** @deprecated SHA-1 is not safe against collisions; the result is a name, not a secret or a proof. */
@@ -151,6 +166,7 @@ const scryptArgs = (pw, salt, len, o) => {
   if (128 * NN * r + 128 * r * p > max) throw fail("error:060000AC:public key routines:OPENSSL_internal:MEMORY_LIMIT_EXCEEDED");
   return [N.bytesOf(pw).slice(), N.bytesOf(salt).slice(), lg, r, p, 2 ** 40, len];
 };
+const argon2 = (pw, salt, lanes, len, memory, passes, secret, ad, kind) => { const r = H.argon2(kind, N.bytesOf(pw), N.bytesOf(salt), N.bytesOf(secret), N.bytesOf(ad), lanes, memory, passes, len); if (!r) throw coded(Error, "ERR_CRYPTO_ARGON2_FAILED", "Argon2 failed: out of memory"); return buf(r); };
 const scryptRun = a => { if (a[6] === 0) return B.alloc(0); const r = H.scrypt(...a); if (typeof r === "number") throw N.sysError(r, "scrypt"); return buf(r); };
 const scryptSync = (pw, salt, len, o) => scryptRun(scryptArgs(pw, salt, len, o));
 const scrypt = (pw, salt, len, o, cb) => { if (typeof o === "function" && cb === U) { cb = o; o = U; } const a = scryptArgs(pw, salt, len, o); cbIs(cb); call(cb, () => scryptRun(a)); };
@@ -239,7 +255,7 @@ N.asymParts = () => asym().parts;
 for (const k of "certVerifySpkac certExportPublicKey certExportChallenge Sign sign Verify verify ECDH DiffieHellman DiffieHellmanGroup diffieHellman checkPrime checkPrimeSync generatePrime generatePrimeSync publicEncrypt publicDecrypt privateEncrypt privateDecrypt createPublicKey createPrivateKey generateKeyPair generateKeyPairSync X509Certificate".split(" ")) N.define(binding, k, { enumerable: true, configurable: true, get: () => asym().binding[k] });
 for (const k of ["Cipher", "getCiphers", "getCipherInfo"]) N.define(binding, k, { enumerable: true, configurable: true, get: () => N.cipherPart()[k] });
 N.cryptoBinding = binding; N.isKeyObject = isKeyObject; N.isCryptoKey = isCryptoKey;
-N.cryptoRest = { pbkdf2, pbkdf2Sync, randomInt, randomUUID, randomUUIDv7: o => (uuidOptions(o), uuid7()), randomBytes, randomFillSync, randomFill, secureHeapUsed: () => ({ total: 0, used: 0, utilization: 0, min: 0 }), getFips: () => 0, setFips() {}, setEngine() {}, scrypt, scryptSync, argon2: missing("argon2"), argon2Sync: missing("argon2Sync") };
+N.cryptoRest = { pbkdf2, pbkdf2Sync, randomInt, randomUUID, randomUUIDv7: o => (uuidOptions(o), uuid7()), randomBytes, randomFillSync, randomFill, secureHeapUsed: () => ({ total: 0, used: 0, utilization: 0, min: 0 }), getFips: () => 0, setFips() {}, setEngine() {}, scrypt, scryptSync, argon2Sync: argon2, argon2: (...a) => { const cb = a.pop(); a = a.map(v => typeof v === "number" ? v : N.bytesOf(v).slice()); call(cb, () => argon2(...a), true); } };
 N.timingSafeEqual = timingSafeEqual;
 const noNew = (C, m) => new Proxy(C, { apply() { throw coded(TE, "ERR_ILLEGAL_CONSTRUCTOR", m); } }), web = { CryptoKey: noNew(CryptoKey, "Illegal constructor"), SubtleCrypto: noNew(SubtleCrypto, "Illegal constructor"), Crypto: noNew(Crypto, "Crypto constructor cannot be invoked without 'new'") };
 for (const n of Object.keys(web)) N.define(web[n].prototype, "constructor", { value: web[n], writable: true, configurable: true });

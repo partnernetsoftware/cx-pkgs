@@ -54,6 +54,7 @@ class BunFile extends Blob {
   [Symbol.for("nodejs.util.inspect.custom")]() { return "FileRef (" + (typeof this.#p === "number" ? "fd: " + this.#p : JSON.stringify(this.#p)) + ") {\n  type: " + JSON.stringify(this.type) + (this.#a ? ",\n  " + offsetOf(this.#a) : "") + "\n}"; }
 }
 N.hide(BunFile.prototype);
+N.isFile = v => v instanceof BunFile;
 // URL.createObjectURL: blobs by their name
 const named = new Map(), byName = s => { const m = /^blob:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(s); return m ? named.get(m[1].toLowerCase()) : undefined; };
 N.objectURL = {
@@ -138,8 +139,16 @@ const sleep = v => {
 const whole = s => typeof s?.bytes === "function" ? s.bytes() : (async () => { const a = []; for await (const b of s) a.push(typeof b === "string" ? utf8(b) : N.bytesOf(b)); return join(a); })();
 const Bun = {
   version: N.version, version_with_sha: "v" + N.version + " (" + N.revision.slice(0, 9) + ")", revision: N.revision, isMainThread: true, enableANSIColors: false, main: N.main, argv: process.argv, env: process.env, get cwd() { return process.cwd(); }, origin: "",
-  file, write, spawn: { spawn(...a) { return N.kin().spawn(...a); } }.spawn, spawnSync: { spawnSync(...a) { return N.kin().spawnSync(...a); } }.spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: (c, o) => N.which(String(c), o ?? {}),
-  sleepSync(ms) { if (typeof ms !== "number") throw new TE("argument to sleepSync must be a number"); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: N.sys.gc, shrink() {}, generateHeapSnapshot(format, encoding) { N.builtin("bun:jsc"); return N.heapSnapshot(format, encoding); },
+  file, write, spawn: { spawn(...a) { return N.kin().spawn(...a); } }.spawn, spawnSync: { spawnSync(...a) { return N.kin().spawnSync(...a); } }.spawnSync, Glob, inspect, fileURLToPath, pathToFileURL, sleep, which: { which(c, o) {
+    c = c === undefined || c === null ? "" : `${c}`;
+    const given = k => { for (let p = o; p !== null && p !== Object.prototype; p = Object.getPrototypeOf(p)) if (Object.hasOwn(p, k)) { const v = o[k]; return v === undefined ? undefined : `${v}`; } };
+    let PATH, cwd;
+    if (o !== null && (typeof o === "object" || typeof o === "function")) { PATH = given("PATH"); cwd = given("cwd"); }
+    if (c === "") return null;
+    if (c.length >= 4096) throw new Error("bin path is too long");
+    return N.which(c, { PATH, cwd });
+  } }.which,
+  sleepSync(ms) { const bad = m => N.coded(TE, "ERR_INVALID_ARG_TYPE", m); if (typeof ms !== "number") throw bad("milliseconds must be a number"); ms = Math.max(-2147483648, Math.min(2147483647, Math.trunc(ms) || 0)); if (ms < 0) throw bad("argument to sleepSync must not be negative, got " + ms); N.sleep(ms); }, nanoseconds: () => Math.round((N.mono() - t0) * 1e6), gc: N.sys.gc, shrink() {}, generateHeapSnapshot(format, encoding) { N.builtin("bun:jsc"); return N.heapSnapshot(format, encoding); },
   deepEquals: (a, b, strict) => N.equals(a, b, !!strict, false, true), deepMatch: (a, b) => N.matchObject(b, a), escapeHTML: s => String(s).replace(/[&<>"']/g, c => ESC[c]),
   semver: { satisfies: (v, r) => native.satisfies(`${v}`, `${r}`), order(a, b) { const r = native.order(a = `${a}`, b = `${b}`); if (typeof r !== "number") throw new Error("Invalid SemVer: " + (r === "left" ? a : b) + "\n"); return r; } },
   resolveSync: (s, from) => N.resolve(from instanceof String ? String(from) : from, s), resolve: async (s, from) => N.resolve(from instanceof String ? String(from) : from, s), peek: Object.assign(p => { const s = N.promiseState(p); return s === undefined || s[0] === 0 ? p : s[1]; }, { status: p => ["pending", "fulfilled", "rejected"][N.promiseState(p)?.[0] ?? 1] }),
@@ -162,6 +171,7 @@ if (!Bun.dns) {
 }
 for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync", "zstdCompressSync", "zstdDecompressSync", "zstdCompress", "zstdDecompress"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
 N.define(Bun, "Transpiler", { get: () => N.pilePart().Transpiler, enumerable: true, configurable: true });
+N.define(Bun, "password", { get: () => { const value = N.load("password")(N, G); N.define(Bun, "password", { value, writable: true, enumerable: true, configurable: true }); return value; }, set(value) { N.define(Bun, "password", { value, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7", "randomUUIDv5"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
 N.define(Bun, "Terminal", { get: () => N.terminals().Terminal, enumerable: true, configurable: true });
 N.define(Bun, "$", { get: () => N.shellPart().$, enumerable: true, configurable: true });

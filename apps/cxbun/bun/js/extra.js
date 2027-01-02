@@ -1,8 +1,8 @@
 // Small things of Bun and of the web that stand on their own: Bun.hash, navigator, self, escape, DisposableStack.
 const TE = TypeError, U = undefined, O = Object, Buffer = N.builtin("buffer").Buffer;
 const KINDS = ["wyhash", "adler32", "crc32", "cityHash32", "cityHash64", "xxHash32", "xxHash64", "xxHash3", "murmur32v2", "murmur32v3", "murmur64v2", "rapidhash"];
-const input = v => typeof v === "string" ? Buffer.from(v) : ArrayBuffer.isView(v) || v instanceof ArrayBuffer || v instanceof SharedArrayBuffer ? N.bytesOf(v) : v instanceof Blob ? N.bytesOf(v[N.stored]()) : v === U ? Buffer.alloc(0) : Buffer.from(String(v));
-const seed = s => { if (typeof s === "number") s = Number.isFinite(s) ? BigInt(Math.trunc(s)) : 0n; if (typeof s !== "bigint") return [0, 0]; s = BigInt.asUintN(64, s); return [Number(s & 0xffffffffn), Number(s >> 32n)]; };
+const input = v => typeof v === "string" ? Buffer.from(v) : ArrayBuffer.isView(v) || v instanceof ArrayBuffer || v instanceof SharedArrayBuffer ? N.bytesOf(v) : v instanceof Blob ? (N.isFile(v) ? (() => { throw N.coded(TE, "ERR_INVALID_ARG_TYPE", "File blob cannot be used here"); })() : N.bytesOf(v[N.stored]())) : v === U || v === null ? (() => { throw N.coded(TE, "ERR_INVALID_ARG_TYPE", "data must be a string, ArrayBuffer, ArrayBufferView or Blob"); })() : Buffer.from(String(v));
+const seed = s => { if (typeof s === "number") s = s >= 2 ** 64 ? 2n ** 64n - 1n : Number.isFinite(s) ? BigInt(Math.trunc(s)) : 0n; if (typeof s !== "bigint") return [0, 0]; s = BigInt.asUintN(64, s); return [Number(s & 0xffffffffn), Number(s >> 32n)]; };
 const one = k => (v, s) => { const r = N.sum(k, input(v), ...seed(s)); return typeof r === "number" ? r : BigInt(r[1]) << 32n | BigInt(r[0]); };
 const hash = { hash(v, s) { return main(v, s); } }.hash, main = one(0);
 N.define(hash, "length", { value: 1, configurable: true });

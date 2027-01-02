@@ -29,7 +29,22 @@ function bufferClass(name, shared) {
     constructor: C,
     get byteLength() { return get(this, 0); },
     get maxByteLength() { const m = get(this, 1); return m < 0 ? get(this, 0) : m; },
-    slice(a, b) { const n = get(this, 0); if (!shared && get(this, 3)) throw new TE("Receiver is detached"); a = clip(int(a), n); b = clip(int(b, n), n); const r = N.bufNew(P, Math.max(0, b - a), -1, shared); N.move(r, 0, this, a, b - a); return r; },
+    slice(a, b) { const n = get(this, 0); if (!shared && get(this, 3)) throw new TE("Receiver is detached"); a = clip(int(a), n); b = clip(int(b, n), n); const m = Math.max(0, b - a);
+      const K = this.constructor;
+      if (K !== C && K !== undefined) {
+        if (K === null || typeof K !== "object" && typeof K !== "function") throw new TE("constructor Property should not be null");
+        const S = K[Symbol.species] ?? C;
+        if (typeof S !== "function" || !N.ctor(S)) throw new TE("Species construction did not get a valid constructor");
+        if (S !== C) {
+          const r = new S(m);
+          if (N.cls(r) !== N.cls(this) || N.bufInfo(r, 2) !== N.bufInfo(this, 2)) throw new TE("Species construction does not create " + (shared ? "a SharedArrayBuffer" : "an ArrayBuffer"));
+          if (r === this) throw new TE("Species construction returns same " + name + " to a receiver");
+          if (get(r, 0) < m) throw new TE("Species construction returns " + name + " which byteLength is less than requested");
+          N.move(r, 0, this, a, m);
+          return r;
+        }
+      }
+      const r = N.bufNew(P, m, -1, shared); N.move(r, 0, this, a, m); return r; },
   });
   if (shared) give(P, { get growable() { return get(this, 1) >= 0; }, grow(n) { n = index(n, "length"); if (get(this, 1) < 0) throw new TE("SharedArrayBuffer is not growable"); if (n > get(this, 1) || n < get(this, 0)) throw new RE("new length is out of range"); N.bufResize(this, n); } });
   else give(P, {
@@ -40,7 +55,7 @@ function bufferClass(name, shared) {
     transferToFixedLength(n) { return transfer(this, n, -1); },
   });
   const transfer = (b, n, max) => { if (get(b, 3)) throw new TE("Receiver is detached"); n = n === undefined ? get(b, 0) : index(n, "length"); const r = N.bufNew(P, n, max, false); N.move(r, 0, b, 0, n); if (!pins?.has(b)) N.bufDetach(b); return r; };
-  def(C, Symbol.species, { get() { return this; }, configurable: true });
+  def(C, Symbol.species, { get: O.getOwnPropertyDescriptor(Map, Symbol.species).get, configurable: true });
   tag(P, name);
   return C;
 }
@@ -55,7 +70,8 @@ function TypedArray() { throw new TE("Abstract class TypedArray not directly con
 def(TypedArray, "prototype", { writable: false, enumerable: false });
 const TP = TypedArray.prototype, kinds = [];
 const kind = v => kinds[N.viewInfo(v, 0)];
-const fresh = (v, n) => { const C = v.constructor, S = C === undefined ? undefined : C[Symbol.species]; return new (S ?? kind(v))(n); };
+const species = v => { const C = v.constructor; if (C === undefined) return kind(v); if (C === null || typeof C !== "object" && typeof C !== "function") throw new TE("constructor Property should not be null"); const S = C[Symbol.species] ?? kind(v); if (typeof S !== "function" || !N.ctor(S)) throw new TE("species is not a constructor"); return S; };
+const fresh = (v, n) => new (species(v))(n);
 const same = (v, n) => new (kind(v))(n);
 const put = (to, from, at) => {
   const n = len(to);
@@ -83,7 +99,7 @@ give(TP, {
   subarray(a, b) {
     const n = len(this), z = kind(this).BYTES_PER_ELEMENT, open = b === undefined && N.viewInfo(this, 5);
     a = clip(int(a), n); b = clip(int(b, n), n);
-    const C = this.constructor, S = (C === undefined ? undefined : C[Symbol.species]) ?? kind(this), from = N.viewInfo(this, 2) + a * z;
+    const S = species(this), from = N.viewInfo(this, 2) + a * z;
     return open ? new S(this.buffer, from) : new S(this.buffer, from, Math.max(0, b - a));
   },
   slice(a, b) { const n = len(this), z = kind(this).BYTES_PER_ELEMENT; a = clip(int(a), n); b = clip(int(b, n), n); const m = Math.max(0, b - a), r = fresh(this, m); if (kind(r) === kind(this)) N.move(r, 0, this, a * z, m * z); else for (let i = 0; i < m; i++) r[i] = this[a + i]; return r; },

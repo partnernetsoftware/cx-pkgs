@@ -49,10 +49,21 @@ give(A, {
   async fromAsync(src, f) { const r = []; let i = 0; if (src[Symbol.asyncIterator] || src[Symbol.iterator]) for await (const x of src) r.push(f ? await f(x, i++) : x); else for (; i < src.length; i++) { const x = await src[i]; r.push(f ? await f(x, i) : x); } return r; },
 });
 const flat = (r, a, d) => { for (let i = 0; i < a.length; i++) if (i in a) { const x = a[i]; if (d > 0 && A.isArray(x)) flat(r, x, d - 1); else r.push(x); } return r; };
+// R as what the species of the array makes
+const like = (a, r) => {
+  if (!A.isArray(a)) return r;
+  let C = a.constructor;
+  if (C !== null && typeof C === "object" || typeof C === "function") { C = C[Symbol.species]; if (C === null) C = undefined; }
+  if (C === undefined || C === A) return r;
+  if (typeof C !== "function" || !N.ctor(C)) throw new TypeError("Species construction did not get a valid constructor");
+  const o = new C(0);
+  for (let i = 0; i < r.length; i++) N.define(o, i, { value: r[i], writable: true, enumerable: true, configurable: true });
+  return o;
+};
 give(A.prototype, {
   at(i) { i = int(i, 0); return this[i < 0 ? this.length + i : i]; },
-  flat(d) { return flat([], this, int(d, 1)); },
-  flatMap(f, self) { fnCheck(f, "flatMap callback"); const r = []; for (let i = 0; i < this.length; i++) if (i in this) { const x = f.call(self, this[i], i, this); if (A.isArray(x)) for (let j = 0; j < x.length; j++) { if (j in x) r.push(x[j]); } else r.push(x); } return r; },
+  flat(d) { return like(this, flat([], this, int(d, 1))); },
+  flatMap(f, self) { fnCheck(f, "flatMap callback"); const r = []; for (let i = 0; i < this.length; i++) if (i in this) { const x = f.call(self, this[i], i, this); if (A.isArray(x)) for (let j = 0; j < x.length; j++) { if (j in x) r.push(x[j]); } else r.push(x); } return like(this, r); },
   copyWithin(to, from, end) { const n = this.length, s = this.slice(clip(int(from, 0), n), clip(int(end, n), n)); to = clip(int(to, 0), n); for (let i = 0; i < s.length && to + i < n; i++) if (i in s) this[to + i] = s[i]; else delete this[to + i]; return this; },
   toReversed() { return A.from(this).reverse(); },
   toSorted(f) { if (f !== undefined) fnCheck(f, "comparator"); return A.from(this).sort(f); },
@@ -125,6 +136,7 @@ const builtinExec = (r, s) => {
   if (r.hasIndices) { m.indices = []; for (let i = 0; i < at.length; i += 2) m.indices.push(at[i] < 0 ? undefined : [at[i], at[i + 1]]); m.indices.groups = undefined; if (names) { m.indices.groups = O.create(null); for (let i = 1; i < names.length; i++) if (names[i] !== undefined) m.indices.groups[names[i]] = m.indices[i]; } }
   return m;
 };
+const kindOf = (v, D) => { let C = v.constructor; if (C === undefined) return D; if (C === null || typeof C !== "object" && typeof C !== "function") throw new TypeError("|this|.constructor is not an Object or undefined"); C = C[Symbol.species]; if (C === undefined || C === null) return D; if (typeof C !== "function" || !N.ctor(C)) throw new TypeError("|this|.constructor[Symbol.species] is not a constructor"); return C; };
 const exec = (r, s) => { const f = r.exec; return f === rexec || typeof f !== "function" ? builtinExec(r, s) : f.call(r, s); };
 give(RP, {
   exec(s) { return builtinExec(this, String(s)); },
@@ -133,7 +145,7 @@ give(RP, {
   compile() { return this; },
   get flags() { let f = ""; if (this.hasIndices) f += "d"; if (this.global) f += "g"; if (this.ignoreCase) f += "i"; if (this.multiline) f += "m"; if (this.dotAll) f += "s"; if (this.unicode) f += "u"; if (this.unicodeSets) f += "v"; if (this.sticky) f += "y"; return f; },
   [Symbol.match](s) { s = String(s); if (!this.global) return exec(this, s); const r = []; let m; this.lastIndex = 0; while ((m = exec(this, s))) { const t = String(m[0]); r.push(t); if (t === "") this.lastIndex = advance(s, this.lastIndex, this.unicode); } return r.length ? r : null; },
-  *[Symbol.matchAll](s) { s = String(s); const r = new RegExp(this.source, this.flags); r.lastIndex = this.lastIndex; let m; while ((m = exec(r, s))) { yield m; if (!r.global) return; if (m[0] === "") r.lastIndex = advance(s, r.lastIndex, r.unicode); } },
+  *[Symbol.matchAll](s) { s = String(s); const r = new (kindOf(this, RegExp))(this, this.flags); r.lastIndex = this.lastIndex; let m; while ((m = exec(r, s))) { yield m; if (!r.global) return; if (m[0] === "") r.lastIndex = advance(s, r.lastIndex, r.unicode); } },
   [Symbol.search](s) { const was = this.lastIndex; this.lastIndex = 0; const m = exec(this, String(s)); this.lastIndex = was; return m ? m.index : -1; },
   [Symbol.replace](s, by) {
     s = String(s);
@@ -151,6 +163,24 @@ give(RP, {
   },
   [Symbol.split](s, lim) {
     s = String(s);
+    if (this.constructor !== RegExp || this.exec !== rexec) {    // a class of the program: by the steps of the language
+      const C = kindOf(this, RegExp), flags = String(this.flags), x = new C(this, flags.includes("y") ? flags : flags + "y"), wide = /[uv]/.test(flags), r = [];
+      lim = lim === undefined ? 4294967295 : lim >>> 0;
+      if (!lim) return r;
+      if (!s.length) return exec(x, s) === null ? [s] : r;
+      let p = 0;
+      for (let q = 0; q < s.length;) {
+        x.lastIndex = q;
+        const m = exec(x, s), e = m === null ? p : Math.min(Math.max(0, Math.trunc(x.lastIndex) || 0), s.length);
+        if (m === null || e === p) { q = advance(s, q, wide); continue; }
+        if (r.push(s.slice(p, q)) === lim) return r;
+        p = e;
+        for (let i = 1; i < m.length; i++) if (r.push(m[i]) === lim) return r;
+        q = p;
+      }
+      r.push(s.slice(p));
+      return r;
+    }
     lim = lim === undefined ? 4294967295 : lim >>> 0;
     const r = [], n = s.length;
     if (!lim) return r;
@@ -171,6 +201,7 @@ give(RP, {
   },
 });
 const rexec = RP.exec;
+N.define(RegExp, Symbol.species, { get: O.getOwnPropertyDescriptor(Map, Symbol.species).get, configurable: true });
 const expand = (by, t, s, at, m, groups) => {
   if (!by.includes("$")) return by;
   let o = "";
@@ -234,14 +265,16 @@ give(Promise.prototype, {
   catch(f) { return this.then(undefined, f); },
   finally(f) { if (typeof f !== "function") return this.then(f, f); return this.then(v => Promise.resolve(f()).then(() => v), e => Promise.resolve(f()).then(() => { throw e; })); },
 });
-const each = (C, it, one, end) => new C((ok, bad) => { let n = 1, i = 0; const r = [], done = () => { if (--n === 0) end(r, ok, bad); }; for (const p of it) { const k = i++; n++; one(C.resolve(p), r, k, done, ok, bad); } done(); });
+const made = C => { if (typeof C !== "function" || !N.ctor(C)) throw new TypeError("argument is not a constructor"); return C; };
+const able = C => { let resolve, reject; const promise = new (made(C))((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+const each = (C, it, one, end) => { const { promise, resolve: ok, reject: bad } = able(C); try { let n = 1, i = 0; const r = [], done = () => { if (--n === 0) end(r, ok, bad); }, to = C.resolve; if (typeof to !== "function") throw new TypeError("Promise resolve is not a function"); for (const p of it) { const k = i++; n++; one(to.call(C, p), r, k, done, ok, bad); } done(); } catch (e) { bad(e); } return promise; };
 give(Promise, {
   all(it) { return each(this, it, (p, r, k, done, ok, bad) => p.then(v => { r[k] = v; done(); }, bad), (r, ok) => ok(r)); },
   allSettled(it) { return each(this, it, (p, r, k, done) => p.then(value => { r[k] = { status: "fulfilled", value }; done(); }, reason => { r[k] = { status: "rejected", reason }; done(); }), (r, ok) => ok(r)); },
-  race(it) { return new this((ok, bad) => { for (const p of it) this.resolve(p).then(ok, bad); }); },
+  race(it) { const { promise, resolve: ok, reject: bad } = able(this); try { for (const p of it) this.resolve(p).then(ok, bad); } catch (e) { bad(e); } return promise; },
   any(it) { return each(this, it, (p, r, k, done, ok) => p.then(ok, e => { r[k] = e; done(); }), (r, ok, bad) => bad(new AggregateError(r, "All promises were rejected"))); },
-  withResolvers() { let resolve, reject; const promise = new this((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; },
-  try(f, ...a) { return new this(ok => ok(f(...a))); },
+  withResolvers() { return able(this); },
+  try(f, ...a) { return new (made(this))(ok => ok(f(...a))); },
 });
 class AggregateError extends Error { constructor(errors, message, o) { super(message, o); N.define(this, "errors", { value: [...errors], writable: true, configurable: true }); } }
 AggregateError.prototype.name = "AggregateError";
