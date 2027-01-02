@@ -46,6 +46,17 @@ N.define(BuildArtifact.prototype, inspect, { value(depth, options, show) {
   return "BuildArtifact (" + m.kind + ") {\n  " + rows.join("\n  ") + "\n}";
 }, writable: true, configurable: true });
 
+const unclosed = t => { for (let i = 0; i < t.length; i++) { if (t[i] !== "[") continue; let n = 0, k = i; for (; k < t.length; k++) { if (t[k] === "[") n++; else if (t[k] === "]" && !--n) break; } if (k >= t.length) return [i, t.slice(i)]; i = k; } return null; };
+const closed = (option, t, fail) => { const u = t === undefined ? null : unclosed(t); if (u) fail(option + ': unterminated "' + u[1] + '" placeholder (missing "]") at position ' + u[0]); };
+// the directory of the outputs when nobody names it: what the entry points, as they are written, begin with
+function rootOf(l) {
+  if (l.length < 2) { const s = l[0].replace(/(.)\/+$/, "$1"), i = s.lastIndexOf("/"); return i < 0 ? "." : s.slice(0, i) || "/"; }
+  const shortest = Math.min(...l.map(x => x.length)), shared = s => { let n = 0; while (n < shortest && s[n] === l[0][n]) n++; return n; }, n = Math.min(...l.map(shared)), many = l.length >= 9;
+  if (!shortest || many && shortest === 1 && n === 1) return "/";
+  if (many) return shared(l[1]) === shortest && l[0][shortest - 1] === "/" ? l[0].slice(0, shortest) : ".";
+  const sep = l[0].slice(0, n).lastIndexOf("/"), it = sep < 0 ? undefined : l.find(x => x[n] === "/");
+  return sep < 0 ? "." : it ? it.slice(0, n + 1) : l[0].slice(0, sep + 1);
+}
 // ---- options of Bun.build
 const pick = (o, k, list, what) => { const v = o[k]; if (v === undefined || v === null || v === false || v === "") return undefined; if (!isText(v)) throw coded(what ?? k + " must be a string"); if (list && !list.includes(String(v))) throw coded('"' + k + '" must be one of ' + list.map(x => "'" + x + "'").join(", ").replace(/, ([^,]*)$/, " or $1") + ", got '" + v + "'".slice(0)); return String(v); };
 const flag = (o, k) => { const v = o[k]; return v === undefined || v === null ? undefined : !!v; };
@@ -95,6 +106,7 @@ function read(o) {
   c.publicPath = pick(o, "publicPath") ?? "";
   v = o.naming;
   if (isText(v)) c.naming.entry = String(v); else if (isObj(v)) c.naming = { entry: pick(v, "entry"), chunk: pick(v, "chunk"), asset: pick(v, "asset") }; else if (v) throw coded("Expected naming to be a string or an object");
+  for (const k of ["entry", "chunk", "asset"]) closed(isText(v) ? "naming" : "naming." + k, c.naming[k], m => { throw coded(m); });
   c.naming.chunk ??= "chunk-[hash].[ext]";
   v = o.define;
   if (v !== undefined && v !== null) { if (!isObj(v)) throw coded("define must be an object"); for (const k of O.keys(v)) { if (!isText(v[k])) throw coded('define "' + k + '" must be a JSON string'); c.define[k] = String(v[k]); } }
@@ -410,7 +422,9 @@ async function bundle(c, plug) {
       if (!to?.path) { logs.push(N.buildMessage('Could not find the entry point "' + e + '"')); continue; }
       entries.push(to);
     }
-    if (!c.root && entries.length) { let d = dirOf(entries[0].ns && entries[0].ns !== "file" ? join(c.cwd, "x") : entries[0].path); for (const e of entries) if (!e.ns || e.ns === "file") while (d !== "/" && !e.path.startsWith(d + "/")) d = dirOf(d); c.root = d; } else if (c.root) c.root = join(c.root[0] === "/" ? c.root : c.cwd + "/" + c.root);
+    const named = c.root || (c.files && roots.every(e => c.files[e] !== undefined) ? "." : roots.length ? rootOf(roots) : ".");
+    try { c.root = fs.realpathSync(named[0] === "/" ? named : join(c.cwd, named)); fs.readdirSync(c.root); }
+    catch (e) { if (c.cli) { logs.push(N.buildMessage('could not open the root directory "' + named + '": ' + e.code)); return { outputs: [], logs, ok: false }; } if (c.root || !errors()) throw new Error(e.code + ": failed to open root directory: " + named); c.root = c.cwd; }
     const styles = [];
     if (!errors()) for (const e of entries) { try { const l = c.loader[extOf(e.path)] ?? LOADERS[extOf(e.path)]; if (isCss(l) && !plug.load.length) { styles.push([e, await sheet({ ...e, loader: l })]); continue; } await load(e, undefined, true); } catch (x) { if (x?.missing || x?.code === "ENOENT") logs.push(N.buildMessage('Could not find the entry point "' + e.path + '"')); else throw x; } }
     await drain();
@@ -514,10 +528,7 @@ async function bundle(c, plug) {
 async function single(c) {
   const logs = [], outputs = [], minputs = [], moutputs = [], absMeta = c.absPaths?.includes("metafile"), shown = f => { const r = relative(c.cwd, f); return r === "" ? f : r; };
   const lines = configOf({ ...c, single: true }) + "marks=" + +(c.marks ?? !c.minify.whitespace) + "\ntrim=1\n";
-  let root;
-  const files = c.entrypoints.map(e => join(e[0] === "/" ? e : c.cwd + "/" + e));
-  for (const f of files) { const d = dirOf(f); if (root === undefined) root = d; while (root !== "/" && d !== root && !d.startsWith(root + "/")) root = dirOf(root); }
-  if (c.root) root = join(c.root[0] === "/" ? c.root : c.cwd + "/" + c.root);
+  const files = c.entrypoints.map(e => join(e[0] === "/" ? e : c.cwd + "/" + e)), named = c.root || rootOf(c.entrypoints), root = join(named[0] === "/" ? named : c.cwd + "/" + named).replace(/(.)\/$/, "$1");
   for (let i = 0; i < files.length; i++) {
     const path = files[i], loader = c.loader[extOf(path)] ?? LOADERS[extOf(path)] ?? "file";
     let data, out, imports = [], exports = [];
@@ -526,8 +537,8 @@ async function single(c) {
     let ext = "js";
     if (SCRIPT[loader]) {
       const lang = (() => { let l = N.lang(dirOf(path)); if (c.production) l += "dev=0\n"; for (const k in c.jsx ?? {}) l += k + "=" + c.jsx[k] + "\n"; return l; })();
-      const [rc, t, said, asked, given] = N.pile(text, SCRIPT[loader] | (c.metafile ? 16 : 0), lang + lines);
-      if (c.metafile) { imports = asked.filter(x => x[1] !== "bun:wrap").map(x => ({ path: x[1], kind: x[0], external: true })); exports = given; }
+      const [rc, t, said] = N.pile(text, SCRIPT[loader], lang + lines);
+      if (c.metafile) { const [, , , asked, given] = N.pile(text, SCRIPT[loader] | 16, lang + lines); imports = asked.filter(x => x[1] !== "bun:wrap").map(x => ({ path: x[1], kind: x[0], external: true })); exports = given; }
       const at = o => /[^\0-\x7f]/.test(text) ? Buffer.from(text).subarray(0, o).toString().length : o;
       for (const [m, o, n, ...notes] of said) { void notes; logs.push(N.buildMessage({ text: m, file: path, source: text, offset: at(o), length: n })); }
       if (rc) { if (!said.length) logs.push(N.buildMessage({ text: "Syntax Error", file: path, source: text, offset: 0, length: 0 })); continue; }
@@ -628,8 +639,9 @@ async function cli(argv) {
     target: o["--target"] ?? (o["--bytecode"] ? "bun" : "browser"), format: o["--format"] ?? (o["--bytecode"] ? "cjs" : "esm"), bytecode: !!o["--bytecode"], external: [...list["--external"] ?? [], ...list["-e"] ?? []].flatMap(x => x.split(",")), packages: o["--packages"] ?? "bundle",
     minify: { whitespace: all || !!o["--minify-whitespace"], syntax: all || !!o["--minify-syntax"] || !!o["--minify-restructure"], restructure: !!o["--minify-restructure"], identifiers: all || !!o["--minify-identifiers"], keepNames: !!o["--keep-names"] }, naming: { entry: o["--entry-naming"], chunk: o["--chunk-naming"], asset: o["--asset-naming"] },
     define: {}, loader: {}, conditions: (list["--conditions"] ?? []).flatMap(x => x.split(",")), root: o["--root"], banner: o["--banner"] ?? "", footer: o["--footer"] ?? "", publicPath: o["--public-path"] ?? "", env: o["--env"] ?? "disable", drop: list["--drop"] ?? [], dropLabels: (list["--drop-labels"] ?? []).flatMap(x => x.split(",")), features: list["--feature"] ?? [], splitting: !!o["--splitting"], modulePreload: !o["--no-module-preload"], splitRequire: !o["--no-split-require"],
-    sourcemap: o["--sourcemap"] === true ? "linked" : o["--sourcemap"] ?? "none", treeShaking: o["--tree-shaking"] !== "false", ignoreMarks: !!o["--ignore-dce-annotations"], marks: o["--emit-dce-annotations"] ? true : undefined, mainFields: list["--main-fields"]?.flatMap(x => x.split(",")), cwd: process.cwd(), entrypoints: entry, plugins: [], production: prod, nodeEnv: prod ? "production" : undefined, metafile: o["--metafile"] !== undefined || o["--metafile-md"] !== undefined, absPaths: (o["--abs-paths"] ?? "").split(",").filter(x => x),
+    sourcemap: o["--sourcemap"] === true ? "linked" : o["--sourcemap"] ?? "none", treeShaking: o["--tree-shaking"] !== "false", ignoreMarks: !!o["--ignore-dce-annotations"], marks: o["--emit-dce-annotations"] ? true : undefined, mainFields: list["--main-fields"]?.flatMap(x => x.split(",")), cwd: process.cwd(), entrypoints: entry, plugins: [], cli: true, production: prod, nodeEnv: prod ? "production" : undefined, metafile: o["--metafile"] !== undefined || o["--metafile-md"] !== undefined, absPaths: (o["--abs-paths"] ?? "").split(",").filter(x => x),
   };
+  for (const k of ["entry", "chunk", "asset"]) { let bad = false; closed("--" + k + "-naming", c.naming[k], m => { bad = true; fail("error: " + m); }); if (bad) return; }
   for (const x of c.absPaths) if (!["code", "log", "metafile"].includes(x)) return fail('error: --abs-paths can only contain "code", "log", "metafile"');
   for (const d of [...list["--define"] ?? [], ...list["-d"] ?? []]) { const m = /^([^=:]+)[=:]([^]*)$/.exec(d); if (!m) return fail("error: define must be key=value"); c.define[m[1]] = m[2]; }
   for (const d of [...list["--loader"] ?? [], ...list["-l"] ?? []]) for (const x of d.split(",")) { const m = /^(\.[^:]*):(.+)$/.exec(x) ?? /^():(.+)$/.exec(x); if (!m) return fail("error: loader must be .ext:name"); c.loader[m[1]] = m[2]; }
