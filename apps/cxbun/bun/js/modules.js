@@ -122,6 +122,7 @@ N.holds = N.listens = () => false;
 N.flushes = new Set();    // connections with something to send when the program has had its turn
 N.tick = () => {
   if (N.flushes.size) { const l = [...N.flushes]; N.flushes.clear(); for (const c of l) { c.queued = false; c.flushes(); } return 0; }
+  if (N.calls) N.calls();
   if (N.due.length) { N.due.shift()(); return 0; }
   if (turns > 0 && N.served()) { turns--; return 0; }
   turns = 0;
@@ -137,7 +138,7 @@ N.tick = () => {
   if (wait >= 0) ms = Math.ceil(wait);
   if (ends < 0) ms = 0;
   else if (!watchers.size && !N.conn.size && !N.awaits.size && !N.held.n && !N.listens() && ms <= 0 && !L.pending()) return 0;
-  for (const w of watchers) { const f = w.fds(); for (const fd of f) L.watch(fd); const most = f.length ? 50 : 3; if (ms < 0 || ms > most) ms = most; }
+  for (const w of watchers) { const f = w.fds(); for (const fd of f) L.watch(fd); const most = w.most ?? (f.length ? 50 : 3); if (ms < 0 || ms > most) ms = most; }
   L.step(L.pending() ? 0 : ms < 0 || ms > 1000 ? 1000 : ms);
   if (ends < 0) N.children(true);
   turns = Math.min(L.pending(), 64);
@@ -251,6 +252,7 @@ N.terminals = () => tty ??= N.load("term")(N, G);
 }
 N.clone = () => cloning ??= N.load("clone")(N, G);
 N.archives = () => archives ??= N.load("archive")(N, G);
+let foreign; N.foreign = () => foreign ??= N.load("ffi")(N, G);    // bun:ffi
 N.images = () => images ??= N.load("image")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
 let wrapped;

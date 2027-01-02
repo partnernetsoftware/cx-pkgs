@@ -181,6 +181,7 @@ for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies
 N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurable: true });
 N.define(Bun, "ModuleGraph", { get: () => N.graphs().ModuleGraph, enumerable: true, configurable: true });
 N.define(Bun, "Image", { get: () => N.images().Image, enumerable: true, configurable: true });
+N.define(Bun, "FFI", { get: () => N.foreign().FFI, enumerable: true, configurable: true });
 N.define(Bun, "Archive", { get: () => N.archives().Archive, enumerable: true, configurable: true });
 for (const k of ["CSRF", "FileSystemRouter"]) N.define(Bun, k, { get: () => N.more()[k], enumerable: true, configurable: true });
 for (const [k, x] of [["sql", "default"], ["postgres", "default"], ["SQL", "SQL"]]) N.define(Bun, k, { get: () => N.up("bun:sql")[x], set(value) { N.define(Bun, k, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });

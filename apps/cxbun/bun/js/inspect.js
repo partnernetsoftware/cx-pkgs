@@ -145,7 +145,8 @@ function inspect(v, opt, old) {
       return;
     }
     if (c === 2) {
-      const n = typeof v.name === "string" ? v.name : "";
+      let n = typeof v.name === "string" ? v.name : "";
+      if (n.startsWith("bound ") && !N.isCode(v)) n = n.slice(6);
       if (!N.isCode(v) && N.ctor(v) && /^[A-Z]/.test(n) && n !== "Promise" && n !== "EventEmitter") { const p = Object.getPrototypeOf(v); w(hue(36, "[class " + n + (typeof p === "function" && p.name && N.ctor(p) ? " extends " + p.name : "") + "]")); return; }
       if (N.ctor(v) >= 2 || (N.isMock !== undefined && N.isMock(v))) { const p = Object.getPrototypeOf(v), up = typeof p === "function" && N.ctor(p) >= 2 && p.name ? " extends " + p.name : ""; est += n.length + Math.max(0, up.length - 9); w(hue(36, "[class " + (n || "(anonymous)") + up + "]")); return; }
       const kind = ["Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][N.fnKind(v)];
