@@ -1,11 +1,10 @@
 # proof: a small proof kernel in cx (Track FR, step F2)
 
-**Status of results about C code: OPEN.** `proof.cfront` reads C integers as natural numbers with one
-largest value. That is wrong for functions that mix integer widths (narrowing and `int` arithmetic are
-not checked) and for negative numbers (they are read as larger than every number, so signed comparisons
-come out the wrong way round). Both can make a faulty function look safe. No result obtained through
-the translator counts as proved until it is redone in the new integer model. The kernel itself, and
-theorems that do not come from C code, are not affected.
+**Status of results using the old C integer model: OPEN.** Results about C or cx source obtained
+through `proof.cfront` remain open until re-established with a model that accounts for signed
+values, type widths and conversions. `proof.cfront` uses natural numbers and one shared maximum,
+so it can accept claims that fail under the source language's integer semantics. The kernel
+itself, and theorems that do not come from C code, are not affected.
 
 `proof.kernel` checks proofs. It does not find them. A proof is a complete term in a small type
 theory; the kernel type-checks it against the statement and either accepts or refuses. Everything
@@ -327,11 +326,16 @@ proved; the next dozen need fields only.
 `cf_loop` (cfront.cx) cuts a function that holds one `for (i = e; C; i++)` loop into three straight
 functions, with an invariant given by the caller: entry (the invariant holds at the start), step (one turn
 keeps it) and exit (what follows, knowing the invariant and not C). Each goes through the usual translator.
+When a translated piece reads one array parameter and writes another, its generated terms take
+`(H_disjoint Nat)`. Its safety guard conjoins `H_disjoint` with the other checks. The checked
+safety and invariant statements for that piece require `(Eq Nat H_disjoint one)`: the caller
+must establish that no written byte range overlaps a read byte range. This is a premise of the
+model and supplies no runtime pointer check. Read-only and write-only pieces have no such binder.
+
 First use: `cs_hex_encode` of crypto/b64 with the invariant `i <= n`, proved in `corpus/hex.pf` for every
 length, with no axiom. No index, no multiplication or addition leaves its range. A length whose output does
 not fit in `int` is refused by the code itself. What is still assumed: the constant of that limit is small
-enough for the type (`2 * CS_HEX_MAX_IN + 1 <= MAX`), every input byte is at most MAX, and `out` does not
-overlap `in`.
+enough for the type (`2 * CS_HEX_MAX_IN + 1 <= MAX`), every input byte is at most MAX, and the step requires `H_disjoint = one` for `out` and `in`.
 
 Contradictory premises prove anything, so every loop in the checks must also name one assignment that
 satisfies its invariant and condition (`witness` in check-proof-cfront.cx, `cf_loop` part -1).
@@ -344,20 +348,21 @@ fixed round; `-- SEED CASES INPUTS` runs larger ones. Add new syntax to its gene
 `i == 3 * q && o == 4 * q && i <= n` where q counts the turns (a ghost number of cf_loop): every index, the
 four table lookups, the `|` of two parts and all the arithmetic stay in range for every accepted length,
 with no axiom. Assumed: the two facts that the length limit fits the type, 256 <= MAX, every input byte is
-below 256, `out` does not overlap `in`, and the ghost products `3 * q` and `4 * q` are at most MAX (true
+below 256, `H_disjoint = one` for `out` and `in` in the step and exit, and the ghost products `3 * q` and `4 * q` are at most MAX (true
 whenever the invariant holds).
 
 `corpus/range.pf`: the character values of the two decoders (`cs_b64_val`, `cs_hex_val`) are at most 63 and 15
 when they are not refused.
 
 `corpus/hexd.pf`: `cs_hex_decode` with the invariant `i == 2 * q && i <= n`. The evenness test on the length is
-what keeps the second read `in[i + 1]` inside the buffer; the check refuses the code without it.
+what keeps the second read `in[i + 1]` inside the buffer. The check refuses the code without it,
+and the step requires `H_disjoint = one` for `out` and `in`.
 
 `corpus/b64d.pf`: `cs_b64_decode` with the invariant `i == 4 * q && o == 3 * q && i <= data`, where data is the
 number of characters before the padding. With this file every function of crypto/b64 is covered: no index,
 addition, multiplication or shift in the module leaves its range. Assumed: the limit on the number of groups
 fits the type (`4 * CS_B64_MAX_GROUPS + 8 <= MAX`), 256 <= MAX, the length is at most MAX, every input byte is
-below 256, `out` does not overlap `in`, and the ghost products fit. Not covered: that the decoder returns the
+below 256, `H_disjoint = one` for `out` and `in` in the step, exit and skip, and the ghost products fit. Not covered: that the decoder returns the
 right bytes, and that the loop ends.
 
 A term nested more than 2000 calls deep, as text or during reduction, is refused with `term too deep`.
@@ -380,3 +385,92 @@ Bit operations: `ctrans` reads `&`, `|` and `^` on operands that are not negativ
 The model gives `a & b` as a sum over the bits and derives the other two from it (`corpus/cint.pf`). `check-proof-int`
 evaluates these three on small values only, because checking the sum over many bits is expensive for the kernel;
 larger values are covered by the comparison of the underlying C operations with compiled code.
+
+## cr_rld
+
+The proofs in [corpus/cr-rld.pf](corpus/cr-rld.pf) concern the translation of
+`int cr_rld(long long v)` in [std/core/coregate.cx](../../std/core/coregate.cx).
+They quantify over natural numbers `B, S8, S16, S32, S64, U8, U16, U32, U64,
+W32, W64, v`. The model represents an integer `x` by `B + x`, so the
+proof's `v` is already encoded. The specification defines `rld_limit`
+independently of the translation as `2^8`, and `rld_in B v` is the
+Boolean test for `B <= v <= B + rld_limit`, with both endpoints included.
+
+In these statements, `v` denotes the encoded input and the result denotes
+the value of the generated term. The encoded return value `B + 256` is
+shared by the in-range input 256 and every out-of-range input.
+
+- `cr_rld_value` equates the result to `v` when `rld_in B v` is one and
+  to `B + rld_limit` otherwise.
+- `cr_rld_range` says that applying `rld_in B` to the result gives one.
+- `cr_rld_identity` says the result equals `v` given `LE B v` and
+  `LE v (add B rld_limit)`.
+- `cr_rld_sentinel` says the result equals `B + rld_limit` given
+  `rld_in B v = zero`.
+- `cr_rld_safe` proves that the generated guard term `cr_rld_ok` equals
+  one given `u_hyp B U64 = one`,
+  `i_in (sub B (succ S64)) (add B S64) v = one`, and
+  `LE rld_limit S32`. These premises say `U64 <= B + 1`, that the encoded
+  input is in `[max(0, B - (S64 + 1)), B + S64]`, and that `S32 >= 256`.
+  In the model, the signed narrowing obligation is selected only on the
+  branch returning `(int)v`.
+
+### Reading the terms as cx behavior
+
+For the target interpretation with signed 32-bit `int` and signed 64-bit
+`long long`, take `S32 = 2^31 - 1`, `S64 = 2^63 - 1`, `U64 = 2^64`,
+and `B >= 2^64 - 1`. Applying the statements to cx requires that
+[proof.ctrans](ctrans.cx) faithfully reads the relevant raw source and
+emits the value and guard for the function the cx frontend sees, including
+literal typing, short-circuit evaluation and signed conversions. It also
+requires the [integer model](corpus/cint.pf) and target parameters to match
+cx. Applying the result to the running program further assumes correct cx
+frontend, Tape and target execution. The scope ends at `cr_rld`. The
+caller's register read, result store and remaining RLD instruction
+behavior are outside the checked statements.
+
+### Merge gate evidence
+
+The CI [manifest](../../facts/apps-tests-manifest.tsv) registers
+[check-proof-cr-rld.cx](check-proof-cr-rld.cx) in the `pkgs` shard for six
+targets. When a planned cell runs that manifest row, a proof-check failure
+fails the apps step and is counted as a test failure by `ci-ok`. Pull
+request coverage depends on the [workflow's cell and check plan](../../.github/workflows/ci.yml).
+
+The `proof-cr-rld.source-matches` check translates `cr_rld` from the
+current `std/core/coregate.cx` with `ct_function` and compares the length
+and bytes of the generated `cr_rld` and `cr_rld_ok` definitions with
+[corpus/cr-rld-fns.pf](corpus/cr-rld-fns.pf). The
+`proof-cr-rld.kernel-accepts` check loads `logic.pf`, `nat.pf`, `mint.pf`,
+`cint.pf` and `b64val-lemmas.pf` in that order, then checks the freshly
+generated definitions and the proof file.
+
+The checker reports zero dependencies on user-declared axioms for the
+five theorems and prints the outer binders from each checked type,
+including parameters and hypotheses. Kernel primitives are outside that
+count, and the printed trust list is fixed text. The gate exercises
+selected literal and narrowing cases, checks that deleting the `S32`
+hypothesis changes the binder report or causes a type mismatch, and checks
+that the existing value proof is rejected for six specific source-body
+variants.
+
+The gate relies on sound [kernel](kernel.cx) parsing, binding, typing and
+reduction, including the built-in natural numbers and their eliminators.
+It also relies on correct artifact selection, file reads, byte comparison,
+dependency reporting and exit handling, and on correct compilation and
+execution of the translator, checker and their dependencies.
+
+## cx_path_join source observation
+
+The `cr_rld` check covers only `cr_rld`. In
+[std/libc/string_extra.cx](../../std/libc/string_extra.cx), `la` and `lb`
+are the source lengths and `need_sep` is 0 or 1. If the mathematical sum
+`la + need_sep + lb + 1` fits in `size_t` and is at most `cap`, then the
+arithmetic is exact, including the final `+ 1`. With
+`tot = la + need_sep + lb`, the first copy uses offsets `[0, la)`, the
+optional slash uses offset `la`, the second copy uses offsets
+`[la + need_sep, tot)`, and the terminator is at `tot < cap`. A
+memory-safety claim would also require valid NUL-terminated sources,
+enough writable destination storage for those offsets, and the
+non-overlap required by each `memcpy`. No checked theorem for this
+function was identified in this checkout.
