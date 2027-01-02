@@ -199,7 +199,7 @@ file("NodeModuleModule.cpp", { createStreamIterEnabledFlag: () => false });
 file("ModuleGraph.cpp", { jsFunctionModuleGraphFrameOfFrame: f => f, jsFunctionModuleGraphOfFrame: () => undefined, jsFunctionIsFrameOfStoppedModuleGraph: () => false });
 file("ProcessBindingTTYWrap.cpp", { createBunTTYFunctions: () => ({ isatty: fd => Number.isInteger(fd) && fd >= 0 && fd <= 2147483647 && Y.isatty(fd), setRawMode: (fd, on) => Math.abs(N.terminals().setRawMode(fd, on)), getWindowSize(fd, out) { const s = Y.ttySize(fd); if (typeof s === "number") return false; out[0] = s[0]; out[1] = s[1]; return true; }, rawModeStateSize: 64 }) });
 file("EventTarget.bind.ts", { getEventListeners: (t, k) => N.listeners ? N.listeners(t, k) : [], countEventListeners: (t, k) => N.listeners ? N.listeners(t, k).length : 0 });
-file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.mono() });
+file("Timer.bind.ts", { monotonicNowMs: () => N.mono(), timerClockMs: () => N.fake ? N.fake.now : N.mono() });    // the clock of the timers: bun:test's while it stands in
 file("jsc_hooks.bind.ts", { hotReloadGeneration: () => 0 });
 file("node_fs_binding.bind.ts", { windowsHandleToFd: h => h, binding: new Proxy({}, { get: (_, k) => k === "watch" || k === "watchFile" ? N.watchPart()[k] : N.builtin("fs")[k], has: (_, k) => k in N.builtin("fs"), set: (_, k, v) => { N.builtin("fs")[k] = v; return true; } }) });    // node:fs is made when it is first used
 const sock = (name, ...keys) => { for (const k of keys) O.defineProperty(out, name + ":" + k, { get: () => N.socketPart()[k], enumerable: true, configurable: true }); };

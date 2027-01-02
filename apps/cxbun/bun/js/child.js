@@ -295,7 +295,7 @@ N.shown.add(ResourceUsage);
 function spawnSync(a, b) {
   const r = options(a, b, true), [h, pid] = launch(r), e = r.ends, io = r.io;
   for (let i = 3; i < e.length; i++) if (e[i] >= 0) { if (io[i].t === "bytes") Y.write(e[i], io[i].b, 0, io[i].b.length, -1); }
-  const q = Y.runSync(h, e[0] ?? -1, io[0].b, e[1] ?? -1, e[2] ?? -1, r.timeout ?? 0, r.sig, r.most === 0 ? 1 : r.most ?? 0), v = { exitCode: q[1] ? null : q[0] };
+  const q = Y.runSync(h, e[0] ?? -1, io[0].b, e[1] ?? -1, e[2] ?? -1, (N.spawnLimit ? N.spawnLimit(r.timeout) : r.timeout) ?? 0, r.sig, r.most === 0 ? 1 : r.most ?? 0), v = { exitCode: q[1] ? null : q[0] };
   for (let i = 3; i < e.length; i++) if (e[i] >= 0) Y.close(e[i]);
   if (q[1]) v.signalCode = sigName(q[1]);
   v.stdout = q[2]; v.stderr = q[3];
@@ -392,4 +392,4 @@ function finish(k) {
   k.end?.resolve(k.code ?? 128 + k.signo);
   N.due.unshift(() => { if (r.onExit) within(k.ctx, r.onExit, k.p, k.code, k.sig, undefined); k.chan?.finish(); });    // who waits for `exited` goes on before
 }
-return { spawn, spawnSync, stopAll() { let n = 0; for (const k of kids.values()) if (Y.kill(k.pid, 15) === 0) n++; return n; } };
+return { spawn, spawnSync };
