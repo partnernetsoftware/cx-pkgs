@@ -81,9 +81,9 @@ const apart = (names, p) => {
 const realNames = en => {
   for (const p of en.places) return p.module === U && !isBuiltinKey(en.key) ? apart(p.real, p) : p.real;
   const key = en.key;
-  if (isBuiltinKey(key)) return load(en, () => K.import("node:" + key.slice(8)));
+  if (isBuiltinKey(key)) return load(en, () => K.bring("node:" + key.slice(8)));
   if (isFileKey(key) && (Q.rec(key) !== U || resolveFile(key, key) !== U)) {
-    const r = Q.rec(key), names = load(en, () => K.import(key));
+    const r = Q.rec(key), names = load(en, () => K.bring(key));
     return r !== U && r[2] === 2 && r[1] === U && en.gen !== U && en.gen.view === U && !views.has(names) ? apart(names, U) : names;
   }
   throw N.missing(en.spec, en.from, "import-statement");
@@ -115,7 +115,7 @@ const automatic = (en, noManual) => () => {
   const spy = isObject(en.options) && !!en.options.spy;
   if (!spy && !noManual) {
     const f = manualOf(en);
-    if (f !== U) { const names = K.import(f), r = Q.rec(f); en.loose = true; if (r !== U && r[1] !== U) { en.common = true; return r[1].exports; } return names; }
+    if (f !== U) { const names = K.bring(f), r = Q.rec(f); en.loose = true; if (r !== U && r[1] !== U) { en.common = true; return r[1].exports; } return names; }
   }
   // The objects of the original are shared with the whole program, so its spies are made on copies.
   const alone = true;
@@ -209,14 +209,16 @@ const message = (en, k) => "No \"" + k + "\" export is defined on the mock of \"
 const quiet = new Set(["then", "__esModule", "toJSON"]);
 const fromProgram = () => { const p = N.caller("mockmodule,"); return typeof p === "string" && p[0] !== ":"; };
 const realOrNothing = en => { try { return realNames(en); } catch { return O.create(null); } };
-const newGen = en => ({ en, E: U, view: U, waiting: U, running: false, gone: false, real: U, strict: false, common: false });
+const newGen = en => ({ en, E: U, view: U, waiting: U, running: false, blocked: 0, gone: false, real: U, strict: false, common: false });
 // the exports a generation reads: the factory is called when they are first needed
 const exportsOf = g => {
   const en = g.en;
   if (g.E !== U) return g.E;
   if (g.gone) return g.real ??= realOrNothing(en);
   if (g.waiting !== U) {    // somebody needs the exports before the promise of the factory has settled
-    const v = accept(N.wait(g.waiting));
+    let v;
+    g.blocked++;
+    try { v = accept(N.wait(g.waiting)); } finally { g.blocked--; }
     if (g.E === U) { g.strict = en.strict && !en.loose; g.common = en.common; if (en.gen === g && !g.gone) install(en, v); else g.E = v; }
     return g.E;
   }
@@ -224,7 +226,7 @@ const exportsOf = g => {
   g.running = true;
   let r;
   try { r = callFactory(en); } finally { g.running = false; }
-  if (isPromise(r)) { g.waiting = r; try { r = N.wait(r); } finally { g.waiting = U; } }
+  if (isPromise(r)) { g.waiting = r; g.blocked++; try { r = N.wait(r); } finally { g.waiting = U; g.blocked--; } }
   r = accept(r);
   g.strict = en.strict && !en.loose; g.common = en.common;
   if (en.gen === g) install(en, r); else g.E = r;
@@ -303,7 +305,7 @@ const evict = key => {
     const k = todo.pop(), who = edges.get(k);
     if (who === U) continue;
     edges.delete(k);
-    for (const f of who) { if (seen.has(f) || f === T.file) continue; seen.add(f); todo.push(f); const r = Q.rec(f); if (r !== U && r[2] === 2 && !views.has(r[0])) K.drop(f); }
+    for (const f of who) { if (seen.has(f) || f === T.file) continue; seen.add(f); todo.push(f); const r = Q.rec(f); if (r !== U && r[2] === 2 && !views.has(r[0])) K.forget(f); }
   }
 };
 N.mocked = (spec, from, required) => {
@@ -313,13 +315,18 @@ N.mocked = (spec, from, required) => {
   const en = reg.get(key);
   if (en === U || en.bypass > 0) return U;
   const g = en.gen;
-  if (g.running) return U;    // the factory asks for the module it mocks: the original
+  if (g.running || g.blocked > 0) return U;    // the factory asks for the module it mocks, or what it waits for does: the original
   if (en.api[0] === "v" && en.places.length === 0 && external(from)) return U;    // a mock of Vitest is not for the packages that Vitest would not transform
   if (g.E === U && g.view === U && en.places.length === 0 && en.eager) return U;    // the original, until the promise of the factory settles
   if (required) return [exportsOf(g)];
-  const view = viewOf(en);
+  return [viewOf(en)];
+};
+// The factory of the mock whose names these are runs now, when somebody has imported it and it has not run (jr_commons).
+N.mockReady = names => {
+  const v = views.get(names), g = v === U ? U : v.owner !== U ? v.owner.gen : v;
+  if (g === U || g.gone || g.running || g.blocked > 0) return;
+  const en = g.en;
   try { exportsOf(g); } catch (e) { if (g.E === U && en.gen === g) { en.gen = newGen(en); g.gone = true; } throw e; }    // the next import calls the factory again
-  return [view];
 };
 
 // the path of a mocked module that is no file, for require.resolve()
@@ -444,8 +451,9 @@ const resetModules = packages => {
     if (name === T.file || (!packages && /[\\/]node_modules[\\/]/.test(name))) continue;
     const r = Q.rec(name);
     if (r === U || r[2] !== 2 || views.has(r[0])) continue;
-    K.drop(name);
+    K.forget(name);
   }
+  for (const name of K.busy()) if (name !== T.file && name !== N.main) K.forget(name, true);    // these finish, and the next import runs them again
   for (const en of reg.values()) if (en.places.length === 0 && !en.eager && en.gen.view !== U) { const g = en.gen; en.gen = newGen(en); g.gone = true; }
 };
 X.viResetModules = function () { resetModules(false); return this; };
@@ -468,7 +476,9 @@ X.holderOf = (names, key) => {
 X.setExport = (names, key, v) => { Q.poke(names, key, v); };
 
 // ---- a file's mocks end with it
-X.endFile = () => { for (const en of [...reg.values()]) if (!en.keep) forget(en); };
+X.endFile = async () => {
+  for (let i = 0; i < 200 && reg.size > 0 && K.loading(); i++) await new Promise(ok => T.real.setImmediate(ok));    // an import() that was left alone gets the mocks of its file
+  for (const en of [...reg.values()]) if (!en.keep) forget(en); };
 M.fileEnd.push(X.endFile);
 M.resets.push(X.endFile);
 X.reg = reg;

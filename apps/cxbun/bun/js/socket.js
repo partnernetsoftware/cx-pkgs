@@ -651,6 +651,7 @@ const order = (x, y) => { const a = four(x), b = four(y); return a && b ? less(a
 const label = f => f === "ipv4" ? "IPv4" : "IPv6";
 class BlockList {
   #r = [];
+  [N.copy]() { const l = new BlockList(); l.#r = this.#r; return l; }    // both go on with the same rules
   addAddress(a, f = "ipv4") { const [t, g, b] = raw(a, f); this.#r.unshift({ t: "Address: " + label(g) + " " + t, has: x => order(x, b) === 0 }); }
   addRange(a, z, f = "ipv4") { const [s, g, b] = raw(a, f, "start"), [e, , c] = raw(z, f, "end"); if (order(b, c) > 0) throw E("ERR_INVALID_ARG_VALUE", "start", a, "must come before end"); this.#r.unshift({ t: "Range: " + label(g) + " " + s + "-" + e, has: x => order(x, b) >= 0 && order(x, c) <= 0 }); }
   addSubnet(a, n, f = "ipv4") {

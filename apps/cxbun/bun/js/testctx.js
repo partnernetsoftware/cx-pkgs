@@ -915,7 +915,7 @@ for (const k of ["assert", "should"]) N.define(module, k, {
     let path;
     try { path = N.resolve(from, "chai"); }
     catch (x) { try { path = N.resolve(N.resolve(from, "vitest/package.json"), "chai"); } catch { throw x; } }
-    return N.mods.import(path)[k];
+    return N.mods.bring(path)[k];
   }, configurable: true, enumerable: false });
 for (const tag of ["beforeEach", "beforeAll", "afterAll", "afterEach", "aroundEach", "aroundAll", "onTestFinished", "onTestFailed"]) module[tag] = hook(tag, true, U);
 

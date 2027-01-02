@@ -10,7 +10,7 @@ const secret = {};
 class ResolveMessage extends Error {
   constructor(k, spec, from, kind) {
     if (k !== secret) throw coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor");
-    const file = /^[./]|^[a-z]:[\\/]/i.test(spec), req = kind !== "import-statement";
+    const file = spec === "" || /^[./]|^[a-z]:[\\/]/i.test(spec), req = kind !== "import-statement";
     super(req ? "Cannot find module '" + spec + "'\nRequire stack:\n- " + from : "Cannot find " + (file ? "module" : "package") + " '" + spec + "' imported from " + from);
     const own = { name: "ResolveMessage", code: req ? "MODULE_NOT_FOUND" : "ERR_MODULE_NOT_FOUND", specifier: spec, referrer: from, importKind: kind, level: "error", requireStack: req ? [from] : undefined };
     for (const n of Object.keys(own)) N.define(this, n, { value: own[n], writable: true, configurable: true, enumerable: false });
@@ -36,13 +36,17 @@ function find(s, from, o) {
 }
 
 // ---- node:module
-const run = (m, text, file) => { K.run(text, file, m, m[FOR] ??= requireFor(file, m)); };
-const FOR = Symbol("require");
+const run = (m, text, file) => { K.run(text, file, m, m[FOR] ??= requireFor(file, m), m[GRAPH]); };
+const FOR = Symbol("require"), GRAPH = Symbol("graph");    // GRAPH: the Bun.ModuleGraph a module is of
+const mains = new WeakMap(), caches = new WeakMap();
+N.tooSlow = path => coded(TypeError, "ERR_REQUIRE_ASYNC_MODULE", "require() async module \"" + path + "\" is unsupported. use \"await import()\" instead.");
+N.graphGone = () => N.coded(Error, "ERR_INVALID_STATE", "ModuleGraph has been disposed");
 function Module(id = "", parent) {
   if (!new.target) return new Module(id, parent);
   this.exports = {};
   const hide = (k, v) => N.define(this, k, { value: v, writable: true, configurable: true, enumerable: false });
   hide("id", id); hide("path", dirname(id)); hide("filename", null); hide("loaded", false); hide("parent", parent); hide("children", []);
+  hide(GRAPH, parent?.[GRAPH] ?? K.caller());
   let paths;
   N.define(this, "paths", { get() { return paths ??= ups(this.path); }, set(v) { paths = v; }, configurable: true, enumerable: false });
 }
@@ -56,28 +60,30 @@ const kept = { ...handlers };
 let touched = false;    // somebody put a handler of its own in
 const extensions = new Proxy(O.assign(O.create(null), handlers), { set(t, k, v) { t[k] = v; touched = O.keys(t).some(x => t[x] !== kept[x]); return true; }, defineProperty(t, k, d) { touched = true; return Reflect.defineProperty(t, k, d); }, deleteProperty(t, k) { delete t[k]; touched = O.keys(t).some(x => t[x] !== kept[x]); return true; } });
 // Every file that has run, by its name. What is put in for a name is what a require of it gives.
-const cache = new Proxy(O.create(null), {
-  get: (t, k) => typeof k === "string" ? K.get(k) : undefined,
-  set(t, k, v) { if (v === undefined || v === null) K.drop(String(k)); else K.put(String(k), v); return true; },
-  has: (t, k) => typeof k === "string" && K.names().includes(k),
-  deleteProperty(t, k) { if (typeof k === "string") K.drop(k); return true; },
-  ownKeys: () => K.names(),
-  getOwnPropertyDescriptor(t, k) { return typeof k === "string" && K.names().includes(k) ? { value: undefined, writable: false, configurable: true, enumerable: true } : undefined; },
-  defineProperty(t, k, d) { K.put(String(k), d.value); return true; },
+const cacheOf = g => { if (!g) return cache; let c = caches.get(g); if (!c) caches.set(g, c = makeCache(g)); return c; };
+const makeCache = g => new Proxy(O.create(null), {
+  get: (t, k) => typeof k === "string" ? K.get(k, g) : undefined,
+  set(t, k, v) { if (v === undefined || v === null) K.drop(String(k), g); else K.put(String(k), v, g); return true; },
+  has: (t, k) => typeof k === "string" && K.names(g).includes(k),
+  deleteProperty(t, k) { if (typeof k === "string") K.drop(k, g); return true; },
+  ownKeys: () => K.names(g),
+  getOwnPropertyDescriptor(t, k) { return typeof k === "string" && K.names(g).includes(k) ? { value: undefined, writable: false, configurable: true, enumerable: true } : undefined; },
+  defineProperty(t, k, d) { K.put(String(k), d.value, g); return true; },
 });
+const cache = makeCache();
 function load(id, parent, isMain) {
-  const from = at(parent) ?? "./x", named = Module._resolveFilename !== resolveFilename;
-  if (!named && !touched) return K.load(from, id, parent);
+  const g = parent?.[GRAPH], from = at(parent) ?? "./x", named = Module._resolveFilename !== resolveFilename;
+  if (!named && !touched) return K.load(from, id, parent, g);
   const f = named ? Module._resolveFilename(id, parent, isMain) : N.isBuiltin(id) ? id : K.find(from, id);
-  if (!f || N.isBuiltin(f) || K.get(f) !== undefined) return K.load(from, f || id, parent);
+  if (!f || N.isBuiltin(f) || K.get(f, g) !== undefined) return K.load(from, f || id, parent, g);
   const h = extensions[ext(f)] ?? extensions[".js"];
-  if (h === kept[ext(f)]) return K.load(from, f, parent);
+  if (h === kept[ext(f)]) return K.load(from, f, parent, g);
   const m = new Module(f, parent);
   parent?.children?.push(m);
   m.filename = f;
-  K.put(f, m);
+  K.put(f, m, g);
   let ok = false;
-  try { h(m, f); m.loaded = ok = true; } finally { if (!ok) K.drop(f); }
+  try { h(m, f); m.loaded = ok = true; } finally { if (!ok) K.drop(f, g); }
 
   return m.exports;
 }
@@ -89,19 +95,19 @@ function requireFor(from, mod) {
   resolve.paths = function paths(request) { return lookups(str(request, "request"), from); };
   N.define(resolve, "paths", { value: resolve.paths, writable: true, configurable: true, enumerable: false });
   require.resolve = resolve;
-  N.define(require, "cache", { value: cache, writable: true, configurable: true, enumerable: false });
+  N.define(require, "cache", { value: cacheOf(me[GRAPH]), writable: true, configurable: true, enumerable: false });
   N.define(require, "extensions", { value: extensions, writable: true, configurable: true, enumerable: false });
-  N.define(require, "main", { value: K.main(), writable: true, configurable: true, enumerable: false });
+  N.define(require, "main", { value: me[GRAPH] ? mains.get(me[GRAPH]) : K.main(), writable: true, configurable: true, enumerable: false });
   return require;
 }
 N.hiddenModule = from => { const m = new Module(from); m.filename = from; return m; };
 N.requireFor = requireFor;
 N.requireOf = m => m[FOR];
-N.requireCache = () => cache;
+N.requireCache = () => cacheOf(K.caller());
 N.cacheProxy = cache;
 N.requireExtensions = () => extensions;
 // the module of a file that is about to run
-N.moduleFor = (path, parent, main) => { const m = new Module(path, main ? null : parent); if (!main) parent?.children?.push(m); if (main) N.define(m, "id", { value: ".", writable: true, configurable: true, enumerable: false }); m.filename = path; const r = m[FOR] = requireFor(path, m); m.require = function require(id) { return Module.prototype.require.call(m, id); }; N.define(m, FOR, { value: r, enumerable: false, writable: true }); if (main) N.define(r, "main", { value: m, writable: true, configurable: true, enumerable: false }); return m; };
+N.moduleFor = (path, parent, main, graph) => { const m = new Module(path, main ? null : parent); m[GRAPH] = graph; if (main && graph) mains.set(graph, m); if (!main) parent?.children?.push(m); if (main) N.define(m, "id", { value: ".", writable: true, configurable: true, enumerable: false }); m.filename = path; const r = m[FOR] = requireFor(path, m); m.require = function require(id) { return Module.prototype.require.call(m, id); }; N.define(m, FOR, { value: r, enumerable: false, writable: true }); if (main) N.define(r, "main", { value: m, writable: true, configurable: true, enumerable: false }); return m; };
 // import.meta.resolve
 N.metaResolve = (from, s) => {
   str(s, "specifier");

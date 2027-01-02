@@ -18,6 +18,7 @@ class Blob {
   #b; #type; #from = 0;
   constructor(parts = [], o) { if (parts === null || typeof parts !== "object" || typeof parts[Symbol.iterator] !== "function" && N.viewInfo(parts, 0) === undefined && N.bufInfo(parts, 0) === undefined && !(parts instanceof Blob)) throw new TE("new Blob() expects an Array"); this.#b = Array.isArray(parts) || typeof parts[Symbol.iterator] === "function" && N.viewInfo(parts, 0) === undefined ? join([...parts].map(partBytes)) : partBytes(parts).slice(); const t = o?.type === undefined ? "" : String(o.type); this.#type = /[^\x20-\x7e]/.test(t) ? "" : t.toLowerCase(); }
   [stored]() { return this.#b; }
+  [N.copy]() { return new Blob([this.#b], { type: this.#type }); }
   get size() { return this[stored]().length; } get type() { return this.#type; } set type(t) { this.#type = t; }
   async text() { return textOf(this[stored]()); } async formData() { const b = await this.bytes(); G.FormData; return N.formOf(b, this.type); } async arrayBuffer() { return this[stored]().slice().buffer; } async bytes() { return this[stored]().slice(); } async json() { return JSON.parse(textOf(this[stored]())); }
   slice(a, b, t) { if (typeof a === "string") { t = a; a = b = undefined; } else if (typeof b === "string") { t = b; b = undefined; } const all = this[stored](), r = new Blob([all.slice(a, b)], { type: t }), n = Math.trunc(a) || 0; r.#from = this.#from + Math.min(all.length, n < 0 ? Math.max(0, all.length + n) : n); return r; }
@@ -26,7 +27,7 @@ class Blob {
 }
 N.hide(Blob.prototype);
 N.define(Blob.prototype, Symbol.toStringTag, { value: "Blob", configurable: true });
-class File extends Blob { #n; #m; constructor(parts, name, o) { if (arguments.length < 2) throw new TE("Not enough arguments"); super(parts, o); this.#n = String(name); const m = o?.lastModified; this.#m = m === undefined ? Date.now() : +m || 0; } get name() { return this.#n; } get lastModified() { return this.#m; } get webkitRelativePath() { return ""; } }
+class File extends Blob { #n; #m; constructor(parts, name, o) { if (arguments.length < 2) throw new TE("Not enough arguments"); super(parts, o); this.#n = String(name); const m = o?.lastModified; this.#m = m === undefined ? Date.now() : +m || 0; } get name() { return this.#n; } get lastModified() { return this.#m; } get webkitRelativePath() { return ""; } [N.copy]() { return new File([this], this.#n, { type: this.type, lastModified: this.#m }); } }
 N.hide(File.prototype);
 N.define(File.prototype, Symbol.toStringTag, { value: "File", configurable: true });
 const MIME = { txt: "text/plain;charset=utf-8", html: "text/html;charset=utf-8", css: "text/css;charset=utf-8", js: "text/javascript;charset=utf-8", mjs: "text/javascript;charset=utf-8", ts: "text/javascript;charset=utf-8", tsx: "text/javascript;charset=utf-8", jsx: "text/javascript;charset=utf-8", json: "application/json;charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml", webp: "image/webp", ico: "image/x-icon", wasm: "application/wasm", pdf: "application/pdf", zip: "application/zip", gz: "application/gzip", xml: "text/xml", md: "text/markdown", csv: "text/csv", mp4: "video/mp4", mp3: "audio/mpeg", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", toml: "application/toml", yaml: "text/yaml", yml: "text/yaml" };
@@ -34,6 +35,7 @@ const MIME = { txt: "text/plain;charset=utf-8", html: "text/html;charset=utf-8",
 class BunFile extends Blob {
   #p; #a; #b;
   constructor(p, type, a = 0, b) { super([], { type }); this.#p = p; this.#a = a; this.#b = b; }
+  [N.copy]() { return new BunFile(this.#p, this.type, this.#a, this.#b); }
   where_() { return this.#p; } range_() { return [this.#a, this.#b ?? Infinity]; }
   [stored]() { const p = this.#p, b = N.bytesOf(fs().readFileSync(p)); return this.#a || this.#b !== undefined ? b.subarray(this.#a, this.#b) : b; }
   get size() { try { const s = (typeof this.#p === "number" ? fs().fstatSync(this.#p) : fs().statSync(this.#p)).size; return Math.max(0, Math.min(s, this.#b ?? s) - this.#a); } catch { return 0; } }
@@ -194,11 +196,13 @@ if (!Bun.dns) {
   N.define(Bun, "dns", { value: dns, enumerable: true, configurable: true });
 }
 for (const k of ["gzipSync", "gunzipSync", "deflateSync", "inflateSync", "zstdCompressSync", "zstdDecompressSync", "zstdCompress", "zstdDecompress"]) N.define(Bun, k, { get: () => N.zipPart().bun[k], enumerable: true, configurable: true });
+N.define(Bun, "Transpiler", { get: () => N.pilePart().Transpiler, enumerable: true, configurable: true });
 for (const k of ["CryptoHasher", "MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "SHA512_256", "sha", "randomUUIDv7", "randomUUIDv5"]) N.define(Bun, k, { get: () => N.cryptoPart().bun[k], enumerable: true, configurable: true });
 N.define(Bun, "plugin", { get: () => N.pluginPart(), enumerable: true, configurable: true });
 N.define(Bun, "fetch", { get: () => N.client().bun, enumerable: true, configurable: true });
 for (const k of ["Cookie", "CookieMap"]) N.define(Bun, k, { get: () => N.cookies().out[k], enumerable: true, configurable: true });
 N.define(Bun, "hash", { get: () => N.extra().hash, enumerable: true, configurable: true });
+N.define(Bun, "ModuleGraph", { get: () => N.graphs().ModuleGraph, enumerable: true, configurable: true });
 N.define(Bun, "Archive", { get: () => N.archives().Archive, enumerable: true, configurable: true });
 for (const k of ["CSRF", "FileSystemRouter"]) N.define(Bun, k, { get: () => N.more()[k], enumerable: true, configurable: true });
 N.define(Bun, "serve", { get: () => N.servePart().serve, enumerable: true, configurable: true });

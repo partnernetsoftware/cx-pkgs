@@ -5,6 +5,9 @@ const fnCheck = (f, w) => { if (typeof f !== "function") throw new TE(w + " must
 const int = (v, d) => v === undefined ? d : (v = Math.trunc(+v)) !== v ? 0 : v;
 // an error with a code: name, code and toString lie on a prototype of the code, as in Bun
 const coders = new Map(), codedText = { toString() { return this.name + " [" + this.code + "]: " + this.message; } }.toString;
+let textOf;    // not there yet when this file runs
+N.isLib = f => (textOf ??= Function.prototype.toString).call(f).includes("[native code]");
+N.copy = Symbol("copy");    // how an object of the library is cloned
 N.coded = (C, code, m, name = C.prototype.name) => {
   const k = name + " " + code;
   let p = coders.get(k);
@@ -78,7 +81,8 @@ const tag = (o, n) => N.define(o, Symbol.toStringTag, { value: n, configurable: 
     N.fnProto(k, p);
   });
 }
-give(G, { Function, eval(s) { if (typeof s !== "string") return s; let f; try { f = N.eval("(" + s + "\n)"); } catch (e) { if (!(e instanceof SyntaxError)) throw e; N.eval(s, true); } return f; } });
+give(G, { Function, eval(s) { if (typeof s !== "string") return s; return N.script(s); } });
+N.evalIs(G.eval);
 // ---- iterator helpers
 function Iterator() { if (new.target === undefined || new.target === Iterator) throw new TE("Iterator cannot be constructed directly"); }
 Iterator.prototype = N.IterProto;
@@ -421,6 +425,7 @@ const start = (f, ms, a, again, fake) => {
     ms = n >= 1 && !why ? Math.trunc(n) : fake && N.fake && !again && why !== "Overflow" ? 0 : 1;
   } else ms = 0;
   const t = { id: ++tid, f, a, ms, ctx: N.context(), at: 0, seq: 0, again: again === 1, ref: true, off: false };
+  if (N.silent?.(t.ctx)) { t.off = true; return t.h = again === 2 ? new Immediate(t) : new Timeout(t); }
   if (fake && N.fake) t.fake = true;
   if (again === 2) { timers.set(tid, t); refs++; if (t.fake) N.fake.arm(t, 0, true); else soon.push(t); return t.h = new Immediate(t); }
   arm(t, ms);
@@ -429,6 +434,7 @@ const start = (f, ms, a, again, fake) => {
 N.timerKit = { start, stop, Immediate, over(t) { t.seq = -1; if (timers.delete(t.id) && t.ref) refs--; } };
 give(G, { setTimeout(f, ms, ...a) { return start(f, ms, a, 0); }, setInterval(f, ms, ...a) { return start(f, ms, a, 1); }, setImmediate(f, ...a) { return start(f, 0, a, 2); }, clearTimeout(h) { if (!(h instanceof Immediate)) stop(h); }, clearInterval(h) { if (!(h instanceof Immediate)) stop(h); }, clearImmediate(h) { if (h instanceof Immediate) stop(h); } });
 for (const k of ["setTimeout", "setInterval", "setImmediate"]) N.define(G[k], Symbol.for("nodejs.util.promisify.custom"), { get: () => N.builtin("timers/promises")[k], enumerable: true, configurable: true });
+N.stopTimers = which => { for (const t of [...timers.values()]) if (which(t.ctx)) stop(t.h); };
 // whether more of them have their turn before the program looks for events again: what was there at the last look, no interval twice
 let looked = 0;
 N.moreTimers = () => { if (head < till || heap.length && heap[0].seq < looked && heap[0].at <= N.mono()) return true; looked = seq; return false; };

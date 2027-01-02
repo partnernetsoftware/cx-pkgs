@@ -325,8 +325,8 @@ N.testMain = async (args, pre) => {
       for (const p of o.preload) {
         let path;
         try { path = N.resolve(cwd, p); } catch { err("<r><red>error<r><d>:<r> preload not found " + quote(p) + "\n"); N.exit(1); }
-        if (again) N.mods.drop(path);
-        try { N.mods.import(path); } catch (x) { if (inFile) { T.preloading = false; throw x; } raw(T.showError(x)); N.exit(1); }
+        if (again) N.mods.forget(path);
+        try { N.mods.bring(path); } catch (x) { if (inFile) { T.preloading = false; throw x; } raw(T.showError(x)); N.exit(1); }
       }
       T.preloading = false;
     };
@@ -360,11 +360,11 @@ N.testMain = async (args, pre) => {
         const f = T.begin(file);
         f.concurrentFile = !!opt.concurrentGlob && opt.concurrentGlob.some(g => g.match(rel) || g.match(file));
         N.main = file;
-        if (k > 0 || opt.isolate) N.mods.drop(file);
+        if (k > 0 || opt.isolate) N.mods.forget(file);
         let loaded = true;
         try {
           if (noEnv) throw noEnv.x;
-          N.mods.import(file);
+          N.mods.bring(file);
           // an `await` at the top level that nothing can settle anymore: the loop ran empty while the file was read
           const stuck = N.mods.unsettled();
           if (stuck.length) {

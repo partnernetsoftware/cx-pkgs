@@ -17,36 +17,6 @@ N.builtin = name => {
   return m;
 };
 const only = new Set(["test"]);    // found with `node:` alone
-// `import defer`: the names of a module that runs when one of them is first read. load(name) gives them.
-N.deferred = (load, name) => {
-  let names;
-  const to = () => names ??= load(name), tag = Symbol.toStringTag;
-  return new Proxy(Object.create(null), {
-    get(t, k) { return k === tag ? "Deferred Module" : typeof k === "symbol" || k === "then" ? undefined : to()[k]; },
-    has(t, k) { return k === tag || (typeof k !== "symbol" && k !== "then" && k in to()); },
-    ownKeys() { return [...Object.keys(to()), tag]; },
-    getOwnPropertyDescriptor(t, k) { return k === tag ? { value: "Deferred Module", writable: false, enumerable: false, configurable: true } : typeof k === "symbol" || !Object.hasOwn(to(), k) ? undefined : { value: to()[k], writable: true, enumerable: true, configurable: true }; },
-    set() { return false; }, defineProperty() { return false; }, setPrototypeOf(t, p) { return p === null; },
-  });
-};
-// `import x from "./file" with { type }`: the names of the file read as that type, or undefined when it is code
-const typed = new Map();
-N.typed = (path, type) => {
-  const key = type + ":" + path, had = typed.get(key);
-  if (had !== undefined) return had;
-  const text = () => { const t = N.mods.text(path); if (t === undefined) throw new Error("Cannot read file \"" + path + "\""); return t; };
-  let v;
-  if (type === "text") v = text();
-  else if (type === "json") v = JSON.parse(text());
-  else if (type === "jsonc" || type === "json5" || type === "toml" || type === "yaml") v = G.Bun[type.toUpperCase()].parse(text());
-  else if (type === "file") v = path;
-  else return undefined;
-  const ns = Object.create(null);
-  if (typeof v === "object" && v !== null && !Array.isArray(v)) for (const k of Object.keys(v).sort()) ns[k] = v[k];
-  ns.default = v;
-  typed.set(key, ns);
-  return ns;
-};
 N.isBuiltin = name => Object.hasOwn(makers, bare(name)) && !only.has(name);
 N.builtinNames = () => Object.keys(makers);
 let printer;
@@ -66,7 +36,7 @@ late(["Headers", "FormData", "Response", "Request"], () => N.load("fetch")(N, G)
 // what Bun answers when one of its classes is called without `new`: [classes of the web], [its own]
 const WEB = new Set("AbortController BroadcastChannel ByteLengthQueuingStrategy CloseEvent CompressionStream CountQueuingStrategy CustomEvent DOMException DecompressionStream ErrorEvent Event EventTarget FormData Headers MessageEvent ReadableStream ReadableStreamBYOBReader ReadableStreamDefaultReader TextDecoderStream TextEncoder TextEncoderStream TransformStream URL URLPattern URLSearchParams WebSocket WritableStream WritableStreamDefaultWriter Worker".split(" "));
 const OURS = new Set("Blob BlockList Crypto CryptoHasher FileSystemRouter Glob HTMLRewriter RedisClient Request Response S3Client SocketAddress Terminal TextDecoder Transpiler".split(" ")), SHUT = new Set("AbortSignal CryptoKey Performance PerformanceEntry SubtleCrypto".split(" "));
-N.needsNew = f => { const n = f.name, t = WEB.has(n) ? "Use `new " + n + "(...)` instead of `" + n + "(...)`" : OURS.has(n) ? n + " constructor cannot be invoked without 'new'" : SHUT.has(n) ? "Illegal constructor" : ""; if (t) throw N.coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", t); if (n === "MessageChannel") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_REQUIRED", "Use `new MessageChannel(...)` instead of `MessageChannel(...)`"); if (n === "MessagePort") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"); if (n === "File" || n === "Script") throw new TypeError("Class constructor " + n + " cannot be invoked without 'new'"); };
+N.needsNew = f => { const n = f.name; if (n === "ModuleGraph") throw new TypeError("Class constructor ModuleGraph cannot be invoked without 'new'"); const t = WEB.has(n) ? "Use `new " + n + "(...)` instead of `" + n + "(...)`" : OURS.has(n) ? n + " constructor cannot be invoked without 'new'" : SHUT.has(n) ? "Illegal constructor" : ""; if (t) throw N.coded(TypeError, "ERR_ILLEGAL_CONSTRUCTOR", t); if (n === "MessageChannel") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_REQUIRED", "Use `new MessageChannel(...)` instead of `MessageChannel(...)`"); if (n === "MessagePort") throw N.coded(TypeError, "ERR_CONSTRUCT_CALL_INVALID", "Constructor cannot be called"); if (n === "File" || n === "Script") throw new TypeError("Class constructor " + n + " cannot be invoked without 'new'"); };
 // options as they were given: what somebody has put on Object.prototype is not among them
 N.given = o => {
   if (o === null || typeof o !== "object" || !Object.keys(Object.prototype).length) return o;
@@ -77,12 +47,18 @@ N.given = o => {
 N.fileURL = p => N.builtin("url").pathToFileURL(p).href;
 const first = N.sys.env().find(e => e.startsWith("TZ="))?.slice(3), known = z => z === "" || z === "UTC" || /^[\w+\-]+(\/[\w+\-]+)*$/.test(z) && N.builtin("fs").existsSync("/usr/share/zoneinfo/" + z);
 N.timeZone = z => N.sys.zone(z === "" ? undefined : known(z) ? z : first);    // a zone nobody knows is no change
+// the value of a file of data that an import names
+N.dataOf = (kind, text, path) => { const B = G.Bun; if (kind === "json") return JSON.parse(text); if (!text.trim() && kind !== "yaml") return {}; return { toml: B.TOML, yaml: B.YAML, json5: B.JSON5, jsonc: B.JSONC, xml: B.XML }[kind].parse(text); };
 N.exits = [];    // what is done before the process ends
 let cjs;
 N.unfound = new WeakMap();    // what is printed of an error of a name that is not found
 N.cjs = () => cjs ??= N.load("cjs")(N, G);
-for (const k of ["missing", "moduleFor", "requireFor", "metaResolve", "requireCache", "requireExtensions"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
+for (const k of ["tooSlow", "graphGone", "missing", "moduleFor", "requireFor", "metaResolve", "requireCache", "requireExtensions"]) N[k] = (...a) => { N.cjs(); return N[k](...a); };
 late(["ResolveMessage"], () => N.cjs());
+let pile;
+N.pilePart = () => pile ??= N.load("transpile")(N, G);
+late(["BuildMessage"], () => N.pilePart());
+for (const k of ["buildMessage", "buildErrors"]) N[k] = (...a) => { N.pilePart(); return N[k](...a); };
 let client;
 N.client = () => client ??= N.load("client")(N, G);
 late(["fetch"], () => N.client());
@@ -157,12 +133,12 @@ N.tick = () => {
 // the property `process` as it is now: asking this way does not make it, so a program that never used it ends without it
 const processNow = () => { N.lazy(); try { return Object.getOwnPropertyDescriptor(G, "process"); } finally { N.lazy(N.lazies); } };
 // an error nobody caught: true when the program takes it
-N.uncaught = e => { const p = processNow(); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
+N.uncaught = e => { if (N.graphError?.(e, "uncaughtException")) return true; const p = processNow(); if (p.get) return false; if (p.value?.listenerCount?.("uncaughtException") > 0) { p.value.emit("uncaughtException", e, "uncaughtException"); return true; } return false; };
 G.reportError = function reportError(e) { N.throwOut(e); };
 N.ticks = [];
 N.drain = () => { while (N.ticks.length) { const t = N.ticks.shift(); N.context(t.ctx); try { t.f(...t.a); } catch (e) { if (!N.uncaught(e)) throw e; } } N.context(undefined); };
 N.shown = new Set();    // classes of the library whose methods are printed, as Bun does with those of the web
-N.rejected = (e, promise) => { const p = processNow(); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, promise); return true; } return false; };
+N.rejected = (e, promise) => { if (N.graphError?.(e, "unhandledRejection")) return true; const p = processNow(); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, promise); return true; } return false; };
 // the program has come to its end: the exit code
 N.finish = code => { const p = processNow(); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
 // what an error that nobody caught prints, and the last line of a program that had one
@@ -173,19 +149,50 @@ N.ending = code => { const p = processNow(); if (p.get || !p.value?.emit) return
 // ---- "paths" and "baseUrl" of the tsconfig.json above a file: where a name could be
 const configs = new Map();
 const plain = s => { let o = "", q = false; for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { o += c; if (c === "\\") o += s[++i]; else if (c === "\"") q = false; } else if (c === "\"") { q = true; o += c; } else if (c === "/" && s[i + 1] === "/") { while (i < s.length && s[i] !== "\n") i++; o += "\n"; } else if (c === "/" && s[i + 1] === "*") { i = s.indexOf("*/", i + 2) + 1; if (!i) break; } else if (c === ",") { let j = i + 1; for (;;) { while (/\s/.test(s[j] ?? "")) j++; if (s[j] === "/" && s[j + 1] === "/") { while (j < s.length && s[j] !== "\n") j++; continue; } if (s[j] === "/" && s[j + 1] === "*") { j = s.indexOf("*/", j) + 2; continue; } break; } if (s[j] !== "}" && s[j] !== "]") o += c; } else o += c; } return o; };
+N.plainJson = plain;
+// what the engine reads of the language in the compilerOptions C: JSX and decorators
+N.langOf = c => {
+  const l = {};
+  if (typeof c.jsx === "string" && ["classic", "automatic", "react", "react-jsx", "react-jsxdev"].includes(c.jsx.toLowerCase())) l.jsx = c.jsx.toLowerCase();
+  if (typeof c.jsxFactory === "string" && /^[\w$]+(\.[\w$]+)*$/.test(c.jsxFactory)) l.factory = c.jsxFactory;
+  if (typeof c.jsxFragmentFactory === "string" && /^[\w$]+(\.[\w$]+)*$/.test(c.jsxFragmentFactory)) l.fragment = c.jsxFragmentFactory;
+  if (typeof c.jsxImportSource === "string" && !/[\n"\\]/.test(c.jsxImportSource)) l.source = c.jsxImportSource;
+  if (typeof c.experimentalDecorators === "boolean") l.decorators = +c.experimentalDecorators;
+  if (typeof c.emitDecoratorMetadata === "boolean") l.metadata = +c.emitDecoratorMetadata;
+  if (typeof c.useDefineForClassFields === "boolean") l.define = +c.useDefineForClassFields;
+  return l;
+};
 const config = (file, deep) => {
   const t = N.readText(file);
   if (t === undefined || deep > 8) return undefined;
   let j;
   try { j = JSON.parse(plain(t)); } catch { return undefined; }
-  const dir = N.sys.path(0, 1, file), r = { dir, base: null, paths: null };
-  for (const up of [].concat(j.extends ?? [])) if (typeof up === "string" && up[0] === ".") { const f = N.sys.path(0, 4, dir, up), u = config(f.endsWith(".json") ? f : f + ".json", deep + 1); if (u?.paths) { r.paths = u.paths; r.dir = u.dir; } if (u?.base) r.base = u.base; }
+  const dir = N.sys.path(0, 1, file), r = { dir, base: null, paths: null, lang: {} };
+  for (const up of [].concat(j.extends ?? [])) if (typeof up === "string" && up[0] === ".") { const f = N.sys.path(0, 4, dir, up), u = config(f.endsWith(".json") ? f : f + ".json", deep + 1); if (u?.paths) { r.paths = u.paths; r.dir = u.dir; } if (u?.base) r.base = u.base; if (u) Object.assign(r.lang, u.lang); }
   const c = j.compilerOptions ?? {};
+  Object.assign(r.lang, N.langOf(c));
   if (typeof c.baseUrl === "string") r.base = N.sys.path(0, 4, dir, c.baseUrl);
   if (c.paths && typeof c.paths === "object") { r.paths = c.paths; r.dir = dir; }
   return r;
 };
 const above = dir => { if (configs.has(dir)) return configs.get(dir); let r = config(dir + (dir === "/" ? "" : "/") + "tsconfig.json", 0); if (!r) { const up = N.sys.path(0, 1, dir); r = up === dir ? null : above(up); } configs.set(dir, r); return r; };
+// the lines bje_configure reads (bun/jsparse.cx) for a file of the folder DIR
+// `import defer`: a namespace like TARGET, whose module runs (WAKE) when somebody first asks for one of its names
+N.deferred = (target, wake) => {
+  const named = k => typeof k === "string" && k !== "then";
+  return new Proxy(target, {
+    get(t, k) { if (named(k)) wake(); return Reflect.get(t, k); },
+    has(t, k) { if (named(k)) wake(); return Reflect.has(t, k); },
+    getOwnPropertyDescriptor(t, k) { if (named(k)) wake(); return Reflect.getOwnPropertyDescriptor(t, k); },
+    defineProperty(t, k, d) { if (named(k)) wake(); return Reflect.defineProperty(t, k, d); },
+    deleteProperty(t, k) { if (named(k)) wake(); return Reflect.deleteProperty(t, k); },
+    ownKeys(t) { wake(); return Reflect.ownKeys(t); },
+    set() { throw new TypeError("Attempted to assign to readonly property."); },
+  });
+};
+N.whenAll = (all, v) => Promise.all(all).then(() => v);
+N.noSource = path => new SyntaxError("Source phase import object is not defined for module '" + path + "'");
+N.lang = dir => { const l = above(dir)?.lang ?? {}; let s = "dev=" + (G.process.env.NODE_ENV === "production" ? 0 : 1) + "\n"; for (const k in l) s += k + "=" + l[k] + "\n"; return s; };
 N.paths = (from, name) => {
   const c = above(from), out = [];
   if (!c) return out;
@@ -201,9 +208,14 @@ N.which = (c, o) => { const P = N.sys, win = process.platform === "win32", ok = 
 // the code of -e and -p names the modules without asking for them
 if (N.noFile) for (const k of N.builtinNames()) if (/^[a-z]\w*$/.test(k) && !["test", "repl", "undici", "ws", "bun"].includes(k) && !(k in G)) Object.defineProperty(G, k, { get() { const v = N.builtin(k); N.define(G, k, { value: v, writable: true, configurable: true }); return v; }, set(v) { N.define(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
 let more, jar, rare;
-let archives;
+let archives, graphs;
+N.graphs = () => graphs ??= N.load("graph")(N, G);
+N.own = () => () => {};    // js/graph.js: what was opened in the context of a graph is closed with it
+N.silent = () => false;
 N.archives = () => archives ??= N.load("archive")(N, G);
 N.more = () => rare ??= N.load("more")(N, G);
+let wrapped;
+N.wrap = () => wrapped ??= N.load("wrap")(N, G);    // the helpers of lowered decorators
 N.cookies = () => jar ??= N.load("cookie")(N, G);
 N.extra = () => more ??= N.load("extra")(N, G);
 late(["navigator", "self", "escape", "unescape", "SuppressedError", "DisposableStack", "AsyncDisposableStack", "addEventListener", "removeEventListener", "dispatchEvent"], () => N.extra().out);
