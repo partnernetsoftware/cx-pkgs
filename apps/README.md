@@ -56,6 +56,7 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | --- | --- |
 | [cx-windows](cx-windows/README.md) | Part of `cxsimu` (programs in user mode, no guest system): runs Windows x86_64 console programs without a Windows guest |
 | [cx-darwin](cx-darwin/README.md) | Part of `cxsimu` (programs in user mode, no guest system): runs programs built for macOS (osx/x86_64, osx/arm64) |
+| [cx-linux](cx-linux/README.md) | Part of `cxsimu` (programs in user mode, no guest system): runs static Linux arm64 programs on Linux x86_64 |
 
 ## CI
 
