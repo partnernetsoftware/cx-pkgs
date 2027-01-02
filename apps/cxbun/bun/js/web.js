@@ -80,8 +80,11 @@ const uv = () => {
   uvAll.getErrorMessage = n => map.get(n)?.[1];
   return uvAll;
 };
+// what the platform made and has no copy: an object of one of its global classes. Classes that have one give it under N.copy.
+const made = v => { for (let p = Object.getPrototypeOf(v); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) { const c = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (typeof c === "function" && N.isLib(c)) { const k = c.name, d = Object.getOwnPropertyDescriptor(G, k) ?? (G.Bun && Object.getOwnPropertyDescriptor(G.Bun, k)); if (d && (d.value === c || d.get && N.isLib(d.get) && (G[k] ?? G.Bun[k]) === c) || k === "SocketAddress") return true; } } return false; };
 const structuredClone = (v, o) => {
   const seen = new Map(), no = w => { throw new DOMException("The object can not be cloned.", "DataCloneError"); };
+  const keepOf = (v, r) => { seen.set(v, r); return r; };
   const go = v => {
     if (typeof v === "function" || typeof v === "symbol") no();
     if (v === null || typeof v !== "object") return v;
@@ -89,6 +92,8 @@ const structuredClone = (v, o) => {
     if (o?.moved?.has(v)) return o.moved.get(v);
     const key = N.cloneKey?.(v);
     if (key) { seen.set(v, key); return key; }
+    if (typeof v[N.copy] === "function") return keepOf(v, v[N.copy]());
+    if (N.workerBinding && v instanceof G.MessagePort) throw new DOMException("Object that needs transfer was found in message but not listed in transferList", "DataCloneError");
     if (N.workerBinding && (v instanceof G.MessagePort || N.uncloneable(v))) no();
     const c = N.cls(v); let r;
     const keep = x => { seen.set(v, x); return x; };
@@ -98,11 +103,12 @@ const structuredClone = (v, o) => {
     if (c === 9) { r = keep(new Map()); for (const [k, x] of v) r.set(go(k), go(x)); return r; }
     if (c === 10) { r = keep(new Set()); for (const x of v) r.add(go(x)); return r; }
     if (c === 4 || c === 5 || c === 6) return keep(Object(N.prim(v)));
+    if (v instanceof DOMException) { r = keep(new DOMException(v.message, v.name)); N.define(r, "stack", { value: v.stack, writable: true, configurable: true }); return r; }
     if (c === 3) { const E = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[v.name] ?? Error; r = keep(new E(v.message)); N.define(r, "stack", { value: v.stack, writable: true, configurable: true }); if ("cause" in v) N.define(r, "cause", { value: go(v.cause), writable: true, configurable: true }); return r; }
     if (c === 19) { const t = o?.transfer?.includes(v); return keep(t ? v.transfer() : v.slice(0)); }
     if (c === 20) return keep(new G[v[Symbol.toStringTag]](go(v.buffer), v.byteOffset, v.length));
     if (c === 21) return keep(new DataView(go(v.buffer), v.byteOffset, v.byteLength));
-    if (c !== 0 && c !== 16) no();
+    if (c !== 0 && c !== 16 || made(v)) no();
     r = keep({});
     for (const k of Object.keys(v)) r[k] = go(v[k]);
     return r;

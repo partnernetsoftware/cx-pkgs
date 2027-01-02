@@ -5,6 +5,9 @@ const fnCheck = (f, w) => { if (typeof f !== "function") throw new TE(w + " must
 const int = (v, d) => v === undefined ? d : (v = Math.trunc(+v)) !== v ? 0 : v;
 // an error with a code: name, code and toString lie on a prototype of the code, as in Bun
 const coders = new Map(), codedText = { toString() { return this.name + " [" + this.code + "]: " + this.message; } }.toString;
+let textOf;    // not there yet when this file runs
+N.isLib = f => (textOf ??= Function.prototype.toString).call(f).includes("[native code]");
+N.copy = Symbol("copy");    // how an object of the library is cloned
 N.coded = (C, code, m, name = C.prototype.name) => {
   const k = name + " " + code;
   let p = coders.get(k);
