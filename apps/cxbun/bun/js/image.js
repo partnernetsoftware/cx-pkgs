@@ -91,7 +91,10 @@ const job = (i, f) => {
   })();
   let v, e, ok = true;
   try { v = f(); } catch (x) { e = x; ok = false; }
-  return new Promise((yes, no) => setImmediate(() => ok ? yes(v) : no(e)));
+  // a buffer that is being read is not detached by transfer()
+  const held = s.view === U ? U : N.bufInfo(s.view, 0) !== U ? s.view : s.view.buffer;
+  if (held) N.pin(held, 1);
+  return new Promise((yes, no) => setImmediate(() => { if (held) N.pin(held, -1); ok ? yes(v) : no(e); }));
 };
 const given = (o, k) => { const v = o[k]; return v === U ? U : v; }, number = v => typeof v === "number";
 const setFormat = (i, o, format) => {
