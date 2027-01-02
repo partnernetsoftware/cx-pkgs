@@ -124,7 +124,10 @@ N.shown = new Set();    // classes of the library whose methods are printed, as 
 N.rejected = e => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (!p.get && p.value?.listenerCount?.("unhandledRejection") > 0) { p.value.emit("unhandledRejection", e, null); return true; } return false; };
 // the program has come to its end: the exit code
 N.finish = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code === 0 && p.value.listenerCount("beforeExit") > 0) { p.value.emit("beforeExit", +(p.value.exitCode ?? 0)); return -1; } return code; };
-N.ending = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode ??= code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
+// what an error that nobody caught prints, and the last line of a program that had one
+N.report = e => { if (N.cls(e) === 3 || e instanceof Error) return N.inspect(e); const o = e !== null && (typeof e === "object" || typeof e === "function"); return (o ? "error" : "error: " + String(e)) + "\n" + (typeof e === "string" ? e : N.inspect(e)) + "\n"; };
+N.footer = () => "\nBun v" + Bun.version + " (" + ({ linux: "Linux", darwin: "macOS", win32: "Windows" }[process.platform] ?? process.platform) + " " + (process.arch === "arm64" && process.platform === "darwin" ? "Silicon" : process.arch) + ")\n";
+N.ending = code => { const p = Object.getOwnPropertyDescriptor(G, "process"); if (p.get || !p.value?.emit) return code; if (code) p.value.exitCode = code; p.value.emit("exit", +(p.value.exitCode ?? code)); return +(p.value.exitCode ?? code); };
 
 // ---- "paths" and "baseUrl" of the tsconfig.json above a file: where a name could be
 const configs = new Map();
