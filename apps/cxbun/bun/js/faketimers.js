@@ -48,7 +48,7 @@ const perfNow = () => { const p = realPerformance(); return O.getPrototypeOf(p).
 const realTick = (f, a) => { N.ticks.push({ f, a, ctx: N.context() }); };
 const needFunction = f => { if (typeof f !== "function") throw invalid("The \"callback\" argument must be of type function. Received " + N.received(f)); };
 // whether a program calls and not the library: the nearest function that is not of this part or of the mocks decides
-const PACKAGES = /^node\/(ws|undici|node-fetch|isomorphic-fetch|vercel_fetch|abort-controller)$/;    // what Bun has in place of a package is not its library
+const PACKAGES = /^(?:node|thirdparty)\/(ws|undici|node-fetch|isomorphic-fetch|vercel_fetch|abort-controller)$/;    // what Bun has in place of a package is not its library
 let library = false;
 const program = () => { if (library) return true; const p = N.caller("faketimers,mocks,"); return p === undefined || p === "" || p[0] === "/" || p[0] === "[" || PACKAGES.test(p); };
 

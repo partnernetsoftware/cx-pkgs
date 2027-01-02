@@ -35,6 +35,7 @@ const pretty = T.pretty = s => s.replace(/<(\/?)(r|d|b|red|green|yellow|magenta|
 const err = T.err = s => { N.write(2, pretty(s)); };
 const raw = T.raw = s => { N.write(2, s); };
 T.flushOut = () => { const c = G.console; if (c && c.flush_) c.flush_(); };
+delete G.console.timeStamp;    // not there under `bun test`, as in Bun
 // Bun prints an error that a test threw at the end of the `new` expression that made it, while the stack of the
 // error names the start of the class. Read from the text of the line: the column of the closing parenthesis, or 0.
 const endOfNew = (file, line, col) => {
