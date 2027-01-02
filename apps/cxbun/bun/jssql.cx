@@ -1,0 +1,1095 @@
+/* bun:sqlite: what Bun's src/js/bun/sqlite.ts takes from native code, over SQLite (bun/sqlc.c).  The rules, the messages
+ * and the order of the checks follow src/jsc/bindings/sqlite/JSSQLStatement.cpp and SqliteUserFunction.h.  Our own work.
+ *
+ * A connection and its statements are malloc'ed records.  The object of a Database holds one reference to its connection
+ * and each statement one; the last closes it.  An object that the collector does not reach gives its record back
+ * (jq_weak); no JavaScript runs there, so a function of the user fails then.  The object of a statement holds that of
+ * its database, which holds the functions that SQLite may call. */
+#pragma cx module jssql
+#pragma cx use jsval
+#pragma cx use jsheap
+#pragma cx use jsvm
+#pragma cx use jsbig
+#pragma cx use jsbytes
+#pragma cx use sqlc
+
+#define A(i) ((i) < argc ? argv[i] : JX_UNDEF)
+#define OBJ(o) JX_MK(JT_OBJ, o)
+#define TRY(v) do { if ((v) == JX_EXC) return JX_EXC; } while (0)
+enum { Q_INT = 1, Q_FLOAT = 2, Q_TEXT = 3, Q_BLOB = 4, Q_NULL = 5, Q_ROW = 100, Q_DONE = 101, Q_MISUSE = 21 };
+enum { QF_SAFE = 2, QF_STRICT = 4, QF_OWNED = 8 };
+enum { QS_REPREPARE = 5, QS_RUN = 6, QS_MEMORY = 99 };
+
+typedef struct jq_st jq_st;
+typedef struct {
+    sqlite3 *db;
+    jx_obj *o;              /* not a root: 0 when it is gone */
+    jq_st *first;
+    sqlite3_stmt **orphan;  /* statements of no object that are still to be finalized */
+    int norphan, corphan;
+    int refs, closed;       /* closed: by close(false), while statements keep it open */
+    int busy;               /* SQLite is calling a function of the user */
+    int hooked;             /* it has had an update hook */
+    long number, image;
+} jq_db;
+struct jq_st {
+    sqlite3_stmt *st;
+    jq_db *c;
+    jq_st *next, *prev;
+    int safe, strict, owned, byclose;
+    long memory;
+    char *names;            /* of the columns, each with its NUL, which the shape of the rows is made from */
+    long nnames;
+};
+typedef struct { jx_shape *shape; jx_obj *keys; jx_obj *names; int *slot; int ncol, nslot, plain; } jq_row;    /* `code` of a statement */
+typedef struct { jq_db *c; jx_obj *vals; int safe; } jq_fn;    /* what SQLite keeps of a function */
+enum { QV_STEP, QV_START, QV_INVERSE, QV_RESULT, QV_NAME, QV_COUNT };    /* its values: `vals` */
+enum { QH_INSERT, QH_UPDATE, QH_DELETE, QH_WRAPPER, QH_SAFE };
+
+static jx_obj **jq_live;      /* malloc'ed: every object that has a record */
+static long jq_nlive, jq_clive, jq_numbers, jq_debt;
+static jv jq_thrown;          /* what a function of the user threw inside a sqlite3_step() */
+static int jq_pend, jq_mute;  /* mute: nothing of the program may run */
+static jx_obj *jq_n, *jq_u8, *jq_bufp, *jq_stproto;
+static char jq_isdb, jq_isst;    /* their addresses stand in `native` of an object, which tells what it is */
+
+#define ISDB(v) (JX_ISOBJ(v) && JX_O(v)->cls == JC_OBJECT && (void *)JX_O(v)->up == (void *)&jq_isdb)
+#define ISST(v) (JX_ISOBJ(v) && JX_O(v)->cls == JC_OBJECT && (void *)JX_O(v)->up == (void *)&jq_isst)
+#define DBOF(v) ((jq_db *)JX_O(v)->aux)
+#define STOF(v) ((jq_st *)JX_O(v)->aux)
+#define ROWOF(v) ((jq_row *)JX_O(v)->code)
+
+static void *jq_more(void *p, long n) { p = realloc(p, (unsigned long)n); if (!p) { fflush(stdout); fputs("cxbun: out of memory\n", stderr); exit(134); } return p; }
+static jv jq_utf8(const char *t) { return t ? jx_utf8(t, (long)strlen(t)) : jx_cstr(""); }
+
+/* ---- the life of a connection ---- */
+
+static void jq_finalize(sqlite3_stmt *st, int script) { int was = jq_mute; jq_mute = !script; sqlite3_finalize(st); jq_mute = was; }
+static void jq_orphan(jq_db *c, sqlite3_stmt *st) {
+    if (c->norphan == c->corphan) { c->corphan = c->corphan ? c->corphan * 2 : 8; c->orphan = (sqlite3_stmt **)jq_more(c->orphan, c->corphan * (long)sizeof *c->orphan); }
+    c->orphan[c->norphan++] = st;
+}
+static void jq_shut(jq_db *c) { sqlite3 *db = c->db; c->db = 0; if (db) sqlite3_close_v2(db); }
+/* a connection that close(false) has closed goes with its last statement */
+static void jq_drained(jq_db *c) {
+    jq_st *s;
+    if (!c->closed || !c->db) return;
+    for (s = c->first; s; s = s->next) if (s->st) return;
+    while (c->norphan) jq_finalize(c->orphan[--c->norphan], 0);
+    jq_shut(c);
+}
+static int jq_close(jq_db *c, int force, int script) {
+    jq_st *s;
+    sqlite3 *db;
+    for (s = c->first; s; s = s->next) if (s->st && (force || s->owned)) { jq_orphan(c, s->st); s->st = 0; s->byclose = 1; }
+    while (c->norphan) jq_finalize(c->orphan[--c->norphan], script);
+    c->closed = 1;
+    if (!force) { jq_drained(c); return 0; }
+    db = c->db;
+    c->db = 0;
+    return sqlite3_close_v2(db);
+}
+static void jq_unref(jq_db *c) {
+    if (--c->refs) return;
+    while (c->norphan) jq_finalize(c->orphan[--c->norphan], 0);
+    jq_shut(c);
+    free(c->orphan);
+    free(c);
+}
+static void jq_st_gone(jq_st *s) {
+    jq_db *c = s->c;
+    if (s->prev) s->prev->next = s->next; else c->first = s->next;
+    if (s->next) s->next->prev = s->prev;
+    if (s->st) {    /* a write that stands on a row calls the hook when it ends: the next call on the connection does that */
+        if (c->hooked && sqlite3_stmt_busy(s->st) && !sqlite3_stmt_readonly(s->st)) jq_orphan(c, s->st); else jq_finalize(s->st, 0);
+        s->st = 0;
+    }
+    jq_drained(c);
+    jq_unref(c);
+    free(s->names);
+    free(s);
+}
+static void jq_weak(void) {    /* statements first: a database that goes with them is still whole */
+    long i, k = 0;
+    for (i = 0; i < jq_nlive; i++) { jx_obj *o = jq_live[i]; if ((void *)o->up == (void *)&jq_isst && !hp_reached(o)) { jq_st_gone((jq_st *)o->aux); jq_live[i] = 0; } }
+    for (i = 0; i < jq_nlive; i++) {
+        jx_obj *o = jq_live[i];
+        if (!o) continue;
+        if (hp_reached(o)) { jq_live[k++] = o; continue; }
+        ((jq_db *)o->aux)->o = 0;
+        jq_unref((jq_db *)o->aux);
+    }
+    jq_nlive = k;
+    jq_debt = 0;
+}
+static jx_obj *jq_object(void *kind, void *record, jx_obj *proto, long size) {
+    jx_obj *o;
+    /* the collector does not see the memory of SQLite, so it is called when much of that is new */
+    jq_debt += size;
+    if (jq_debt > 64L << 20) { jq_debt = 0; hp_collect(); }
+    o = jx_new(JC_OBJECT, proto);
+    o->up = (void **)kind;
+    o->aux = record;
+    o->home = o->fields = o->prim = JX_UNDEF;
+    if (jq_nlive == jq_clive) { jq_clive = jq_clive ? jq_clive * 2 : 64; jq_live = (jx_obj **)jq_more(jq_live, jq_clive * (long)sizeof *jq_live); }
+    jq_live[jq_nlive++] = o;
+    return o;
+}
+/* at the end of the program: the log of a database in write-ahead mode goes into its file */
+static void jq_end(void) {
+    long i;
+    for (i = 0; i < jq_nlive; i++) {
+        jx_obj *o = jq_live[i];
+        jq_db *c = (void *)o->up == (void *)&jq_isdb ? (jq_db *)o->aux : ((jq_st *)o->aux)->c;
+        if (!c->db || c->busy) continue;
+        sqlite3_busy_timeout(c->db, 0);
+        sqlite3_wal_checkpoint_v2(c->db, 0, 3, 0, 0);
+        jq_close(c, 1, 0);
+    }
+}
+static jv jq_lib(const char *name, int argc, jv *argv) { return jx_call(jx_gets(OBJ(jq_n), name), JX_UNDEF, argc, argv); }
+static jv jq_new(sqlite3 *db, long image) {
+    jq_db *c = (jq_db *)calloc(1, sizeof *c);
+    if (!c) c = (jq_db *)jq_more(0, 1L << 40);
+    c->db = db;
+    c->refs = 1;
+    c->number = jq_numbers++;
+    c->image = image;
+    c->o = jq_object(&jq_isdb, c, 0, image + 20000);
+    c->o->home = OBJ(jx_array());
+    c->o->prim = OBJ(jx_array());
+    { jv k = jx_num((double)c->number); jq_lib("sqliteOpened", 1, &k); }
+    return OBJ(c->o);
+}
+
+/* ---- errors ---- */
+
+static void jq_put(jx_obj *o, const char *k, jv v, int f) { jx_def(o, jx_name(k), v, f); }
+static jv jq_error(int code, const char *msg, long at) {
+    jv e = jx_error(JE_ERROR, jq_utf8(msg));
+    const char *name = sqc_name(code);
+    jq_put(JX_O(e), "name", jx_cstr("SQLiteError"), JP_W | JP_C);
+    if (name) jq_put(JX_O(e), "code", jx_cstr(name), JP_E);
+    jq_put(JX_O(e), "errno", jx_num(code), JP_E);
+    jq_put(JX_O(e), "byteOffset", jx_num((double)at), JP_E);
+    return jx_throw_v(e);
+}
+static jv jq_fail(sqlite3 *db, long base) { long at = sqlite3_error_offset(db); return jq_error(sqlite3_extended_errcode(db), sqlite3_errmsg(db), at < 0 ? at : at + base); }
+static jv jq_pending(void) { jv e = jq_thrown; jq_pend = 0; jq_thrown = JX_UNDEF; return jx_throw_v(e); }
+static jv jq_busy(jq_db *c) {
+    if (c->busy) return jx_throw(JE_TYPE, "This database connection is busy executing a query");
+    while (c->norphan) {
+        sqlite3_finalize(c->orphan[--c->norphan]);
+        if (jq_pend) { jv e = jq_thrown; jq_pend = 0; jq_thrown = JX_UNDEF; jq_lib("badLater", 1, &e); }
+        jq_drained(c);
+    }
+    return JX_UNDEF;
+}
+static jv jq_needs(jv h) { if (!ISDB(h)) return jx_throw(JE_ERROR, "Invalid database handle"); return jq_busy(DBOF(h)); }
+static sqlite3 *jq_open_db(jv h) { jq_db *c = DBOF(h); return c->closed ? 0 : c->db; }
+static jv jq_finalized(jq_st *s) { return jx_throw(JE_ERROR, s->byclose ? "Database has closed" : "Statement has finalized"); }
+static jv jq_statement(jv self) {
+    if (!ISST(self)) return jx_throw(JE_ERROR, "Expected SQLStatement");
+    if (!STOF(self)->st) return jq_finalized(STOF(self));
+    return jq_busy(STOF(self)->c);
+}
+/* a text that C reads to its first NUL; 0 after a throw */
+static const char *jq_cstr(const char *name, jv v) {
+    jv s = jx_to_str(v);
+    long n, i;
+    char *t;
+    if (s == JX_EXC) return 0;
+    t = jx_text(s, &n);
+    for (i = 0; i < n; i++) if (!t[i]) {
+        jv a[4], e;
+        a[0] = jx_cstr("ERR_INVALID_ARG_VALUE");
+        a[1] = jx_cstr(name);
+        a[2] = v;
+        a[3] = jx_cstr("must be a string without null bytes");
+        e = jq_lib("codeError", 4, a);
+        if (e != JX_EXC) jx_throw_v(e);
+        return 0;
+    }
+    return t;
+}
+
+/* ---- values ---- */
+
+static jv jq_bytes(const void *p, long n, jx_obj *proto) {
+    jx_obj *o = jx_new(JC_TYPED, proto);
+    jx_view *v = (jx_view *)jx_alloc(sizeof *v);
+    o->aux = v;
+    v->buf = jb_buffer(p, n);
+    v->len = n;
+    v->type = JB_U8;
+    v->size = 1;
+    return OBJ(o);
+}
+static jv jq_js(sqlite3_value *x, int safe) {
+    switch (sqlite3_value_type(x)) {
+    case Q_INT: { long v = (long)sqlite3_value_int64(x); return safe ? jb_long(v) : jx_num((double)v); }
+    case Q_FLOAT: return jx_num(sqlite3_value_double(x));
+    case Q_TEXT: { const char *t = (const char *)sqlite3_value_text(x); return jx_utf8(t ? t : "", t ? sqlite3_value_bytes(x) : 0); }
+    case Q_BLOB: { const void *p = sqlite3_value_blob(x); return jq_bytes(p, p ? sqlite3_value_bytes(x) : 0, jq_u8); }
+    }
+    return JX_NULL;
+}
+/* as it stands in the file, for raw() */
+static jv jq_raw(sqlite3_value *x) {
+    switch (sqlite3_value_type(x)) {
+    case Q_INT: { long v = (long)sqlite3_value_int64(x); return jq_bytes(&v, 8, jq_u8); }
+    case Q_FLOAT: { double v = sqlite3_value_double(x); return jq_bytes(&v, 8, jq_u8); }
+    case Q_TEXT: { const void *t = sqlite3_value_text(x); return jq_bytes(t, t ? sqlite3_value_bytes(x) : 0, jq_u8); }
+    case Q_BLOB: return jq_js(x, 0);
+    }
+    return JX_NULL;
+}
+/* V to a parameter of ST, or to the result of CTX: the code of SQLite, -1 for a value it has no type for, -2 after a throw */
+static int jq_sql(sqlite3_stmt *st, int i, sqlite3_context *ctx, jv v, int safe) {
+    long n;
+    if (JX_ISNUM(v)) {
+        double d = jx_dbl(v);
+        if (d == floor(d) && d <= 9007199254740991.0 && d >= -9007199254740991.0 && (d != 0 || 1 / d > 0)) goto whole;
+        if (st) return sqlite3_bind_double(st, i, d);
+        sqlite3_result_double(ctx, d);
+        return 0;
+whole:
+        if (st) return sqlite3_bind_int64(st, i, (long long)d);
+        sqlite3_result_int64(ctx, (long long)d);
+        return 0;
+    }
+    if (JX_ISSTR(v)) {
+        const char *t = jx_text(v, &n);
+        if (st) return sqc_bind_text(st, i, t, n);
+        sqc_result_text(ctx, t, n);
+        return 0;
+    }
+    if (JX_NULLISH(v)) { if (st) return sqlite3_bind_null(st, i); sqlite3_result_null(ctx); return 0; }
+    if (v == JX_TRUE || v == JX_FALSE) { if (st) return sqlite3_bind_int64(st, i, v == JX_TRUE); sqlite3_result_int64(ctx, v == JX_TRUE); return 0; }
+    if (JX_ISBIG(v)) {
+        if (safe && jb_cut(v, 64, 1) != v && jb_cmp(jb_cut(v, 64, 1), v)) { jx_throw(JE_RANGE, "BigInt value '%s' is out of range", jx_text(jb_str(v, 10), &n)); return -2; }
+        if (st) return sqlite3_bind_int64(st, i, (long long)jb_low(v));
+        sqlite3_result_int64(ctx, (long long)jb_low(v));
+        return 0;
+    }
+    if (JX_ISOBJ(v)) {
+        unsigned char *p = jb_bytes(v, &n);
+        if (p) { if (st) return sqc_bind_blob(st, i, p, n); sqc_result_blob(ctx, p, n); return 0; }
+    }
+    return -1;
+}
+
+/* ---- binding ---- */
+
+/* what one bind works on; `s` is 0 for the passing statement of db.run() */
+typedef struct { jq_db *c; jq_st *s; jx_obj *o; sqlite3_stmt *st; int strict, safe; } jq_bind;
+static jv jq_alive(jq_bind *b) {    /* a getter of the program may have finalized the statement */
+    if (b->s ? b->s->st == b->st : !b->c->closed && b->c->db) return JX_UNDEF;
+    return b->s ? jq_finalized(b->s) : jx_throw(JE_ERROR, "Database has closed");
+}
+/* the own property KEY, JX_EMPTY for none */
+static jv jq_own(jq_bind *b, jx_obj *o, jv key) {
+    jx_desc d;
+    jv v = JX_EMPTY;
+    int has = jx_own(o, key, &d);
+    if (jx_late()) return JX_EXC;
+    if (has) v = JX_ISPROXY(o) ? jx_get(o, key, OBJ(o)) : d.f & JP_ACC ? (jx_is_fn(d.get) ? jx_call(d.get, OBJ(o), 0, 0) : JX_UNDEF) : d.v;
+    TRY(v);
+    if (JX_ISPROXY(o) || (has && (d.f & JP_ACC))) TRY(jq_alive(b));
+    return v;
+}
+static jv jq_index(long i) { return jx_atom(jx_num_str((double)i)); }
+static jv jq_element(jq_bind *b, jx_obj *a, long i) {
+    jv v;
+    if (i < a->nelem && a->elem[i] != JX_EMPTY) return a->elem[i];
+    v = jq_own(b, a, jq_index(i));
+    return v == JX_EMPTY ? JX_UNDEF : v;
+}
+static jv jq_value(jq_bind *b, int i, jv v) {
+    int rc = jq_sql(b->st, i, 0, v, b->safe);
+    if (!rc) return JX_UNDEF;
+    if (rc == -2) { sqlite3_clear_bindings(b->st); return JX_EXC; }
+    if (rc == -1) return jx_throw(JE_TYPE, "Binding expected string, TypedArray, boolean, number, bigint or null");
+    return jq_fail(sqlite3_db_handle(b->st), 0);
+}
+/* three values for each parameter: its name as it stands, without the sign, and its key when it is a number; empty when none has a name */
+static jx_obj *jq_params(sqlite3_stmt *st) {
+    jx_obj *a = jx_array();
+    int n = sqlite3_bind_parameter_count(st), i, k;
+    for (i = 0; i < n; i++) {
+        const char *t = sqlite3_bind_parameter_name(st, i + 1);
+        jv bare;
+        if (!t) continue;
+        if (!a->nelem) for (k = 0; k < n; k++) { jx_push(a, JX_UNDEF); jx_push(a, JX_UNDEF); jx_push(a, jq_index(k)); }
+        a->elem[3 * i] = jx_atom(jq_utf8(t));
+        if (t[0] == '?') continue;
+        bare = jx_atom(jq_utf8(t + 1));
+        if (jx_index(bare) >= 0) a->elem[3 * i + 2] = bare; else a->elem[3 * i + 1] = bare;
+    }
+    return a;
+}
+static jv jq_named(jq_bind *b, jx_obj *o) {
+    int n = sqlite3_bind_parameter_count(b->st), i, k;
+    jx_obj *p = b->o ? ROWOF(OBJ(b->o))->names : 0;
+    if (!p) { p = jq_params(b->st); if (b->o) ROWOF(OBJ(b->o))->names = p; }
+    for (i = 0; i < n; i++) {
+        jv v;
+        if (!p->nelem || p->elem[3 * i] == JX_UNDEF) v = jq_own(b, o, jq_index(i));
+        else {
+            jv whole = p->elem[3 * i], bare = p->elem[3 * i + 1] != JX_UNDEF ? p->elem[3 * i + 1] : p->elem[3 * i + 2];
+            v = jq_own(b, o, b->strict ? bare : whole);
+            TRY(v);
+            if (v == JX_EMPTY) v = jq_own(b, o, b->strict ? whole : bare);
+        }
+        TRY(v);
+        if (v == JX_EMPTY) {
+            int numbers = 0;
+            if (!b->strict) continue;
+            if (!p->nelem || p->elem[3 * i] == JX_UNDEF) return jx_throw(JE_ERROR, "Missing parameter \"?%d\"", i + 1);
+            for (k = 0; k < n; k++) if (p->elem[3 * k] != JX_UNDEF && p->elem[3 * k + 1] == JX_UNDEF) numbers = 1;
+            return jx_throw(JE_ERROR, "Missing parameter \"%s\"", jx_text(p->elem[3 * i + !numbers], 0));
+        }
+        TRY(jq_value(b, i + 1, v));
+    }
+    return JX_UNDEF;
+}
+/* ARGS is the array of what the program passed.  The first of them decides: an array is the list of values, an object of
+   named parameters is that, and with anything else ARGS itself is the list. */
+static jv jq_binds(jq_bind *b, jv args, int preparing) {
+    jx_obj *l = JX_ISOBJ(args) && JX_O(args)->cls == JC_ARRAY && !JX_ISPROXY(JX_O(args)) ? JX_O(args) : 0, *all = l;
+    jv first = args;
+    long n, need, i;
+    if (l) {
+        if (!l->nelem) return JX_UNDEF;    /* the values of the last call stay */
+        first = jq_element(b, l, 0);
+        TRY(first);
+    }
+    if (l && JX_ISOBJ(first) && JX_O(first)->cls == JC_ARRAY && !JX_ISPROXY(JX_O(first))) l = JX_O(first);
+    else if (JX_ISOBJ(first) && (JX_O(first)->cls == JC_OBJECT || JX_O(first)->cls == JC_ARGUMENTS || (JX_ISPROXY(JX_O(first)) && !jx_is_fn(first)))) {
+        sqlite3_clear_bindings(b->st);
+        return jq_named(b, JX_O(first));
+    } else if (!l) return jx_throw(JE_TYPE, "Expected object or array");
+    sqlite3_clear_bindings(b->st);
+    n = l->nelem;
+    if (!n) return JX_UNDEF;
+    need = sqlite3_bind_parameter_count(b->st);
+    if (n != need) {
+        if (preparing && l == all) return JX_UNDEF;
+        return jx_throw(JE_ERROR, "SQLite query expected %ld values, received %ld", need, n);
+    }
+    for (i = 0; i < n; i++) { jv v = jq_element(b, l, i); TRY(v); TRY(jq_value(b, (int)i + 1, v)); }
+    return JX_UNDEF;
+}
+
+/* ---- rows ---- */
+
+static void jq_shapeless(jx_obj *o) { jq_st *s = (jq_st *)o->aux; jq_row *r = (jq_row *)o->code; free(s->names); s->names = 0; s->nnames = 0; r->keys = 0; r->shape = 0; }
+static jv jq_shape(jx_obj *o) {
+    jq_st *s = (jq_st *)o->aux;
+    jq_row *r = (jq_row *)o->code;
+    int n = sqlite3_column_count(s->st), i, f;
+    jx_obj *keys = jx_array(), *t = jx_new(JC_OBJECT, JX_ISOBJ(o->fields) ? JX_O(o->fields) : jx_p_object);
+    int *slot = (int *)jx_alloc_raw(n * 4L + 4);
+    for (i = 0; i < n; i++) {
+        jv k = jq_utf8(sqlite3_column_name(s->st, i));
+        int at;
+        if (JX_ISOBJ(o->prim)) {    /* the statement stands on a row meanwhile */
+            int was = s->c->busy;
+            s->c->busy = 1;
+            k = jx_call(o->prim, JX_UNDEF, 1, &k);
+            if (k != JX_EXC) k = jx_to_str(k);
+            s->c->busy = was;
+            if (k == JX_EXC) { jq_shapeless(o); return k; }
+        }
+        k = jx_atom(k);
+        jx_push(keys, k);
+        at = jx_find(t->shape, k, &f);    /* as in { a: 1, b: 2, a: 3 }: the first place and the last value */
+        if (at < 0) { at = t->shape->n; jx_add(t, k, JX_UNDEF, JP_ALL); }
+        slot[i] = at;
+    }
+    r->keys = keys;
+    r->slot = slot;
+    r->ncol = n;
+    r->nslot = t->shape->n;
+    r->plain = !t->shape->dict;
+    r->shape = t->shape;
+    return JX_UNDEF;
+}
+/* after the step that gave the first row: the names change only when SQLite has prepared the statement again */
+static jv jq_reshape(jx_obj *o) {
+    jq_st *s = (jq_st *)o->aux;
+    int i, n;
+    long need = 0, at = 0;
+    char *b;
+    if (!sqlite3_stmt_status(s->st, QS_REPREPARE, 1) && s->names) return JX_UNDEF;
+    n = sqlite3_column_count(s->st);
+    for (i = 0; i < n; i++) { const char *t = sqlite3_column_name(s->st, i); need += (t ? (long)strlen(t) : 0) + 1; }
+    b = (char *)jq_more(0, need + 1);
+    for (i = 0; i < n; i++) { const char *t = sqlite3_column_name(s->st, i); strcpy(b + at, t ? t : ""); at += (long)strlen(b + at) + 1; }
+    if (s->names && need == s->nnames && !memcmp(b, s->names, (unsigned long)need)) { free(b); return JX_UNDEF; }
+    free(s->names);
+    s->names = b;
+    s->nnames = need;
+    return jq_shape(o);
+}
+static jv jq_object_row(jx_obj *o) {
+    jq_st *s = (jq_st *)o->aux;
+    jq_row *r = (jq_row *)o->code;
+    jx_obj *x = jx_new(JC_OBJECT, JX_ISOBJ(o->fields) ? JX_O(o->fields) : jx_p_object);
+    int i, n = r->ncol;
+    x->slot = (jv *)jx_alloc(r->nslot * 8L + 8);
+    x->capslot = r->nslot;
+    if (r->plain) x->shape = r->shape;
+    else for (i = 0; i < r->nslot; i++) jx_add(x, r->shape->keys[i], JX_UNDEF, JP_ALL);
+    for (i = 0; i < n; i++) x->slot[r->slot[i]] = jq_js(sqlite3_column_value(s->st, i), s->safe);
+    return OBJ(x);
+}
+static jv jq_array_row(jx_obj *o, int raw) {
+    jq_st *s = (jq_st *)o->aux;
+    jx_obj *a = jx_array();
+    int i, n = sqlite3_column_count(s->st);
+    a->elem = (jv *)jx_alloc(n * 8L + 8);
+    a->capelem = n + 1;
+    for (i = 0; i < n; i++) { sqlite3_value *v = sqlite3_column_value(s->st, i); a->elem[a->nelem++] = raw ? jq_raw(v) : jq_js(v, s->safe); }
+    return OBJ(a);
+}
+
+/* ---- running ---- */
+
+/* Q_ROW or Q_DONE, else 0 and a throw is under way */
+static int jq_step(sqlite3_stmt *st) {
+    int rc = sqlite3_step(st);
+    if (jq_pend) { jq_pending(); return 0; }
+    if (rc == Q_ROW || rc == Q_DONE) return rc;
+    jq_fail(sqlite3_db_handle(st), 0);
+    return 0;
+}
+/* a throw ends the run */
+static jv jq_stop(sqlite3_stmt *st) { jv e = jx_exc; sqlite3_reset(st); jq_pend = 0; return jx_throw_v(e); }
+static jv jq_start(jv self, jv args) {
+    jq_st *s;
+    TRY(jq_statement(self));
+    s = STOF(self);
+    if (sqlite3_reset(s->st)) { if (jq_pend) return jq_pending(); return jq_fail(sqlite3_db_handle(s->st), 0); }
+    if (args != JX_UNDEF) {
+        jq_bind b;
+        b.c = s->c; b.s = s; b.o = JX_O(self); b.st = s->st; b.strict = s->strict; b.safe = s->safe;
+        return jq_binds(&b, args, 0);
+    }
+    return JX_UNDEF;
+}
+static jv jq_put_changes(jv tuple, sqlite3 *db, long changes, int safe) {
+    long id = (long)sqlite3_last_insert_rowid(db);
+    jx_obj *t;
+    if (!JX_ISOBJ(tuple) || JX_O(tuple)->cls != JC_ARRAY) return JX_UNDEF;
+    t = JX_O(tuple);
+    jx_set_len(t, 2);
+    t->elem[0] = jx_num((double)changes);
+    t->elem[1] = safe ? jb_long(id) : jx_num((double)id);
+    return JX_UNDEF;
+}
+/* the rows that a statement changed itself: sqlite3_changes64() keeps the count of an earlier one when it counted nothing */
+static long jq_since(sqlite3 *db, long before) { return (long)sqlite3_total_changes64(db) == before ? 0 : (long)sqlite3_changes64(db); }
+
+static jv st_run(jv self, int argc, jv *argv, jv newt) {
+    jq_st *s;
+    sqlite3 *db;
+    int rc, writes;
+    long before;
+    TRY(jq_start(self, A(1)));
+    s = STOF(self);
+    db = sqlite3_db_handle(s->st);
+    writes = !sqlite3_stmt_readonly(s->st);
+    before = writes ? (long)sqlite3_total_changes64(db) : 0;
+    while ((rc = jq_step(s->st)) == Q_ROW) {}
+    if (!rc) return jq_stop(s->st);
+    return jq_put_changes(A(0), db, writes ? jq_since(db, before) : 0, s->safe);
+}
+/* the next row, or null at the end */
+static jv jq_next(jx_obj *o, int first) {
+    jq_st *s = (jq_st *)o->aux;
+    int rc = jq_step(s->st);
+    if (!rc) return jq_stop(s->st);
+    if (rc == Q_DONE) return JX_NULL;
+    if (first || !((jq_row *)o->code)->keys) if (jq_reshape(o) == JX_EXC) return jq_stop(s->st);
+    return jq_object_row(o);
+}
+static jv st_get(jv self, int argc, jv *argv, jv newt) {
+    jv row;
+    jq_st *s;
+    TRY(jq_start(self, A(0)));
+    s = STOF(self);
+    row = jq_next(JX_O(self), 1);
+    if (row == JX_EXC || row == JX_NULL) return row;
+    if (sqlite3_reset(s->st)) { if (jq_pend) return jq_pending(); return jq_fail(sqlite3_db_handle(s->st), 0); }    /* of an INSERT with RETURNING this is the commit */
+    if (jq_pend) return jq_pending();
+    return row;
+}
+static jv jq_rows(jv self, jv args, int how) {    /* 0 objects, 1 arrays, 2 bytes */
+    jq_st *s;
+    jx_obj *l;
+    int rc;
+    TRY(jq_start(self, args));
+    s = STOF(self);
+    l = jx_array();
+    rc = jq_step(s->st);
+    if (rc == Q_ROW && !how && jq_reshape(JX_O(self)) == JX_EXC) rc = 0;
+    while (rc == Q_ROW) { jx_push(l, how ? jq_array_row(JX_O(self), how == 2) : jq_object_row(JX_O(self))); rc = jq_step(s->st); }
+    return rc ? OBJ(l) : jq_stop(s->st);
+}
+static jv st_all(jv self, int argc, jv *argv, jv newt) { return jq_rows(self, A(0), 0); }
+static jv st_values(jv self, int argc, jv *argv, jv newt) { return jq_rows(self, A(0), 1); }
+static jv st_raw(jv self, int argc, jv *argv, jv newt) { return jq_rows(self, A(0), 2); }
+static jv st_iterate(jv self, int argc, jv *argv, jv newt) { TRY(jq_start(self, A(0))); return jq_next(JX_O(self), 1); }
+#define RUNS(s) sqlite3_stmt_status((s)->st, QS_RUN, 0)
+static jv st_iterate_next(jv self, int argc, jv *argv, jv newt) {
+    TRY(jq_statement(self));
+    if (!JX_ISNUM(A(0)) || jx_dbl(A(0)) != RUNS(STOF(self)) || !sqlite3_stmt_busy(STOF(self)->st))
+        return jx_throw(JE_ERROR, "This iterator was invalidated: its statement was run again. Use db.prepare() to get a statement with a cursor of its own.");
+    return jq_next(JX_O(self), 0);
+}
+static jv st_iterate_end(jv self, int argc, jv *argv, jv newt) {
+    if (!ISST(self)) return jq_statement(self);
+    if (!STOF(self)->st) return JX_UNDEF;
+    TRY(jq_busy(STOF(self)->c));
+    if (JX_ISNUM(A(0)) && jx_dbl(A(0)) == RUNS(STOF(self))) {
+        int rc = sqlite3_reset(STOF(self)->st);
+        if (jq_pend) return jq_pending();
+        if (rc) return jq_fail(sqlite3_db_handle(STOF(self)->st), 0);
+    }
+    return JX_UNDEF;
+}
+static jv st_finalize(jv self, int argc, jv *argv, jv newt) {
+    jq_st *s;
+    if (!ISST(self)) return jq_statement(self);
+    s = STOF(self);
+    if (s->st) {
+        sqlite3_stmt *st = s->st;
+        TRY(jq_busy(s->c));
+        s->st = 0;
+        jq_finalize(st, 1);
+        jq_drained(s->c);
+        if (jq_pend) return jq_pending();
+    }
+    return JX_UNDEF;
+}
+static jv st_to_string(jv self, int argc, jv *argv, jv newt) {
+    char *t;
+    jv v;
+    if (!ISST(self)) return jq_statement(self);
+    t = STOF(self)->st ? sqlite3_expanded_sql(STOF(self)->st) : 0;
+    v = jq_utf8(t);
+    sqlite3_free(t);
+    return v;
+}
+static jv st_as(jv self, int argc, jv *argv, jv newt) {
+    jv c = A(0), p = JX_UNDEF;
+    if (!ISST(self)) return jq_statement(self);
+    TRY(jq_busy(STOF(self)->c));
+    if (c != JX_UNDEF && c != jx_gets(OBJ(jx_global), "Object")) {
+        if (!JX_ISOBJ(c)) return jx_throw(JE_TYPE, "Expected class to be a constructor or undefined");
+        if (!jx_is_fn(c) || !JX_O(c)->ctor) return jx_throw(JE_TYPE, "Expected a constructor");
+        if (!jx_has(JX_O(c), jx_name("prototype"))) return jx_throw(JE_TYPE, "Expected constructor to have a prototype");
+        p = jx_gets(c, "prototype");
+        TRY(p);
+        if (!JX_ISOBJ(p)) return jx_throw(JE_TYPE, "Expected a constructor prototype to be an object");
+    }
+    JX_O(self)->fields = p;
+    jq_shapeless(JX_O(self));
+    return JX_UNDEF;
+}
+static jv st_transform(jv self, int argc, jv *argv, jv newt) {
+    TRY(jq_statement(self));
+    if (!JX_NULLISH(A(0)) && !jx_is_fn(A(0))) return jx_throw(JE_TYPE, "Expected a function or null");
+    JX_O(self)->prim = JX_NULLISH(A(0)) ? JX_UNDEF : A(0);
+    jq_shapeless(JX_O(self));
+    return JX_UNDEF;
+}
+static jv st_columns(jv self, int argc, jv *argv, jv newt) {
+    jx_obj *a = jx_array();
+    int i, n;
+    TRY(jq_statement(self));
+    n = sqlite3_column_count(STOF(self)->st);
+    for (i = 0; i < n; i++) jx_push(a, jq_utf8(sqlite3_column_name(STOF(self)->st, i)));
+    return OBJ(a);
+}
+static jv st_declared(jv self, int argc, jv *argv, jv newt) {
+    jx_obj *a = jx_array();
+    int i, n;
+    TRY(jq_statement(self));
+    n = sqlite3_column_count(STOF(self)->st);
+    for (i = 0; i < n; i++) { const char *t = sqlite3_column_decltype(STOF(self)->st, i); jx_push(a, t ? jq_utf8(t) : JX_NULL); }
+    return OBJ(a);
+}
+static jv st_types(jv self, int argc, jv *argv, jv newt) {    /* those of the first row */
+    static const char *const name[] = { "NULL", "INTEGER", "FLOAT", "TEXT", "BLOB", "NULL" };
+    jx_obj *a = jx_array();
+    sqlite3_stmt *st;
+    int i, n, rc;
+    TRY(jq_statement(self));
+    st = STOF(self)->st;
+    if (!sqlite3_stmt_readonly(st)) return jx_throw(JE_ERROR, "columnTypes is not available for non-read-only statements (INSERT, UPDATE, DELETE, etc.)");
+    if (sqlite3_reset(st)) return jq_fail(sqlite3_db_handle(st), 0);
+    rc = jq_step(st);
+    if (!rc) return jq_stop(st);
+    n = sqlite3_column_count(st);
+    for (i = 0; i < n; i++) jx_push(a, jx_cstr(name[rc == Q_ROW ? sqlite3_column_type(st, i) : 0]));
+    sqlite3_reset(st);
+    return OBJ(a);
+}
+static jv st_count(jv self, int argc, jv *argv, jv newt) { TRY(jq_statement(self)); return jx_num(sqlite3_column_count(STOF(self)->st)); }
+static jv st_params(jv self, int argc, jv *argv, jv newt) { TRY(jq_statement(self)); return jx_num(sqlite3_bind_parameter_count(STOF(self)->st)); }
+static jv st_runs(jv self, int argc, jv *argv, jv newt) { TRY(jq_statement(self)); return jx_num(RUNS(STOF(self))); }
+static jv st_readonly(jv self, int argc, jv *argv, jv newt) { TRY(jq_statement(self)); return jx_bool(sqlite3_stmt_readonly(STOF(self)->st)); }
+static jv st_is_finalized(jv self, int argc, jv *argv, jv newt) { if (!ISST(self)) return jq_statement(self); return jx_bool(!STOF(self)->st); }
+static jv st_safe(jv self, int argc, jv *argv, jv newt) { TRY(jq_statement(self)); return jx_bool(STOF(self)->safe); }
+static jv st_set_safe(jv self, int argc, jv *argv, jv newt) { TRY(jq_statement(self)); STOF(self)->safe = jx_truth(A(0)); return JX_UNDEF; }
+
+/* ---- the connection ---- */
+
+/* Runs the statements of T from AT on.  The first gets ARGS.  Gives the rows they changed, -1 when there was no statement; JX_EXC in *BAD after a throw. */
+static long jq_all(jq_db *c, sqlite3 *db, const char *t, long n, long at, jv args, int flags, int refuse, jv *bad) {
+    long changes = -1;
+    *bad = JX_EXC;
+    for (;;) {
+        sqlite3_stmt *st = 0;
+        const char *tail = 0;
+        int rc;
+        while (t[at] == ' ' || t[at] == ';' || (t[at] >= 9 && t[at] <= 13)) at++;
+        if (at >= n) break;
+        rc = sqlite3_prepare_v3(db, t + at, -1, 0, &st, &tail);
+        if (!rc && st) {
+            int writes;
+            long before;
+            if (refuse && sqlite3_bind_parameter_count(st)) { sqlite3_finalize(st); jx_throw(JE_ERROR, "Only the first statement of a SQLite query can have parameters"); return -1; }
+            if (changes < 0 && !JX_NULLISH(args)) {
+                jq_bind b;
+                b.c = c; b.s = 0; b.o = 0; b.st = st; b.strict = (flags & QF_STRICT) != 0; b.safe = (flags & QF_SAFE) != 0;
+                if (jq_binds(&b, args, 0) == JX_EXC) { sqlite3_finalize(st); return -1; }
+            }
+            writes = !sqlite3_stmt_readonly(st);
+            before = writes ? (long)sqlite3_total_changes64(db) : 0;
+            while ((rc = sqlite3_step(st)) == Q_ROW && !jq_pend) {}
+            if (rc == Q_DONE) { rc = 0; changes = (changes < 0 ? 0 : changes) + (writes ? jq_since(db, before) : 0); }
+        }
+        if (jq_pend || rc) {
+            if (jq_pend) jq_pending(); else jq_fail(db, at);
+            { jv e = jx_exc; sqlite3_finalize(st); jq_pend = 0; jx_throw_v(e); }
+            return -1;
+        }
+        sqlite3_finalize(st);
+        if (tail == t + at) break;    /* a NUL inside the text */
+        at = tail - t;
+    }
+    *bad = JX_UNDEF;
+    return changes;
+}
+static jv st_run_tail(jv self, int argc, jv *argv, jv newt) {
+    long n, own, k;
+    const char *t;
+    jv bad;
+    TRY(jq_statement(self));
+    if (!JX_ISSTR(A(0))) return jx_throw(JE_ERROR, "Expected SQL string");
+    t = jx_text(A(0), &n);
+    own = (long)strlen(sqlite3_sql(STOF(self)->st));
+    k = jq_all(STOF(self)->c, sqlite3_db_handle(STOF(self)->st), t, n, own < n ? own : n, JX_UNDEF, 0, 1, &bad);
+    TRY(bad);
+    return k < 0 ? JX_UNDEF : jx_num((double)k);
+}
+#define FLAGS(v) (JX_ISNUM(v) ? jx_int(jx_dbl(v)) : 0)
+static jv db_run(jv self, int argc, jv *argv, jv newt) {    /* (handle, flags, tuple, SQL, values) */
+    sqlite3 *db;
+    long n, k;
+    const char *t;
+    jv bad;
+    TRY(jq_needs(A(0)));
+    db = jq_open_db(A(0));
+    if (!db) return jx_throw(JE_ERROR, "Database has closed");
+    if (!JX_ISSTR(A(3))) return jx_throw(JE_ERROR, "Expected SQL string");
+    if (!JX_S(A(3))->len) return jx_throw(JE_ERROR, "SQL string mustn't be blank");
+    t = jx_text(A(3), &n);
+    k = jq_all(DBOF(A(0)), db, t, n, 0, A(4), FLAGS(A(1)), 0, &bad);
+    TRY(bad);
+    if (k < 0) return jx_throw(JE_ERROR, "Query contained no valid SQL statement; likely empty query.");
+    return jq_put_changes(A(2), db, k, (FLAGS(A(1)) & QF_SAFE) != 0);
+}
+static jv db_prepare(jv self, int argc, jv *argv, jv newt) {    /* (handle, SQL, values, flags of SQLite, flags) */
+    sqlite3 *db;
+    sqlite3_stmt *st = 0;
+    jq_st *s;
+    jx_obj *o;
+    int flags = 1, f = FLAGS(A(4));
+    TRY(jq_needs(A(0)));
+    if (!JX_ISSTR(A(1))) return jx_throw(JE_ERROR, "Expected SQL string");
+    db = jq_open_db(A(0));
+    if (!db) return jx_throw(JE_RANGE, "Cannot use a closed database");
+    if (!JX_S(A(1))->len) return jx_throw(JE_RANGE, "Invalid SQL statement");
+    if (JX_ISNUM(A(3))) { flags = jx_int(jx_dbl(A(3))); if (flags < 0 || flags > 7) return jx_throw(JE_RANGE, "Invalid prepare flags"); }
+    if (sqlite3_prepare_v3(db, jx_text(A(1), 0), -1, (unsigned)flags, &st, 0)) return jq_fail(db, 0);
+    if (!st) return jx_throw(JE_RANGE, "Invalid SQL statement");
+    s = (jq_st *)jq_more(0, (long)sizeof *s);
+    memset(s, 0, sizeof *s);
+    s->st = st;
+    s->c = DBOF(A(0));
+    s->c->refs++;
+    s->next = s->c->first;
+    if (s->next) s->next->prev = s;
+    s->c->first = s;
+    s->safe = (f & QF_SAFE) != 0;
+    s->strict = (f & QF_STRICT) != 0;
+    s->owned = (f & QF_OWNED) != 0;
+    s->memory = sqlite3_stmt_status(st, QS_MEMORY, 0);
+    o = jq_object(&jq_isst, s, jq_stproto, s->memory);
+    o->home = A(0);
+    o->code = jx_alloc(sizeof(jq_row));
+    if (A(2) != JX_UNDEF) {
+        jq_bind b;
+        b.c = s->c; b.s = s; b.o = o; b.st = st; b.strict = s->strict; b.safe = s->safe;
+        if (jq_binds(&b, A(2), 1) == JX_EXC) { jv e = jx_exc; if (s->st) { s->st = 0; jq_finalize(st, 1); jq_drained(s->c); } return jx_throw_v(e); }    /* it would keep the file open */
+    }
+    return OBJ(o);
+}
+static jv db_open(jv self, int argc, jv *argv, jv newt) {
+    const char *path;
+    sqlite3 *db = 0;
+    int flags = 6, rc;
+    if (!JX_ISSTR(A(0))) return jx_throw(JE_ERROR, "Expected string");
+    path = jq_cstr("filename", A(0));
+    if (!path) return JX_EXC;
+    if (argc > 1) { if (!JX_ISNUM(A(1))) return jx_throw(JE_ERROR, "Expected number"); flags = jx_int(jx_dbl(A(1))); }
+    rc = sqlite3_open_v2(path, &db, flags, 0);
+    if (rc) {
+        if (db) jq_fail(db, 0); else jq_error(rc, sqlite3_errstr(rc), -1);
+        { jv e = jx_exc; if (db) sqlite3_close_v2(db); return jx_throw_v(e); }
+    }
+    sqlite3_extended_result_codes(db, 1);
+    sqc_ready(db);
+    return jq_new(db, 0);
+}
+static jv db_deserialize(jv self, int argc, jv *argv, jv newt) {
+    long n = 0, slack = 20;    /* SQLite can read a few bytes past the end of a broken image */
+    unsigned char *p, *d;
+    sqlite3 *db = 0;
+    int flags = 3 | FLAGS(A(1)), rc;
+    if (!JX_ISOBJ(A(0)) || (JX_O(A(0))->cls != JC_TYPED && JX_O(A(0))->cls != JC_VIEW)) return jx_throw(JE_ERROR, "Expected Uint8Array or Buffer");
+    if (JX_BYTES(JX_VIEW(JX_O(A(0)))->buf)->gone) return jx_throw(JE_ERROR, "TypedArray is detached");
+    p = jb_bytes(A(0), &n);
+    if (!n) return jx_throw(JE_ERROR, "ArrayBuffer must not be empty");
+    d = (unsigned char *)sqlite3_malloc64((unsigned long long)(n + slack));
+    if (!d) return jx_throw(JE_ERROR, "Failed to allocate memory");
+    memcpy(d, p, (unsigned long)n);
+    memset(d + n, 0, (unsigned long)slack);
+    if (n > 19 && !memcmp(d, "SQLite format 3", 16)) { if (d[18] == 2) d[18] = 1; if (d[19] == 2) d[19] = 1; }    /* in memory there is no log */
+    if (sqlite3_open_v2(":memory:", &db, 6, 0)) { sqlite3_free(d); sqlite3_close_v2(db); return jx_throw(JE_ERROR, "Failed to open SQLite"); }
+    sqc_ready(db);
+    rc = sqlite3_deserialize(db, "main", d, n, n + slack, (unsigned)flags);
+    if (rc) { sqlite3_close_v2(db); return jx_throw(JE_ERROR, "%s", rc == 5 ? "SQLITE_BUSY" : rc == 1 ? "unable to deserialize database" : sqlite3_errstr(rc)); }
+    return jq_new(db, n + slack);
+}
+static jv db_serialize(jv self, int argc, jv *argv, jv newt) {
+    const char *name;
+    sqlite3 *db;
+    long long n = -1;
+    unsigned char *d;
+    jv v;
+    TRY(jq_needs(A(0)));
+    name = jq_cstr("name", A(1));
+    if (!name) return JX_EXC;
+    if (!*name) return jx_throw(JE_ERROR, "Expected attached database name");
+    db = jq_open_db(A(0));    /* asked here: the toString() of the name may have closed it */
+    if (!db) return jx_throw(JE_ERROR, "Can't do this on a closed database");
+    d = sqlite3_serialize(db, name, &n, 0);
+    if (!d && n) return jx_throw(JE_ERROR, "Out of memory");
+    v = jq_bytes(d, (long)n, jq_bufp);
+    sqlite3_free(d);
+    return v;
+}
+static jv db_extension(jv self, int argc, jv *argv, jv newt) {
+    const char *path;
+    struct stat st;
+    TRY(jq_needs(A(0)));
+    if (!JX_ISSTR(A(1))) return jx_throw(JE_TYPE, "Expected string");
+    path = jq_cstr("extension", A(1));
+    if (!path || (JX_ISSTR(A(2)) && !jq_cstr("entryPoint", A(2)))) return JX_EXC;
+    if (!jq_open_db(A(0))) return jx_throw(JE_ERROR, "Can't do this on a closed database");
+    /* a program of cx is a static image, which has no loader of shared libraries */
+    if (stat(path, &st)) return jx_throw(JE_ERROR, "%s: cannot open shared object file: No such file or directory", path);
+    return jx_throw(JE_ERROR, "This build of sqlite3 does not support dynamic extension loading");
+}
+static jv db_in_transaction(jv self, int argc, jv *argv, jv newt) {
+    TRY(jq_needs(A(0)));
+    if (!jq_open_db(A(0))) return jx_throw(JE_ERROR, "Database has closed");
+    return jx_bool(!sqlite3_get_autocommit(jq_open_db(A(0))));
+}
+static jv db_close(jv self, int argc, jv *argv, jv newt) {
+    int force = jx_truth(A(1)), rc;
+    jq_db *c;
+    TRY(jq_needs(A(0)));
+    c = DBOF(A(0));
+    if (!c->db || (c->closed && !force)) return JX_UNDEF;
+    rc = jq_close(c, force, 1);
+    if (!c->db) { jx_obj *o = JX_O(A(0)); o->home = OBJ(jx_array()); o->fields = JX_UNDEF; }
+    if (jq_pend) return jq_pending();
+    return rc ? jx_throw(JE_ERROR, "%s", sqlite3_errstr(rc)) : JX_UNDEF;
+}
+static jv db_number(jv self, int argc, jv *argv, jv newt) { TRY(jq_needs(A(0))); return jx_num((double)DBOF(A(0))->number); }
+static jv db_custom(jv self, int argc, jv *argv, jv newt) {
+    if (!JX_ISSTR(A(0))) return jx_throw(JE_ERROR, "Expected SQLite path");
+    return jq_cstr("path", A(0)) ? JX_FALSE : JX_EXC;
+}
+static jv db_fcntl(jv self, int argc, jv *argv, jv newt) {    /* (handle, name of the database, operation, argument) */
+    sqlite3 *db;
+    const char *name = 0;
+    int op, rc;
+    long long scratch = -1;
+    void *p = &scratch;
+    TRY(jq_needs(A(0)));
+    if (!JX_ISNUM(A(2))) return jx_throw(JE_ERROR, "Expected number");
+    op = jx_int(jx_dbl(A(2)));
+    db = jq_open_db(A(0));
+    if (!db) return JX_UNDEF;
+    if (JX_ISSTR(A(1)) && !(name = jq_cstr("zDbName", A(1)))) return JX_EXC;
+    if (JX_ISNUM(A(3))) scratch = jx_int(jx_dbl(A(3)));
+    else if (JX_ISOBJ(A(3)) && (JX_O(A(3))->cls == JC_TYPED || JX_O(A(3))->cls == JC_VIEW)) {
+        long n = 0;
+        if (JX_BYTES(JX_VIEW(JX_O(A(3)))->buf)->gone) return jx_throw(JE_ERROR, "TypedArray is detached");
+        p = jb_bytes(A(3), &n);
+        if (n < 8) return jx_throw(JE_ERROR, "TypedArray must be at least 8 bytes");
+    } else if (JX_NULLISH(A(3))) { if (op == 3) p = 0; }    /* SET_LOCKPROXYFILE: no proxy file */
+    else return jx_throw(JE_ERROR, "Expected result to be a number, null or a TypedArray");
+    if (p == &scratch && (op == 12 || op == 16)) { char *s = 0; rc = sqlite3_file_control(db, name, op, &s); sqlite3_free(s); }    /* VFSNAME, TEMPFILENAME */
+    else rc = sqlite3_file_control(db, name, op, p);
+    return rc == 1 ? jq_fail(db, 0) : jx_num(rc);
+}
+
+/* ---- functions of the user ---- */
+
+static void jq_threw(sqlite3_context *c) { jq_thrown = jx_exc; jq_pend = 1; sqlite3_result_error(c, "", 0); }
+static jv jq_user(jq_fn *f, jv fn, int argc, jv *argv) { int was = f->c->busy; jv r; f->c->busy = 1; r = jx_call(fn, JX_UNDEF, argc, argv); f->c->busy = was; return r; }
+/* the arguments behind the first ones of an array */
+static jx_obj *jq_args(jq_fn *f, jx_obj *a, int n, sqlite3_value **v) { int i; for (i = 0; i < n; i++) jx_push(a, jq_js(v[i], f->safe)); return a; }
+static void jq_result(jq_fn *f, sqlite3_context *c, jv v) {
+    int rc = jq_sql(0, 0, c, v, f->safe);
+    if (rc == -1) jx_throw(JE_TYPE, "User-defined function %s() returned an invalid value", jx_text(f->vals->elem[QV_NAME], 0));
+    if (rc < 0) jq_threw(c);
+}
+static void jq_xfunc(sqlite3_context *c, int n, sqlite3_value **v) {
+    jq_fn *f = (jq_fn *)sqlite3_user_data(c);
+    jx_obj *a;
+    jv r;
+    if (jq_mute || jq_pend) { sqlite3_result_error(c, "", 0); return; }
+    a = jq_args(f, jx_array(), n, v);
+    r = jq_user(f, f->vals->elem[QV_STEP], n, a->elem);
+    if (r == JX_EXC) jq_threw(c); else jq_result(f, c, r);
+}
+/* the value a group has gathered: it stands in a list of the database, where the collector sees it */
+typedef struct { int made, window; long at; } jq_acc;
+static jx_obj *jq_accs(jq_fn *f) { return JX_O(f->c->o->prim); }
+static jq_acc *jq_gather(jq_fn *f, sqlite3_context *c) {
+    jq_acc *a = (jq_acc *)sqlite3_aggregate_context(c, sizeof *a);
+    jx_obj *l = jq_accs(f);
+    jv v = f->vals->elem[QV_START];
+    if (!a || a->made) return a;
+    for (a->at = 0; a->at < l->nelem && l->elem[a->at] != JX_EMPTY; a->at++) {}
+    if (a->at == l->nelem) jx_push(l, JX_UNDEF); else l->elem[a->at] = JX_UNDEF;
+    a->made = 1;
+    if (jx_is_fn(v)) { v = jq_user(f, v, 0, 0); if (v == JX_EXC) { jq_threw(c); return 0; } }
+    l->elem[a->at] = v;
+    return a;
+}
+static void jq_ungather(jq_fn *f, sqlite3_context *c) {
+    jq_acc *a = (jq_acc *)sqlite3_aggregate_context(c, 0);
+    if (a && a->made) { if (f->c->o) jq_accs(f)->elem[a->at] = JX_EMPTY; a->made = 0; }
+}
+static void jq_steps(sqlite3_context *c, int n, sqlite3_value **v, int which) {
+    jq_fn *f = (jq_fn *)sqlite3_user_data(c);
+    jq_acc *a;
+    jx_obj *l;
+    jv r;
+    if (jq_mute) { sqlite3_result_error(c, "", 0); return; }
+    if (jq_pend || !(a = jq_gather(f, c))) return;
+    l = jx_array();
+    jx_push(l, jq_accs(f)->elem[a->at]);
+    jq_args(f, l, n, v);
+    r = jq_user(f, f->vals->elem[which], n + 1, l->elem);
+    if (r == JX_EXC) jq_threw(c); else if (r != JX_UNDEF) jq_accs(f)->elem[a->at] = r;
+}
+static void jq_xstep(sqlite3_context *c, int n, sqlite3_value **v) { jq_steps(c, n, v, QV_STEP); }
+static void jq_xinverse(sqlite3_context *c, int n, sqlite3_value **v) { jq_steps(c, n, v, QV_INVERSE); }
+static void jq_gives(sqlite3_context *c, int last) {
+    jq_fn *f = (jq_fn *)sqlite3_user_data(c);
+    jq_acc *a;
+    if (jq_mute) { sqlite3_result_error(c, "", 0); if (last) jq_ungather(f, c); return; }
+    a = jq_pend ? 0 : jq_gather(f, c);
+    if (a && !(last && a->window)) {    /* a window function gives its results through xValue, the end only ends it */
+        jv v = jq_accs(f)->elem[a->at];
+        a->window = !last;
+        if (jx_is_fn(f->vals->elem[QV_RESULT])) v = jq_user(f, f->vals->elem[QV_RESULT], 1, &v);
+        if (v == JX_EXC) jq_threw(c); else jq_result(f, c, v);
+    }
+    if (last) jq_ungather(f, c);
+}
+static void jq_xvalue(sqlite3_context *c) { jq_gives(c, 0); }
+static void jq_xfinal(sqlite3_context *c) { jq_gives(c, 1); }
+static void jq_xdestroy(void *p) { free(p); }
+
+static int jq_same_name(jv a, jv b) {
+    unsigned short *p = jx_flat(JX_S(a)), *q = jx_flat(JX_S(b));
+    long i, n = JX_S(a)->len;
+    if (n != JX_S(b)->len) return 0;
+    for (i = 0; i < n; i++) { int x = p[i], y = q[i]; if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; if (x != y) return 0; }
+    return 1;
+}
+/* (handle, name, arguments, flags, safe integers, function), or (..., start, step, inverse, result) */
+static jv db_function(jv self, int argc, jv *argv, jv newt) {
+    int whole = argc > 6, count, flags, rc;
+    jv fn = A(whole ? 6 : 5);
+    const char *name;
+    sqlite3 *db;
+    jq_fn *f;
+    jx_obj *v, *l;
+    long i;
+    TRY(jq_needs(A(0)));
+    if (!JX_ISSTR(A(1)) || !JX_ISNUM(A(2)) || !JX_ISNUM(A(3)) || !jx_is_fn(fn)) return jx_throw(JE_TYPE, "Expected a name, two integers and a function");
+    name = jq_cstr("name", A(1));
+    if (!name) return JX_EXC;
+    count = jx_dbl(A(2)) > 1e9 ? 1000000000 : jx_int(jx_dbl(A(2)));
+    flags = 1 | (jx_int(jx_dbl(A(3))) & (0x800 | 0x80000));
+    db = jq_open_db(A(0));
+    if (!db) return jx_throw(JE_ERROR, "Database has closed");
+    v = jx_array();
+    jx_push(v, fn);
+    jx_push(v, whole ? A(5) : JX_UNDEF);
+    jx_push(v, whole && jx_is_fn(A(7)) ? A(7) : JX_UNDEF);
+    jx_push(v, whole && jx_is_fn(A(8)) ? A(8) : JX_UNDEF);
+    jx_push(v, A(1));
+    jx_push(v, jx_num(count));
+    f = (jq_fn *)jq_more(0, (long)sizeof *f);
+    f->c = DBOF(A(0));
+    f->vals = v;
+    f->safe = A(4) == JX_TRUE;
+    if (whole) {
+        int w = v->elem[QV_INVERSE] != JX_UNDEF;
+        rc = sqlite3_create_window_function(db, name, count, flags, f, jq_xstep, jq_xfinal, w ? jq_xvalue : 0, w ? jq_xinverse : 0, jq_xdestroy);
+    } else rc = sqlite3_create_function_v2(db, name, count, flags, f, jq_xfunc, 0, 0, jq_xdestroy);
+    if (rc) return (sqlite3_errcode(db) & 255) == (rc & 255) ? jq_fail(db, 0) : jq_error(rc, sqlite3_errstr(rc), -1);
+    l = JX_O(JX_O(A(0))->home);
+    for (i = 0; i < l->nelem; i++) { jx_obj *x = JX_O(l->elem[i]); if (x->elem[QV_COUNT] == v->elem[QV_COUNT] && jq_same_name(x->elem[QV_NAME], A(1))) { l->elem[i] = OBJ(v); return JX_UNDEF; } }
+    jx_push(l, OBJ(v));
+    return JX_UNDEF;
+}
+
+static int jq_hook_at(jv op) { int k = JX_ISNUM(op) ? jx_int(jx_dbl(op)) : 0; return k == 18 ? QH_INSERT : k == 23 ? QH_UPDATE : k == 9 ? QH_DELETE : -1; }
+static void jq_on_update(void *p, int op, const char *schema, const char *table, long long rowid) {
+    jq_db *c = (jq_db *)p;
+    jx_obj *h;
+    jv a[4], r;
+    int at = jq_hook_at(jx_num(op)), was = c->busy;
+    if (jq_mute || jq_pend || at < 0 || !c->o || !JX_ISOBJ(c->o->fields)) return;
+    h = JX_O(c->o->fields);
+    if (!jx_is_fn(h->elem[at])) return;
+    a[0] = h->elem[QH_WRAPPER];
+    a[1] = jq_utf8(table);
+    a[2] = h->elem[QH_SAFE] == JX_TRUE ? jb_long((long)rowid) : jx_num((double)rowid);
+    a[3] = jq_utf8(schema);
+    c->busy = 1;
+    r = jx_call(h->elem[at], a[0], 4, a);
+    if (r == JX_EXC) { r = jx_exc; jq_lib("badLater", 1, &r); }    /* SQLite goes on whatever happens here */
+    c->busy = was;
+}
+static jv db_hook(jv self, int argc, jv *argv, jv newt) {
+    int at;
+    jv h;
+    TRY(jq_needs(A(0)));
+    at = jq_hook_at(A(1));
+    if (at < 0) return jx_throw(JE_TYPE, "Expected SQLITE_INSERT, SQLITE_UPDATE or SQLITE_DELETE");
+    h = JX_O(A(0))->fields;
+    return JX_ISOBJ(h) ? JX_O(h)->elem[at] : JX_NULL;
+}
+static jv db_set_hook(jv self, int argc, jv *argv, jv newt) {    /* (handle, operation, hook, database, flags) */
+    int at, any;
+    jx_obj *h;
+    sqlite3 *db;
+    jq_db *c;
+    TRY(jq_needs(A(0)));
+    at = jq_hook_at(A(1));
+    if (at < 0) return jx_throw(JE_TYPE, "Expected SQLITE_INSERT, SQLITE_UPDATE or SQLITE_DELETE");
+    if (!JX_NULLISH(A(2)) && !jx_is_fn(A(2))) return jx_throw(JE_TYPE, "Expected a function or null");
+    c = DBOF(A(0));
+    db = jq_open_db(A(0));
+    if (!db) return jx_throw(JE_ERROR, "Database has closed");
+    if (!JX_ISOBJ(c->o->fields)) { h = jx_array(); while (h->nelem < 5) jx_push(h, JX_NULL); c->o->fields = OBJ(h); }
+    h = JX_O(c->o->fields);
+    h->elem[at] = JX_NULLISH(A(2)) ? JX_NULL : A(2);
+    any = h->elem[0] != JX_NULL || h->elem[1] != JX_NULL || h->elem[2] != JX_NULL;
+    h->elem[QH_WRAPPER] = any ? A(3) : JX_NULL;
+    h->elem[QH_SAFE] = jx_bool((FLAGS(A(4)) & QF_SAFE) != 0);
+    sqlite3_update_hook(db, any ? jq_on_update : 0, c);
+    if (any) c->hooked = 1;
+    return JX_UNDEF;
+}
+
+/* ---- what the library takes ---- */
+
+/* (): [the objects of open and closed databases, those of statements, the bytes that SQLite holds for them] */
+static jv jq_stats(jv self, int argc, jv *argv, jv newt) {
+    long i, db = 0, st = 0, n = 0;
+    jx_obj *a = jx_array();
+    for (i = 0; i < jq_nlive; i++) {
+        jx_obj *o = jq_live[i];
+        if ((void *)o->up == (void *)&jq_isdb) { db++; if (((jq_db *)o->aux)->db) n += ((jq_db *)o->aux)->image; }
+        else { st++; if (((jq_st *)o->aux)->st) n += ((jq_st *)o->aux)->memory; }
+    }
+    jx_push(a, jx_num((double)db));
+    jx_push(a, jx_num((double)st));
+    jx_push(a, jx_num((double)n));
+    return OBJ(a);
+}
+/* (number): closes the connection of that number; the Bun.ModuleGraph that opened it has ended */
+static jv jq_graph_gone(jv self, int argc, jv *argv, jv newt) {
+    long i;
+    for (i = 0; i < jq_nlive; i++) {
+        jx_obj *o = jq_live[i];
+        jq_db *c = (void *)o->up == (void *)&jq_isdb ? (jq_db *)o->aux : ((jq_st *)o->aux)->c;
+        if (c->number == (long)jx_dbl(A(0)) && c->db && !c->busy) { jq_close(c, 1, 0); break; }
+    }
+    return JX_UNDEF;
+}
+static void jq_add(jx_obj *o, const char *name, jx_native f, int n) { jx_def(o, jx_name(name), OBJ(jx_fn(name, f, n)), JP_ALL); }
+static void jq_get(jx_obj *o, const char *name, jx_native f, jx_native set) { jx_def_acc(o, jx_name(name), OBJ(jx_fn(name, f, 0)), set ? OBJ(jx_fn(name, set, 1)) : JX_UNDEF, JP_E | JP_C); }
+/* (prototype of Uint8Array, of Buffer): the constructor that bun:sqlite works with */
+static jv jq_make(jv self, int argc, jv *argv, jv newt) {
+    static jx_obj *made;
+    jx_obj *p, *c;
+    if (made) return OBJ(made);
+    hp_root(&made, (long)sizeof made);
+    hp_root(&jq_u8, (long)sizeof jq_u8);
+    hp_root(&jq_bufp, (long)sizeof jq_bufp);
+    hp_root(&jq_stproto, (long)sizeof jq_stproto);
+    hp_root(&jq_thrown, (long)sizeof jq_thrown);
+    jq_u8 = JX_O(A(0));
+    jq_bufp = JX_O(A(1));
+    hp_weak_call(jq_weak);
+    atexit(jq_end);
+    jq_stproto = p = jx_new(JC_OBJECT, jx_p_object);
+    jq_add(p, "run", st_run, 1); jq_add(p, "get", st_get, 1); jq_add(p, "all", st_all, 1); jq_add(p, "iterate", st_iterate, 1);
+    jq_add(p, "iterateNext", st_iterate_next, 1); jq_add(p, "iterateEnd", st_iterate_end, 1); jq_get(p, "runCount", st_runs, 0);
+    jq_add(p, "as", st_as, 1); jq_add(p, "values", st_values, 1); jq_add(p, "raw", st_raw, 1); jq_add(p, "finalize", st_finalize, 0); jq_add(p, "toString", st_to_string, 0);
+    jq_get(p, "columns", st_columns, 0); jq_get(p, "columnsCount", st_count, 0); jq_get(p, "paramsCount", st_params, 0); jq_get(p, "isFinalized", st_is_finalized, 0);
+    jq_get(p, "readonly", st_readonly, 0); jq_get(p, "columnTypes", st_types, 0); jq_get(p, "declaredTypes", st_declared, 0); jq_get(p, "safeIntegers", st_safe, st_set_safe);
+    /* names that only the files of Bun's library can write: jc_plain_names() in bun/jscode.cx */
+    jx_def(p, jx_name("\001$setColumnNameTransform"), OBJ(jx_fn("", st_transform, 1)), 0);
+    jx_def(p, jx_name("\001$runTail"), OBJ(jx_fn("", st_run_tail, 1)), 0);
+    made = c = jx_fn("SQLStatement", db_prepare, 0);
+    jx_def(c, jx_name("prototype"), OBJ(p), 0);
+    jq_add(c, "open", db_open, 2); jq_add(c, "close", db_close, 1); jq_add(c, "prepare", db_prepare, 2); jq_add(c, "run", db_run, 3); jq_add(c, "isInTransaction", db_in_transaction, 1);
+    jq_add(c, "loadExtension", db_extension, 2); jq_add(c, "setCustomSQLite", db_custom, 1); jq_add(c, "serialize", db_serialize, 1); jq_add(c, "deserialize", db_deserialize, 2);
+    jq_add(c, "fcntl", db_fcntl, 2); jq_add(c, "handleNumber", db_number, 1); jq_add(c, "defineFunction", db_function, 6); jq_add(c, "updateHook", db_hook, 2); jq_add(c, "setUpdateHook", db_set_hook, 5);
+    return OBJ(c);
+}
+void jq_natives(jx_obj *n) {
+    jq_n = n;    /* a root of bun/jslib.cx */
+    jq_add(n, "sqliteNative", jq_make, 2);
+    jq_add(n, "sqliteStats", jq_stats, 0);
+    jq_add(n, "sqliteGraphGone", jq_graph_gone, 1);
+}

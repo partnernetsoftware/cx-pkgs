@@ -243,4 +243,9 @@ file("node_crypto_binding.cpp", { createNodeCryptoBinding: () => { N.cryptoPart(
 Object.defineProperty(out, "node_crypto_binding.bind.ts:crypto", { get: () => { N.cryptoPart(); return N.cryptoRest; }, enumerable: true });
 for (const k of ["NativeZlib", "NativeBrotli", "NativeZstd", "crc32"]) Object.defineProperty(out, "node_zlib_binding.bind.ts:" + k, { get: () => N.zipPart()[k], enumerable: true });
 file("Crypto.bind.ts", { timingSafeEqual: (a, b) => { N.cryptoPart(); return N.timingSafeEqual(a, b); } });
+
+// ---- bun:sqlite: bun/jssql.cx
+N.sqliteOpened = n => { N.own?.(() => N.sqliteGraphGone(n)); };
+let sqlite;
+file("JSSQLStatement.cpp", { createJSSQLStatementConstructor: () => sqlite ??= [N.sqliteNative(Uint8Array.prototype, G.Buffer.prototype), N.fieldTuple()] });
 return out;

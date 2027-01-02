@@ -259,6 +259,7 @@ const inner = new WeakMap();
 I.$asyncContext = { __proto__: null };
 I.$getInternalField = (o, i) => o === I.$asyncContext ? N.context() : inner.get(o)?.[i];
 I.$putInternalField = (o, i, v) => { if (o === I.$asyncContext) { N.context(v); return; } let a = inner.get(o); if (!a) inner.set(o, a = []); a[i] = v; };
+N.fieldTuple = () => { const t = []; inner.set(t, t); return t; };    // its fields are its elements, which native code can set
 I.$debug = () => {};
 I.$assert = () => {};
 I.$requireMap = new Map();

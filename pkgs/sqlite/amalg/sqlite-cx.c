@@ -10,7 +10,9 @@
 /* A commit that has returned stays after a power cut: with the rollback journal, FULL (SQLite's own
  * default) does not sync the directory after the journal is removed, and the last transaction can
  * roll back at the next start; EXTRA does. A program may go back with "PRAGMA synchronous=FULL". */
+#ifndef SQLITE_DEFAULT_SYNCHRONOUS    /* a C module that includes this file may have its own */
 #define SQLITE_DEFAULT_SYNCHRONOUS 3
+#endif
 #define SQLITE_DISABLE_INTRINSIC 1
 #define HAVE_STDINT_H 1
 /* macOS: cx serves no <malloc/malloc.h>, so SQLite uses its portable allocator, not the zone one. */

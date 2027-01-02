@@ -100,6 +100,7 @@ M.module = () => N.cjs().Module;
 const absent = (mod, ...names) => { const o = {}; for (const n of names) o[n] = { [n]: function () { throw new Error(mod + "." + n + " is not in cxbun yet"); } }[n]; return o; };
 M["bun:ffi"] = () => ({ ...absent("bun:ffi", "dlopen", "ptr", "toBuffer", "toArrayBuffer", "cc", "linkSymbols", "viewSource", "CString", "JSCallback", "CFunction"), suffix: process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so", FFIType: {}, read: {} });
 M["bun:wrap"] = () => N.wrap();
+M["bun:sqlite"] = () => N.up("bun:sqlite");
 M["bun:jsc"] = () => N.load("jsc")(N, G);
 // the tar reader and writer themselves, with the rules of any system
 const tarTools = {
