@@ -533,7 +533,8 @@ function connect(o, was) {
         if (s.id !== id) return;
         if (rc < 0) { live.delete(id); X.close(id, 0); s.id = 0; return lost(rc); } count(s); s.state = GONE; count(s); begin(c, id, r); yes(c); try { if (r.tls) { attach(c, r.tls, false, { defer: !!was, host: r.host }); if (s.checks) s.e.o.identity = x => misnamed(s, x); begins(c); start(c); } else run(c, "open"); } finally { started(c); } };
       live.set(id, { joined });
-      if (r.fd !== undefined) queueMicrotask(() => { if (s.id === id) joined(0); });
+      // a descriptor is a connection at once: who is given one can write in the same turn
+      if (r.fd !== undefined) { if (r.tls) queueMicrotask(() => { if (s.id === id) joined(0); }); else joined(0); }
     };
     if (typeof list === "number") { i = 1; queueMicrotask(() => lost(list)); } else next();
   });

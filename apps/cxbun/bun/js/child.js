@@ -30,7 +30,7 @@ const sigNo = (v, zero) => {
 const sigName = n => N.sigName(n) ?? (n > 0 && n < 32 && process.platform === "linux" ? SIGS[n - 1] : n);
 
 // ---- what a child writes. eager: it is read as it comes, whether somebody asks for it or not
-const sources = new WeakMap();
+const FROM = Symbol("source");    // of a stream: a WeakMap of this engine would keep every stream there ever was
 class Source {
   q = []; size = 0; total = 0; ended = false; error = null; wait = null; held = false; refd = true; reading = false; began = false;
   constructor(fd, eager) { this.eager = eager; Y.nonblock(fd, 1); this.id = X.open(fd); N.conn.set(this.id, (k, n, b) => this.came(n, b)); if (eager) this.more(); }
@@ -63,16 +63,16 @@ class Source {
       pull: c => { const give = () => { const b = this.take(); if (b) c.enqueue(new Uint8Array(b.buffer, b.byteOffset, b.length)); if (this.ended) { if (this.error) c.error(this.error); else c.close(); } }, p = this.next(); return p ? p.then(give) : give(); },
       cancel: () => { this.q = []; this.size = 0; this.close(); },
     }, { highWaterMark: 0 });
-    sources.set(s, this);
+    N.define(s, FROM, { value: this, configurable: true });
     return s;
   }
 }
 // the handle that internal/streams/native-readable of Bun's text reads from; undefined when the stream has been used
 N.nativeOf = s => {
-  const q = sources.get(s);
+  const q = s?.[FROM];
   if (!q || s.locked) return undefined;
   s.getReader();
-  sources.delete(s);
+  delete s[FROM];
   const done = end => { if (!q.size && q.ended) { if (q.error) { const e = q.error; q.error = null; throw e; } end[0] = true; return 0; } return q.take(65536); };
   return { start: () => 0, drain: () => undefined, pull(view, end) { const p = q.next(); return p ? p.then(() => done(end)) : done(end); }, updateRef(on) { q.refd = on; q.hold(); }, cancel() { q.q = []; q.size = 0; q.close(); q.tell(); }, setFlowing() {}, onClose: undefined, onDrain: undefined };
 };
