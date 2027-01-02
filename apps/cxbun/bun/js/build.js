@@ -71,6 +71,7 @@ function read(o) {
   c.format = pick(o, "format", ["esm", "cjs", "iife"]) ?? (c.bytecode ? "cjs" : "esm");
   if (c.bytecode && c.format === "iife") throw coded("format must be 'cjs' or 'esm' when bytecode is true.");
   c.splitting = flag(o, "splitting") ?? false;
+  c.modulePreload = flag(o, "modulePreload") ?? true;
   v = o.minify;
   if (v === true) c.minify = { whitespace: true, syntax: true, identifiers: true };
   else if (isObj(v)) c.minify = { whitespace: flag(v, "whitespace"), syntax: flag(v, "syntax"), identifiers: flag(v, "identifiers"), keepNames: flag(v, "keepNames"), restructure: flag(v, "restructure") };
@@ -168,10 +169,12 @@ function configOf(c) {
   for (const k of O.keys(defines).sort()) base.push("def:" + k + "=" + one(defines[k]));
   return base.join("\n") + "\n";
 }
+const helpers = all => { const t = B.part("bunrt"); return all ? t : t.slice(0, t.indexOf("//#preload")); };
 async function bundle(c, plug) {
   const logs = plug.said.slice(), errors = () => logs.some(m => m.level === "error"), texts = [], modules = new Map(), list = [], assets = new Map();
   const R = N.load("resolve")(N, G)({ target: c.target === "macro" ? "bun" : c.target, conditions: c.conditions, external: c.external, packages: c.packages, mainFields: c.mainFields, cwd: c.cwd });
-  const bits = (c.minify.whitespace ? 1 : 0) | (c.minify.syntax ? 2 : 0) | (c.minify.identifiers ? 4 : 0) | (c.treeShaking ? 0 : 8) | (c.splitting ? 16 : 0) | (c.ignoreMarks ? 32 : 0) | ((c.marks ?? !c.minify.whitespace) ? 0 : 64);
+  const preload = c.splitting && c.target === "browser" && c.format === "esm" && c.modulePreload !== false;
+  const bits = (c.minify.whitespace ? 1 : 0) | (c.minify.syntax ? 2 : 0) | (c.minify.identifiers ? 4 : 0) | (c.treeShaking ? 0 : 8) | (c.splitting ? 16 : 0) | (c.ignoreMarks ? 32 : 0) | ((c.marks ?? !c.minify.whitespace) ? 0 : 64) | (preload ? 128 : 0) | (/\[hash\]/.test(c.naming.entry ?? "") ? 256 : 0);
   const b = B.open({ esm: 0, cjs: 1, iife: 2 }[c.format], { browser: 98, bun: 117, node: 110, macro: 117 }[c.target], bits, c.banner, c.footer);
   if (b < 0) throw new Error("Too many builds at once");
   const roots = c.entrypoints, outputs = [];
@@ -188,7 +191,7 @@ async function bundle(c, plug) {
   try {
     {   // the helpers: file 0
       const q = c.target === "bun" ? "export var __require = import.meta.require;\n" : c.target === "node" ? 'import { createRequire } from "node:module";\nexport var __require = /* @__PURE__ */ createRequire(import.meta.url);\n' : 'export var __require = /* @__PURE__ */ (x =>\n  typeof require !== "undefined" ? require :\n  typeof Proxy !== "undefined" ? new Proxy(x, {\n    get: (a, b) => (typeof require !== "undefined" ? require : a)[b]\n  }) : x\n)(function (x) {\n  if (typeof require !== "undefined") return require.apply(this, arguments)\n  throw Error(\'Dynamic require of "\' + x + \'" is not supported\')\n});\n';
-      const r = B.add(b, "bun:wrap", "bun:wrap", "bun", B.part("bunrt") + q, 0, 2, "ws=" + +!!c.minify.whitespace + "\nsyntax=" + +!!c.minify.syntax + "\n");
+      const r = B.add(b, "bun:wrap", "bun:wrap", "bun", helpers(preload) + q, 0, 2, "ws=" + +!!c.minify.whitespace + "\nsyntax=" + +!!c.minify.syntax + "\n");
       texts[0] = "";
       list[0] = { path: "bun:wrap", ns: "bun" };
       for (let i = 0; i < r[1].length; i++) B.target(b, 0, i, -1, r[1][i][1]);
@@ -391,13 +394,31 @@ async function bundle(c, plug) {
     if (!errors()) for (const f of unfit) f();
     const say = () => { let last; for (const [text, file, offset, length, warning, note] of B.said(b)) { const m = offset < 0 ? { text } : placed(text, file, offset, length); if (note && last) { (last.notes ??= []).push(m); continue; } last = m; m.level = warning ? "warn" : "error"; logs.push(N.buildMessage(m, m.level)); } };
     if (errors() || B.said(b).length) { say(); if (errors()) return { outputs: [], logs, ok: false }; logs.length = plug.said.length; }
-    const [ok, chunks] = B.link(b);
+    const [ok, chunks, salt] = B.link(b);
     say();
     if (!ok || errors()) return { outputs: [], logs, ok: false };
-    for (const [entry, text, files] of chunks) {
-      const w = list[entry], data = c.bytecode ? text.replace(/^\/\/ @bun( @bun-cjs)?\n/, "// @bun @bytecode$1\n") : text, hash = hashOf(data), name = c.outfile ?? naming(c.naming.entry ?? "[dir]/[name].[ext]", w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), hash, "js");
-      const own = cssBelow(entry);
-      const o = { name, data, kind: "entry-point", loader: w.loader, hash, type: MIME[".js"], entry, files };
+    // the names of chunks: from what is in them, and in those they load
+    const marks = new RegExp(salt + "([PFIG])(\\d{6})", "g"), plan = chunks.map(([entry, text, files, how, loads]) => {
+      const w = list[how ? entry : chunks[0][0]], template = how === 1 ? c.naming.entry ?? "[dir]/[name].[ext]" : c.naming.chunk ?? "[name]-[hash].[ext]";
+      return { text: c.bytecode ? text.replace(/^\/\/ @bun( @bun-cjs)?\n/, "// @bun @bytecode$1\n") : text, template, from: w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), loads: loads.filter((x, i) => i % 2) };
+    });
+    plan.forEach((p, i) => { const met = [i]; for (const m of met) for (const k of plan[m].loads) if (!met.includes(k)) met.push(k); p.hash = hashOf(met.length === 1 ? p.text : met.map(m => plan[m].text.replace(marks, "") + "\0" + plan[m].template).join("\0") + "\0" + c.publicPath); });
+    for (const p of plan) p.name = naming(p.template, p.from, p.hash, "js");
+    if (c.outfile !== undefined && plan.length === 1) plan[0].name = c.outfile;
+    const same = new Map();
+    plan.forEach((p, i) => { if (!same.has(p.name)) same.set(p.name, []); same.get(p.name).push(i); });
+    if ([...same.values()].some(l => l.length > 1)) {
+      let text = "Multiple files share the same output path\n";
+      const kinds = {};
+      for (const [name, l] of same) if (l.length > 1) { text += "  " + name + ":\n"; for (const i of l) { text += "    from input " + shown(list[chunks[i][0]].path) + "\n"; kinds[["asset", "entry", "chunk"][chunks[i][3]]] = plan[i].template; } }
+      logs.push(N.buildMessage({ text, notes: ["entry", "chunk", "asset"].filter(k => kinds[k] !== undefined).map(k => ({ text: k + " naming is '" + kinds[k] + "'" + (kinds[k].includes("[hash]") ? "; these inputs produce identical content" : ", consider adding '[hash]' to make filenames unique") })) }));
+      return { outputs: [], logs, ok: false };
+    }
+    const chunkOf = new Map(chunks.map((x, i) => [x[3] ? x[0] : -1 - i, i])), pathTo = (from, to) => { if (c.publicPath) return c.publicPath + to; const r = relative(dirOf("/" + from), "/" + to); return r[0] === "." ? r : "./" + r; };
+    for (let i = 0; i < chunks.length; i++) {
+      const [entry, , files, how] = chunks[i], w = list[entry], { name, hash } = plan[i], data = plan[i].text.replace(marks, (m, kind, n) => { const k = kind === "P" || kind === "I" ? +n : chunkOf.get(+n); return kind === "P" || kind === "F" ? pathTo(name, plan[k].name) : plan[k].hash; });
+      const own = how ? cssBelow(entry) : [];
+      const o = { name, data, kind: how === 1 ? "entry-point" : "chunk", loader: how ? w.loader : "js", hash, type: MIME[".js"], entry, files };
       if (!(w.sheet && plug.load.length)) outputs.push(o);
       if (own.length) { const t = cssText(own), h = hashOf(t), f = naming(c.naming.entry ?? "[dir]/[name].[ext]", w.ns === "file" ? w.path : join(c.cwd, baseOf(w.path)), h, "css"); if (!outputs.some(x => x.name === f && x.data === t)) outputs.push({ name: f, data: t, kind: "asset", loader: "css", hash: h, type: MIME[".css"] }); }
     }
@@ -432,7 +453,7 @@ async function single(c) {
       else {
         const used = [];
         out = out.replace(/^import \{ ([^}]*) \} from "bun:wrap";\n?|^import\{([^}]*)\}from"bun:wrap";?\n?/m, (m, a, b) => { used.push(...(a ?? b).split(",").map(x => x.trim())); return ""; });
-        if (used.length) { const fn = "__helpers_" + hashOf(path), body = B.part("bunrt").replace(/^export /gm, ""); out = (c.minify.whitespace ? "var{" + used.map(x => x.replace(" as ", ":")).join(",") + "}=" + fn + "();" : "var { " + used.map(x => x.replace(" as ", ": ")).join(", ") + " } = " + fn + "();\n") + out.replace(/\n*$/, "\n") + "function " + fn + "() {\n" + body + "\nreturn { " + used.map(x => x.split(" as ")[0]).join(", ") + " };\n}\n"; }
+        if (used.length) { const fn = "__helpers_" + hashOf(path), body = helpers().replace(/^export /gm, ""); out = (c.minify.whitespace ? "var{" + used.map(x => x.replace(" as ", ":")).join(",") + "}=" + fn + "();" : "var { " + used.map(x => x.replace(" as ", ": ")).join(", ") + " } = " + fn + "();\n") + out.replace(/\n*$/, "\n") + "function " + fn + "() {\n" + body + "\nreturn { " + used.map(x => x.split(" as ")[0]).join(", ") + " };\n}\n"; }
       }
     } else if (isCss(loader)) {
       const s = new (CSS().Sheet)(path, shown(path), text, false);
@@ -517,7 +538,7 @@ async function cli(argv) {
   const prod = !!o["--production"], all = !!o["--minify"] || prod, c = {
     target: o["--target"] ?? (o["--bytecode"] ? "bun" : "browser"), format: o["--format"] ?? (o["--bytecode"] ? "cjs" : "esm"), bytecode: !!o["--bytecode"], external: [...list["--external"] ?? [], ...list["-e"] ?? []].flatMap(x => x.split(",")), packages: o["--packages"] ?? "bundle",
     minify: { whitespace: all || !!o["--minify-whitespace"], syntax: all || !!o["--minify-syntax"] || !!o["--minify-restructure"], restructure: !!o["--minify-restructure"], identifiers: all || !!o["--minify-identifiers"], keepNames: !!o["--keep-names"] }, naming: { entry: o["--entry-naming"], chunk: o["--chunk-naming"], asset: o["--asset-naming"] },
-    define: {}, loader: {}, conditions: (list["--conditions"] ?? []).flatMap(x => x.split(",")), root: o["--root"], banner: o["--banner"] ?? "", footer: o["--footer"] ?? "", publicPath: o["--public-path"] ?? "", env: o["--env"] ?? "disable", drop: list["--drop"] ?? [], dropLabels: (list["--drop-labels"] ?? []).flatMap(x => x.split(",")), features: list["--feature"] ?? [], splitting: !!o["--splitting"],
+    define: {}, loader: {}, conditions: (list["--conditions"] ?? []).flatMap(x => x.split(",")), root: o["--root"], banner: o["--banner"] ?? "", footer: o["--footer"] ?? "", publicPath: o["--public-path"] ?? "", env: o["--env"] ?? "disable", drop: list["--drop"] ?? [], dropLabels: (list["--drop-labels"] ?? []).flatMap(x => x.split(",")), features: list["--feature"] ?? [], splitting: !!o["--splitting"], modulePreload: !o["--no-module-preload"],
     sourcemap: o["--sourcemap"] === true ? "linked" : o["--sourcemap"] ?? "none", treeShaking: o["--tree-shaking"] !== "false", ignoreMarks: !!o["--ignore-dce-annotations"], marks: o["--emit-dce-annotations"] ? true : undefined, mainFields: list["--main-fields"]?.flatMap(x => x.split(",")), cwd: process.cwd(), entrypoints: entry, plugins: [], production: prod, nodeEnv: prod ? "production" : undefined, metafile: o["--metafile"],
   };
   for (const d of [...list["--define"] ?? [], ...list["-d"] ?? []]) { const m = /^([^=:]+)[=:]([^]*)$/.exec(d); if (!m) return fail("error: define must be key=value"); c.define[m[1]] = m[2]; }
