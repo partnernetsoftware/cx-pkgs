@@ -1,6 +1,6 @@
 // The client of PostgreSQL under Bun.SQL: PostgresSQLConnection, PostgresSQLQuery, and the line of queries between them.
 // It follows Bun's src/sql/postgres (pipeline.rs, handshake.rs, frontend.rs, protocol) and src/sql_jsc/postgres.
-const { Link, Out, Columns, MODES, settings, failure, call, described, text, arg, Buffer } = N.sqlNet ?? N.load("sqlnet")(N, G);
+const { Link, Out, In, Columns, MODES, settings, failure, call, described, text, arg, Buffer } = N.sqlNet ?? N.load("sqlnet")(N, G);
 const O = Object, U = undefined, TE = TypeError, cls = N.cls, E = N.codeError, PIPE = 65535, K = () => (N.secure ?? N.load("secure")(N, G), N.keys);
 const wrong = (message, code, more) => failure("PostgresError", message, { code: "ERR_POSTGRES_" + code, ...more });
 // what the server sent cannot be: the connection ends with this
@@ -288,7 +288,7 @@ class PostgresSQLConnection extends Link {
     super(set);
     this.who = who; this.hooks = hooks; this.unnamed = unnamed; this.phase = "dial"; this.auth = PENDING; this.scram = null; this.wasSasl = false; this.told = false;
     this.pipeline = new Pipeline(!unnamed && !/^(?:1|true)$/.test(G.process.env.BUN_FEATURE_FLAG_DISABLE_SQL_AUTO_PIPELINING ?? ""));
-    this.statements = new Cache(); this.key = null; this.rest = null; this.writing = false; this.notify = null; this.copied = []; this.stopped = false; this.cancels = null; this.tlsOn = false;
+    this.statements = new Cache(); this.key = null; this.rest = new In(); this.writing = false; this.notify = null; this.copied = []; this.stopped = false; this.cancels = null; this.tlsOn = false;
   }
   // ---- what bun:sql calls
   close() {
@@ -494,7 +494,7 @@ class PostgresSQLConnection extends Link {
       else refuse("TLS_NOT_AVAILABLE", "Server does not support SSL");
       return;
     }
-    if (this.rest) { b = Buffer.concat([this.rest, b]); this.rest = null; }
+    b = this.rest.join(b);
     let at = 0;
     while (this.phase !== "closed") {
       if (b.length - at < 5) break;
@@ -505,7 +505,7 @@ class PostgresSQLConnection extends Link {
       if (this.#message(b[at], b, at + 5, end) !== end && this.phase !== "closed") bad("INVALID_MESSAGE");
       at = end;
     }
-    if (at < b.length) this.rest = at || b.length < b.buffer.byteLength ? Buffer.from(b.subarray(at)) : b;
+    this.rest.keep(b, at);
   }
   // one message, from S to E: where its reading ended
   #message(tag, b, s, e) {

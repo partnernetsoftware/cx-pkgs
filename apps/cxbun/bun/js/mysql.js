@@ -1,6 +1,6 @@
 // The client of MySQL and MariaDB under Bun.SQL: MySQLConnection, MySQLQuery, and the line of queries between them.
 // It follows Bun's src/sql/mysql (Session.rs, protocol) and src/sql_jsc/mysql.
-const { Link, Out, Columns, MODES, settings, failure, call, described, text, arg, Buffer } = N.sqlNet ?? N.load("sqlnet")(N, G);
+const { Link, Out, In, Columns, MODES, settings, failure, call, described, text, arg, Buffer } = N.sqlNet ?? N.load("sqlnet")(N, G);
 const O = Object, U = undefined, cls = N.cls, E = N.codeError, PIPE = 65535, LARGEST = 0xffffff, K = () => (N.secure ?? N.load("secure")(N, G), N.keys);
 const SAID = {
   CONNECTION_CLOSED: "Connection closed", CONNECTION_FAILED: "Failed to connect", CONNECTION_REFUSED: "Connection refused", MISSING_AUTH_DATA: "Server did not send authentication data during the handshake",
@@ -280,7 +280,7 @@ const CAN = { rows: 1, db: 3, p41: 9, ssl: 11, secure: 15, many: 16, results: 17
 class MySQLConnection extends Link {
   constructor(set, who, hooks) {
     super(set);
-    this.who = who; this.hooks = hooks; this.phase = "dial"; this.plain = true; this.seq = 0; this.auth = null; this.status = 0; this.reply = { at: "first" }; this.rest = null; this.fresh = false;
+    this.who = who; this.hooks = hooks; this.phase = "dial"; this.plain = true; this.seq = 0; this.auth = null; this.status = 0; this.reply = { at: "first" }; this.rest = new In(); this.fresh = false;
     this.can = 0; for (const k of ["p41", "plugin", "secure", "many", "results", "noEof"]) this.can |= 1 << CAN[k];
     if (who.database) this.can |= 1 << CAN.db; if (who.foundRows) this.can |= 1 << CAN.rows; if (set.mode !== MODES.DISABLE) this.can |= 1 << CAN.ssl;
     this.extended = true;
@@ -361,7 +361,7 @@ class MySQLConnection extends Link {
     this.#changed();
   }
   #read(b) {
-    if (this.rest) { b = Buffer.concat([this.rest, b]); this.rest = null; }
+    b = this.rest.join(b);
     let at = 0;
     try {
       while (this.phase !== "failed") {
@@ -374,7 +374,7 @@ class MySQLConnection extends Link {
         this.#packet(r);
       }
     } catch (e) { if (!(e instanceof Bad || e instanceof Ended)) throw e; this.failWith(e.error); return; }
-    if (at < b.length && this.phase !== "failed") this.rest = Buffer.from(b.subarray(at));
+    this.rest.keep(b, this.phase === "failed" ? b.length : at);
   }
   // one that is longer than a packet can be
   #join(b, at) {

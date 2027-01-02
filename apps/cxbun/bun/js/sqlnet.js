@@ -82,6 +82,25 @@ function verdict(check, name, cert) {
   } catch (e) { return { own: e }; }
 }
 
+// ---- what came in and is not a whole message yet, in a buffer that grows
+class In {
+  constructor() { this.b = null; this.n = 0; }
+  join(b) {
+    if (!this.n) return b;
+    const n = this.n + b.length;
+    if (n > this.b.length) { const g = Buffer.allocUnsafeSlow(Math.max(n, this.b.length * 2)); g.set(this.b.subarray(0, this.n)); this.b = g; }
+    this.b.set(b, this.n); this.n = n;
+    return this.b.subarray(0, n);
+  }
+  // B was read up to AT
+  keep(b, at) {
+    if (this.n && !at) return;
+    const n = b.length - at;
+    if (n) { const g = Buffer.allocUnsafeSlow(Math.max(n, 256)); g.set(b.subarray(at)); this.b = g; } else this.b = null;
+    this.n = n;
+  }
+}
+
 // ---- a connection. The protocol gives: opened(), came(bytes), drained(), lost(connected), refused(), secured(), failWith(error),
 // stage() (a text while it connects, 1 when it is ready, 0 when it is closed), busy, flushes()
 class Link {
@@ -157,4 +176,4 @@ class Link {
   stopTimers() { if (this.timer) clearTimeout(this.timer); if (this.lifeTimer) clearTimeout(this.lifeTimer); this.timer = this.lifeTimer = null; }
 }
 
-return N.sqlNet = { Link, Out, Columns, MODES, settings, failure, call, lasting, described, indexed, text, arg, Buffer };
+return N.sqlNet = { Link, Out, In, Columns, MODES, settings, failure, call, lasting, described, indexed, text, arg, Buffer };

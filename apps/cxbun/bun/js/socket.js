@@ -186,7 +186,7 @@ function gone(o, err, reset) {
 function begin(o, id, r, owner) {
   const s = o[S];
   O.assign(s, { id, h: r.h, half: r.half, state: OPEN, paused: r.paused, got: null, eof: false, shut: false, ending: false, later: [], wants: false, queued: false, sent: 0, read: 0, owner, seen: {}, e: null, inbox: null, early: null, told: false, reading: false, mute: false });
-  if (id > 0) live.set(id, o);
+  if (id > 0) { live.set(id, o); X.option(id, "nodelay", 1); }    // as Bun's sockets: a small write does not wait for the answer to the one before
   count(s);
 }
 const want = s => { if (s.reading || s.id <= 0) return; s.reading = true; X.read(s.id); };
