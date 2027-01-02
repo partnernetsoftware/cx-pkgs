@@ -7,6 +7,7 @@ const str = p => {
   if (N.viewInfo(p, 0) >= 0) return Y.name(p);
   if (p instanceof URL) return N.builtin("url").fileURLToPath(p);
   if (p instanceof String) return str(String(p));
+  if (p && typeof p === "object" && p.href && p.protocol && p.auth === undefined && p.path === undefined && typeof p.pathname === "string") return N.builtin("url").fileURLToPath(p);
   throw coded(TE, "ERR_INVALID_ARG_TYPE", "path must be a string or TypedArray");
 };
 const coded = N.coded;
@@ -106,7 +107,7 @@ const fs = {
   unlinkSync(p) { p = str(p); ok(Y.unlink(p), "unlink", p); },
   rmSync(p, o) {
     p = str(p);
-    const s = Y.stat(p, false);
+    const s = p === "" ? -Y.errno("ENOENT") : Y.stat(p, false);
     if (typeof s === "number") { if (o?.force && (s === -Y.errno("ENOENT") || s === -Y.errno("ENOTDIR"))) return; fail(s, s === -Y.errno("ENOENT") ? "lstat" : "rm", p); }
     if ((s[2] & 61440) !== 16384) { const rc = Y.unlink(p); if (!(o?.force && rc === -Y.errno("ENOENT"))) ok(rc, "rm", p); return; }
     if (!o?.recursive) { const e = coded(Error, "ERR_FS_EISDIR", "Path is a directory: rm returned EISDIR (is a directory) " + p); e.name = "SystemError"; e.errno = Y.errno("EISDIR"); e.syscall = "rm"; e.path = p; throw e; }
@@ -151,9 +152,13 @@ const fs = {
   readdirSync(p, o) {
     p = str(p);
     const e = encOf(o), out = [];
+    const need = !!(o?.withFileTypes || o?.recursive);
     const walk = (dir, rel) => {
-      for (const k of ok(Y.readdir(dir), "scandir", p).sort((a, b) => a < b ? -1 : 1)) {
-        const q = path.join(dir, k), need = o?.withFileTypes || o?.recursive, s = need ? Y.stat(q, false) : 0, m = need && typeof s !== "number" ? s[2] & 61440 : 0;
+      let l = ok(Y.readdir(dir, need), "scandir", p), kinds;
+      if (need) { kinds = new Map(); const n = []; for (let i = 0; i < l.length; i += 2) { n.push(l[i]); kinds.set(l[i], l[i + 1]); } l = n; }    // the kind comes with the name; a file system that does not say it is asked
+      for (const k of l.sort((a, b) => a < b ? -1 : 1)) {
+        const q = path.join(dir, k); let m = 0;
+        if (need) { const t = kinds.get(k); if (t) m = t << 12; else { const s = Y.stat(q, false); if (typeof s !== "number") m = s[2] & 61440; } }
         out.push(o?.withFileTypes ? new Dirent(plain(k), dir, m) : text2(rel ? rel + path.sep + k : k, e));
         if (o?.recursive && m === 16384) walk(q, rel ? rel + path.sep + k : k);
       }

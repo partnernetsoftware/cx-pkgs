@@ -136,14 +136,14 @@ const S = Symbol(), TEXT = "text/plain;charset=utf-8";
 const body = (v, how) => {
   if (v === U || v === null) return { b: null };
   if (typeof v === "string") return { b: B.from(v), type: TEXT, text: true };
-  if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { throw new TE("Body object should not be disturbed or locked"); } return { s: v }; }
+  if (v instanceof ReadableStream) { if (v.locked || N.streamState(v).dist) { throw new TE("Body object should not be disturbed or locked"); } return { s: v, made: true }; }
   if (v instanceof Blob) return { blob: v, guess: guessed.has(v), type: WITH.includes(v.type) ? v.type + ";charset=utf-8" : v.type || U, kind: v.where_ ? U : v.type || U };
   if (v instanceof FormData) { const [b, type] = encodeParts(v); return { b, type, form: true }; }
   if (v instanceof URLSearchParams) return { b: B.from(String(v)), type: "application/x-www-form-urlencoded;charset=UTF-8", form: true };
   if (v instanceof ArrayBuffer || v instanceof SharedArrayBuffer || ArrayBuffer.isView(v)) { const b = N.bytesOf(v), c = new Uint8Array(b.length); c.set(b); return { b: c }; }
   if (v instanceof Response || v instanceof Request) return body(v.body);
   if (typeof v === "function" && v.constructor?.name === "AsyncGeneratorFunction") v = v();
-  if (typeof v?.[Symbol.asyncIterator] === "function") { const it = v[Symbol.asyncIterator](); return { s: new ReadableStream({ async pull(c) { const r = await it.next(); if (r.done) c.close(); else c.enqueue(typeof r.value === "string" ? B.from(r.value) : r.value); }, cancel() { return it.return?.(); } }) }; }
+  if (typeof v?.[Symbol.asyncIterator] === "function") { const it = v[Symbol.asyncIterator](); return { made: true, s: new ReadableStream({ async pull(c) { const r = await it.next(); if (r.done) c.close(); else c.enqueue(typeof r.value === "string" ? B.from(r.value) : r.value); }, cancel() { return it.return?.(); } }) }; }
   return { b: B.from(`${v}`), type: TEXT };
 };
 const used = () => { return N.coded(TE, "ERR_BODY_ALREADY_USED", "Body already used"); };
@@ -160,7 +160,7 @@ const mixin = C => {
     get bodyUsed() { return isUsed(mine(this, C.name)); },
     textStream() { const b = mine(this, C.name); if (isUsed(b) || b.s?.locked) throw used(); return (this.body ?? new ReadableStream({ start(c) { c.close(); } })).pipeThrough(new TextDecoderStream()); },
     async text() { return str(await read(mine(this, C.name))); }, async json() { return json(await read(mine(this, C.name))); }, async arrayBuffer() { return own(await read(mine(this, C.name))).buffer; }, async bytes() { return own(await read(mine(this, C.name))); },
-    async blob() { const x = mine(this, C.name), h = this.headers.get("content-type"), type = h !== null && h !== x.type ? WITH.includes(h) ? h + ";charset=utf-8" : h : x.kind ?? x.type ?? (x.b === null ? "" : TEXT), r = new Blob([await read(x)]); r.type = type; return r; },
+    async blob() { const x = mine(this, C.name), h = this.headers.get("content-type"), type = h !== null && h !== x.type ? WITH.includes(h) ? h + ";charset=utf-8" : h : x.kind ?? x.type ?? (x.b === null || x.made ? "" : TEXT), r = new Blob([await read(x)]); r.type = type; return r; },
     async formData() { const x = mine(this, C.name), t = this.headers.get("content-type") ?? ""; if (/^application\/x-www-form-urlencoded/i.test(t)) return decodeUrl(str(await read(x))); const b = /^multipart\/form-data\s*;.*?boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(t); if (!b) throw wrong(); const d = await read(x); return decodeParts(B.from(d.buffer, d.byteOffset, d.length), b[1] ?? b[2]); },
   };
   for (const k of O.keys(P)) { const d = O.getOwnPropertyDescriptor(P, k), f = d.value; if (f) d.value = { [k]() { mine(this, C.name); return f.call(this); } }[k]; N.define(C.prototype, k, { ...d, enumerable: true }); }
